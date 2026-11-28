@@ -23,6 +23,7 @@ import Vane.IR.Rewrite
 import Vane.IR.Passes.DCE
 import Vane.IR.Passes.ViewSimplify
 import Vane.IR.Pipeline
+import Vane.Proofs.Hwx.RoundTrip
 
 namespace Vane.Proofs
 
