@@ -40,6 +40,7 @@ func TestCLIUsage(t *testing.T) {
 		{"selftest", "."},
 		{"forbidden", ".", "extra"},
 		{"tcb", ".", "extra"},
+		{"evidence", ".", "extra"},
 	}
 	for _, args := range cases {
 		var stdout, stderr bytes.Buffer
@@ -412,5 +413,48 @@ func TestRepoRootChecks(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "[PASS] tcb-check:") {
 		t.Fatalf("unexpected tcb stdout: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"evidence", root}, &stdout, &stderr); code != 0 {
+		t.Fatalf("evidence on repo root exited %d; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestCmdEvidence(t *testing.T) {
+	const model = "def x := 1\n"
+	// sha256 of model
+	const sum = "530463222d5acc7f9c66822bf5c146ad431785d402afb85986cdd2f057642adc"
+	header := "# Evidence\n\n| Spec file SHA-256 | Suite | Device | Kernel | Result |\n| --- | --- | --- | --- | --- |\n"
+	cases := []struct {
+		name     string
+		evidence string
+		model    bool
+		code     int
+		needle   string
+	}{
+		{"no rows", header, true, 0, "[PASS] evidence-check: 0 row(s)"},
+		{"matching row", header + "| `" + sum + "` | core-v0 | M4 Air | 7.3.0 | 96/96 |\n", true, 0, "[PASS] evidence-check: 1 row(s)"},
+		{"stale row", header + "| " + strings.Repeat("0", 64) + " | core-v0 | M4 Air | 7.3.0 | 96/96 |\n", true, 1, "records"},
+		{"malformed sha", header + "| abc | core-v0 | M4 Air | 7.3.0 | ok |\n", true, 1, "not a lowercase hex SHA-256"},
+		{"no table", "# Evidence\n", true, 1, "no evidence table"},
+		{"missing separator", "| a | b |\n| c | d |\n", true, 1, "separator row"},
+		{"missing model", header, false, 1, "Machine.lean"},
+	}
+	for _, tc := range cases {
+		root := t.TempDir()
+		writeTempFile(t, root, "Vane/Spec/EVIDENCE.md", tc.evidence)
+		if tc.model {
+			writeTempFile(t, root, "Vane/Spec/Machine.lean", model)
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{"evidence", root}, &stdout, &stderr)
+		if code != tc.code {
+			t.Errorf("%s: exit %d, want %d (stdout=%q stderr=%q)", tc.name, code, tc.code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String()+stderr.String(), tc.needle) {
+			t.Errorf("%s: output missing %q (stdout=%q stderr=%q)", tc.name, tc.needle, stdout.String(), stderr.String())
+		}
 	}
 }

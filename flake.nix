@@ -37,13 +37,15 @@
         fileset = goFileset;
       };
 
-      # cmd/lean-guard's TestRepoRootChecks runs `forbidden` and `tcb` against
-      # the repository root, so go-tests needs the Lean sources alongside Go.
+      # cmd/lean-guard's TestRepoRootChecks runs `forbidden`, `tcb` and `evidence`
+      # against the repository root, so go-tests needs the Lean sources and the
+      # evidence ledger alongside Go.
       goTestSrc = fs.toSource {
         root = ./.;
         fileset = fs.unions [
           goFileset
           (fs.fileFilter (f: f.hasExt "lean") ./.)
+          ./Vane/Spec/EVIDENCE.md
         ];
       };
 
@@ -204,9 +206,11 @@
             touch $out
           '';
 
-          # The verifier's import closure must stay inside the TCB allowlist.
+          # The verifier's import closure must stay inside the TCB allowlist, and recorded
+          # device evidence must match the current core machine model.
           tcb-check = pkgs.runCommand "vane-tcb-check" { } ''
             ${leanGuard}/bin/lean-guard tcb ${tcbSrc}
+            ${leanGuard}/bin/lean-guard evidence ${tcbSrc}
             touch $out
           '';
 

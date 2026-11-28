@@ -2,15 +2,18 @@
 //
 //	lean-guard forbidden [ROOT]   reject proof and trust shortcuts in Lean sources
 //	lean-guard tcb [ROOT]         keep Vane/Verify.lean's import closure inside the TCB
+//	lean-guard evidence [ROOT]    keep Vane/Spec/EVIDENCE.md rows pinned to Vane/Spec/Machine.lean
 //	lean-guard selftest           run built-in lexer and scanner self-tests
 //
-// Both checks inspect code only: comments (-- ..., nested /- ... -/) and the
+// The forbidden and tcb checks inspect code only: comments (-- ..., nested /- ... -/) and the
 // literal text of strings and characters are blanked out first, while {...}
 // interpolation expressions inside s!"..." / m!"..." / f!"..." remain scanned
 // as code and raw string literals (r", r#", ...) fail closed.
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -28,9 +31,10 @@ const usageText = `Source-level guards for the Lean code, run by ` + "`nix flake
 
   lean-guard forbidden [ROOT]   reject proof and trust shortcuts in Lean sources
   lean-guard tcb [ROOT]         keep Vane/Verify.lean's import closure inside the TCB
+  lean-guard evidence [ROOT]    keep Vane/Spec/EVIDENCE.md rows pinned to Vane/Spec/Machine.lean
   lean-guard selftest           run built-in lexer and scanner self-tests
 
-Both commands look at code only: comments (` + "`-- ...`" + `, nested ` + "`/- ... -/`" + `) and the
+The forbidden and tcb commands look at code only: comments (` + "`-- ...`" + `, nested ` + "`/- ... -/`" + `) and the
 literal text of strings and characters are blanked out first, while ` + "`{...}`" + `
 interpolation expressions inside ` + "`s!\"...\"`" + ` / ` + "`m!\"...\"`" + ` / ` + "`f!\"...\"`" + ` remain scanned
 as code and raw string literals (` + "`r\"`" + `, ` + "`r#\"`" + `, ...) fail closed.
@@ -515,6 +519,80 @@ func cmdTCB(root string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+const (
+	evidencePath  = "Vane/Spec/EVIDENCE.md"
+	evidenceModel = "Vane/Spec/Machine.lean"
+)
+
+var sha256HexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// evidenceRows returns the first cell of every data row of the first Markdown table in src.
+func evidenceRows(src string) ([]string, error) {
+	var rows []string
+	state := 0 // 0: before header, 1: expecting separator, 2: in rows, 3: after table
+	for i, line := range strings.Split(src, "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		isRow := strings.HasPrefix(line, "|")
+		switch state {
+		case 0:
+			if isRow {
+				state = 1
+			}
+		case 1:
+			if !isRow || strings.Trim(line, "|-: ") != "" {
+				return nil, fmt.Errorf("%s:%d: table header must be followed by a separator row", evidencePath, i+1)
+			}
+			state = 2
+		case 2:
+			if !isRow {
+				state = 3
+				continue
+			}
+			cells := strings.Split(strings.Trim(line, "|"), "|")
+			rows = append(rows, strings.Trim(strings.TrimSpace(cells[0]), "`"))
+		}
+	}
+	if state < 2 {
+		return nil, fmt.Errorf("%s: no evidence table found", evidencePath)
+	}
+	return rows, nil
+}
+
+func cmdEvidence(root string, stdout, stderr io.Writer) int {
+	src, err := readUTF8File(filepath.Join(root, filepath.FromSlash(evidencePath)), evidencePath)
+	if err != nil {
+		fmt.Fprintf(stderr, "[FAIL] evidence-check: %v\n", err)
+		return 1
+	}
+	model, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(evidenceModel)))
+	if err != nil {
+		fmt.Fprintf(stderr, "[FAIL] evidence-check: %v\n", err)
+		return 1
+	}
+	sum := sha256.Sum256(model)
+	want := hex.EncodeToString(sum[:])
+	rows, err := evidenceRows(src)
+	if err != nil {
+		fmt.Fprintf(stderr, "[FAIL] evidence-check: %v\n", err)
+		return 1
+	}
+	bad := 0
+	for i, got := range rows {
+		if !sha256HexRe.MatchString(got) {
+			fmt.Fprintf(stderr, "[FAIL] evidence-check: row %d: %q is not a lowercase hex SHA-256\n", i+1, got)
+			bad++
+		} else if got != want {
+			fmt.Fprintf(stderr, "[FAIL] evidence-check: row %d records %s, but %s is now %s\n", i+1, got, evidenceModel, want)
+			bad++
+		}
+	}
+	if bad > 0 {
+		return 1
+	}
+	fmt.Fprintf(stdout, "[PASS] evidence-check: %d row(s) in %s match %s (sha256 %s)\n", len(rows), evidencePath, evidenceModel, want)
+	return 0
+}
+
 func cmdSelftest(stdout, stderr io.Writer) int {
 	// Raw strings must fail closed with filename:line.
 	rawSamples := []string{
@@ -601,7 +679,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && args[0] == "selftest" {
 		return cmdSelftest(stdout, stderr)
 	}
-	if (len(args) != 1 && len(args) != 2) || (args[0] != "forbidden" && args[0] != "tcb") {
+	if (len(args) != 1 && len(args) != 2) || (args[0] != "forbidden" && args[0] != "tcb" && args[0] != "evidence") {
 		fmt.Fprint(stderr, usageText)
 		return 2
 	}
@@ -611,6 +689,9 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	if args[0] == "forbidden" {
 		return cmdForbidden(root, stdout, stderr)
+	}
+	if args[0] == "evidence" {
+		return cmdEvidence(root, stdout, stderr)
 	}
 	return cmdTCB(root, stdout, stderr)
 }
