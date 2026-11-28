@@ -40,6 +40,81 @@ private def checkErr {α : Type} (name : String) (res : Except String α) (needl
     else
       { name := name, passed := false, detail := s!"error '{e}' did not mention '{needle}'" }
 
+/-- Run independent pure test thunks concurrently on Lean's bounded worker thread pool,
+    awaiting results in exact array order for 100% deterministic stdout. -/
+def runTasksParallel (tasks : Array (Unit → TestResult)) : IO (Array TestResult) := do
+  let mut handles : Array (Task TestResult) := Array.emptyWithCapacity tasks.size
+  for f in tasks do
+    handles := handles.push (Task.spawn (prio := .default) f)
+  let mut results : Array TestResult := Array.emptyWithCapacity handles.size
+  for h in handles do
+    results := results.push (← IO.wait h)
+  return results
+
+/-- Run independent IO test suites concurrently on Lean's bounded worker thread pool,
+    awaiting and flattening results in exact suite order for 100% deterministic stdout. -/
+def runSuitesParallel (suites : Array (Unit → IO (Array TestResult))) : IO (Array TestResult) := do
+  let mut handles : Array (Task (Except IO.Error (Array TestResult))) :=
+    Array.emptyWithCapacity suites.size
+  for suite in suites do
+    handles := handles.push (← IO.asTask (prio := .default) (suite ()))
+  let mut results : Array TestResult := #[]
+  for h in handles do
+    match ← IO.wait h with
+    | .ok rs => results := results ++ rs
+    | .error e => throw e
+  return results
+
+/-- Run independent pure test thunks in parallel (default) or sequentially (`--sequential`). -/
+def runTasks (parallel : Bool) (tasks : Array (Unit → TestResult)) : IO (Array TestResult) :=
+  if parallel then runTasksParallel tasks else pure (tasks.map (· ()))
+
+/-- Run independent IO test suites in parallel (default) or sequentially (`--sequential`). -/
+def runSuites (parallel : Bool) (suites : Array (Unit → IO (Array TestResult))) : IO (Array TestResult) := do
+  if parallel then
+    runSuitesParallel suites
+  else
+    let mut results : Array TestResult := #[]
+    for suite in suites do
+      results := results ++ (← suite ())
+    return results
+
+/-- Run independent pure sub-checks inside a single test concurrently on Lean's bounded worker pool
+    (or sequentially when `parallel := false`), returning the first error in exact array order. -/
+def runChecks (parallel : Bool) (checks : Array (Unit → Except String Unit)) : Except String Unit :=
+  if parallel then
+    let handles := checks.map (fun f => Task.spawn (prio := .default) f)
+    handles.foldl (init := .ok ()) fun acc h => do
+      acc
+      h.get
+  else
+    checks.foldl (init := .ok ()) fun acc f => do
+      acc
+      f ()
+
+/-- Run independent pure sub-checks concurrently on Lean's bounded worker pool,
+    returning the first error in exact array order. -/
+def runChecksParallel (checks : Array (Unit → Except String Unit)) : Except String Unit :=
+  runChecks true checks
+
+/-- Spawn a shared baseline fixture on Lean's bounded worker pool (or compute synchronously if sequential). -/
+private def spawnFixture {α : Type} (parallel : Bool) (label : String) (f : Unit → Except String α) :
+    IO (Task (Except IO.Error α)) :=
+  let act : IO α :=
+    match f () with
+    | .ok v => pure v
+    | .error e => throw (IO.userError s!"{label} setup failed: {e}")
+  if parallel then
+    IO.asTask (prio := .default) act
+  else do
+    let v ← act
+    pure (Task.pure (.ok v))
+
+private def awaitFixture {α : Type} (h : Task (Except IO.Error α)) : IO α := do
+  match ← IO.wait h with
+  | .ok v => pure v
+  | .error e => throw e
+
 private def roundTrip (prog : HwxProgram) : Except String (ByteArray × HwxInfo × LoadSections) := do
   let hwx ← emitHwx prog
   let info ← validateHwx hwx
@@ -211,15 +286,15 @@ private def tamperReg3x3AndVerify (compiled : CompiledConv3x3) (regByteAddr : Na
   let _ ← verifyConvHwxTasks badHwx info (requireConvTask := true)
   pure ()
 
-private def runAllTests : IO (Array TestResult) := do
-  let mut results : Array TestResult := #[]
+private def runAllTests (parallel : Bool := true) : IO (Array TestResult) := do
+  let mut tasks : Array (Unit → TestResult) := #[]
 
   -- =========================================================================
   -- M0 Positive round-trip tests
   -- =========================================================================
 
   -- 1. H16 linear program (2 inputs, 1 output, sequential + bitmask records)
-  results := results.push (checkOk "pos: H16 linear 2-in 1-out (seq + bitmask)" (do
+  tasks := tasks.push (fun () => checkOk "pos: H16 linear 2-in 1-out (seq + bitmask)" (do
     let (_, info, secs) ← roundTrip h16LinearProg
     if info.target != .h16 then throw "expected target h16"
     if info.surfaces.size != 3 then throw "expected 3 surfaces"
@@ -229,7 +304,7 @@ private def runAllTests : IO (Array TestResult) := do
   ))
 
   -- 2a. H17 linear program with prologue 0
-  results := results.push (checkOk "pos: H17 linear prologue=0" (do
+  tasks := tasks.push (fun () => checkOk "pos: H17 linear prologue=0" (do
     let prog : HwxProgram := {
       h16LinearProg with
       target := .h17
@@ -241,7 +316,7 @@ private def runAllTests : IO (Array TestResult) := do
   ))
 
   -- 2b. H17 linear program with prologue 1 and BAR table at slot 5 (+0x60)
-  results := results.push (checkOk "pos: H17 linear prologue=1 barTableSlot=5" (do
+  tasks := tasks.push (fun () => checkOk "pos: H17 linear prologue=1 barTableSlot=5" (do
     let in0 := SurfaceSpec.packed "in0" "input_0" .input 1 4 4 4
     let out0 := SurfaceSpec.packed "out0" "output_0" .output 1 4 4 4
     let prog : HwxProgram := {
@@ -264,7 +339,7 @@ private def runAllTests : IO (Array TestResult) := do
   ))
 
   -- 3. H16 kernel-table program (__KERN_0 + relocations into __text payload words)
-  results := results.push (checkOk "pos: H16 kernel-table + relocations" (do
+  tasks := tasks.push (fun () => checkOk "pos: H16 kernel-table + relocations" (do
     let prog ← h16KernelProg
     let (_, info, _) ← roundTrip prog
     if info.relocCount != 2 then throw s!"expected 2 relocs, got {info.relocCount}"
@@ -273,7 +348,7 @@ private def runAllTests : IO (Array TestResult) := do
   ))
 
   -- 4. H17 scratch-backed multi-task program (0x8c0, __KERN_0, 10-word task header)
-  results := results.push (checkOk "pos: H17 scratch-backed multi-task + 10-word header" (do
+  tasks := tasks.push (fun () => checkOk "pos: H17 scratch-backed multi-task + 10-word header" (do
     let prog ← h17ScratchMultiTaskProg
     let (_, info, secs) ← roundTrip prog
     if info.programDescSize != 0x8c0 then throw "expected 0x8c0 program descriptor"
@@ -284,7 +359,7 @@ private def runAllTests : IO (Array TestResult) := do
   ))
 
   -- 5. Boundary shapes & non-trivial surface strides
-  results := results.push (checkOk "pos: boundary shapes & non-trivial strides" (do
+  tasks := tasks.push (fun () => checkOk "pos: boundary shapes & non-trivial strides" (do
     let sIn : SurfaceSpec := {
       shortName := "in_s"
       symbolName := "strided_input_surface"
@@ -329,7 +404,7 @@ private def runAllTests : IO (Array TestResult) := do
   ))
 
   -- 6. Canonical ascending BAR slot ordering in OPERATION regardless of encounter order
-  results := results.push (checkOk "pos: OPERATION BAR bindings sorted ascending" (do
+  tasks := tasks.push (fun () => checkOk "pos: OPERATION BAR bindings sorted ascending" (do
     let in0 := SurfaceSpec.packed "in0" "input_0" .input 1 8 4 4
     let out0 := SurfaceSpec.packed "out0" "output_0" .output 1 8 4 4
     let recs : Array RegRecord := #[
@@ -380,29 +455,29 @@ private def runAllTests : IO (Array TestResult) := do
   -- M0 Negative validator tests
   -- =========================================================================
 
-  results := results.push (checkErr "neg: bad magic" (do
+  tasks := tasks.push (fun () => checkErr "neg: bad magic" (do
     let bad ← putU32LE baseLinearHwx 0x00 0xdeadbeef
     validateHwx bad
   ) "magic")
 
-  results := results.push (checkErr "neg: bad CPU subtype" (do
+  tasks := tasks.push (fun () => checkErr "neg: bad CPU subtype" (do
     let bad ← putU32LE baseLinearHwx 0x08 8
     validateHwx bad
   ) "subtype")
 
-  results := results.push (checkErr "neg: bad header flags" (do
+  tasks := tasks.push (fun () => checkErr "neg: bad header flags" (do
     let bad ← putU32LE baseLinearHwx 0x18 0x100000
     validateHwx bad
   ) "flags")
 
-  results := results.push (checkErr "neg: missing __PAGEZERO" (do
+  tasks := tasks.push (fun () => checkErr "neg: missing __PAGEZERO" (do
     let (off, _) ← findLoadCmd baseLinearHwx (fun c _ => c == lcSegment64)
     let badName ← encodeFixedAscii "__BADSEG" 16 "badseg"
     let bad ← putBytes baseLinearHwx (off + 8) badName
     validateHwx bad
   ))
 
-  results := results.push (checkErr "neg: overlapping segment VM ranges" (do
+  tasks := tasks.push (fun () => checkErr "neg: overlapping segment VM ranges" (do
     let (off, _) ← findLoadCmd baseLinearHwx fun c cur =>
       c == lcSegment64 && (readFixedAscii baseLinearHwx (cur + 8) 16 "seg").toOption == some "__TEXT"
     let origVm ← readU64LE baseLinearHwx (off + 0x18)
@@ -415,20 +490,20 @@ private def runAllTests : IO (Array TestResult) := do
     validateHwx bad
   ) "overlapping")
 
-  results := results.push (checkErr "neg: overlapping file ranges" (do
+  tasks := tasks.push (fun () => checkErr "neg: overlapping file ranges" (do
     let (symOff, _) ← findLoadCmd baseLinearHwx (fun c _ => c == lcSymtab)
     let bad ← putU32LE baseLinearHwx (symOff + 8) baseLinearInfo.textSection.offset
     validateHwx bad
   ) "overlapping")
 
-  results := results.push (checkErr "neg: 0 output surfaces" (do
+  tasks := tasks.push (fun () => checkErr "neg: 0 output surfaces" (do
     let s0 := SurfaceSpec.packed "in0" "input_0" .input 1 4 4 4
     let s1 := SurfaceSpec.packed "in1" "input_1" .input 1 4 4 4
     let prog : HwxProgram := { h16LinearProg with surfaces := #[s0, s1] }
     emitHwx prog
   ) "output")
 
-  results := results.push (checkErr "neg: 2 output surfaces (validator)" (do
+  tasks := tasks.push (fun () => checkErr "neg: 2 output surfaces (validator)" (do
     let (off, _) ← findLoadCmd baseLinearHwx fun c cur =>
       c == lcSegment64 &&
       (readFixedAscii baseLinearHwx (cur + 8) 16 "seg").toOption == some "__FVMLIB" &&
@@ -441,7 +516,7 @@ private def runAllTests : IO (Array TestResult) := do
     validateHwx bad
   ) "output")
 
-  results := results.push (checkErr "neg: invalid register address (sequential)" (do
+  tasks := tasks.push (fun () => checkErr "neg: invalid register address (sequential)" (do
     let badText : ByteArray := Id.run do
       let hdr := pushZeros (pushU32LE ByteArray.empty 1) 12
       let taskWords : UInt32 := 11
@@ -453,7 +528,7 @@ private def runAllTests : IO (Array TestResult) := do
     validateTaskStream .h16 badText
   ) "outside allowed blocks")
 
-  results := results.push (checkErr "neg: invalid register address (bitmask)" (do
+  tasks := tasks.push (fun () => checkErr "neg: invalid register address (bitmask)" (do
     let badText : ByteArray := Id.run do
       let hdr := pushZeros (pushU32LE ByteArray.empty 1) 12
       let taskWords : UInt32 := 12
@@ -467,25 +542,25 @@ private def runAllTests : IO (Array TestResult) := do
     validateTaskStream .h16 badText
   ) "outside allowed blocks")
 
-  results := results.push (checkErr "neg: H16 trailing zero padding after final task" (do
+  tasks := tasks.push (fun () => checkErr "neg: H16 trailing zero padding after final task" (do
     let enc ← encodeTaskStream .h16 h16LinearProg.taskStream
     let padded := padToAlign enc.bytes 16 ++ zeroBytes 16
     validateTaskStream .h16 padded
   ) "trailing")
 
-  results := results.push (checkErr "neg: relocation targeting task header" (do
+  tasks := tasks.push (fun () => checkErr "neg: relocation targeting task header" (do
     let reloff := baseKernInfo.textSection.reloff.toNat
     let bad ← putU32LE baseKernHwx reloff 16
     validateHwx bad
   ) "payload")
 
-  results := results.push (checkErr "neg: relocation targeting register-record header" (do
+  tasks := tasks.push (fun () => checkErr "neg: relocation targeting register-record header" (do
     let reloff := baseKernInfo.textSection.reloff.toNat
     let bad ← putU32LE baseKernHwx reloff 52
     validateHwx bad
   ) "payload")
 
-  results := results.push (checkErr "neg: out-of-bounds relocation addend" (do
+  tasks := tasks.push (fun () => checkErr "neg: out-of-bounds relocation addend" (do
     let reloff := baseKernInfo.textSection.reloff.toNat
     let patchOff ← readU32LE baseKernHwx reloff
     let textFileOff := baseKernInfo.textSection.offset.toNat
@@ -494,13 +569,13 @@ private def runAllTests : IO (Array TestResult) := do
     validateHwx bad
   ) "addend")
 
-  results := results.push (checkErr "neg: non-zero reserved byte in program descriptor" (do
+  tasks := tasks.push (fun () => checkErr "neg: non-zero reserved byte in program descriptor" (do
     let pdOff := baseLinearInfo.programDescOffset
     let bad ← putU8 baseLinearHwx (pdOff + 0x100) 1
     validateHwx bad
   ) "program descriptor")
 
-  results := results.push (checkErr "neg: tensor span > section.size" (do
+  tasks := tasks.push (fun () => checkErr "neg: tensor span > section.size" (do
     let (off, _) ← findLoadCmd baseLinearHwx fun c cur =>
       c == lcSegment64 &&
       (readFixedAscii baseLinearHwx (cur + 8) 16 "seg").toOption == some "__FVMLIB"
@@ -508,30 +583,30 @@ private def runAllTests : IO (Array TestResult) := do
     validateHwx bad
   ) "span")
 
-  results := results.push (checkErr "neg: GENERIC reserved buffer ID 2" (do
+  tasks := tasks.push (fun () => checkErr "neg: GENERIC reserved buffer ID 2" (do
     let badGen ← putU32LE baseLinearSecs.generic (0x208 + 0x04) 2
     validateSections baseLinearHwx { baseLinearSecs with generic := badGen }
   ) "reserved")
 
-  results := results.push (checkErr "neg: GENERIC reserved buffer ID 3" (do
+  tasks := tasks.push (fun () => checkErr "neg: GENERIC reserved buffer ID 3" (do
     let badGen ← putU32LE baseLinearSecs.generic (0x208 + 0x04) 3
     validateSections baseLinearHwx { baseLinearSecs with generic := badGen }
   ) "reserved")
 
-  results := results.push (checkErr "neg: GENERIC duplicate buffer ID" (do
+  tasks := tasks.push (fun () => checkErr "neg: GENERIC duplicate buffer ID" (do
     let bid0 ← readU32LE baseLinearSecs.generic (0x208 + 0x04)
     let badGen ← putU32LE baseLinearSecs.generic (0x208 + 0x30 + 0x04) bid0
     validateSections baseLinearHwx { baseLinearSecs with generic := badGen }
   ) "duplicate")
 
-  results := results.push (checkErr "neg: OPERATION missing kernel binding 1007" (do
+  tasks := tasks.push (fun () => checkErr "neg: OPERATION missing kernel binding 1007" (do
     let mut badOp ← putU32LE baseKernSecs.operation 0x0c 2
     badOp ← putU32LE badOp (0x10 + 8 * 2) 0
     badOp ← putU32LE badOp (0x14 + 8 * 2) 0
     validateSections baseKernHwx { baseKernSecs with operation := badOp }
   ))
 
-  results := results.push (checkErr "neg: OPERATION BAR slot bound to wrong VM base" (do
+  tasks := tasks.push (fun () => checkErr "neg: OPERATION BAR slot bound to wrong VM base" (do
     let badOp ← putU32LE baseLinearSecs.operation 0x14 4
     validateSections baseLinearHwx { baseLinearSecs with operation := badOp }
   ) "VM base")
@@ -540,7 +615,7 @@ private def runAllTests : IO (Array TestResult) := do
   -- M1 Register Schema & Bitfield Encoder Tests
   -- =========================================================================
 
-  results := results.push (checkOk "m1: register bitfield encode/decode round-trip" (do
+  tasks := tasks.push (fun () => checkOk "m1: register bitfield encode/decode round-trip" (do
     let wConv ← encodeWord convCfgLayout #[
       ("kw", 1), ("kh", 1), ("sx", 1), ("sy", 1),
       ("pl", 0), ("pt", 0), ("hx", 1), ("vy", 1)
@@ -573,11 +648,11 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m1 neg: bitfield WU=4 overflow rejected" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: bitfield WU=4 overflow rejected" (do
     encodeWord neTileLayout #[("ocg", 0), ("fat", 0), ("WU", 4)]
   ) "exceeds 2-bit")
 
-  results := results.push (checkErr "m1 neg: bitfield overlapping layout rejected" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: bitfield overlapping layout rejected" (do
     let badLayout : WordLayout := {
       name := "overlap"
       fields := #[
@@ -588,7 +663,7 @@ private def runAllTests : IO (Array TestResult) := do
     encodeWord badLayout #[("a", 1), ("b", 1)]
   ) "overlaps")
 
-  results := results.push (checkErr "m1 neg: bitfield >32 bits rejected" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: bitfield >32 bits rejected" (do
     let badLayout : WordLayout := {
       name := "wide"
       fields := #[{ name := "a", lo := 30, width := 4 }]
@@ -596,7 +671,7 @@ private def runAllTests : IO (Array TestResult) := do
     encodeWord badLayout #[("a", 1)]
   ) "exceeds 32")
 
-  results := results.push (checkErr "m1 neg: bitfield overlapping fixedMask rejected" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: bitfield overlapping fixedMask rejected" (do
     let badLayout : WordLayout := {
       name := "fixedOverlap"
       fixedMask := 0x00000010
@@ -606,7 +681,7 @@ private def runAllTests : IO (Array TestResult) := do
     encodeWord badLayout #[("a", 1)]
   ) "overlaps fixed")
 
-  results := results.push (checkErr "m1 neg: non-zero reserved bits in neTile rejected on decode" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: non-zero reserved bits in neTile rejected on decode" (do
     -- Bit 6 set (as if WU=4 overflowed into bit 6)
     decodeFieldChecked neTileLayout 0x00000040 "WU"
   ) "reserved")
@@ -615,7 +690,7 @@ private def runAllTests : IO (Array TestResult) := do
   -- M1 Tiling Legality & Independent Tile Chooser Tests
   -- =========================================================================
 
-  results := results.push (checkOk "m1: legal H16 & H17 tilings accepted" (do
+  tasks := tasks.push (fun () => checkOk "m1: legal H16 & H17 tilings accepted" (do
     let sh : Conv1x1Shape := { h := 16, w := 32, cin := 16, cout := 32 }
     let t16 : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 1, shPref := 0, shMax := 2, tileHeight := 16 }
     validateTiling .h16 sh t16
@@ -627,80 +702,80 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m1 neg: tiling rejects WU=4" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects WU=4" (do
     let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 1 }
     let t : Tiling := { logNE := 4, f := 0, fat := 0, ocg := 0, shPref := 0, shMax := 3, tileHeight := 8 }
     validateTiling .h17 sh t
   ) "WU=4")
 
-  results := results.push (checkErr "m1 neg: tiling rejects ocg=5 at F=0, fat=1 on H17" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects ocg=5 at F=0, fat=1 on H17" (do
     let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 32 }
     let t : Tiling := { logNE := 4, f := 0, fat := 1, ocg := 5, shPref := 0, shMax := 4, tileHeight := 8 }
     validateTiling .h17 sh t
   ) "ocg=5")
 
-  results := results.push (checkErr "m1 neg: tiling rejects ocg=5 at F=4, fat=0 on H17" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects ocg=5 at F=4, fat=0 on H17" (do
     let sh : Conv1x1Shape := { h := 8, w := 8, cin := 64, cout := 600 }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 5, shPref := 0, shMax := 4, tileHeight := 8 }
     validateTiling .h17 sh t
   ) "ocg=5")
 
-  results := results.push (checkErr "m1 neg: tiling rejects ocg=5 on H16" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects ocg=5 on H16" (do
     let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 256 }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 5, shPref := 0, shMax := 3, tileHeight := 8 }
     validateTiling .h16 sh t
   ) "ocg=5")
 
-  results := results.push (checkErr "m1 neg: tiling rejects shPref > shMax" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects shPref > shMax" (do
     let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 16 }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 3, shMax := 2, tileHeight := 8 }
     validateTiling .h17 sh t
   ) "shPref")
 
-  results := results.push (checkErr "m1 neg: tiling rejects coverMin > shMax" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects coverMin > shMax" (do
     -- W = 24 => aligned multiples 24, 32, 32, 64 => with T=128, fat=0: coverMin = 1 (from 64 = 128>>1)
     let sh : Conv1x1Shape := { h := 8, w := 24, cin := 8, cout := 16 }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 0, tileHeight := 8 }
     validateTiling .h17 sh t
   ) "coverMin")
 
-  results := results.push (checkErr "m1 neg: tiling rejects L2 > 2 MiB" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects L2 > 2 MiB" (do
     -- srcRowStride = 1024 * 2 * 128 = 262144 bytes; TH=9 => 2,359,296 > 2 MiB
     let sh : Conv1x1Shape := { h := 16, w := 128, cin := 1024, cout := 16 }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 0, tileHeight := 9 }
     validateTiling .h17 sh t
   ) "2 MiB")
 
-  results := results.push (checkErr "m1 neg: tiling rejects TH=0" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects TH=0" (do
     let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 16 }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 3, tileHeight := 0 }
     validateTiling .h17 sh t
   ) "tileHeight")
 
-  results := results.push (checkErr "m1 neg: tiling rejects TH > H" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects TH > H" (do
     let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 16 }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 3, tileHeight := 9 }
     validateTiling .h17 sh t
   ) "tileHeight")
 
-  results := results.push (checkErr "m1 neg: tiling rejects Cout exceeding H16 coverage" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects Cout exceeding H16 coverage" (do
     let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 257 }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 3, tileHeight := 8 }
     validateTiling .h16 sh t
   ) "coverage")
 
-  results := results.push (checkErr "m1 neg: tiling rejects Cout exceeding H17 coverage" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects Cout exceeding H17 coverage" (do
     let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 513 }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 3, tileHeight := 8 }
     validateTiling .h17 sh t
   ) "coverage")
 
-  results := results.push (checkErr "m1 neg: chooseTiling rejects H17 Cout=600 (> 512)" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg: chooseTiling rejects H17 Cout=600 (> 512)" (do
     chooseTiling .h17 { h := 8, w := 8, cin := 64, cout := 600 }
   ) "no legal")
 
   -- Tile chooser across diverse shapes on H16 and H17
-  results := results.push (checkOk "m1: chooseTiling across diverse shapes on H16 and H17" (do
+  tasks := tasks.push (fun () => checkOk "m1: chooseTiling across diverse shapes on H16 and H17" (do
     let commonShapes : Array Conv1x1Shape := #[
       { h := 1, w := 1, cin := 1, cout := 1 },
       { h := 4, w := 4, cin := 8, cout := 8 },
@@ -755,7 +830,7 @@ private def runAllTests : IO (Array TestResult) := do
   -- M1 Kernel Packer Tests
   -- =========================================================================
 
-  results := results.push (checkOk "m1: kernel packer exact placement (Cout=1, indivisible, multi-round, H16 rep vs H17)" (do
+  tasks := tasks.push (fun () => checkOk "m1: kernel packer exact placement (Cout=1, indivisible, multi-round, H16 rep vs H17)" (do
     -- Case 1: Cout=1 with bias -> scalarBiasBits set, biasInKernel=false, weights only in chunk
     let sh1 : Conv1x1Shape := { h := 4, w := 4, cin := 5, cout := 1 }
     let t1 ← chooseTiling .h17 sh1
@@ -852,7 +927,7 @@ private def runAllTests : IO (Array TestResult) := do
   -- M1 Full compileConv1x1 Round-Trip & Static Verifier Tests
   -- =========================================================================
 
-  results := results.push (checkOk "m1: compileConv1x1 round-trip matrix (H16 & H17, bias/relu, Cout=1, staged, 2-round)" (do
+  tasks := tasks.push (fun () => checkOk "m1: compileConv1x1 round-trip matrix (H16 & H17, bias/relu, Cout=1, staged, 2-round)" (do
     let cases : Array (Target × Conv1x1Shape × Bool × Bool × Option Tiling) := #[
       (.h16, { h := 8, w := 16, cin := 16, cout := 16 }, false, false, none),
       (.h16, { h := 7, w := 13, cin := 9, cout := 11 }, true, true, none),
@@ -868,7 +943,7 @@ private def runAllTests : IO (Array TestResult) := do
       (.h17, { h := 8, w := 40, cin := 16, cout := 16 }, true, true,
         some { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 4, shMax := 4, tileHeight := 8 })
     ]
-    for (target, sh, withBias, relu, tOverride) in cases do
+    let checkCase := fun (target : Target) (sh : Conv1x1Shape) (withBias relu : Bool) (tOverride : Option Tiling) => do
       let ws := mkTaggedWeights sh.cout sh.cin
       let bs? := if withBias then some (mkTaggedBias sh.cout) else none
       let compiled ← compileConv1x1 target sh ws bs? relu tOverride
@@ -893,52 +968,53 @@ private def runAllTests : IO (Array TestResult) := do
         | .h17 =>
           if surf.sect.size != surf.span then
             throw s!"H17 surface '{surf.shortName}' section size {surf.sect.size} != span {surf.span}"
-    pure ()
+    runChecks parallel (cases.map fun (target, sh, withBias, relu, tOverride) => fun () =>
+      checkCase target sh withBias relu tOverride)
   ))
 
   -- Negative tampering tests on emitted conv1x1 HWX binaries
   let baseConvShape : Conv1x1Shape := { h := 8, w := 16, cin := 16, cout := 16 }
   let baseConv ← unwrap "baseConv" (compileConv1x1 .h17 baseConvShape (mkTaggedWeights 16 16) (some (mkTaggedBias 16)) true)
 
-  results := results.push (checkErr "m1 neg verifier: tampered neTile WU=4 (bit 6 set)" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered neTile WU=4 (bit 6 set)" (do
     -- Set bit 6 on 0x40 (neTile)
     tamperRegAndVerify baseConv regNeTile 0x00000040
   ) "reserved")
 
-  results := results.push (checkErr "m1 neg verifier: tampered neTile ocg=5 (F=4, fat=0)" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered neTile ocg=5 (F=4, fat=0)" (do
     -- Set ocg=5, fat=0, WU=0 on 0x40 (neTile)
     tamperRegAndVerify baseConv regNeTile 0x00000005
   ) "ocg=5")
 
-  results := results.push (checkErr "m1 neg verifier: tampered chunk slot disabled while size written" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered chunk slot disabled while size written" (do
     -- Clear enable bit 0 on chunk slot 0 (0x5520 = 0x20 instead of 0x21)
     tamperRegAndVerify baseConv (regChunkSlot 0) 0x00000020
   ) "enable bit 0")
 
-  results := results.push (checkErr "m1 neg verifier: tampered chunk size exceeds kernel" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered chunk size exceeds kernel" (do
     tamperRegAndVerify baseConv (regChunkSize 0) (baseConv.kernelBytes + 64).toUInt32
   ) "exceeds kernel")
 
-  results := results.push (checkErr "m1 neg verifier: tampered L2 resBase overlapping source" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered L2 resBase overlapping source" (do
     -- Set resBase = 0 (overlaps src1Base = 0)
     tamperRegAndVerify baseConv regResBase 0
   ) "overlapping L2")
 
-  results := results.push (checkErr "m1 neg verifier: tampered L2 resBase exceeding 2 MiB" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered L2 resBase exceeding 2 MiB" (do
     -- Set resBase near 2 MiB so resBase + resBytes > 2 MiB
     tamperRegAndVerify baseConv regResBase 0x001fffe0
   ) "exceeds 2 MiB")
 
-  results := results.push (checkErr "m1 neg verifier: tampered TH > H" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered TH > H" (do
     tamperRegAndVerify baseConv regTH 9
   ) "tileHeight")
 
-  results := results.push (checkErr "m1 neg verifier: tampered input DMA stride exceeds surface" (do
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered input DMA stride exceeds surface" (do
     tamperRegAndVerify baseConv regSrc1DmaRowStride 0x10000
   ) "DMA")
 
   -- Verify M0 demo program still passes unified verifyConvHwxTasks when requireConvTask := false
-  results := results.push (checkOk "m1: M0 demo passes non-forced task verification" (do
+  tasks := tasks.push (fun () => checkOk "m1: M0 demo passes non-forced task verification" (do
     let checked ← verifyConvHwxTasks baseLinearHwx baseLinearInfo (requireConvTask := false)
     if checked != 0 then throw s!"expected 0 conv tasks in M0 demo, got {checked}"
     pure ()
@@ -948,7 +1024,7 @@ private def runAllTests : IO (Array TestResult) := do
   -- M2 Register Schema & Bitfield Tests (0x0030, 0x003c[27], 0x4900[8], 0x5500[5])
   -- =========================================================================
 
-  results := results.push (checkOk "m2: bitfields round-trip (dwGroups, neCommon wide3x3, neCfg sparse, kernelStage sparse)" (do
+  tasks := tasks.push (fun () => checkOk "m2: bitfields round-trip (dwGroups, neCommon wide3x3, neCfg sparse, kernelStage sparse)" (do
     let wDw ← encodeWord dwGroupsLayout #[("perGroupIn", 1)]
     if wDw != 0x00014000 then throw s!"dwGroups={toHex wDw.toNat} != 0x00014000"
     if (← decodeFieldChecked dwGroupsLayout wDw "perGroupIn") != 1 then
@@ -991,25 +1067,25 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m2 neg: dwGroups bad fixed low bits rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: dwGroups bad fixed low bits rejected" (do
     decodeFieldChecked dwGroupsLayout 0x00014001 "perGroupIn"
   ) "fixed bits")
 
-  results := results.push (checkErr "m2 neg: neCommon wide3x3=2 overflow rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: neCommon wide3x3=2 overflow rejected" (do
     encodeWord neCommonLayout #[
       ("kind", 0), ("shPref", 0), ("shMin", 0), ("shMax", 0), ("F", 0), ("wide3x3", 2)
     ]
   ) "exceeds 1-bit")
 
-  results := results.push (checkErr "m2 neg: neCommon reserved bit 28 rejected on decode" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: neCommon reserved bit 28 rejected on decode" (do
     decodeFieldChecked neCommonLayout ((1 : UInt32) <<< 28) "wide3x3"
   ) "reserved")
 
-  results := results.push (checkErr "m2 neg: neCfg reserved bit rejected on decode" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: neCfg reserved bit rejected on decode" (do
     decodeFieldChecked (neCfgLayout .h17) 0x10000282 "sparse"
   ) "fixed bits")
 
-  results := results.push (checkErr "m2 neg: kernelStage bad form bit rejected on decode" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: kernelStage bad form bit rejected on decode" (do
     decodeFieldChecked kernelStageLayout 0x000102c1 "sparse"
   ) "fixed bits")
 
@@ -1017,7 +1093,7 @@ private def runAllTests : IO (Array TestResult) := do
   -- M2 inRows3x3 O(1) vs Brute-Force Equivalence Tests
   -- =========================================================================
 
-  results := results.push (checkOk "m2: inRows3x3 O(1) matches brute-force across diverse (H, s, pad, TH)" (do
+  tasks := tasks.push (fun () => checkOk "m2: inRows3x3 O(1) matches brute-force across diverse (H, s, pad, TH)" (do
     let heights : Array Nat := #[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 23, 32, 63, 64, 127, 128, 255]
     let strides : Array Nat := #[1, 2]
     let pads : Array PadMode := #[.same, .valid]
@@ -1050,7 +1126,7 @@ private def runAllTests : IO (Array TestResult) := do
   -- M2 Sparse Encoder / Decoder Round-Trip Tests
   -- =========================================================================
 
-  results := results.push (checkOk "m2: sparse stream encode/decode round-trip (zeros, -0.0, mixed, non-16, LCG)" (do
+  tasks := tasks.push (fun () => checkOk "m2: sparse stream encode/decode round-trip (zeros, -0.0, mixed, non-16, LCG)" (do
     let checkRoundTrip (label : String) (slots : Array (Option UInt16)) : Except String Unit := do
       let enc ← encodeSparseStream slots
       let (dec, consumed) ← decodeSparseStream enc 0
@@ -1131,88 +1207,88 @@ private def runAllTests : IO (Array TestResult) := do
   -- M2 3x3 Tiling Validator & Independent O(1) Chooser Tests
   -- =========================================================================
 
-  results := results.push (checkErr "m2 neg: 3x3 validator rejects stride=3" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects stride=3" (do
     let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 8, cout := 8, stride := 3, pad := .same }
     let t : Tiling := { logNE := 4, f := 3, fat := 0, ocg := 0, shPref := 0, shMax := 4, tileHeight := 1 }
     validateConv3x3Tiling .h17 sh t
   ) "stride")
 
-  results := results.push (checkErr "m2 neg: 3x3 validator rejects depthwise Cin != Cout" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects depthwise Cin != Cout" (do
     let sh : Conv3x3Shape := { mode := .depthwise, h := 8, w := 8, cin := 8, cout := 16, stride := 1, pad := .same }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 4, tileHeight := 8 }
     validateConv3x3Tiling .h17 sh t
   ) "depthwise")
 
-  results := results.push (checkErr "m2 neg: 3x3 validator rejects depthwise ocg != 0" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects depthwise ocg != 0" (do
     let sh : Conv3x3Shape := { mode := .depthwise, h := 8, w := 8, cin := 16, cout := 16, stride := 1, pad := .same }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 1, shPref := 0, shMax := 4, tileHeight := 8 }
     validateConv3x3Tiling .h17 sh t
   ) "ocg=0")
 
-  results := results.push (checkErr "m2 neg: 3x3 validator rejects valid pad with H < 3" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects valid pad with H < 3" (do
     let sh : Conv3x3Shape := { mode := .dense, h := 2, w := 8, cin := 8, cout := 8, stride := 1, pad := .valid }
     let t : Tiling := { logNE := 4, f := 3, fat := 0, ocg := 0, shPref := 0, shMax := 4, tileHeight := 1 }
     validateConv3x3Tiling .h17 sh t
   ) "valid-padded")
 
-  results := results.push (checkErr "m2 neg: 3x3 validator rejects WU > 3" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects WU > 3" (do
     let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 8, cout := 1, stride := 1, pad := .same }
     let t : Tiling := { logNE := 4, f := 0, fat := 0, ocg := 0, shPref := 0, shMax := 4, tileHeight := 8 }
     validateConv3x3Tiling .h17 sh t
   ) "WU=4")
 
-  results := results.push (checkErr "m2 neg: 3x3 validator rejects ocg > 4" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects ocg > 4" (do
     let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 8, cout := 32, stride := 1, pad := .same }
     let t : Tiling := { logNE := 4, f := 0, fat := 1, ocg := 5, shPref := 0, shMax := 4, tileHeight := 8 }
     validateConv3x3Tiling .h17 sh t
   ) "ocg=5")
 
-  results := results.push (checkErr "m2 neg: 3x3 validator rejects shPref > shMax" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects shPref > shMax" (do
     let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 8, cout := 16, stride := 1, pad := .same }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 3, shMax := 2, tileHeight := 8 }
     validateConv3x3Tiling .h17 sh t
   ) "shPref")
 
-  results := results.push (checkErr "m2 neg: 3x3 validator rejects coverMin(Wo) > shMax" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects coverMin(Wo) > shMax" (do
     -- W=24, s=1, same => Wo=24 => coverMin(24, 128, 0) = 1 > shMax=0
     let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 24, cin := 8, cout := 16, stride := 1, pad := .same }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 0, tileHeight := 8 }
     validateConv3x3Tiling .h17 sh t
   ) "coverMin")
 
-  results := results.push (checkErr "m2 neg: 3x3 validator rejects TH > Ho" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects TH > Ho" (do
     let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 8, cout := 16, stride := 2, pad := .same }
     -- Ho = 4; TH = 5 rejected
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 4, tileHeight := 5 }
     validateConv3x3Tiling .h17 sh t
   ) "tileHeight")
 
-  results := results.push (checkErr "m2 neg: 3x3 validator rejects L2 > 2 MiB" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects L2 > 2 MiB" (do
     -- W=128, s=1, same, Cin=1024, T=128 => srcPx=128, chs=256, srcRowStride=262144; TH=8 => inRows=8 => 2097152 + resBytes > 2 MiB
     let sh : Conv3x3Shape := { mode := .dense, h := 16, w := 128, cin := 1024, cout := 16, stride := 1, pad := .same }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 0, tileHeight := 8 }
     validateConv3x3Tiling .h17 sh t
   ) "2 MiB")
 
-  results := results.push (checkErr "m2 neg: 3x3 validator rejects stride-2 Cout > 256" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects stride-2 Cout > 256" (do
     let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 8, cout := 257, stride := 2, pad := .same }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 4, tileHeight := 4 }
     validateConv3x3Tiling .h17 sh t
   ) "coverage")
 
-  results := results.push (checkErr "m2 neg: 3x3 validator rejects H17 dense s=1 ocg=4 (Cout=256)" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects H17 dense s=1 ocg=4 (Cout=256)" (do
     let sh : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 64, cout := 256, stride := 1, pad := .same }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 4, tileHeight := 16 }
     validateConv3x3Tiling .h17 sh t
   ) "ocg=4")
 
-  results := results.push (checkErr "m2 neg: 3x3 validator rejects H17 Cout=320 with ocg=4 (must use ocg=3)" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects H17 Cout=320 with ocg=4 (must use ocg=3)" (do
     let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 8, cout := 320, stride := 1, pad := .same }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 4, tileHeight := 8 }
     validateConv3x3Tiling .h17 sh t
   ) "ocg=4")
 
-  results := results.push (checkOk "m2: H16 dense s=1 and H17 dense s=2 still accept ocg=4" (do
+  tasks := tasks.push (fun () => checkOk "m2: H16 dense s=1 and H17 dense s=2 still accept ocg=4" (do
     let shS1 : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 64, cout := 256, stride := 1, pad := .same }
     let tS1 : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 4, tileHeight := 16 }
     validateConv3x3Tiling .h16 shS1 tS1
@@ -1222,7 +1298,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkOk "m2: chooseConv3x3Tiling matrix (H16 & H17, dense/dw, s=1/2, same/valid, boundary, multi-tile, Cout=320)" (do
+  tasks := tasks.push (fun () => checkOk "m2: chooseConv3x3Tiling matrix (H16 & H17, dense/dw, s=1/2, same/valid, boundary, multi-tile, Cout=320)" (do
     let commonShapes : Array Conv3x3Shape := #[
       -- Dense stride 1 & 2, same & valid, even/odd/prime, Cout=1, Cin=1, Cout=256
       { mode := .dense, h := 1, w := 1, cin := 1, cout := 1, stride := 1, pad := .same },
@@ -1303,7 +1379,7 @@ private def runAllTests : IO (Array TestResult) := do
   -- M2 3x3 Kernel Packer Exact Layout & Sparse Decode Tests
   -- =========================================================================
 
-  results := results.push (checkOk "m2: 3x3 kernel packer (dense s=1/s=2, depthwise F=4/F<4/C=1, H16 rep vs H17)" (do
+  tasks := tasks.push (fun () => checkOk "m2: 3x3 kernel packer (dense s=1/s=2, depthwise F=4/F<4/C=1, H16 rep vs H17)" (do
     -- 1. Depthwise C=1 normalized to dense: scalarBiasMode=true, biasInKernel=false
     let shDw1 : Conv3x3Shape := { mode := .depthwise, h := 6, w := 6, cin := 1, cout := 1, stride := 1, pad := .same }
     let tDw1 ← chooseConv3x3Tiling .h17 shDw1
@@ -1401,7 +1477,7 @@ private def runAllTests : IO (Array TestResult) := do
   -- M2 Full compileConv3x3 Round-Trip & Unified Static Verifier Tests
   -- =========================================================================
 
-  results := results.push (checkOk "m2: compileConv3x3 round-trip matrix (H16 & H17, dense/dw, s=1/2, same/valid, bias/relu, wide3x3)" (do
+  tasks := tasks.push (fun () => checkOk "m2: compileConv3x3 round-trip matrix (H16 & H17, dense/dw, s=1/2, same/valid, bias/relu, wide3x3)" (do
     let cases : Array (Target × Conv3x3Shape × Bool × Bool) := #[
       -- H17 dense s=1 & s=2, same & valid, Cout=1, Cin=1, Cout=320, wide3x3=true & false
       (.h17, { mode := .dense, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }, true, true),
@@ -1428,7 +1504,7 @@ private def runAllTests : IO (Array TestResult) := do
       (.h16, { mode := .depthwise, h := 10, w := 12, cin := 24, cout := 24, stride := 1, pad := .same }, true, true),
       (.h16, { mode := .depthwise, h := 10, w := 12, cin := 24, cout := 24, stride := 2, pad := .valid }, false, false)
     ]
-    for (target, sh, withBias, relu) in cases do
+    let mut subChecks : Array (Unit → Except String Unit) := cases.map fun (target, sh, withBias, relu) => fun () => do
       let cinW := if sh.mode == .depthwise then 1 else sh.cin
       let ws := mkTaggedWeights3x3 sh.cout cinW (withZeros := sh.stride == 2)
       let bs? := if withBias then some (mkTaggedBias sh.cout) else none
@@ -1457,83 +1533,90 @@ private def runAllTests : IO (Array TestResult) := do
             throw s!"H17 surface '{surf.shortName}' section size {surf.sect.size} != span {surf.span}"
 
     -- Assert H17 dense s=1 (16x16, Cin=64, Cout=256) compiles with F=4, ocg=3
-    let sh256 : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 64, cout := 256, stride := 1, pad := .same }
-    let c256 ← compileConv3x3 .h17 sh256 (mkTaggedWeights3x3 256 64) none false
-    if c256.tiling.f != 4 || c256.tiling.ocg != 3 then
-      throw s!"expected H17 dense s=1 Cout=256 to compile with F=4, ocg=3, got F={c256.tiling.f}, ocg={c256.tiling.ocg}"
+    subChecks := subChecks.push fun () => do
+      let sh256 : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 64, cout := 256, stride := 1, pad := .same }
+      let c256 ← compileConv3x3 .h17 sh256 (mkTaggedWeights3x3 256 64) none false
+      if c256.tiling.f != 4 || c256.tiling.ocg != 3 then
+        throw s!"expected H17 dense s=1 Cout=256 to compile with F=4, ocg=3, got F={c256.tiling.f}, ocg={c256.tiling.ocg}"
 
     -- Exact 64 KiB chunk boundary (F=4): (4x8, Cin=455, Cout=128, s=1, same, bias+relu)
-    let sh455 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 455, cout := 128, stride := 1, pad := .same }
-    let c455 ← compileConv3x3 .h17 sh455 (mkTaggedWeights3x3 128 455) (some (mkTaggedBias 128)) true
-    if !c455.wide3x3 then throw "expected wide3x3=true for (4x8, 455->128)"
-    if c455.tiling.f != 4 || c455.tiling.ocg != 3 then
-      throw s!"expected F=4, ocg=3 for (4x8, 455->128), got F={c455.tiling.f}, ocg={c455.tiling.ocg}"
-    if c455.kernelBytes != 16 * maxKernelChunkBytes then
-      throw s!"expected 16*65536B kernel for (4x8, 455->128), got {c455.kernelBytes}"
+    subChecks := subChecks.push fun () => do
+      let sh455 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 455, cout := 128, stride := 1, pad := .same }
+      let c455 ← compileConv3x3 .h17 sh455 (mkTaggedWeights3x3 128 455) (some (mkTaggedBias 128)) true
+      if !c455.wide3x3 then throw "expected wide3x3=true for (4x8, 455->128)"
+      if c455.tiling.f != 4 || c455.tiling.ocg != 3 then
+        throw s!"expected F=4, ocg=3 for (4x8, 455->128), got F={c455.tiling.f}, ocg={c455.tiling.ocg}"
+      if c455.kernelBytes != 16 * maxKernelChunkBytes then
+        throw s!"expected 16*65536B kernel for (4x8, 455->128), got {c455.kernelBytes}"
 
     -- Exact 64 KiB chunk boundary (F=0): (4x8, Cin=3640, Cout=1, s=1, same, bias+relu)
-    let sh3640 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 3640, cout := 1, stride := 1, pad := .same }
-    let c3640 ← compileConv3x3 .h17 sh3640 (mkTaggedWeights3x3 1 3640) (some (mkTaggedBias 1)) true
-    if !c3640.wide3x3 then throw "expected wide3x3=true for (4x8, 3640->1)"
-    if c3640.tiling.f != 0 then throw s!"expected F=0 for (4x8, 3640->1), got F={c3640.tiling.f}"
-    if c3640.kernelBytes != maxKernelChunkBytes then
-      throw s!"expected exact 65536B chunk for (4x8, 3640->1), got {c3640.kernelBytes}"
+    subChecks := subChecks.push fun () => do
+      let sh3640 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 3640, cout := 1, stride := 1, pad := .same }
+      let c3640 ← compileConv3x3 .h17 sh3640 (mkTaggedWeights3x3 1 3640) (some (mkTaggedBias 1)) true
+      if !c3640.wide3x3 then throw "expected wide3x3=true for (4x8, 3640->1)"
+      if c3640.tiling.f != 0 then throw s!"expected F=0 for (4x8, 3640->1), got F={c3640.tiling.f}"
+      if c3640.kernelBytes != maxKernelChunkBytes then
+        throw s!"expected exact 65536B chunk for (4x8, 3640->1), got {c3640.kernelBytes}"
 
     -- Staged-mode (direct=false) depthwise 3x3: (3x128, C=5500, s=1, valid, bias+relu)
-    let shStgDw : Conv3x3Shape := { mode := .depthwise, h := 3, w := 128, cin := 5500, cout := 5500, stride := 1, pad := .valid }
-    let cStgDw ← compileConv3x3 .h17 shStgDw (mkTaggedWeights3x3 5500 1) (some (mkTaggedBias 5500)) true
-    if cStgDw.direct then throw "expected direct=false (staged mode) for depthwise (3x128, C=5500)"
-    if cStgDw.l2UseBytes > l2CapacityBytes then
-      throw s!"expected l2 <= 2 MiB for depthwise (3x128, C=5500), got {cStgDw.l2UseBytes}"
-    if cStgDw.wide3x3 then throw "expected wide3x3=false for depthwise (3x128, C=5500)"
+    subChecks := subChecks.push fun () => do
+      let shStgDw : Conv3x3Shape := { mode := .depthwise, h := 3, w := 128, cin := 5500, cout := 5500, stride := 1, pad := .valid }
+      let cStgDw ← compileConv3x3 .h17 shStgDw (mkTaggedWeights3x3 5500 1) (some (mkTaggedBias 5500)) true
+      if cStgDw.direct then throw "expected direct=false (staged mode) for depthwise (3x128, C=5500)"
+      if cStgDw.l2UseBytes > l2CapacityBytes then
+        throw s!"expected l2 <= 2 MiB for depthwise (3x128, C=5500), got {cStgDw.l2UseBytes}"
+      if cStgDw.wide3x3 then throw "expected wide3x3=false for depthwise (3x128, C=5500)"
 
     -- Multi-round boundary: (16x16, Cin=227, Cout=256, s=1, same, bias+relu) => 65,408 B/chunk <= 64 KiB
-    let sh227 : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 227, cout := 256, stride := 1, pad := .same }
-    let c227 ← compileConv3x3 .h17 sh227 (mkTaggedWeights3x3 256 227) (some (mkTaggedBias 256)) true
-    if !c227.wide3x3 then throw "expected wide3x3=true for (16x16, 227->256)"
-    if c227.tiling.f != 4 || c227.tiling.ocg != 3 then
-      throw s!"expected F=4, ocg=3 for (16x16, 227->256), got F={c227.tiling.f}, ocg={c227.tiling.ocg}"
-    if c227.kernelBytes != 16 * 65408 then
-      throw s!"expected 16*65408B kernel for (16x16, 227->256), got {c227.kernelBytes}"
+    subChecks := subChecks.push fun () => do
+      let sh227 : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 227, cout := 256, stride := 1, pad := .same }
+      let c227 ← compileConv3x3 .h17 sh227 (mkTaggedWeights3x3 256 227) (some (mkTaggedBias 256)) true
+      if !c227.wide3x3 then throw "expected wide3x3=true for (16x16, 227->256)"
+      if c227.tiling.f != 4 || c227.tiling.ocg != 3 then
+        throw s!"expected F=4, ocg=3 for (16x16, 227->256), got F={c227.tiling.f}, ocg={c227.tiling.ocg}"
+      if c227.kernelBytes != 16 * 65408 then
+        throw s!"expected 16*65408B kernel for (16x16, 227->256), got {c227.kernelBytes}"
 
     -- Legal H17 dense 3x3 stride-1 with wide3x3=false: (4x8, Cin=2000, Cout=16, s=1, same, bias) => 36,032 B/chunk
-    let sh2000 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 2000, cout := 16, stride := 1, pad := .same }
-    let c2000 ← compileConv3x3 .h17 sh2000 (mkTaggedWeights3x3 16 2000) (some (mkTaggedBias 16)) false
-    if c2000.wide3x3 then throw "expected wide3x3=false for (4x8, 2000->16) (maxBlockSlots=36000 > 32768)"
-    if c2000.kernelBytes != 16 * 36032 then
-      throw s!"expected 16*36032B kernel for (4x8, 2000->16), got {c2000.kernelBytes}"
-    pure ()
+    subChecks := subChecks.push fun () => do
+      let sh2000 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 2000, cout := 16, stride := 1, pad := .same }
+      let c2000 ← compileConv3x3 .h17 sh2000 (mkTaggedWeights3x3 16 2000) (some (mkTaggedBias 16)) false
+      if c2000.wide3x3 then throw "expected wide3x3=false for (4x8, 2000->16) (maxBlockSlots=36000 > 32768)"
+      if c2000.kernelBytes != 16 * 36032 then
+        throw s!"expected 16*36032B kernel for (4x8, 2000->16), got {c2000.kernelBytes}"
+
+    runChecks parallel subChecks
   ))
 
   -- Per-chunk 64 KiB cap negative tests (3x3 and 1x1)
-  results := results.push (checkErr "m2 neg: H17 rejects (4x8, Cin=460, Cout=128, s=1, same) (> 64 KiB chunk)" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects (4x8, Cin=460, Cout=128, s=1, same) (> 64 KiB chunk)" (do
     let sh460 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 460, cout := 128, stride := 1, pad := .same }
     compileConv3x3 .h17 sh460 (mkTaggedWeights3x3 128 460) none false
   ) "no legal")
 
-  results := results.push (checkErr "m2 neg: H17 rejects (16x16, Cin=256, Cout=256, s=1, same) (73,792 B > 64 KiB chunk)" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects (16x16, Cin=256, Cout=256, s=1, same) (73,792 B > 64 KiB chunk)" (do
     let sh256x256 : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 256, cout := 256, stride := 1, pad := .same }
     compileConv3x3 .h17 sh256x256 (mkTaggedWeights3x3 256 256) (some (mkTaggedBias 256)) false
   ) "no legal")
 
-  results := results.push (checkErr "m2 neg: H17 rejects (4x8, Cin=4900, Cout=1, s=1, same) (> 64 KiB chunk)" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects (4x8, Cin=4900, Cout=1, s=1, same) (> 64 KiB chunk)" (do
     let sh4900 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 4900, cout := 1, stride := 1, pad := .same }
     compileConv3x3 .h17 sh4900 (mkTaggedWeights3x3 1 4900) none false
   ) "no legal")
 
-  results := results.push (checkErr "m2 neg: 3x3 validator rejects Rule 13 (> 64 KiB dense chunk)" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects Rule 13 (> 64 KiB dense chunk)" (do
     let sh4900 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 4900, cout := 1, stride := 1, pad := .same }
     let t : Tiling := { logNE := 4, f := 0, fat := 1, ocg := 0, shPref := 0, shMax := 4, tileHeight := 4 }
     validateConv3x3Tiling .h17 sh4900 t
   ) "64 KiB")
 
-  results := results.push (checkErr "m2 neg: 1x1 validator rejects chunk > 64 KiB" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 1x1 validator rejects chunk > 64 KiB" (do
     let sh1x1Big : Conv1x1Shape := { h := 4, w := 8, cin := 4096, cout := 256 }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 4, tileHeight := 4 }
     validateTiling .h17 sh1x1Big t
   ) "64 KiB")
 
-  results := results.push (checkErr "m2 neg: 1x1 packer rejects bias pushing chunk > 64 KiB" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: 1x1 packer rejects bias pushing chunk > 64 KiB" (do
     -- 2 * 2048 * 16 = 65536 (weights alone fit), + 16*2 = 32B bias -> 65568 -> padded 65600 > 65536
     let sh1x1Bias : Conv1x1Shape := { h := 4, w := 8, cin := 2048, cout := 256 }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 4, tileHeight := 4 }
@@ -1544,108 +1627,110 @@ private def runAllTests : IO (Array TestResult) := do
   -- M2 Tampered-Task Negative Verifier Tests
   -- =========================================================================
 
-  let base3DenseS1 ← unwrap "base3DenseS1" (compileConv3x3 .h17
+  let base3DenseS1T ← spawnFixture parallel "base3DenseS1" fun () => compileConv3x3 .h17
     { mode := .dense, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }
-    (mkTaggedWeights3x3 16 16) (some (mkTaggedBias 16)) true)
-
-  let base3DenseS2 ← unwrap "base3DenseS2" (compileConv3x3 .h17
+    (mkTaggedWeights3x3 16 16) (some (mkTaggedBias 16)) true
+  let base3DenseS2T ← spawnFixture parallel "base3DenseS2" fun () => compileConv3x3 .h17
     { mode := .dense, h := 16, w := 16, cin := 8, cout := 16, stride := 2, pad := .same }
-    (mkTaggedWeights3x3 16 8 true) (some (mkTaggedBias 16)) false)
-
-  let base3Dw ← unwrap "base3Dw" (compileConv3x3 .h17
+    (mkTaggedWeights3x3 16 8 true) (some (mkTaggedBias 16)) false
+  let base3DwT ← spawnFixture parallel "base3Dw" fun () => compileConv3x3 .h17
     { mode := .depthwise, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }
-    (mkTaggedWeights3x3 16 1) (some (mkTaggedBias 16)) false)
-
-  let base3H16 ← unwrap "base3H16" (compileConv3x3 .h16
+    (mkTaggedWeights3x3 16 1) (some (mkTaggedBias 16)) false
+  let base3H16T ← spawnFixture parallel "base3H16" fun () => compileConv3x3 .h16
     { mode := .dense, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }
-    (mkTaggedWeights3x3 16 16) none false)
-
-  let base3Boundary455 ← unwrap "base3Boundary455" (compileConv3x3 .h17
+    (mkTaggedWeights3x3 16 16) none false
+  let base3Boundary455T ← spawnFixture parallel "base3Boundary455" fun () => compileConv3x3 .h17
     { mode := .dense, h := 4, w := 8, cin := 455, cout := 128, stride := 1, pad := .same }
-    (mkTaggedWeights3x3 128 455) (some (mkTaggedBias 128)) true)
-
-  let base3Wide0 ← unwrap "base3Wide0" (compileConv3x3 .h17
+    (mkTaggedWeights3x3 128 455) (some (mkTaggedBias 128)) true
+  let base3Wide0T ← spawnFixture parallel "base3Wide0" fun () => compileConv3x3 .h17
     { mode := .dense, h := 4, w := 8, cin := 2000, cout := 16, stride := 1, pad := .same }
-    (mkTaggedWeights3x3 16 2000) (some (mkTaggedBias 16)) false)
-
-  let base1x1Boundary ← unwrap "base1x1Boundary" (compileConv1x1 .h17
+    (mkTaggedWeights3x3 16 2000) (some (mkTaggedBias 16)) false
+  let base1x1BoundaryT ← spawnFixture parallel "base1x1Boundary" fun () => compileConv1x1 .h17
     { h := 4, w := 8, cin := 2048, cout := 256 }
-    (mkTaggedWeights 256 2048) none false)
+    (mkTaggedWeights 256 2048) none false
 
-  results := results.push (checkErr "m2 neg verifier: 1x1 chunkSize > 65536 rejected (even within __KERN_0 bounds)" (do
+  let base3DenseS1 ← awaitFixture base3DenseS1T
+  let base3DenseS2 ← awaitFixture base3DenseS2T
+  let base3Dw ← awaitFixture base3DwT
+  let base3H16 ← awaitFixture base3H16T
+  let base3Boundary455 ← awaitFixture base3Boundary455T
+  let base3Wide0 ← awaitFixture base3Wide0T
+  let base1x1Boundary ← awaitFixture base1x1BoundaryT
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: 1x1 chunkSize > 65536 rejected (even within __KERN_0 bounds)" (do
     tamperRegAndVerify base1x1Boundary (regChunkSize 0) (maxKernelChunkBytes + 64).toUInt32
   ) "64 KiB")
 
-  results := results.push (checkErr "m2 neg verifier: sparse mismatch (neCfg=1 vs kernelStage=0 on s=1)" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: sparse mismatch (neCfg=1 vs kernelStage=0 on s=1)" (do
     tamperReg3x3AndVerify base3DenseS1 regNeCfg 0x10000182
   ) "sparse")
 
-  results := results.push (checkErr "m2 neg verifier: sparse mismatch (neCfg=1 vs kernelStage=0 on s=2)" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: sparse mismatch (neCfg=1 vs kernelStage=0 on s=2)" (do
     tamperReg3x3AndVerify base3DenseS2 regKernelStage 0x000102c0
   ) "sparse")
 
-  results := results.push (checkErr "m2 neg verifier: wide3x3=1 on H16 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: wide3x3=1 on H16 rejected" (do
     let fOff ← findRegFileOffset base3H16.hwx base3H16.info regNeCommon
     let cur ← readU32LE base3H16.hwx fOff
     tamperReg3x3AndVerify base3H16 regNeCommon (cur ||| ((1 : UInt32) <<< 27))
   ) "wide3x3")
 
-  results := results.push (checkErr "m2 neg verifier: wide3x3=1 on stride-2 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: wide3x3=1 on stride-2 rejected" (do
     let fOff ← findRegFileOffset base3DenseS2.hwx base3DenseS2.info regNeCommon
     let cur ← readU32LE base3DenseS2.hwx fOff
     tamperReg3x3AndVerify base3DenseS2 regNeCommon (cur ||| ((1 : UInt32) <<< 27))
   ) "wide3x3")
 
-  results := results.push (checkErr "m2 neg verifier: wide3x3=1 on depthwise rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: wide3x3=1 on depthwise rejected" (do
     let fOff ← findRegFileOffset base3Dw.hwx base3Dw.info regNeCommon
     let cur ← readU32LE base3Dw.hwx fOff
     tamperReg3x3AndVerify base3Dw regNeCommon (cur ||| ((1 : UInt32) <<< 27))
   ) "wide3x3")
 
-  results := results.push (checkErr "m2 neg verifier: wide3x3=1 exceeding maxBlockSlots rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: wide3x3=1 exceeding maxBlockSlots rejected" (do
     let fOff ← findRegFileOffset base3Wide0.hwx base3Wide0.info regNeCommon
     let cur ← readU32LE base3Wide0.hwx fOff
     tamperReg3x3AndVerify base3Wide0 regNeCommon (cur ||| ((1 : UInt32) <<< 27))
   ) "maxBlockSlots")
 
-  results := results.push (checkOk "m2 pos verifier: wide3x3=0 accepted on H17 dense stride-1 (4x8, 2000->16)" (do
+  tasks := tasks.push (fun () => checkOk "m2 pos verifier: wide3x3=0 accepted on H17 dense stride-1 (4x8, 2000->16)" (do
     let fOff ← findRegFileOffset base3DenseS1.hwx base3DenseS1.info regNeCommon
     let cur ← readU32LE base3DenseS1.hwx fOff
     tamperReg3x3AndVerify base3DenseS1 regNeCommon (cur &&& (~~~((1 : UInt32) <<< 27)))
   ))
 
-  results := results.push (checkErr "m2 neg verifier: chunkSize > 65536 rejected (even within __KERN_0 bounds)" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: chunkSize > 65536 rejected (even within __KERN_0 bounds)" (do
     -- base3Boundary455 has kernelBytes = 16 * 65536, so chunk 0 at offset 0 with size 65600 fits in __KERN_0
     -- yet violates the 64 KiB per-chunk hardware cap.
     tamperReg3x3AndVerify base3Boundary455 (regChunkSize 0) (maxKernelChunkBytes + 64).toUInt32
   ) "64 KiB")
 
-  results := results.push (checkErr "m2 neg verifier: H17 dense s=1 ocg=4 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: H17 dense s=1 ocg=4 rejected" (do
     let fOff ← findRegFileOffset base3DenseS1.hwx base3DenseS1.info regNeTile
     let cur ← readU32LE base3DenseS1.hwx fOff
     -- Replace low 3 bits (ocg) with 4
     tamperReg3x3AndVerify base3DenseS1 regNeTile ((cur &&& 0xfffffff8) ||| 0x4)
   ) "ocg=4")
 
-  results := results.push (checkErr "m2 neg verifier: dwGroups with ocg != 0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: dwGroups with ocg != 0 rejected" (do
     let fOff ← findRegFileOffset base3Dw.hwx base3Dw.info regNeTile
     let cur ← readU32LE base3Dw.hwx fOff
     tamperReg3x3AndVerify base3Dw regNeTile (cur ||| 0x1)
   ) "ocg=0")
 
-  results := results.push (checkErr "m2 neg verifier: L2 overflow rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: L2 overflow rejected" (do
     tamperReg3x3AndVerify base3DenseS1 regResBase 0x001fffe0
   ) "exceeds 2 MiB")
 
-  results := results.push (checkErr "m2 neg verifier: L2 overlap rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: L2 overlap rejected" (do
     tamperReg3x3AndVerify base3DenseS1 regResBase 0
   ) "overlapping L2")
 
-  results := results.push (checkErr "m2 neg verifier: disabled chunk slot with size written rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: disabled chunk slot with size written rejected" (do
     tamperReg3x3AndVerify base3DenseS1 (regChunkSlot 0) 0x00000020
   ) "enable bit 0")
 
-  results := results.push (checkErr "m2 neg verifier: wrong srcPx narrowing rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: wrong srcPx narrowing rejected" (do
     let fOff ← findRegFileOffset base3DenseS1.hwx base3DenseS1.info regSrc1ChanStride
     let cur ← readU32LE base3DenseS1.hwx fOff
     tamperReg3x3AndVerify base3DenseS1 regSrc1ChanStride (cur - 16)
@@ -1655,7 +1740,7 @@ private def runAllTests : IO (Array TestResult) := do
   -- M2.5 Architecture Refactor: Silicon Safety vs Chooser Policy & Program IR
   -- =========================================================================
 
-  results := results.push (checkOk "m2.5: Vane.Verify accepts silicon-safe task with relaxed chooser policy (F > ceil_log2(Cout))" (do
+  tasks := tasks.push (fun () => checkOk "m2.5: Vane.Verify accepts silicon-safe task with relaxed chooser policy (F > ceil_log2(Cout))" (do
     -- Cout = 4 has ceil_log2(4) = 2, so F = 3 violates chooser policy (F > ceil_log2(Cout))
     -- yet is 100% silicon-safe (logNE=4, F=3, fat=0, WU=1 <= 3, rep=2, 4 active groups + 4 empty groups).
     let sh3 : ConvSpec := {
@@ -1707,7 +1792,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkOk "m2.5: generic emitProgram supports multi-task ProgramSpec (1x1 + 3x3 verified)" (do
+  tasks := tasks.push (fun () => checkOk "m2.5: generic emitProgram supports multi-task ProgramSpec (1x1 + 3x3 verified)" (do
     let spec : Vane.Graph.GraphSpec := {
       target := .h17
       inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
@@ -1728,35 +1813,35 @@ private def runAllTests : IO (Array TestResult) := do
   -- M3 Checked Nat -> UInt32/UInt64 Overflow Tests
   -- =========================================================================
 
-  results := results.push (checkErr "m3 neg: natToU32Checked rejects 1 <<< 32" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: natToU32Checked rejects 1 <<< 32" (do
     natToU32Checked ((1 : Nat) <<< 32) "test"
   ) "overflows UInt32")
 
-  results := results.push (checkErr "m3 neg: natToU64Checked rejects 1 <<< 64" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: natToU64Checked rejects 1 <<< 64" (do
     natToU64Checked ((1 : Nat) <<< 64) "test"
   ) "overflows UInt64")
 
-  results := results.push (checkErr "m3 neg: encodeTaskHeader9 rejects taskId = 1 <<< 32 (no silent wrap to 0)" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: encodeTaskHeader9 rejects taskId = 1 <<< 32 (no silent wrap to 0)" (do
     encodeTaskHeader9 ((1 : Nat) <<< 32) 64 4
   ) "taskId")
 
-  results := results.push (checkErr "m3 neg: encodeTaskHeader9 rejects taskId = 65536" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: encodeTaskHeader9 rejects taskId = 65536" (do
     encodeTaskHeader9 65536 64 4
   ) "taskId")
 
-  results := results.push (checkErr "m3 neg: makeFp16Surface rejects huge H = 1 <<< 32" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: makeFp16Surface rejects huge H = 1 <<< 32" (do
     makeFp16Surface .h17 "x" "input_x" .input 1 ((1 : Nat) <<< 32) 8
   ) "overflows UInt32")
 
-  results := results.push (checkErr "m3 neg: makeFp16Surface rejects huge W = 1 <<< 32" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: makeFp16Surface rejects huge W = 1 <<< 32" (do
     makeFp16Surface .h17 "x" "input_x" .input 1 8 ((1 : Nat) <<< 32)
   ) "overflows UInt32")
 
-  results := results.push (checkErr "m3 neg: makeFp16Surface rejects UInt64 span overflow" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: makeFp16Surface rejects UInt64 span overflow" (do
     makeFp16Surface .h17 "x" "input_x" .input 0xffffffff 0xffffffff 0x80000000
   ) "overflows UInt64")
 
-  results := results.push (checkErr "m3 neg: lowerConvTask rejects taskId = 1 <<< 32" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: lowerConvTask rejects taskId = 1 <<< 32" (do
     let sh : ConvSpec := { kernelSize := 1, h := 8, w := 16, cin := 16, cout := 16 }
     let t ← chooseConvTiling .h17 sh
     let pk ← packConvKernelChunks .h17 sh t (mkTaggedWeights 16 16) none
@@ -1768,13 +1853,13 @@ private def runAllTests : IO (Array TestResult) := do
   -- =========================================================================
 
   -- B2: shMax > 4 and (fat=1, shPref=5) rejected by validateConvSafety directly
-  results := results.push (checkErr "b2 neg: validateConvSafety rejects shMax=5" (do
+  tasks := tasks.push (fun () => checkErr "b2 neg: validateConvSafety rejects shMax=5" (do
     let sh : ConvSpec := { kernelSize := 1, h := 8, w := 16, cin := 16, cout := 16 }
     let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 5, tileHeight := 8 }
     validateConvSafety .h17 sh t
   ) "shMax=5")
 
-  results := results.push (checkErr "b2 neg: validateConvSafety rejects (fat=1, shPref=5, shMax=5)" (do
+  tasks := tasks.push (fun () => checkErr "b2 neg: validateConvSafety rejects (fat=1, shPref=5, shMax=5)" (do
     let sh : ConvSpec := { kernelSize := 1, h := 8, w := 16, cin := 16, cout := 16 }
     let t : Tiling := { logNE := 4, f := 3, fat := 1, ocg := 1, shPref := 5, shMax := 5, tileHeight := 8 }
     validateConvSafety .h17 sh t
@@ -1839,53 +1924,53 @@ private def runAllTests : IO (Array TestResult) := do
   let baseOut3Dw1 ← unwrap "baseOut3Dw1" (makeFp16Surface .h17 "y" "output_y" .output 1 8 8)
 
   -- B1: non-zero src1BaseLo / resBaseLo, missing/mismatched/nonzero *BaseHi, kernelBaseLo overflow
-  results := results.push (checkErr "m2 neg verifier: non-zero misaligned src1BaseLo rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: non-zero misaligned src1BaseLo rejected" (do
     tamperRegAndVerify baseConv regSrc1BaseLo 32
   ) "64-byte aligned")
 
-  results := results.push (checkErr "m2 neg verifier: non-zero aligned src1BaseLo overflowing surface rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: non-zero aligned src1BaseLo overflowing surface rejected" (do
     tamperRegAndVerify baseConv regSrc1BaseLo 64
   ) "input DMA range")
 
-  results := results.push (checkErr "m2 neg verifier: non-zero aligned resBaseLo overflowing surface rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: non-zero aligned resBaseLo overflowing surface rejected" (do
     tamperRegAndVerify baseConv regResBaseLo 64
   ) "output DMA range")
 
-  results := results.push (checkErr "m2 neg verifier: non-zero src1BaseHi rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: non-zero src1BaseHi rejected" (do
     tamperRegAndVerify baseConv regSrc1BaseHi 1
   ) "input DMA range")
 
-  results := results.push (checkErr "m2 neg verifier: non-zero resBaseHi rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: non-zero resBaseHi rejected" (do
     tamperRegAndVerify baseConv regResBaseHi 1
   ) "output DMA range")
 
-  results := results.push (checkErr "m2 neg verifier: non-zero kernelBaseHi rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: non-zero kernelBaseHi rejected" (do
     tamperRegAndVerify baseConv regKernelBaseHi 1
   ) "exceeds kernel size")
 
-  results := results.push (checkErr "m2 neg verifier: kernelBaseLo relocation addend overflowing __KERN_0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: kernelBaseLo relocation addend overflowing __KERN_0 rejected" (do
     tamperRegAndVerify baseConv regKernelBaseLo 64
   ) "exceeds kernel size")
 
-  results := results.push (checkErr "m2 neg verifier: missing src1BaseHi rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: missing src1BaseHi rejected" (do
     let barWrites := baseTd1.barWrites.map fun br =>
       if br.baseByteAddr == regSrc1BaseLo then { br with values := #[0] } else br
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes { baseTd1 with barWrites := barWrites }
   ) "src1BaseHi")
 
-  results := results.push (checkErr "m2 neg verifier: missing resBaseHi rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: missing resBaseHi rejected" (do
     let barWrites := baseTd1.barWrites.map fun br =>
       if br.baseByteAddr == regResBaseLo then { br with values := #[0] } else br
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes { baseTd1 with barWrites := barWrites }
   ) "resBaseHi")
 
-  results := results.push (checkErr "m2 neg verifier: missing kernelBaseHi rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: missing kernelBaseHi rejected" (do
     let barWrites := baseTd1.barWrites.map fun br =>
       if br.baseByteAddr == regKernelBaseLo then { br with values := #[0] } else br
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes { baseTd1 with barWrites := barWrites }
   ) "kernelBaseHi")
 
-  results := results.push (checkErr "m2 neg verifier: mismatched BAR slot between src1BaseLo and src1BaseHi rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: mismatched BAR slot between src1BaseLo and src1BaseHi rejected" (do
     let mut barWrites : Array BarRegWrite := #[]
     for br in baseTd1.barWrites do
       if br.baseByteAddr == regSrc1BaseLo then
@@ -1897,14 +1982,14 @@ private def runAllTests : IO (Array TestResult) := do
   ) "BAR slot mismatch")
 
   -- B2: shMax=5, (fat=1, shPref=5, shMax=5), shMin!=shPref, WU+F+fat!=logNE
-  results := results.push (checkErr "m2 neg verifier: shMax=5 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: shMax=5 rejected" (do
     let wBad ← encodeWord neCommonLayout #[
       ("kind", 0), ("shPref", 0), ("shMin", 0), ("shMax", 5), ("F", 4), ("wide3x3", 0)
     ]
     tamperRegAndVerify baseConv regNeCommon wBad
   ) "shMax=5")
 
-  results := results.push (checkErr "m2 neg verifier: (fat=1, shPref=5, shMax=5) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: (fat=1, shPref=5, shMax=5) rejected" (do
     let fOffCom ← findRegFileOffset baseConv.hwx baseConv.info regNeCommon
     let fOffTile ← findRegFileOffset baseConv.hwx baseConv.info regNeTile
     let wCom ← encodeWord neCommonLayout #[
@@ -1918,38 +2003,38 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "shMax=5")
 
-  results := results.push (checkErr "m2 neg verifier: shMin != shPref rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: shMin != shPref rejected" (do
     let wBad ← encodeWord neCommonLayout #[
       ("kind", 0), ("shPref", 0), ("shMin", 1), ("shMax", 4), ("F", 4), ("wide3x3", 0)
     ]
     tamperRegAndVerify baseConv regNeCommon wBad
   ) "shMin")
 
-  results := results.push (checkErr "m2 neg verifier: WU + F + fat != logNE rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: WU + F + fat != logNE rejected" (do
     let wBad ← encodeWord neTileLayout #[("ocg", 0), ("fat", 0), ("WU", 1)]
     tamperRegAndVerify baseConv regNeTile wBad
   ) "WU(1) + F(4) + fat(0) != logNE(4)")
 
   -- 1x1 with wide3x3=1 or dwGroups
-  results := results.push (checkErr "m2 neg verifier: 1x1 with wide3x3=1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: 1x1 with wide3x3=1 rejected" (do
     let fOff ← findRegFileOffset baseConv.hwx baseConv.info regNeCommon
     let cur ← readU32LE baseConv.hwx fOff
     tamperRegAndVerify baseConv regNeCommon (cur ||| ((1 : UInt32) <<< 27))
   ) "wide3x3")
 
-  results := results.push (checkErr "m2 neg verifier: 1x1 with dwGroups (0x0030) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: 1x1 with dwGroups (0x0030) rejected" (do
     let wDw ← encodeWord dwGroupsLayout #[("perGroupIn", 1)]
     let plain := baseTd1.plainWrites.push { byteAddr := regDwGroups, value := wDw }
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes { baseTd1 with plainWrites := plain }
   ) "dwGroups")
 
   -- Invalid dwGroups (perGroupIn != 1, Cin != Cout, Cin == 1)
-  results := results.push (checkErr "m2 neg verifier: dwGroups perGroupIn != 1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: dwGroups perGroupIn != 1 rejected" (do
     let wDwBad ← encodeWord dwGroupsLayout #[("perGroupIn", 2)]
     tamperReg3x3AndVerify base3Dw regDwGroups wDwBad
   ) "perGroupIn")
 
-  results := results.push (checkErr "m2 neg verifier: dwGroups with Cin != Cout rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: dwGroups with Cin != Cout rejected" (do
     let shUnequal : ConvSpec := { kernelSize := 3, mode := .dense, h := 8, w := 16, cin := 8, cout := 16, stride := 1, pad := .same }
     let tU ← chooseConvTiling .h17 shUnequal
     let pkU ← packConvKernelChunks .h17 shUnequal tU (mkTaggedWeights3x3 16 8) none
@@ -1961,44 +2046,44 @@ private def runAllTests : IO (Array TestResult) := do
     emitTaskAndVerify .h17 inU outU pkU.bytes { tdU with plainWrites := plain }
   ) "Cin == Cout")
 
-  results := results.push (checkErr "m2 neg verifier: dwGroups with Cin == Cout == 1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: dwGroups with Cin == Cout == 1 rejected" (do
     let wDw ← encodeWord dwGroupsLayout #[("perGroupIn", 1)]
     let plain := baseTd3Dw1.plainWrites.push { byteAddr := regDwGroups, value := wDw }
     emitTaskAndVerify .h17 baseIn3Dw1 baseOut3Dw1 basePk3Dw1.bytes { baseTd3Dw1 with plainWrites := plain }
   ) "Cin == Cout > 1")
 
   -- Stride-2 Win/Hin mismatch
-  results := results.push (checkErr "m2 neg verifier: stride-2 Win mismatch rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: stride-2 Win mismatch rejected" (do
     tamperReg3x3AndVerify base3DenseS2 regWin 15
   ) "Win=")
 
-  results := results.push (checkErr "m2 neg verifier: stride-2 Hin mismatch rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: stride-2 Hin mismatch rejected" (do
     tamperReg3x3AndVerify base3DenseS2 regHin 15
   ) "Hin=")
 
   -- resCfg.direct mismatch vs isDirect, and resDep.direct mismatch vs resCfg.direct
-  results := results.push (checkErr "m2 neg verifier: resCfg.direct mismatch vs target/tiling rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: resCfg.direct mismatch vs target/tiling rejected" (do
     let wBad ← encodeWord resCfgLayout #[("mode", 2), ("direct", 0), ("P", 1)]
     tamperRegAndVerify baseConv regResCfg wBad
   ) "resCfg direct")
 
-  results := results.push (checkErr "m2 neg verifier: resDep.direct mismatch vs resCfg.direct rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: resDep.direct mismatch vs resCfg.direct rejected" (do
     let wBad ← encodeWord resDepLayout #[("code", resDepCode .h17), ("task", 0), ("direct", 0)]
     tamperRegAndVerify baseConv regResDep wBad
   ) "resDep direct")
 
   -- scalarBias missing / spurious / combined with biasInKernel=1
-  results := results.push (checkErr "m2 neg verifier: missing scalarBias for dense Cout=1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: missing scalarBias for dense Cout=1 rejected" (do
     let plain := baseTd1C1.plainWrites.filter (fun w => w.byteAddr != regScalarBias)
     emitTaskAndVerify .h17 baseIn1C1 baseOut1C1 basePk1C1.bytes { baseTd1C1 with plainWrites := plain }
   ) "scalarBias")
 
-  results := results.push (checkErr "m2 neg verifier: spurious scalarBias for Cout > 1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: spurious scalarBias for Cout > 1 rejected" (do
     let plain := baseTd1.plainWrites.push { byteAddr := regScalarBias, value := 0x3c00 }
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes { baseTd1 with plainWrites := plain }
   ) "scalarBias")
 
-  results := results.push (checkErr "m2 neg verifier: dense Cout=1 with biasInKernel=1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: dense Cout=1 with biasInKernel=1 rejected" (do
     let wOpBad ← encodeWord neOpLayout #[("biasInKernel", 1), ("relu", 0), ("lut", 0)]
     let plain := baseTd1C1.plainWrites.map fun w =>
       if w.byteAddr == regNeOp then { w with value := wOpBad } else w
@@ -2006,48 +2091,48 @@ private def runAllTests : IO (Array TestResult) := do
   ) "biasInKernel=0")
 
   -- Missing Mach-O kernel relocation
-  results := results.push (checkErr "m2 neg verifier: missing Mach-O kernel relocation rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: missing Mach-O kernel relocation rejected" (do
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes baseTd1 (emitReloc := false)
   ) "relocation")
 
   -- DMA stride / alignment / span violations
-  results := results.push (checkErr "m2 neg verifier: unaligned input DMA row stride rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: unaligned input DMA row stride rejected" (do
     tamperRegAndVerify baseConv regSrc1DmaRowStride 32
   ) "64-byte aligned")
 
-  results := results.push (checkErr "m2 neg verifier: input DMA plane stride < H*rowStride rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: input DMA plane stride < H*rowStride rejected" (do
     tamperRegAndVerify baseConv regSrc1DmaPlaneStride 64
   ) "plane stride")
 
-  results := results.push (checkErr "m2 neg verifier: output DMA plane stride exceeding surface rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: output DMA plane stride exceeding surface rejected" (do
     tamperRegAndVerify baseConv regResDmaPlaneStride 0x10000
   ) "output DMA range")
 
   -- Duplicate register write
-  results := results.push (checkErr "m2 neg verifier: duplicate register write rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: duplicate register write rejected" (do
     let dupRec := RegRecord.sequential (regWin / 4).toUInt16 none #[16]
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes baseTd1 (extraRecs := #[dupRec])
   ) "duplicate write")
 
   -- B3: chunkSlot on20==0, task!=0, missing active chunk slot, spurious extra chunk slot,
   --     chunkOffset % 64 != 0, under-sized stride-1 chunkSize, truncated sparse chunk
-  results := results.push (checkErr "m2 neg verifier: chunkSlot on20==0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: chunkSlot on20==0 rejected" (do
     let wBad ← encodeWord chunkSlotLayout #[("enable", 1), ("on20", 0), ("task", 0)]
     tamperRegAndVerify baseConv (regChunkSlot 0) wBad
   ) "on20=1")
 
-  results := results.push (checkErr "m2 neg verifier: chunkSlot task != taskId rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: chunkSlot task != taskId rejected" (do
     let wBad ← encodeWord chunkSlotLayout #[("enable", 1), ("on20", 1), ("task", 1)]
     tamperRegAndVerify baseConv (regChunkSlot 0) wBad
   ) "taskId")
 
-  results := results.push (checkErr "m2 neg verifier: missing required active chunk slot rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: missing required active chunk slot rejected" (do
     let plain := baseTd1.plainWrites.filter fun w =>
       w.byteAddr != regChunkSlot 15 && w.byteAddr != regChunkOffset 15 && w.byteAddr != regChunkSize 15
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes { baseTd1 with plainWrites := plain }
   ) "missing required active chunk slot")
 
-  results := results.push (checkErr "m2 neg verifier: spurious extra chunk slot rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: spurious extra chunk slot rejected" (do
     let wSlot ← encodeWord chunkSlotLayout #[("enable", 1), ("on20", 1), ("task", 0)]
     let plain := baseTd1C1.plainWrites ++ #[
       { byteAddr := regChunkSlot 1, value := wSlot },
@@ -2057,16 +2142,16 @@ private def runAllTests : IO (Array TestResult) := do
     emitTaskAndVerify .h17 baseIn1C1 baseOut1C1 basePk1C1.bytes { baseTd1C1 with plainWrites := plain }
   ) "spurious chunk slot")
 
-  results := results.push (checkErr "m2 neg verifier: misaligned chunkOffset % 64 != 0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: misaligned chunkOffset % 64 != 0 rejected" (do
     tamperRegAndVerify baseConv (regChunkOffset 0) 32
   ) "64-byte aligned")
 
-  results := results.push (checkErr "m2 neg verifier: under-sized stride-1 chunkSize rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: under-sized stride-1 chunkSize rejected" (do
     -- base3DenseS1 has Cin=16, 1 output/group, 9 taps + 1 bias = 290B -> min 320B; 64B is too small
     tamperReg3x3AndVerify base3DenseS1 (regChunkSize 0) 64
   ) "minimum required")
 
-  results := results.push (checkErr "m2 neg verifier: truncated stride-2 sparse chunk u24 length rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: truncated stride-2 sparse chunk u24 length rejected" (do
     -- Overwrite first block's u24 length in __KERN_0 (immediately after 2B bias of chunk 0) to exceed chunkSize
     let some kSec := base3DenseS2.info.kernelSection
       | throw "missing __KERN_0"
@@ -2080,7 +2165,7 @@ private def runAllTests : IO (Array TestResult) := do
   ) "exceeds chunk end")
 
   -- B4: tampered task header words 0..7
-  results := results.push (checkErr "m2 neg verifier: header[0] reserved bits [31:27] != 0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: header[0] reserved bits [31:27] != 0 rejected" (do
     let textBytes ← readSlice baseConv.hwx baseConv.info.textSection.offset.toNat baseConv.info.textSection.size.toNat
     let tasks ← decodeTaskStream baseConv.info.target textBytes
     let some t0 := tasks[0]? | throw "no task 0"
@@ -2092,78 +2177,78 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "reserved")
 
-  results := results.push (checkErr "m2 neg verifier: header[1] != 0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: header[1] != 0 rejected" (do
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes baseTd1 (headerPatch? := some (1, 1))
   ) "header[1]")
 
-  results := results.push (checkErr "m2 neg verifier: header[2] tampered rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: header[2] tampered rejected" (do
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes baseTd1 (headerPatch? := some (2, 0x04000069))
   ) "header[2]")
 
-  results := results.push (checkErr "m2 neg verifier: header[4] tampered rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: header[4] tampered rejected" (do
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes baseTd1 (headerPatch? := some (4, 0x00fff869))
   ) "header[4]")
 
-  results := results.push (checkErr "m2 neg verifier: header[5] != 0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: header[5] != 0 rejected" (do
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes baseTd1 (headerPatch? := some (5, 1))
   ) "header[5..7]")
 
   -- B4: tampered src1Fmt / resFmt / src1DmaCfg / neScale / out0..out5
-  results := results.push (checkErr "m2 neg verifier: tampered src1DmaCfg rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: tampered src1DmaCfg rejected" (do
     tamperRegAndVerify baseConv regSrc1DmaCfg 0x000000cf
   ) "src1DmaCfg")
 
-  results := results.push (checkErr "m2 neg verifier: tampered src1Fmt rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: tampered src1Fmt rejected" (do
     tamperRegAndVerify baseConv regSrc1Fmt 0x01002030
   ) "src1Fmt")
 
-  results := results.push (checkErr "m2 neg verifier: tampered resFmt rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: tampered resFmt rejected" (do
     tamperRegAndVerify baseConv regResFmt 0x01302030
   ) "resFmt")
 
-  results := results.push (checkErr "m2 neg verifier: tampered neScale rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: tampered neScale rejected" (do
     tamperRegAndVerify baseConv regNeScale 0x00004000
   ) "neScale")
 
-  results := results.push (checkErr "m2 neg verifier: tampered out0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: tampered out0 rejected" (do
     tamperRegAndVerify baseConv regOut0 0x00000013
   ) "out0")
 
-  results := results.push (checkErr "m2 neg verifier: tampered out2 form rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: tampered out2 form rejected" (do
     tamperRegAndVerify baseConv regOut2 0x000000e1
   ) "out2")
 
-  results := results.push (checkErr "m2 neg verifier: tampered out5 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: tampered out5 rejected" (do
     tamperRegAndVerify baseConv regOut5 0x20010700
   ) "out5")
 
   -- B4: missing BAR-4 on src1Dep / resDep & bad code/task
-  results := results.push (checkErr "m2 neg verifier: src1Dep without BAR-4 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: src1Dep without BAR-4 rejected" (do
     let barWrites := baseTd1.barWrites.filter (fun br => br.baseByteAddr != regSrc1Dep)
     let wSrcDep ← encodeWord src1DepLayout #[("code", 0x21), ("task", 0)]
     let plain := baseTd1.plainWrites.push { byteAddr := regSrc1Dep, value := wSrcDep }
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes { baseTd1 with plainWrites := plain, barWrites := barWrites }
   ) "BAR slot 4")
 
-  results := results.push (checkErr "m2 neg verifier: resDep without BAR-4 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: resDep without BAR-4 rejected" (do
     let barWrites := baseTd1.barWrites.filter (fun br => br.baseByteAddr != regResDep)
     let wResDep ← encodeWord resDepLayout #[("code", resDepCode .h17), ("task", 0), ("direct", 1)]
     let plain := baseTd1.plainWrites.push { byteAddr := regResDep, value := wResDep }
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes { baseTd1 with plainWrites := plain, barWrites := barWrites }
   ) "BAR slot 4")
 
-  results := results.push (checkErr "m2 neg verifier: src1Dep bad code rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: src1Dep bad code rejected" (do
     tamperRegAndVerify baseConv regSrc1Dep 0x00000022
   ) "src1Dep code")
 
   -- B4: direct-mode staged register 0x4150 present
-  results := results.push (checkErr "m2 neg verifier: direct-mode 0x4150 (resChanStride) present rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: direct-mode 0x4150 (resChanStride) present rejected" (do
     let plain := baseTd1.plainWrites.push { byteAddr := regResChanStride, value := 32 }
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes { baseTd1 with plainWrites := plain }
   ) "direct mode must omit")
 
   -- N5: inSurf.n != 1 and unaligned L2 bases
-  results := results.push (checkErr "m2 neg verifier: inSurf.n != 1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: inSurf.n != 1 rejected" (do
     let badSpan := 2 * baseIn1.batchStride
     let badAlloc := (alignUp badSpan.toNat pageSize).toUInt64
     let badIn : SurfaceSpec := {
@@ -2175,7 +2260,7 @@ private def runAllTests : IO (Array TestResult) := do
     emitTaskAndVerify .h17 badIn baseOut1 basePk1.bytes baseTd1
   ) "single-batch")
 
-  results := results.push (checkErr "m2 neg verifier: unaligned L2 src1Base % 64 != 0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: unaligned L2 src1Base % 64 != 0 rejected" (do
     let fOffSrc ← findRegFileOffset baseConv.hwx baseConv.info regSrc1Base
     let fOffRes ← findRegFileOffset baseConv.hwx baseConv.info regResBase
     let curRes ← readU32LE baseConv.hwx fOffRes
@@ -2186,7 +2271,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "L2 src1Base")
 
-  results := results.push (checkErr "m2 neg verifier: unaligned L2 resBase % 64 != 0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: unaligned L2 resBase % 64 != 0 rejected" (do
     let fOff ← findRegFileOffset baseConv.hwx baseConv.info regResBase
     let cur ← readU32LE baseConv.hwx fOff
     tamperRegAndVerify baseConv regResBase (cur + 32)
@@ -2197,7 +2282,7 @@ private def runAllTests : IO (Array TestResult) := do
   -- =========================================================================
 
   -- 1. Float16 / Float32 / math helpers
-  results := results.push (checkOk "m3: Float16 exhaustive 65536 bit-pattern round-trip & f16ToF32Bits" (do
+  tasks := tasks.push (fun () => checkOk "m3: Float16 exhaustive 65536 bit-pattern round-trip & f16ToF32Bits" (do
     for i in [:65536] do
       let h := i.toUInt16
       let f := f16ToFloat h
@@ -2255,7 +2340,7 @@ private def runAllTests : IO (Array TestResult) := do
   ))
 
   -- 2. PE bitfields, tiling, 1-source & 2-source & broadcasts & H16 staged
-  results := results.push (checkOk "m3: PE 1-source ops (abs, square, linear, 3-step chain, scalars) on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "m3: PE 1-source ops (abs, square, linear, 3-step chain, scalars) on H16 & H17" (do
     let d : TensorDims := { c := 8, h := 16, w := 24 }
     let divOp ← PeOp.scalarDiv (floatToF16 4.0)
     let ops : Array PeOp := #[
@@ -2278,15 +2363,15 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m3 neg: PE scalarDiv rejects zero divisor" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: PE scalarDiv rejects zero divisor" (do
     PeOp.scalarDiv 0x0000
   ) "non-zero")
 
-  results := results.push (checkErr "m3 neg: PE empty chain rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: PE empty chain rejected" (do
     compilePe .h17 (.chain none none none) { c := 4, h := 4, w := 4 }
   ) "at least one")
 
-  results := results.push (checkOk "m3: PE 2-source binary ops + broadcasts + whole2 + large multi-tile on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "m3: PE 2-source binary ops + broadcasts + whole2 + large multi-tile on H16 & H17" (do
     let dFull : TensorDims := { c := 4, h := 8, w := 16 }
     let binOps : Array (PeBinOp × Bool) := #[
       (.add, false), (.sub, false), (.sub, true), (.mul, false), (.max, false), (.min, false)
@@ -2319,7 +2404,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkOk "m3: PE H16 staged-result edge case (k=5, W=56)" (do
+  tasks := tasks.push (fun () => checkOk "m3: PE H16 staged-result edge case (k=5, W=56)" (do
     let d : TensorDims := { c := 4, h := 8, w := 56 }
     if peIsDirect .h16 56 5 then throw "expected peIsDirect(.h16, 56, 5) == false"
     if !peIsDirect .h17 56 5 then throw "expected peIsDirect(.h17, 56, 5) == true"
@@ -2334,7 +2419,7 @@ private def runAllTests : IO (Array TestResult) := do
   ))
 
   -- 3. LUT table generation, invariants, parameter validation, & mathematical accuracy
-  results := results.push (checkOk "m3: all 23 LUT specs generate valid 128B tables (zero reserved, +0 canon, accurate eval)" (do
+  tasks := tasks.push (fun () => checkOk "m3: all 23 LUT specs generate valid 128B tables (zero reserved, +0 canon, accurate eval)" (do
     let allSpecs : Array LutSpec := #[
       .relu6,
       .clip (-1.5) 2.5,
@@ -2421,20 +2506,20 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m3 neg: LUT clip rejects lo > hi" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: LUT clip rejects lo > hi" (do
     buildLutTable (.clip 2.0 1.0)
   ) "lo")
 
-  results := results.push (checkErr "m3 neg: LUT hard_sigmoid rejects alpha <= 0" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: LUT hard_sigmoid rejects alpha <= 0" (do
     buildLutTable (.hardSigmoid 0.0 0.5)
   ) "alpha")
 
-  results := results.push (checkErr "m3 neg: LUT rsqrt rejects eps < 0" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: LUT rsqrt rejects eps < 0" (do
     buildLutTable (.rsqrt (-0.1))
   ) "eps")
 
   -- 4. Standalone compileNeAct across H16 & H17
-  results := results.push (checkOk "m3: standalone compileNeAct (relu, copy, LUTs, rsqrt+eps, exp, hard_sigmoid) on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "m3: standalone compileNeAct (relu, copy, LUTs, rsqrt+eps, exp, hard_sigmoid) on H16 & H17" (do
     let acts : Array NeActSpec := #[
       .relu,
       .copy,
@@ -2450,67 +2535,75 @@ private def runAllTests : IO (Array TestResult) := do
       .lut .inverse,
       .lut .log2
     ]
+    let mut subChecks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       for act in acts do
-        let c ← compileNeAct tgt act 8 16 24
-        let s ← verifyHwxTasksSummary c.hwx c.info (requireKnownTask := true)
-        if s.neAct != 1 || s.total != 1 then
-          throw s!"expected 1 verified NE act task for {tgt.name}/{act.name}"
+        subChecks := subChecks.push fun () => do
+          let c ← compileNeAct tgt act 8 16 24
+          let s ← verifyHwxTasksSummary c.hwx c.info (requireKnownTask := true)
+          if s.neAct != 1 || s.total != 1 then
+            throw s!"expected 1 verified NE act task for {tgt.name}/{act.name}"
     -- Large C test forcing shPref >= 2 to leave 512B direct-mode output ring headroom
-    let cBig ← compileNeAct .h17 (.lut .tanh) 16384 4 128
-    if cBig.tiling.shPref < 2 then
-      throw s!"expected C=16384 W=128 to shrink shPref >= 2 for direct-ring headroom, got {cBig.tiling.shPref}"
-    if cBig.l2UseBytes > l2CapacityBytes then
-      throw s!"expected l2UseBytes <= 2 MiB, got {cBig.l2UseBytes}"
-    let sBig ← verifyHwxTasksSummary cBig.hwx cBig.info (requireKnownTask := true)
-    if sBig.neAct != 1 then throw "large C standalone NE act failed"
-    pure ()
+    subChecks := subChecks.push fun () => do
+      let cBig ← compileNeAct .h17 (.lut .tanh) 16384 4 128
+      if cBig.tiling.shPref < 2 then
+        throw s!"expected C=16384 W=128 to shrink shPref >= 2 for direct-ring headroom, got {cBig.tiling.shPref}"
+      if cBig.l2UseBytes > l2CapacityBytes then
+        throw s!"expected l2UseBytes <= 2 MiB, got {cBig.l2UseBytes}"
+      let sBig ← verifyHwxTasksSummary cBig.hwx cBig.info (requireKnownTask := true)
+      if sBig.neAct != 1 then throw "large C standalone NE act failed"
+    runChecks parallel subChecks
   ))
 
   -- 5. Fused conv + LUT activation (1x1 dense, 3x3 dense s1/s2, 3x3 dw s1/s2, Cout=1 & Cout>1, 64KiB boundary)
-  results := results.push (checkOk "m3: fused 1x1 & 3x3 (dense, depthwise, stride-2 sparse) conv + LUT on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "m3: fused 1x1 & 3x3 (dense, depthwise, stride-2 sparse) conv + LUT on H16 & H17" (do
     let lutSpecs : Array LutSpec := #[
       .tanh, .sigmoid, .gelu, .silu, .exp, .elu 1.0, .relu6,
       .hardSigmoid 0.5 0.25, .rsqrt 0.0625
     ]
+    let mut subChecks : Array (Unit → Except String Unit) := #[]
     -- 1x1 dense + LUTs (with and without bias)
     for spec in lutSpecs do
-      let sh1 : Conv1x1Shape := { h := 8, w := 16, cin := 16, cout := 16 }
-      let c1 ← compileConv1x1 .h17 sh1 (mkTaggedWeights 16 16) (some (mkTaggedBias 16)) false none (.lut spec)
-      let s1 ← verifyHwxTasksSummary c1.hwx c1.info (requireKnownTask := true)
-      if s1.neConv != 1 then throw s!"fused 1x1 {spec.name} failed"
-      -- No user bias with shifted LUT (rsqrt/hard_sigmoid) synthesizes kernel bias cleanly
-      let c1NoB ← compileConv1x1 .h16 sh1 (mkTaggedWeights 16 16) none false none (.lut spec)
-      let s1NoB ← verifyHwxTasksSummary c1NoB.hwx c1NoB.info (requireKnownTask := true)
-      if s1NoB.neConv != 1 then throw s!"fused 1x1 h16 no-bias {spec.name} failed"
+      subChecks := subChecks.push fun () => do
+        let sh1 : Conv1x1Shape := { h := 8, w := 16, cin := 16, cout := 16 }
+        let c1 ← compileConv1x1 .h17 sh1 (mkTaggedWeights 16 16) (some (mkTaggedBias 16)) false none (.lut spec)
+        let s1 ← verifyHwxTasksSummary c1.hwx c1.info (requireKnownTask := true)
+        if s1.neConv != 1 then throw s!"fused 1x1 {spec.name} failed"
+        -- No user bias with shifted LUT (rsqrt/hard_sigmoid) synthesizes kernel bias cleanly
+        let c1NoB ← compileConv1x1 .h16 sh1 (mkTaggedWeights 16 16) none false none (.lut spec)
+        let s1NoB ← verifyHwxTasksSummary c1NoB.hwx c1NoB.info (requireKnownTask := true)
+        if s1NoB.neConv != 1 then throw s!"fused 1x1 h16 no-bias {spec.name} failed"
 
     -- 3x3 dense stride-1 + LUT
-    let sh3D1 : Conv3x3Shape := { mode := .dense, h := 8, w := 16, cin := 8, cout := 16, stride := 1, pad := .same }
-    let c3D1 ← compileConv3x3 .h17 sh3D1 (mkTaggedWeights3x3 16 8) (some (mkTaggedBias 16)) false none (.lut .gelu)
-    if (← verifyHwxTasksSummary c3D1.hwx c3D1.info).neConv != 1 then throw "fused 3x3 dense s1 failed"
+    subChecks := subChecks.push fun () => do
+      let sh3D1 : Conv3x3Shape := { mode := .dense, h := 8, w := 16, cin := 8, cout := 16, stride := 1, pad := .same }
+      let c3D1 ← compileConv3x3 .h17 sh3D1 (mkTaggedWeights3x3 16 8) (some (mkTaggedBias 16)) false none (.lut .gelu)
+      if (← verifyHwxTasksSummary c3D1.hwx c3D1.info).neConv != 1 then throw "fused 3x3 dense s1 failed"
 
     -- 3x3 depthwise stride-1 + LUT
-    let sh3Dw1 : Conv3x3Shape := { mode := .depthwise, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }
-    let c3Dw1 ← compileConv3x3 .h17 sh3Dw1 (mkTaggedWeights3x3 16 1) (some (mkTaggedBias 16)) false none (.lut .silu)
-    if (← verifyHwxTasksSummary c3Dw1.hwx c3Dw1.info).neConv != 1 then throw "fused 3x3 dw s1 failed"
+    subChecks := subChecks.push fun () => do
+      let sh3Dw1 : Conv3x3Shape := { mode := .depthwise, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }
+      let c3Dw1 ← compileConv3x3 .h17 sh3Dw1 (mkTaggedWeights3x3 16 1) (some (mkTaggedBias 16)) false none (.lut .silu)
+      if (← verifyHwxTasksSummary c3Dw1.hwx c3Dw1.info).neConv != 1 then throw "fused 3x3 dw s1 failed"
 
     -- 3x3 stride-2 sparse + LUT (Cout > 1 with kernel bias, Cout == 1 with scalar bias, and shift without bias)
     for tgt in #[Target.h16, Target.h17] do
-      let sh3S2 : Conv3x3Shape := { mode := .dense, h := 12, w := 14, cin := 8, cout := 16, stride := 2, pad := .same }
-      let c3S2 ← compileConv3x3 tgt sh3S2 (mkTaggedWeights3x3 16 8) (some (mkTaggedBias 16)) false none (.lut .tanh)
-      if (← verifyHwxTasksSummary c3S2.hwx c3S2.info).neConv != 1 then throw "fused 3x3 s2 Cout=16 failed"
+      subChecks := subChecks.push fun () => do
+        let sh3S2 : Conv3x3Shape := { mode := .dense, h := 12, w := 14, cin := 8, cout := 16, stride := 2, pad := .same }
+        let c3S2 ← compileConv3x3 tgt sh3S2 (mkTaggedWeights3x3 16 8) (some (mkTaggedBias 16)) false none (.lut .tanh)
+        if (← verifyHwxTasksSummary c3S2.hwx c3S2.info).neConv != 1 then throw "fused 3x3 s2 Cout=16 failed"
 
-      let sh3S2C1 : Conv3x3Shape := { mode := .dense, h := 12, w := 14, cin := 8, cout := 1, stride := 2, pad := .valid }
-      let c3S2C1 ← compileConv3x3 tgt sh3S2C1 (mkTaggedWeights3x3 1 8) none false none (.lut (.rsqrt 0.0625))
-      if (← verifyHwxTasksSummary c3S2C1.hwx c3S2C1.info).neConv != 1 then throw "fused 3x3 s2 Cout=1 rsqrt failed"
+        let sh3S2C1 : Conv3x3Shape := { mode := .dense, h := 12, w := 14, cin := 8, cout := 1, stride := 2, pad := .valid }
+        let c3S2C1 ← compileConv3x3 tgt sh3S2C1 (mkTaggedWeights3x3 1 8) none false none (.lut (.rsqrt 0.0625))
+        if (← verifyHwxTasksSummary c3S2C1.hwx c3S2C1.info).neConv != 1 then throw "fused 3x3 s2 Cout=1 rsqrt failed"
 
-      let sh3DwS2 : Conv3x3Shape := { mode := .depthwise, h := 12, w := 14, cin := 16, cout := 16, stride := 2, pad := .same }
-      let c3DwS2 ← compileConv3x3 tgt sh3DwS2 (mkTaggedWeights3x3 16 1) none false none (.lut (.hardSigmoid 0.5 0.25))
-      if (← verifyHwxTasksSummary c3DwS2.hwx c3DwS2.info).neConv != 1 then throw "fused 3x3 dw s2 hard_sigmoid failed"
-    pure ()
+        let sh3DwS2 : Conv3x3Shape := { mode := .depthwise, h := 12, w := 14, cin := 16, cout := 16, stride := 2, pad := .same }
+        let c3DwS2 ← compileConv3x3 tgt sh3DwS2 (mkTaggedWeights3x3 16 1) none false none (.lut (.hardSigmoid 0.5 0.25))
+        if (← verifyHwxTasksSummary c3DwS2.hwx c3DwS2.info).neConv != 1 then throw "fused 3x3 dw s2 hard_sigmoid failed"
+    runChecks parallel subChecks
   ))
 
-  results := results.push (checkOk "m3: 64 KiB chunk boundary with +128B fused LUT forces re-tiling cleanly" (do
+  tasks := tasks.push (fun () => checkOk "m3: 64 KiB chunk boundary with +128B fused LUT forces re-tiling cleanly" (do
     -- 1x1 dense Cin=2048, Cout=16:
     -- Without LUT: F=0 puts all 16 outs in 1 chunk = 2 * 16 * 2048 = 65536B (fits 64 KiB).
     -- With LUT: F=0 chunk would be 65536 + 128 = 65664B > 65536B -> must reject F=0 and pick F >= 1!
@@ -2527,22 +2620,28 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m3 neg: 64 KiB chunk cap rejects impossible Cout=1 Cin=32768 + fused LUT" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: 64 KiB chunk cap rejects impossible Cout=1 Cin=32768 + fused LUT" (do
     let sh : ConvSpec := { kernelSize := 1, h := 2, w := 8, cin := 32768, cout := 1 }
     chooseConvTiling .h17 sh 128 false
   ) "no legal")
 
-  results := results.push (checkErr "m3 neg: compileConv rejects relu=true combined with LUT activation" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg: compileConv rejects relu=true combined with LUT activation" (do
     let sh : ConvSpec := { kernelSize := 1, h := 4, w := 8, cin := 8, cout := 8 }
     compileConv .h17 sh (mkTaggedWeights 8 8) none true none (.lut .tanh)
   ) "cannot pass both")
 
   -- 6. Tampered-task negative verifier tests for M3 (PE, NE Act, Fused Conv)
-  let basePe1 ← unwrap "basePe1" (compilePe .h17 .abs { c := 8, h := 8, w := 16 })
-  let basePe2 ← unwrap "basePe2" (compilePe .h17 (.binary .add { c := 4, h := 8, w := 16 } { c := 4, h := 1, w := 1 } false) { c := 4, h := 8, w := 16 })
-  let baseNeLut ← unwrap "baseNeLut" (compileNeAct .h17 (.lut .tanh) 8 8 16)
-  let baseFusedS1 ← unwrap "baseFusedS1" (compileConv1x1 .h17 { h := 8, w := 16, cin := 16, cout := 16 } (mkTaggedWeights 16 16) (some (mkTaggedBias 16)) false none (.lut .tanh))
-  let baseFusedS2 ← unwrap "baseFusedS2" (compileConv3x3 .h17 { mode := .dense, h := 12, w := 14, cin := 8, cout := 16, stride := 2, pad := .same } (mkTaggedWeights3x3 16 8) (some (mkTaggedBias 16)) false none (.lut .tanh))
+  let basePe1T ← spawnFixture parallel "basePe1" fun () => compilePe .h17 .abs { c := 8, h := 8, w := 16 }
+  let basePe2T ← spawnFixture parallel "basePe2" fun () => compilePe .h17 (.binary .add { c := 4, h := 8, w := 16 } { c := 4, h := 1, w := 1 } false) { c := 4, h := 8, w := 16 }
+  let baseNeLutT ← spawnFixture parallel "baseNeLut" fun () => compileNeAct .h17 (.lut .tanh) 8 8 16
+  let baseFusedS1T ← spawnFixture parallel "baseFusedS1" fun () => compileConv1x1 .h17 { h := 8, w := 16, cin := 16, cout := 16 } (mkTaggedWeights 16 16) (some (mkTaggedBias 16)) false none (.lut .tanh)
+  let baseFusedS2T ← spawnFixture parallel "baseFusedS2" fun () => compileConv3x3 .h17 { mode := .dense, h := 12, w := 14, cin := 8, cout := 16, stride := 2, pad := .same } (mkTaggedWeights3x3 16 8) (some (mkTaggedBias 16)) false none (.lut .tanh)
+
+  let basePe1 ← awaitFixture basePe1T
+  let basePe2 ← awaitFixture basePe2T
+  let baseNeLut ← awaitFixture baseNeLutT
+  let baseFusedS1 ← awaitFixture baseFusedS1T
+  let baseFusedS2 ← awaitFixture baseFusedS2T
 
   let tamperGenericAndVerify (hwx : ByteArray) (info : HwxInfo) (regAddr : Nat) (newVal : UInt32) : Except String Unit := do
     let fOff ← findRegFileOffset hwx info regAddr
@@ -2552,7 +2651,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
 
   -- PE negative tests
-  results := results.push (checkErr "m3 neg verifier (PE): ene != 0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): ene != 0 rejected" (do
     let textBytes ← readSlice basePe1.hwx basePe1.info.textSection.offset.toNat basePe1.info.textSection.size.toNat
     let tasks ← decodeTaskStream basePe1.info.target textBytes
     let some t0 := tasks[0]? | throw "no task 0"
@@ -2564,27 +2663,27 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "ene=0")
 
-  results := results.push (checkErr "m3 neg verifier (PE): anti-hang src1ChanStride < 2*min(W,T) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): anti-hang src1ChanStride < 2*min(W,T) rejected" (do
     -- basePe1 has C=8 > 1, W=16, T >= 16 -> min anti-hang is 32; tamper to 16
     tamperGenericAndVerify basePe1.hwx basePe1.info regSrc1ChanStride 16
   ) "anti-hang")
 
-  results := results.push (checkErr "m3 neg verifier (PE): wrong peBcast bits rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): wrong peBcast bits rejected" (do
     tamperGenericAndVerify basePe2.hwx basePe2.info regPeBcast 0
   ) "peBcast")
 
-  results := results.push (checkErr "m3 neg verifier (PE): peTile m mismatch rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): peTile m mismatch rejected" (do
     let curM := peTileM false basePe1.tiling.k basePe1.tiling.tileHeight
     let badM : UInt32 := if curM == 0 then 1 else 0
     let wBad ← encodeWord peTileLayout #[("k", basePe1.tiling.k.toUInt32), ("m", badM)]
     tamperGenericAndVerify basePe1.hwx basePe1.info regPeTile wBad
   ) "peTile m=")
 
-  results := results.push (checkErr "m3 neg verifier (PE): targetCfg != 0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): targetCfg != 0 rejected" (do
     tamperGenericAndVerify basePe1.hwx basePe1.info regTargetCfg 0x00200000
   ) "targetCfg")
 
-  results := results.push (checkErr "m3 neg verifier (PE): 2-source writing 0x4504 (peBias) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): 2-source writing 0x4504 (peBias) rejected" (do
     let d1 : TensorDims := { c := 4, h := 8, w := 16 }
     let d2 : TensorDims := { c := 4, h := 1, w := 1 }
     let t ← choosePeTiling .h17 d1 d1 (some d2)
@@ -2598,7 +2697,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "chain constant")
 
-  results := results.push (checkErr "m3 neg verifier (PE): 2-source missing 0x4d28 (src2BaseLo) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): 2-source missing 0x4d28 (src2BaseLo) rejected" (do
     let d1 : TensorDims := { c := 4, h := 8, w := 16 }
     let d2 : TensorDims := { c := 4, h := 1, w := 1 }
     let t ← choosePeTiling .h17 d1 d1 (some d2)
@@ -2612,25 +2711,25 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "src2BaseLo")
 
-  results := results.push (checkErr "m3 neg verifier (PE): L2 overlap between src1 and src2 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): L2 overlap between src1 and src2 rejected" (do
     tamperGenericAndVerify basePe2.hwx basePe2.info regSrc2Base 0
   ) "overlapping")
 
-  results := results.push (checkErr "m3 neg verifier (PE): L2 overflow > 2 MiB rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): L2 overflow > 2 MiB rejected" (do
     tamperGenericAndVerify basePe1.hwx basePe1.info regSrc1Base 0x200000
   ) "exceeds limit")
 
   -- NE Act negative tests
-  results := results.push (checkErr "m3 neg verifier (NE act): relu == 1 && lut == 1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (NE act): relu == 1 && lut == 1 rejected" (do
     let wBad ← encodeWord neActOpLayout #[("noShift", 1), ("relu", 1), ("lut", 1)]
     tamperGenericAndVerify baseNeLut.hwx baseNeLut.info regNeOp wBad
   ) "both relu")
 
-  results := results.push (checkErr "m3 neg verifier (NE act): lut == 1 with lutSize != 128 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (NE act): lut == 1 with lutSize != 128 rejected" (do
     tamperGenericAndVerify baseNeLut.hwx baseNeLut.info regLutSize 64
   ) "lutSize")
 
-  results := results.push (checkErr "m3 neg verifier (NE act): non-zero reserved LUT word rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (NE act): non-zero reserved LUT word rejected" (do
     let some kSec := baseNeLut.info.kernelSection | throw "missing __KERN_0"
     let badHwx ← putU16LE baseNeLut.hwx (kSec.offset.toNat + 2 * 50) 0x0001
     let badInfo ← validateHwx badHwx
@@ -2638,12 +2737,12 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "reserved word")
 
-  results := results.push (checkErr "m3 neg verifier (NE act): dwGroups != 0x14000 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (NE act): dwGroups != 0x14000 rejected" (do
     let wBad ← encodeWord dwGroupsLayout #[("perGroupIn", 2)]
     tamperGenericAndVerify baseNeLut.hwx baseNeLut.info regDwGroups wBad
   ) "dwGroups")
 
-  results := results.push (checkErr "m3 neg verifier (NE act): missing LUT relocation rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (NE act): missing LUT relocation rejected" (do
     let lp ← buildLutTable .tanh
     let t ← chooseNeActTiling .h17 8 8 16
     let td ← lowerNeActTask .h17 (.lut .tanh) (some lp) 8 8 16 t
@@ -2655,21 +2754,21 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "relocation")
 
-  results := results.push (checkErr "m3 neg verifier (NE act): L2 overflow > 2 MiB rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (NE act): L2 overflow > 2 MiB rejected" (do
     tamperGenericAndVerify baseNeLut.hwx baseNeLut.info regSrc1Base 0x200000
   ) "exceeds limit")
 
   -- Fused Conv + LUT negative tests
-  results := results.push (checkErr "m3 neg verifier (fused conv): relu == 1 && lut == 1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (fused conv): relu == 1 && lut == 1 rejected" (do
     let wBad ← encodeWord neOpLayout #[("biasInKernel", 1), ("relu", 1), ("lut", 1)]
     tamperGenericAndVerify baseFusedS1.hwx baseFusedS1.info regNeOp wBad
   ) "both relu")
 
-  results := results.push (checkErr "m3 neg verifier (fused conv): chunkSize < 128 with lut == 1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (fused conv): chunkSize < 128 with lut == 1 rejected" (do
     tamperGenericAndVerify baseFusedS1.hwx baseFusedS1.info (regChunkSize 0) 64
   ) "128B required")
 
-  results := results.push (checkErr "m3 neg verifier (fused conv): non-zero reserved LUT word in fused chunk rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (fused conv): non-zero reserved LUT word in fused chunk rejected" (do
     let some kSec := baseFusedS1.info.kernelSection | throw "missing __KERN_0"
     let badHwx ← putU16LE baseFusedS1.hwx (kSec.offset.toNat + 2 * 60) 0x1234
     let badInfo ← validateHwx badHwx
@@ -2677,7 +2776,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "reserved word")
 
-  results := results.push (checkErr "m3 neg verifier (fused sparse conv): corrupted sparse stream after 128B LUT rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (fused sparse conv): corrupted sparse stream after 128B LUT rejected" (do
     let some kSec := baseFusedS2.info.kernelSection | throw "missing __KERN_0"
     -- Chunk 0 starts with 128B LUT, then 2B bias, then u24 sparse length header at +130
     let u24Off := kSec.offset.toNat + 128 + 2
@@ -2694,38 +2793,38 @@ private def runAllTests : IO (Array TestResult) := do
   -- =========================================================================
 
   -- B1+Q1: PE & standalone NE-act direct-mode L2 output ring reservation & disjointness
-  results := results.push (checkErr "m3 rev [B1/Q1] neg (PE): direct resBase = 0 overlapping src1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [B1/Q1] neg (PE): direct resBase = 0 overlapping src1 rejected" (do
     tamperGenericAndVerify basePe1.hwx basePe1.info regResBase 0
   ) "overlapping")
 
-  results := results.push (checkErr "m3 rev [B1/Q1] neg (PE): direct resBase overlapping src2 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [B1/Q1] neg (PE): direct resBase overlapping src2 rejected" (do
     let fOffS2 ← findRegFileOffset basePe2.hwx basePe2.info regSrc2Base
     let s2Base ← readU32LE basePe2.hwx fOffS2
     tamperGenericAndVerify basePe2.hwx basePe2.info regResBase s2Base
   ) "overlapping")
 
-  results := results.push (checkErr "m3 rev [B1/Q1] neg (PE): direct resBase = 0x200000 (insufficient headroom) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [B1/Q1] neg (PE): direct resBase = 0x200000 (insufficient headroom) rejected" (do
     tamperGenericAndVerify basePe1.hwx basePe1.info regResBase 0x200000
   ) "exceeds limit")
 
-  results := results.push (checkErr "m3 rev [B1/Q1] neg (PE): direct resBase = 0x1ffe00 (512B < 2048B headroom) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [B1/Q1] neg (PE): direct resBase = 0x1ffe00 (512B < 2048B headroom) rejected" (do
     tamperGenericAndVerify basePe1.hwx basePe1.info regResBase 0x1ffe00
   ) "exceeds limit")
 
-  results := results.push (checkErr "m3 rev [B1/Q1] neg (NE act): direct resBase = 0 overlapping src1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [B1/Q1] neg (NE act): direct resBase = 0 overlapping src1 rejected" (do
     tamperGenericAndVerify baseNeLut.hwx baseNeLut.info regResBase 0
   ) "overlapping")
 
-  results := results.push (checkErr "m3 rev [B1/Q1] neg (NE act): direct resBase = 0x200000 (0B headroom) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [B1/Q1] neg (NE act): direct resBase = 0x200000 (0B headroom) rejected" (do
     tamperGenericAndVerify baseNeLut.hwx baseNeLut.info regResBase 0x200000
   ) "exceeds limit")
 
-  results := results.push (checkErr "m3 rev [B1/Q1] neg (NE act): direct resBase = 0x1fff00 (256B < 512B headroom) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [B1/Q1] neg (NE act): direct resBase = 0x1fff00 (256B < 512B headroom) rejected" (do
     tamperGenericAndVerify baseNeLut.hwx baseNeLut.info regResBase 0x1fff00
   ) "exceeds limit")
 
   -- B2: Strict per-task-kind register allowlist (reject smuggled cross-engine & unknown regs)
-  results := results.push (checkErr "m3 rev [B2] neg (PE): smuggled regNeOp (0x4904) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [B2] neg (PE): smuggled regNeOp (0x4904) rejected" (do
     let d : TensorDims := { c := 4, h := 8, w := 16 }
     let t ← choosePeTiling .h17 d d none
     let td ← lowerPeTask .h17 .abs d d none 6 none t
@@ -2737,7 +2836,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "disallowed register")
 
-  results := results.push (checkErr "m3 rev [B2] neg (PE): smuggled regLutBaseLo (0x5618) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [B2] neg (PE): smuggled regLutBaseLo (0x5618) rejected" (do
     let d : TensorDims := { c := 4, h := 8, w := 16 }
     let t ← choosePeTiling .h17 d d none
     let td ← lowerPeTask .h17 .abs d d none 6 none t
@@ -2749,7 +2848,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "disallowed register")
 
-  results := results.push (checkErr "m3 rev [B2] neg (NE act): smuggled regPeOp (0x4500) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [B2] neg (NE act): smuggled regPeOp (0x4500) rejected" (do
     let lp ← buildLutTable .tanh
     let t ← chooseNeActTiling .h17 4 8 16
     let td ← lowerNeActTask .h17 (.lut .tanh) (some lp) 4 8 16 t
@@ -2761,7 +2860,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "disallowed register")
 
-  results := results.push (checkErr "m3 rev [B2] neg (NE act): smuggled regSrc2BaseLo (0x4d28) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [B2] neg (NE act): smuggled regSrc2BaseLo (0x4d28) rejected" (do
     let lp ← buildLutTable .tanh
     let t ← chooseNeActTiling .h17 4 8 16
     let td ← lowerNeActTask .h17 (.lut .tanh) (some lp) 4 8 16 t
@@ -2773,18 +2872,18 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "disallowed register")
 
-  results := results.push (checkErr "m3 rev [B2] neg (conv): smuggled unknown block offset 0x4920 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [B2] neg (conv): smuggled unknown block offset 0x4920 rejected" (do
     let plain := baseTd1.plainWrites.push { byteAddr := 0x4920, value := 0 }
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes { baseTd1 with plainWrites := plain }
   ) "disallowed register")
 
-  results := results.push (checkErr "m3 rev [B2] neg (conv): smuggled regPeOp (0x4500) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [B2] neg (conv): smuggled regPeOp (0x4500) rejected" (do
     let plain := baseTd1.plainWrites.push { byteAddr := regPeOp, value := peOpAbsValue }
     emitTaskAndVerify .h17 baseIn1 baseOut1 basePk1.bytes { baseTd1 with plainWrites := plain }
   ) "disallowed register")
 
   -- Q4: Symmetric whole1 full-row staging on hwSrc1 in 2-source PE (rsub with out=[128,64,512], z=[1,1,512])
-  results := results.push (checkOk "m3 rev [Q4]: PE rsub [128,64,512] - [1,1,512] activates whole1 (src1ChanStride = src1Row = 1024)" (do
+  tasks := tasks.push (fun () => checkOk "m3 rev [Q4]: PE rsub [128,64,512] - [1,1,512] activates whole1 (src1ChanStride = src1Row = 1024)" (do
     let xDims : TensorDims := { c := 128, h := 64, w := 512 }
     let zDims : TensorDims := { c := 1, h := 1, w := 512 }
     let compiled ← compilePe .h17 (.binary .sub xDims zDims true) xDims
@@ -2801,7 +2900,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m3 rev [Q4] neg (PE): tampering whole1 src1ChanStride/RowStride down to 512 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [Q4] neg (PE): tampering whole1 src1ChanStride/RowStride down to 512 rejected" (do
     let xDims : TensorDims := { c := 128, h := 64, w := 512 }
     let zDims : TensorDims := { c := 1, h := 1, w := 512 }
     let compiled ← compilePe .h17 (.binary .sub xDims zDims true) xDims
@@ -2819,7 +2918,7 @@ private def runAllTests : IO (Array TestResult) := do
   ) "whole1=true")
 
   -- Q3: thresholded_relu(a) exact boundary lo = a (prevF16(a) -> 0, a -> 0, nextF16(a) -> nextF16(a))
-  results := results.push (checkOk "m3 rev [Q3]: thresholded_relu(a) exact boundary lo = a" (do
+  tasks := tasks.push (fun () => checkOk "m3 rev [Q3]: thresholded_relu(a) exact boundary lo = a" (do
     for aVal in #[0.0, 1.0, -0.5, 2.25] do
       let aBits := floatToF16CanonicalZero aVal
       let lp ← buildLutTable (.thresholdedRelu aVal)
@@ -2839,7 +2938,7 @@ private def runAllTests : IO (Array TestResult) := do
   ))
 
   -- M1: LUT control words 41 (k) and 42 (mode) validation
-  results := results.push (checkErr "m3 rev [M1] neg (LUT): k = 0xffff rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [M1] neg (LUT): k = 0xffff rejected" (do
     let some kSec := baseNeLut.info.kernelSection | throw "missing __KERN_0"
     let badHwx ← putU16LE baseNeLut.hwx (kSec.offset.toNat + 2 * 41) 0xffff
     let badInfo ← validateHwx badHwx
@@ -2847,7 +2946,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "scale word 41")
 
-  results := results.push (checkErr "m3 rev [M1] neg (LUT): k = 0x40 with base != 0x01 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [M1] neg (LUT): k = 0x40 with base != 0x01 rejected" (do
     -- baseNeLut is tanh (mode = 0x0060, base = 0x00 != 0x01)
     let some kSec := baseNeLut.info.kernelSection | throw "missing __KERN_0"
     let badHwx ← putU16LE baseNeLut.hwx (kSec.offset.toNat + 2 * 41) 0x0040
@@ -2856,7 +2955,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "scale word 41")
 
-  results := results.push (checkErr "m3 rev [M1] neg (LUT): mode = 0xffff rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [M1] neg (LUT): mode = 0xffff rejected" (do
     let some kSec := baseNeLut.info.kernelSection | throw "missing __KERN_0"
     let badHwx ← putU16LE baseNeLut.hwx (kSec.offset.toNat + 2 * 42) 0xffff
     let badInfo ← validateHwx badHwx
@@ -2864,7 +2963,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "high byte")
 
-  results := results.push (checkErr "m3 rev [M1] neg (LUT): unsupported base mode 0x1f rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [M1] neg (LUT): unsupported base mode 0x1f rejected" (do
     let some kSec := baseNeLut.info.kernelSection | throw "missing __KERN_0"
     let badHwx ← putU16LE baseNeLut.hwx (kSec.offset.toNat + 2 * 42) 0x001f
     let badInfo ← validateHwx badHwx
@@ -2872,7 +2971,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "unsupported base mode")
 
-  results := results.push (checkErr "m3 rev [M1] neg (LUT): unsupported symmetry flag 0x40 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [M1] neg (LUT): unsupported symmetry flag 0x40 rejected" (do
     let some kSec := baseNeLut.info.kernelSection | throw "missing __KERN_0"
     let badHwx ← putU16LE baseNeLut.hwx (kSec.offset.toNat + 2 * 42) 0x0040
     let badInfo ← validateHwx badHwx
@@ -2881,7 +2980,7 @@ private def runAllTests : IO (Array TestResult) := do
   ) "unsupported symmetry flag")
 
   -- M2: Fused conv + bias + shifted LUT overflow guard
-  results := results.push (checkErr "m3 rev [M2] neg (fused conv): bias + LUT shift fp16 overflow rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [M2] neg (fused conv): bias + LUT shift fp16 overflow rejected" (do
     let sh : Conv1x1Shape := { h := 4, w := 8, cin := 4, cout := 4 }
     let mut bigBias := ByteArray.empty
     for _ in [:4] do
@@ -2891,36 +2990,36 @@ private def runAllTests : IO (Array TestResult) := do
   ) "overflowed fp16")
 
   -- M3: Finiteness & fp16-range validation for LUT parameters
-  results := results.push (checkErr "m3 rev [M3] neg: clip rejects Inf" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [M3] neg: clip rejects Inf" (do
     buildLutTable (.clip (-1.0) (Float.ofBits 0x7ff0000000000000))
   ) "finite")
 
-  results := results.push (checkErr "m3 rev [M3] neg: hard_sigmoid rejects alpha = 20000 (preScale overflows fp16)" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [M3] neg: hard_sigmoid rejects alpha = 20000 (preScale overflows fp16)" (do
     buildLutTable (.hardSigmoid 20000.0 0.5)
   ) "overflows fp16")
 
-  results := results.push (checkErr "m3 rev [M3] neg: hard_sigmoid rejects alpha = 1e-9 (preScale underflows to 0)" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [M3] neg: hard_sigmoid rejects alpha = 1e-9 (preScale underflows to 0)" (do
     buildLutTable (.hardSigmoid 1e-9 0.5)
   ) "underflows")
 
-  results := results.push (checkErr "m3 rev [M3] neg: hard_sigmoid rejects beta = 1e5" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [M3] neg: hard_sigmoid rejects beta = 1e5" (do
     buildLutTable (.hardSigmoid 0.2 1e5)
   ) "overflows fp16")
 
-  results := results.push (checkErr "m3 rev [M3] neg: elu(70000) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [M3] neg: elu(70000) rejected" (do
     buildLutTable (.elu 70000.0)
   ) "overflows fp16")
 
-  results := results.push (checkErr "m3 rev [M3] neg: leaky_relu(NaN) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [M3] neg: leaky_relu(NaN) rejected" (do
     buildLutTable (.leakyRelu (0.0 / 0.0))
   ) "finite")
 
-  results := results.push (checkErr "m3 rev [M3] neg: scaled_tanh(70000, 1) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [M3] neg: scaled_tanh(70000, 1) rejected" (do
     buildLutTable (.scaledTanh 70000.0 1.0)
   ) "overflows fp16")
 
   -- N1, N2, N3, N4 checks
-  results := results.push (checkOk "m3 rev [N1/N4]: parseFloat? 0e400/huge-exp & PeOp.scalarSub(+-0) canonicalization" (do
+  tasks := tasks.push (fun () => checkOk "m3 rev [N1/N4]: parseFloat? 0e400/huge-exp & PeOp.scalarSub(+-0) canonicalization" (do
     match parseFloat? "0e400" with
     | some v => if v.isNaN || v != 0.0 then throw s!"parseFloat? 0e400 = {v}, want 0.0"
     | none => throw "parseFloat? 0e400 returned none"
@@ -2934,7 +3033,7 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m3 rev [N2] neg (PE): over-wide src1ChanStride rejected (exact match)" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [N2] neg (PE): over-wide src1ChanStride rejected (exact match)" (do
     -- basePe1 has W=16, T>=16 -> expRow1 = 32; tamper to 64 (and matching rowStride/rowBytes)
     let fChs ← findRegFileOffset basePe1.hwx basePe1.info regSrc1ChanStride
     let fRow ← findRegFileOffset basePe1.hwx basePe1.info regSrc1RowStride
@@ -2951,20 +3050,20 @@ private def runAllTests : IO (Array TestResult) := do
     pure ()
   ) "src1ChanStride (64) != expected 32")
 
-  results := results.push (checkErr "m3 rev [N3] neg (PE): scalarDiv rejects tiny subnormal whose reciprocal overflows fp16" (do
+  tasks := tasks.push (fun () => checkErr "m3 rev [N3] neg (PE): scalarDiv rejects tiny subnormal whose reciprocal overflows fp16" (do
     PeOp.scalarDiv f16MinSubnormal
   ) "overflows fp16")
 
-  pure results
+  runTasks parallel tasks
 
-private def runM4Tests : IO (Array TestResult) := do
-  let mut results : Array TestResult := #[]
+private def runM4Tests (parallel : Bool := true) : IO (Array TestResult) := do
+  let mut tasks : Array (Unit → TestResult) := #[]
 
   -- =========================================================================
   -- Milestone 4: Vane.Alloc & Vane.Reach Unit Tests
   -- =========================================================================
 
-  results := results.push (checkOk "m4 unit: Vane.Alloc overlapping disjointness, reuse, capacity, 64B alignment" (do
+  tasks := tasks.push (fun () => checkOk "m4 unit: Vane.Alloc overlapping disjointness, reuse, capacity, 64B alignment" (do
     -- 4 buffers: b0 [0,1], b1 [1,2], b2 [2,3], b3 [0,3] (skip connection live across all)
     let bufs : List Vane.Alloc.LiveBuf := [
       { id := 0, bytes := 1024, first := 0, last := 1, priority := 1 },
@@ -2999,7 +3098,7 @@ private def runM4Tests : IO (Array TestResult) := do
     | none => pure ()
   ))
 
-  results := results.push (checkOk "m4 unit: Vane.Reach DAG transitive closure (diamond, chain, disconnected)" (do
+  tasks := tasks.push (fun () => checkOk "m4 unit: Vane.Reach DAG transitive closure (diamond, chain, disconnected)" (do
     -- 5-node DAG: 0->1, 0->2, 1->3, 2->3; node 4 isolated
     let step : Nat → Nat → Bool
       | 0, 1 => true
@@ -3055,7 +3154,7 @@ private def runM4Tests : IO (Array TestResult) := do
 
   -- M4 E2E 1: 2-layer & 4-layer conv chains in L2, DRAM (verifying scratch reuse!), and auto on H17 & H16
   for tgt in #[Target.h17, Target.h16] do
-    results := results.push (checkOk s!"m4 ({tgt.name}): 4-layer conv chain (1x1+3x3 dense+dw+stride2) in L2, DRAM (with reuse), and auto" (do
+    tasks := tasks.push (fun () => checkOk s!"m4 ({tgt.name}): 4-layer conv chain (1x1+3x3 dense+dw+stride2) in L2, DRAM (with reuse), and auto" (do
       let makeChain (mode : Vane.Graph.EdgePlacementMode) : Vane.Graph.GraphSpec := {
         target := tgt
         defaultPlacement := mode
@@ -3091,7 +3190,7 @@ private def runM4Tests : IO (Array TestResult) := do
     ))
 
     -- M4 E2E 2: Mixed NE + PE + standalone LUT pipelines + fused LUT conv
-    results := results.push (checkOk s!"m4 ({tgt.name}): mixed conv -> pe1 -> lut(silu) -> conv & fused conv+gelu -> pe2(add)" (do
+    tasks := tasks.push (fun () => checkOk s!"m4 ({tgt.name}): mixed conv -> pe1 -> lut(silu) -> conv & fused conv+gelu -> pe2(add)" (do
       let spec1 : Vane.Graph.GraphSpec := {
         target := tgt
         defaultPlacement := .auto
@@ -3130,7 +3229,7 @@ private def runM4Tests : IO (Array TestResult) := do
     ))
 
     -- M4 E2E 3: Residual blocks (L2, DRAM, hybrid L2+DRAM), 2-input graph, and broadcast skip
-    results := results.push (checkOk s!"m4 ({tgt.name}): residual block (L2, DRAM, hybrid), 2-input graph, and broadcast skip" (do
+    tasks := tasks.push (fun () => checkOk s!"m4 ({tgt.name}): residual block (L2, DRAM, hybrid), 2-input graph, and broadcast skip" (do
       -- Residual: conv3x3 -> conv1x1 -> pe add(c2, x) in L2, DRAM, and hybrid (c1=l2, c2=dram)
       let mkRes (p1 p2 : Option Vane.Graph.EdgePlacementMode) (defP : Vane.Graph.EdgePlacementMode) : Vane.Graph.GraphSpec := {
         target := tgt
@@ -3183,7 +3282,7 @@ private def runM4Tests : IO (Array TestResult) := do
     ))
 
   -- M4 E2E 4: Auto-spill from L2 to DRAM when simultaneous live tensors exceed 2 MiB
-  results := results.push (checkOk "m4: auto-spill moves oversized live intermediate from L2 to DRAM scratch" (do
+  tasks := tasks.push (fun () => checkOk "m4: auto-spill moves oversized live intermediate from L2 to DRAM scratch" (do
     -- Shape [64, 128, 128]: 1 tensor = 64 * 128 * 256 = 2,097,152B (2 MiB exactly -> ineligible/spilled!)
     -- Use [32, 128, 128]: 1 tensor = 32 * 128 * 256 = 1,048,576B (1 MiB) -> 2 simultaneous live tensors (c0 + c1)
     -- plus staging exceed 2 MiB, forcing auto-spill of at least one to DRAM!
@@ -3208,7 +3307,7 @@ private def runM4Tests : IO (Array TestResult) := do
   ))
 
   -- M4 E2E 5: PE [DL] rule forces staged mode when k = 4, W > 16 (e.g. W = 64, stripW = 16)
-  results := results.push (checkOk "m4: PE [DL] forces staged mode for W=64 (k=4, stripW=16 % 32 != 0)" (do
+  tasks := tasks.push (fun () => checkOk "m4: PE [DL] forces staged mode for W=64 (k=4, stripW=16 % 32 != 0)" (do
     -- Shape [16, 4, 64] on H17/H16: W=64, 64 > 16 and stripW(k=4)=16 % 32 != 0 -> direct MUST be false!
     -- Wait: choosePeTiling prefers k=5 (stripW=32) when it fits! To hit k=4 (stripW=16) naturally,
     -- make C large enough that k=5 staging exceeds 2 MiB or use compilePe with W=64 and C=32768?
@@ -3268,18 +3367,15 @@ private def runM4Tests : IO (Array TestResult) := do
     pure ()
 
   -- Baseline compiled multi-task fixtures for the 11 negative tests
-  let base2DramConv ← match Vane.Graph.compileGraph {
+  let base2DramConvT ← spawnFixture parallel "base2DramConv" fun () => Vane.Graph.compileGraph {
       target := .h17, defaultPlacement := .dram
       inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
       nodes := #[
         { id := "c1", inputs := #["x"], op := .conv1x1 16 16 (mkGraphW1x1 16 16 1) none .none },
         { id := "c2", inputs := #["c1"], op := .conv1x1 16 16 (mkGraphW1x1 16 16 2) none .none }
       ]
-    } with
-    | .ok g => pure g
-    | .error e => throw (IO.userError s!"base2DramConv setup failed: {e}")
-
-  let base3DramConv ← match Vane.Graph.compileGraph {
+    }
+  let base3DramConvT ← spawnFixture parallel "base3DramConv" fun () => Vane.Graph.compileGraph {
       target := .h17, defaultPlacement := .dram
       inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
       nodes := #[
@@ -3287,42 +3383,36 @@ private def runM4Tests : IO (Array TestResult) := do
         { id := "c2", inputs := #["c1"], op := .conv1x1 16 16 (mkGraphW1x1 16 16 2) none .none },
         { id := "c3", inputs := #["c2"], op := .conv1x1 16 16 (mkGraphW1x1 16 16 3) none .none }
       ]
-    } with
-    | .ok g => pure g
-    | .error e => throw (IO.userError s!"base3DramConv setup failed: {e}")
-
-  let baseNeToPe ← match Vane.Graph.compileGraph {
+    }
+  let baseNeToPeT ← spawnFixture parallel "baseNeToPe" fun () => Vane.Graph.compileGraph {
       target := .h17, defaultPlacement := .dram
       inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
       nodes := #[
         { id := "c1", inputs := #["x"], op := .conv1x1 16 16 (mkGraphW1x1 16 16 1) none .none },
         { id := "p1", inputs := #["c1"], op := .pe1 .abs }
       ]
-    } with
-    | .ok g => pure g
-    | .error e => throw (IO.userError s!"baseNeToPe setup failed: {e}")
-
-  let basePeToNe ← match Vane.Graph.compileGraph {
+    }
+  let basePeToNeT ← spawnFixture parallel "basePeToNe" fun () => Vane.Graph.compileGraph {
       target := .h17, defaultPlacement := .l2
       inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
       nodes := #[
         { id := "p1", inputs := #["x"], op := .pe1 .abs },
         { id := "c1", inputs := #["p1"], op := .conv1x1 16 16 (mkGraphW1x1 16 16 1) none .none }
       ]
-    } with
-    | .ok g => pure g
-    | .error e => throw (IO.userError s!"basePeToNe setup failed: {e}")
-
-  let basePeSrc2 ← match Vane.Graph.compileGraph {
+    }
+  let basePeSrc2T ← spawnFixture parallel "basePeSrc2" fun () => Vane.Graph.compileGraph {
       target := .h17, defaultPlacement := .dram
       inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
       nodes := #[
         { id := "p0", inputs := #["x"], op := .pe1 .abs },
         { id := "add", inputs := #["x", "p0"], op := .pe2 .add false }
       ]
-    } with
-    | .ok g => pure g
-    | .error e => throw (IO.userError s!"basePeSrc2 setup failed: {e}")
+    }
+  let base2DramConv ← awaitFixture base2DramConvT
+  let base3DramConv ← awaitFixture base3DramConvT
+  let baseNeToPe ← awaitFixture baseNeToPeT
+  let basePeToNe ← awaitFixture basePeToNeT
+  let basePeSrc2 ← awaitFixture basePeSrc2T
 
   let mkSrcDepWord (name : String) (code taskId depDist depKind : UInt32) : Except String UInt32 :=
     encodeWord (srcDepMultiLayout name) #[
@@ -3333,7 +3423,7 @@ private def runM4Tests : IO (Array TestResult) := do
     ]
 
   -- Neg #1: Missing 0x4d00 depKind on NE task reading DRAM scratch written by i-1 (srcReadNE)
-  results := results.push (checkErr "m4 neg #1: missing 0x4d00 depKind on NE DRAM RAW (srcReadNE) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 neg #1: missing 0x4d00 depKind on NE DRAM RAW (srcReadNE) rejected" (do
     let fDep ← findTaskRegFileOffset base2DramConv.hwx base2DramConv.info 1 regSrc1Dep
     let origCode := (← readU32LE base2DramConv.hwx fDep) &&& 0xff
     let wNoDep ← mkSrcDepWord "src1Dep" origCode 1 0 0
@@ -3341,7 +3431,7 @@ private def runM4Tests : IO (Array TestResult) := do
   ) "srcReadNE")
 
   -- Neg #2: Non-zero depDist = 1 on 0x4d00 without intervening HB
-  results := results.push (checkErr "m4 neg #2: non-zero depDist=1 on 0x4d00 without intervening HB rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 neg #2: non-zero depDist=1 on 0x4d00 without intervening HB rejected" (do
     let fDep ← findTaskRegFileOffset base3DramConv.hwx base3DramConv.info 2 regSrc1Dep
     let origCode := (← readU32LE base3DramConv.hwx fDep) &&& 0xff
     let wBad ← mkSrcDepWord "src1Dep" origCode 2 1 2
@@ -3349,7 +3439,7 @@ private def runM4Tests : IO (Array TestResult) := do
   ) "srcReadNE")
 
   -- Neg #3: Missing bit 5 on PE task reading NE's DRAM scratch / overlapping NE L2 ([XE] / DRAM RAW)
-  results := results.push (checkErr "m4 neg #3: missing bit 5 on PE task after NE ([XE] / DRAM RAW) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 neg #3: missing bit 5 on PE task after NE ([XE] / DRAM RAW) rejected" (do
     let fCfg ← findTaskRegFileOffset baseNeToPe.hwx baseNeToPe.info 1 regSrc1Cfg
     let orig ← readU32LE baseNeToPe.hwx fCfg
     let stripped := orig &&& (~~~(cfgBitWaitNe5 ||| cfgBitWaitNe4))
@@ -3366,7 +3456,7 @@ private def runM4Tests : IO (Array TestResult) := do
   ) "S5")
 
   -- Neg #4: Missing bit 22 on NE task reading PE's L2 / overlapping PE L2 ([XE] / L2 RAW)
-  results := results.push (checkErr "m4 neg #4: missing bit 22 on NE task after PE ([XE] / L2 RAW) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 neg #4: missing bit 22 on NE task after PE ([XE] / L2 RAW) rejected" (do
     let fCfg ← findTaskRegFileOffset basePeToNe.hwx basePeToNe.info 1 regSrc1Cfg
     let orig ← readU32LE basePeToNe.hwx fCfg
     let stripped := orig &&& (~~~(cfgBitWaitPe22 ||| cfgBitWaitPe20 ||| cfgBitHandoffPe))
@@ -3374,7 +3464,7 @@ private def runM4Tests : IO (Array TestResult) := do
   ) "S5 L2 hazard")
 
   -- Neg #5: Missing src2 wait (bit 22 / 0x4d04 depKind) on 2-source PE whose src2 reads scratch (src2AheadPE)
-  results := results.push (checkErr "m4 neg #5: missing src2 wait on 2-source PE reading scratch (src2AheadPE) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 neg #5: missing src2 wait on 2-source PE reading scratch (src2AheadPE) rejected" (do
     let fCfg1 ← findTaskRegFileOffset basePeSrc2.hwx basePeSrc2.info 1 regSrc1Cfg
     let fCfg2 ← findTaskRegFileOffset basePeSrc2.hwx basePeSrc2.info 1 regSrc2Cfg
     let v1 ← readU32LE basePeSrc2.hwx fCfg1
@@ -3400,7 +3490,7 @@ private def runM4Tests : IO (Array TestResult) := do
   ) "src2AheadPE")
 
   -- Neg #6: Missing whole-task wait on task reusing DRAM scratch read by earlier task (DRAM WAR)
-  results := results.push (checkErr "m4 neg #6: missing whole-task wait on DRAM scratch reuse (DRAM WAR) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 neg #6: missing whole-task wait on DRAM scratch reuse (DRAM WAR) rejected" (do
     -- c0 (NE conv) writes slot 0, p1 (PE abs) reads slot 0 & writes slot 1,
     -- c2 (NE conv) reads slot 1 (via 0x4d00) & REUSES slot 0!
     -- programOrderNEcompute gives HB(0, 2) (so WAW between c0 & c2 is ordered),
@@ -3457,7 +3547,7 @@ private def runM4Tests : IO (Array TestResult) := do
     }
 
   -- Neg #7: Omitted disabled chunk slot 0x5520+4*s on NE conv task with taskId > 0 (chunk-slot carry-over)
-  results := results.push (checkErr "m4 neg #7: omitted disabled chunk slot on NE conv taskId > 0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 neg #7: omitted disabled chunk slot on NE conv taskId > 0 rejected" (do
     let sh0 : ConvSpec := { kernelSize := 1, h := 8, w := 16, cin := 16, cout := 16 }
     let sh1 : ConvSpec := { kernelSize := 1, h := 8, w := 16, cin := 16, cout := 1 }
     let g2 ← Vane.Graph.compileGraph {
@@ -3485,13 +3575,13 @@ private def runM4Tests : IO (Array TestResult) := do
   ) "carry-over")
 
   -- Neg #8: Scratch DMA offset out of bounds of __DATA,__bss section size
-  results := results.push (checkErr "m4 neg #8: scratch DMA offset out of bounds of __DATA,__bss rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 neg #8: scratch DMA offset out of bounds of __DATA,__bss rejected" (do
     let some scSec := base2DramConv.info.scratchSection | throw "missing scratch section"
     tamperTaskRegAndVerify base2DramConv.hwx base2DramConv.info 0 regResBaseLo scSec.size.toUInt32
   ) "exceeds")
 
   -- Neg #9: L2-resident tensor overwritten by an unrelated intermediate task while still live
-  results := results.push (checkErr "m4 neg #9: live L2-resident tensor overwritten by intermediate task rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 neg #9: live L2-resident tensor overwritten by intermediate task rejected" (do
     let gLive ← Vane.Graph.compileGraph {
       target := .h17, defaultPlacement := .l2
       inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
@@ -3507,7 +3597,7 @@ private def runM4Tests : IO (Array TestResult) := do
   ) "overwritten while live")
 
   -- Neg #10: Wrong multi-task header[2]/header[8] flags, 0x5900 on non-last task, dangling bit 22
-  results := results.push (checkErr "m4 neg #10a: wrong header[8] isLast=1 on non-last task rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 neg #10a: wrong header[8] isLast=1 on non-last task rejected" (do
     let textBytes ← readSlice base2DramConv.hwx base2DramConv.info.textSection.offset.toNat base2DramConv.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     let h8 ← match tasks[0]? with | some t => pure t.header[8]! | none => throw "missing task 0"
@@ -3515,7 +3605,7 @@ private def runM4Tests : IO (Array TestResult) := do
     tamperTaskHeaderAndVerify base2DramConv.hwx base2DramConv.info 0 8 badH8
   ) "isLast")
 
-  results := results.push (checkErr "m4 neg #10b: 0x5900 output stage emitted on non-last task rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 neg #10b: 0x5900 output stage emitted on non-last task rejected" (do
     let textBytes ← readSlice base2DramConv.hwx base2DramConv.info.textSection.offset.toNat base2DramConv.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     let t0 ← match tasks[0]? with | some t => pure t | none => throw "missing task 0"
@@ -3536,14 +3626,14 @@ private def runM4Tests : IO (Array TestResult) := do
     pure ()
   ) "non-last task")
 
-  results := results.push (checkErr "m4 neg #10c: dangling bit 22 (waitPe22) when no prior PE task exists rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 neg #10c: dangling bit 22 (waitPe22) when no prior PE task exists rejected" (do
     let fCfg ← findTaskRegFileOffset base2DramConv.hwx base2DramConv.info 1 regSrc1Cfg
     let orig ← readU32LE base2DramConv.hwx fCfg
     tamperTaskRegAndVerify base2DramConv.hwx base2DramConv.info 1 regSrc1Cfg (orig ||| cfgBitWaitPe22)
   ) "bit 22")
 
   -- Neg #11: PE direct write with k=4, outW > 16 ([DL] violation)
-  results := results.push (checkErr "m4 neg #11: PE direct write with k=4, outW=64 > 16 ([DL]) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 neg #11: PE direct write with k=4, outW=64 > 16 ([DL]) rejected" (do
     let d : TensorDims := { c := 4, h := 4, w := 64 }
     let t : PeTiling := { k := 4, tileHeight := 4 }
     let td ← lowerPeTask .h17 .abs d d none 6 none t
@@ -3576,7 +3666,7 @@ private def runM4Tests : IO (Array TestResult) := do
     | .ok g => pure g
     | .error e => throw (IO.userError s!"basePeScratchCoherence setup failed: {e}")
 
-  results := results.push (checkOk "m4 fix1: BAR 3 DRAM-scratch PE src1 & src2 readers emit depKind=2 (adjacent + skip) and pass verifier" (do
+  tasks := tasks.push (fun () => checkOk "m4 fix1: BAR 3 DRAM-scratch PE src1 & src2 readers emit depKind=2 (adjacent + skip) and pass verifier" (do
     let _ ← verifyCompiledGraph basePeScratchCoherence 3
     -- Task 1 (p1): PE src1 reads p0 (j=0, i=1) -> 0x4d00 depKind=2, depDist=0
     let f1 ← findTaskRegFileOffset basePeScratchCoherence.hwx basePeScratchCoherence.info 1 regSrc1Dep
@@ -3625,7 +3715,7 @@ private def runM4Tests : IO (Array TestResult) := do
   ))
 
   -- Fix 1b: Mutating BAR 3 PE src1 reader depKind to 0 is rejected by verifier (S5) even with programOrderPE HB intact
-  results := results.push (checkErr "m4 fix1 neg: BAR 3 PE src1 reader depKind=0 rejected by S5 scratch coherence" (do
+  tasks := tasks.push (fun () => checkErr "m4 fix1 neg: BAR 3 PE src1 reader depKind=0 rejected by S5 scratch coherence" (do
     let f1 ← findTaskRegFileOffset basePeScratchCoherence.hwx basePeScratchCoherence.info 1 regSrc1Dep
     let origCode := (← readU32LE basePeScratchCoherence.hwx f1) &&& 0xff
     let wBad ← mkSrcDepWord "src1Dep" origCode 1 0 0
@@ -3633,7 +3723,7 @@ private def runM4Tests : IO (Array TestResult) := do
   ) "scratch coherence")
 
   -- Fix 1c: Mutating BAR 3 PE src2 reader depKind to 0 is rejected by verifier (S5) even with bit 22 intact
-  results := results.push (checkErr "m4 fix1 neg: BAR 3 PE src2 reader depKind=0 rejected by S5 scratch coherence" (do
+  tasks := tasks.push (fun () => checkErr "m4 fix1 neg: BAR 3 PE src2 reader depKind=0 rejected by S5 scratch coherence" (do
     let fCfg2 ← findTaskRegFileOffset basePeScratchCoherence.hwx basePeScratchCoherence.info 2 regSrc2Cfg
     let origCfg2 ← readU32LE basePeScratchCoherence.hwx fCfg2
     let h1 ← putU32LE basePeScratchCoherence.hwx fCfg2 (origCfg2 ||| cfgBitWaitPe22)
@@ -3647,7 +3737,7 @@ private def runM4Tests : IO (Array TestResult) := do
   ) "scratch coherence")
 
   -- Fix 2a: Natural staged PE case on H16 (C=9600, H=1, W=56 -> k=5, direct=false, 0x4114=0x4128=0x4150=0x40)
-  results := results.push (checkOk "m4 fix2: H16 natural staged PE (C=9600, H=1, W=56) selects k=5, direct=false, strides=0x40" (do
+  tasks := tasks.push (fun () => checkOk "m4 fix2: H16 natural staged PE (C=9600, H=1, W=56) selects k=5, direct=false, strides=0x40" (do
     let d : TensorDims := { c := 9600, h := 1, w := 56 }
     let comp ← compilePe .h16 (.binary .add d d false) d
     if comp.tiling.k != 5 then
@@ -3671,7 +3761,7 @@ private def runM4Tests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"basePeK4W32 setup failed: {e}")
 
-  results := results.push (checkOk "m4 fix2: explicit k=4 W=32 staged PE emits 0x4114=0x4128=0x4150=0x40 and passes verifier" (do
+  tasks := tasks.push (fun () => checkOk "m4 fix2: explicit k=4 W=32 staged PE emits 0x4114=0x4128=0x4150=0x40 and passes verifier" (do
     if basePeK4W32.tiling.k != 4 || basePeK4W32.direct then
       throw s!"expected k=4 direct=false, got k={basePeK4W32.tiling.k} direct={basePeK4W32.direct}"
     let v1 ← readU32LE basePeK4W32.hwx (← findTaskRegFileOffset basePeK4W32.hwx basePeK4W32.info 0 regSrc1ChanStride)
@@ -3683,7 +3773,7 @@ private def runM4Tests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m4 fix2 neg: k=4 W=32 patching 0x4114 (src1ChanStride) to 0x20 rejected by S3" (do
+  tasks := tasks.push (fun () => checkErr "m4 fix2 neg: k=4 W=32 patching 0x4114 (src1ChanStride) to 0x20 rejected by S3" (do
     let h1 ← putU32LE basePeK4W32.hwx (← findTaskRegFileOffset basePeK4W32.hwx basePeK4W32.info 0 regSrc1ChanStride) 0x20
     let h2 ← putU32LE h1 (← findTaskRegFileOffset h1 basePeK4W32.info 0 regSrc1RowStride) (4 * 0x20)
     let h3 ← putU32LE h2 (← findTaskRegFileOffset h2 basePeK4W32.info 0 regSrc1RowBytesA) (4 * 0x20)
@@ -3693,7 +3783,7 @@ private def runM4Tests : IO (Array TestResult) := do
     pure ()
   ) "64B DMA line floor")
 
-  results := results.push (checkErr "m4 fix2 neg: k=4 W=32 patching 0x4128 (src2ChanStride) to 0x20 rejected by S3" (do
+  tasks := tasks.push (fun () => checkErr "m4 fix2 neg: k=4 W=32 patching 0x4128 (src2ChanStride) to 0x20 rejected by S3" (do
     let h1 ← putU32LE basePeK4W32.hwx (← findTaskRegFileOffset basePeK4W32.hwx basePeK4W32.info 0 regSrc2ChanStride) 0x20
     let h2 ← putU32LE h1 (← findTaskRegFileOffset h1 basePeK4W32.info 0 regSrc2RowStride) (4 * 0x20)
     let h3 ← putU32LE h2 (← findTaskRegFileOffset h2 basePeK4W32.info 0 regSrc2RowBytesA) (4 * 0x20)
@@ -3703,7 +3793,7 @@ private def runM4Tests : IO (Array TestResult) := do
     pure ()
   ) "64B DMA line floor")
 
-  results := results.push (checkErr "m4 fix2 neg: k=4 W=32 patching 0x4150 (resChanStride) to 0x20 rejected by S3" (do
+  tasks := tasks.push (fun () => checkErr "m4 fix2 neg: k=4 W=32 patching 0x4150 (resChanStride) to 0x20 rejected by S3" (do
     let h1 ← putU32LE basePeK4W32.hwx (← findTaskRegFileOffset basePeK4W32.hwx basePeK4W32.info 0 regResChanStride) 0x20
     let h2 ← putU32LE h1 (← findTaskRegFileOffset h1 basePeK4W32.info 0 regResRowStride) (4 * 0x20)
     let h3 ← putU32LE h2 (← findTaskRegFileOffset h2 basePeK4W32.info 0 regResRowBytesA) (4 * 0x20)
@@ -3718,12 +3808,12 @@ private def runM4Tests : IO (Array TestResult) := do
   -- =========================================================================
 
   -- M1a: Clearing a required bit in header[7] (to 0) on a non-last L2-chained task is rejected
-  results := results.push (checkErr "m4 rev [M1] neg: clearing header[7] liveL2Mask to 0 on L2-chained task rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 rev [M1] neg: clearing header[7] liveL2Mask to 0 on L2-chained task rejected" (do
     tamperTaskHeaderAndVerify basePeToNe.hwx basePeToNe.info 0 7 0
   ) "header[7] liveL2Mask")
 
   -- M1b: Setting an extra bit in header[7] on a non-last L2-chained task is rejected
-  results := results.push (checkErr "m4 rev [M1] neg: extra bit in header[7] liveL2Mask on L2-chained task rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 rev [M1] neg: extra bit in header[7] liveL2Mask on L2-chained task rejected" (do
     let textBytes ← readSlice basePeToNe.hwx basePeToNe.info.textSection.offset.toNat basePeToNe.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     let h7 ← match tasks[0]? with | some t => pure t.header[7]! | none => throw "missing task 0"
@@ -3731,12 +3821,12 @@ private def runM4Tests : IO (Array TestResult) := do
   ) "header[7] liveL2Mask")
 
   -- M1c: Non-zero header[7] (e.g. 0xdeadbeef) on a non-last pure-DRAM task is rejected
-  results := results.push (checkErr "m4 rev [M1] neg: non-zero header[7] on pure-DRAM non-last task rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 rev [M1] neg: non-zero header[7] on pure-DRAM non-last task rejected" (do
     tamperTaskHeaderAndVerify base2DramConv.hwx base2DramConv.info 0 7 0xdeadbeef
   ) "header[7] liveL2Mask")
 
   -- M2a: Reading uninitialized BAR 3 scratch offset (never written by prior task) with depKind=2 rejected
-  results := results.push (checkErr "m4 rev [M2] neg: uninitialized BAR 3 scratch read (depKind=2) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 rev [M2] neg: uninitialized BAR 3 scratch read (depKind=2) rejected" (do
     -- In base3DramConv (c1 -> c2 -> c3, all DRAM [16,8,16], slot size 0x2000):
     -- scratch size is 0x4000; task 0 writes [0, 0x2000), task 1 writes [0x2000, 0x4000).
     -- Tamper task 1's src1BaseLo from 0 to 0x2000 -> reads [0x2000, 0x4000) which task 0 never wrote!
@@ -3746,7 +3836,7 @@ private def runM4Tests : IO (Array TestResult) := do
   ) "uninitialized scratch")
 
   -- M2b: Reading uninitialized BAR 3 scratch offset with depKind=0 rejected by unconditional coherence check
-  results := results.push (checkErr "m4 rev [M2] neg: uninitialized BAR 3 scratch read (depKind=0) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 rev [M2] neg: uninitialized BAR 3 scratch read (depKind=0) rejected" (do
     let fT1Res ← findTaskRegFileOffset base3DramConv.hwx base3DramConv.info 1 regResBaseLo
     let slot1Off ← readU32LE base3DramConv.hwx fT1Res
     let fT1Src ← findTaskRegFileOffset base3DramConv.hwx base3DramConv.info 1 regSrc1BaseLo
@@ -3775,7 +3865,7 @@ private def runM4Tests : IO (Array TestResult) := do
     | .ok g => pure g
     | .error e => throw (IO.userError s!"baseNeSrcStageAhead setup failed: {e}")
 
-  results := results.push (checkOk "m4 neSrcStageAhead: NE->NE DRAM conv3x3 (3->64->3) sets 0x4104 bit 5 and passes verifier" (do
+  tasks := tasks.push (fun () => checkOk "m4 neSrcStageAhead: NE->NE DRAM conv3x3 (3->64->3) sets 0x4104 bit 5 and passes verifier" (do
     let s ← verifyCompiledGraph baseNeSrcStageAhead 2
     if s.neConv != 2 then
       throw s!"expected 2 conv tasks, got {s.neConv}"
@@ -3786,14 +3876,14 @@ private def runM4Tests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m4 neSrcStageAhead neg: clearing 0x4104 bit 5 on NE->NE overlapping src1Stage/resStage rejected" (do
+  tasks := tasks.push (fun () => checkErr "m4 neSrcStageAhead neg: clearing 0x4104 bit 5 on NE->NE overlapping src1Stage/resStage rejected" (do
     let fCfg1 ← findTaskRegFileOffset baseNeSrcStageAhead.hwx baseNeSrcStageAhead.info 1 regSrc1Cfg
     let orig ← readU32LE baseNeSrcStageAhead.hwx fCfg1
     let stripped := orig &&& (~~~cfgBitWaitNe5)
     tamperTaskRegAndVerify baseNeSrcStageAhead.hwx baseNeSrcStageAhead.info 1 regSrc1Cfg stripped
   ) "srcStageAhead")
 
-  pure results
+  runTasks parallel tasks
 
 private def mkM5aW1x1 (cin cout seed : Nat) : ByteArray :=
   Vane.Graph.u16ArrayToBytes (Array.ofFn (n := cout * cin) fun i =>
@@ -3850,40 +3940,42 @@ private def mkDenoiseGraphSpec (target : Target) (h w : Nat) (stripMode : Vane.G
   ]
 }
 
-private def runM5aTests : IO (Array TestResult) := do
-  let mut results : Array TestResult := #[]
+private def runM5aTests (parallel : Bool := true) : IO (Array TestResult) := do
+  let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Positive: all 4 asymmetric vertical 3x3 strip padding modes (dense + depthwise, H16 + H17)
-  results := results.push (checkOk "m5a: PadMode.strip (full/top/mid/bot) single-task conv3x3 on H16 & H17 passes verifier" (do
+  tasks := tasks.push (fun () => checkOk "m5a: PadMode.strip (full/top/mid/bot) single-task conv3x3 on H16 & H17 passes verifier" (do
     let stripCases : Array (Nat × Nat × Nat × Nat) := #[
       (8, 1, 1, 8), -- full frame
       (9, 1, 0, 8), -- top strip
       (10, 0, 0, 8), -- middle strip
       (9, 0, 1, 8)  -- bottom strip
     ]
+    let mut subChecks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       for mode in #[Conv3x3Mode.dense, Conv3x3Mode.depthwise] do
         for (hIn, pt, pb, expHo) in stripCases do
-          let sh : ConvSpec := {
-            kernelSize := 3, mode := mode, h := hIn, w := 32, cin := 16, cout := 16,
-            stride := 1, pad := .strip pt pb
-          }
-          if sh.outH != expHo || sh.outW != 32 || sh.padTop != pt || sh.padLeft != 1 then
-            throw s!"strip({pt},{pb}) geometry mismatch: out=({sh.outH}x{sh.outW}), pad=({sh.padTop},{sh.padLeft})"
-          let w := mkM5aW3x3 16 16 (mode == .depthwise)
-          let c ← compileConv tgt sh w none true
-          let s ← verifyHwxTasksSummary c.hwx c.info (requireKnownTask := true)
-          if s.neConv != 1 then
-            throw s!"expected 1 verified conv task, got {s.neConv}"
-    pure ()
+          subChecks := subChecks.push fun () => do
+            let sh : ConvSpec := {
+              kernelSize := 3, mode := mode, h := hIn, w := 32, cin := 16, cout := 16,
+              stride := 1, pad := .strip pt pb
+            }
+            if sh.outH != expHo || sh.outW != 32 || sh.padTop != pt || sh.padLeft != 1 then
+              throw s!"strip({pt},{pb}) geometry mismatch: out=({sh.outH}x{sh.outW}), pad=({sh.padTop},{sh.padLeft})"
+            let w := mkM5aW3x3 16 16 (mode == .depthwise)
+            let c ← compileConv tgt sh w none true
+            let s ← verifyHwxTasksSummary c.hwx c.info (requireKnownTask := true)
+            if s.neConv != 1 then
+              throw s!"expected 1 verified conv task, got {s.neConv}"
+    runChecks parallel subChecks
   ))
 
   -- 2. Positive: 6-layer camera-denoise CNN (VGA 240x320) on H16 & H17 with stripMode = .auto -> 0 B scratch & shared __KERN_0
   for tgt in #[Target.h16, Target.h17] do
-    results := results.push (checkOk s!"m5a: {tgt.name} 6-layer denoise VGA (240x320) auto-strip achieves 0B scratch & shared __KERN_0" (do
-      let unstripped ← Vane.Graph.compileGraph (mkDenoiseGraphSpec tgt 240 320 .off)
-      if unstripped.scratchBytes == 0 then
-        throw "expected unstripped VGA denoise CNN to spill to DRAM scratch"
+    tasks := tasks.push (fun () => checkOk s!"m5a: {tgt.name} 6-layer denoise VGA (240x320) auto-strip achieves 0B scratch & shared __KERN_0" (do
+      let unstrippedTask :=
+        let f := fun () => Vane.Graph.compileGraph (mkDenoiseGraphSpec tgt 240 320 .off)
+        if parallel then Task.spawn (prio := .default) f else Task.pure (f ())
       let stripped ← Vane.Graph.compileGraph (mkDenoiseGraphSpec tgt 240 320 .auto)
       let _ ← verifyM5aGraph stripped stripped.taskCount
       if stripped.stripCount <= 1 || stripped.stripHeight == 0 then
@@ -3892,6 +3984,9 @@ private def runM5aTests : IO (Array TestResult) := do
         throw s!"taskCount {stripped.taskCount} != stripCount({stripped.stripCount}) * 6"
       if stripped.scratchBytes != 0 then
         throw s!"expected 0 B DRAM scratch for stripped VGA denoise CNN, got {stripped.scratchBytes}B"
+      let unstripped ← unstrippedTask.get
+      if unstripped.scratchBytes == 0 then
+        throw "expected unstripped VGA denoise CNN to spill to DRAM scratch"
       if stripped.kernelBytes != unstripped.kernelBytes then
         throw s!"expected shared __KERN_0 size {unstripped.kernelBytes}B, got {stripped.kernelBytes}B (no Sx duplication)"
       pure ()
@@ -3899,14 +3994,17 @@ private def runM5aTests : IO (Array TestResult) := do
 
   -- 3. Positive: 6-layer camera-denoise CNN (1080p 540x960) on H16 & H17 with stripMode = .auto -> <= 2 MiB scratch & shared __KERN_0
   for tgt in #[Target.h16, Target.h17] do
-    results := results.push (checkOk s!"m5a: {tgt.name} 6-layer denoise 1080p (540x960) auto-strip <= 2 MiB scratch & shared __KERN_0" (do
-      let singleStrip ← Vane.Graph.compileGraph (mkDenoiseGraphSpec tgt 16 960 .off)
+    tasks := tasks.push (fun () => checkOk s!"m5a: {tgt.name} 6-layer denoise 1080p (540x960) auto-strip <= 2 MiB scratch & shared __KERN_0" (do
+      let singleTask :=
+        let f := fun () => Vane.Graph.compileGraph (mkDenoiseGraphSpec tgt 16 960 .off)
+        if parallel then Task.spawn (prio := .default) f else Task.pure (f ())
       let stripped ← Vane.Graph.compileGraph (mkDenoiseGraphSpec tgt 540 960 .auto)
       let _ ← verifyM5aGraph stripped stripped.taskCount
       if stripped.stripCount <= 1 || stripped.taskCount > 255 then
         throw s!"expected stripped 1080p with 2..255 tasks, got strips={stripped.stripCount}, tasks={stripped.taskCount}"
       if stripped.scratchBytes > 2 * 1024 * 1024 then
         throw s!"expected 1080p stripped scratch <= 2 MiB, got {stripped.scratchBytes}B"
+      let singleStrip ← singleTask.get
       if stripped.kernelBytes != singleStrip.kernelBytes then
         throw s!"expected shared __KERN_0 size {singleStrip.kernelBytes}B, got {stripped.kernelBytes}B"
       pure ()
@@ -3926,7 +4024,7 @@ private def runM5aTests : IO (Array TestResult) := do
     | .ok g => pure g
     | .error e => throw (IO.userError s!"unevenStripped setup failed: {e}")
 
-  results := results.push (checkOk "m5a: uneven remainder strip (H=25, h_out=8 -> 4 strips) mixed conv3x3/lut/pe+input-skip passes S1-S5 & shares __KERN_0" (do
+  tasks := tasks.push (fun () => checkOk "m5a: uneven remainder strip (H=25, h_out=8 -> 4 strips) mixed conv3x3/lut/pe+input-skip passes S1-S5 & shares __KERN_0" (do
     let single ← Vane.Graph.compileGraph {
       target := .h17, defaultPlacement := .auto, stripMode := .fixed 25
       inputs := #[{ name := "x", shape := { c := 8, h := 25, w := 32 } }]
@@ -3969,7 +4067,7 @@ private def runM5aTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseStripPadConv setup failed: {e}")
 
-  results := results.push (checkErr "m5a neg: illegal strip padding pb=2 (Hin=5, pt=0, Hout=5) rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5a neg: illegal strip padding pb=2 (Hin=5, pt=0, Hout=5) rejected by verifier" (do
     let fCfg ← findM5aTaskRegOffset baseStripPadConv.hwx baseStripPadConv.info 0 regConvCfg
     let origCfg ← readU32LE baseStripPadConv.hwx fCfg
     -- Clear pt bits [27:22] from 1 to 0 while keeping Hin=5, Hout=5 -> implies pb = 5+2-5-0 = 2
@@ -3978,7 +4076,7 @@ private def runM5aTests : IO (Array TestResult) := do
   ) "3x3 spatial geometry mismatch")
 
   -- 6. Negative tamper: illegal strip padding pb < 0 (Hin=5, pt=1, Hout=3) rejected by verifier
-  results := results.push (checkErr "m5a neg: illegal strip padding pb<0 (Hin=5, pt=1, Hout=3) rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5a neg: illegal strip padding pb<0 (Hin=5, pt=1, Hout=3) rejected by verifier" (do
     let fHo ← findM5aTaskRegOffset baseStripPadConv.hwx baseStripPadConv.info 0 regHout
     let fTh ← findM5aTaskRegOffset baseStripPadConv.hwx baseStripPadConv.info 0 regTH
     let h1 ← putU32LE baseStripPadConv.hwx fHo 3
@@ -3999,7 +4097,7 @@ private def runM5aTests : IO (Array TestResult) := do
     | .ok g => pure g
     | .error e => throw (IO.userError s!"base2StripConv setup failed: {e}")
 
-  results := results.push (checkErr "m5a neg: sub-height surface DMA offset causing plane bleed rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5a neg: sub-height surface DMA offset causing plane bleed rejected by verifier" (do
     -- Surface is C=4, H_full=16, W=32 -> rowStride=64, span=4096.
     -- Task 0 reads h=4 rows; shrink planeStride to 4*64=256 and set src1BaseLo=64:
     -- baseOff + extent = 64 + 3*256 + 256 = 1088 <= 4096 (fits in surface capacity),
@@ -4014,14 +4112,14 @@ private def runM5aTests : IO (Array TestResult) := do
   ) "plane bleed")
 
   -- 8. Negative tamper: non-last strip setting 0x5500 kernelStage isLast=1 rejected by verifier
-  results := results.push (checkErr "m5a neg: non-last strip output-surface write setting 0x5500 isLast=1 rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5a neg: non-last strip output-surface write setting 0x5500 isLast=1 rejected by verifier" (do
     let fKs ← findM5aTaskRegOffset base2StripConv.hwx base2StripConv.info 0 regKernelStage
     let origKs ← readU32LE base2StripConv.hwx fKs
     tamperM5aTaskReg base2StripConv.hwx base2StripConv.info 0 regKernelStage (origKs ||| ((1 : UInt32) <<< 7))
   ) "kernelStage isLast=1 != expected 0")
 
   -- 9. Negative tamper: non-last strip emitting 0x5900 output stage on multi-strip output-surface write rejected
-  results := results.push (checkErr "m5a neg: non-last strip output-surface write emitting 0x5900 output stage rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5a neg: non-last strip output-surface write emitting 0x5900 output stage rejected by verifier" (do
     let textBytes ← readSlice base2StripConv.hwx base2StripConv.info.textSection.offset.toNat base2StripConv.info.textSection.size.toNat
     let decoded ← decodeTaskStream .h17 textBytes
     let t0 := decoded[0]!
@@ -4087,12 +4185,12 @@ private def runM5aTests : IO (Array TestResult) := do
   ) "non-last task must omit out0")
 
   -- 10. Negative compiler checks: over-limit (>255 tasks) and ineligible graphs (stride-2, skip-halo mismatch, broadcast pe2)
-  results := results.push (checkErr "m5a neg: fixed strip height exceeding 255 kernel-bearing tasks rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5a neg: fixed strip height exceeding 255 kernel-bearing tasks rejected" (do
     let _ ← Vane.Graph.compileGraph (mkDenoiseGraphSpec .h17 64 32 (.fixed 1))
     pure ()
   ) "exceeding limit 255")
 
-  results := results.push (checkErr "m5a neg: fixed strip height on stride-2 conv3x3 graph rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5a neg: fixed strip height on stride-2 conv3x3 graph rejected" (do
     let _ ← Vane.Graph.compileGraph {
       target := .h17, stripMode := .fixed 4
       inputs := #[{ name := "x", shape := { c := 8, h := 16, w := 16 } }]
@@ -4103,7 +4201,7 @@ private def runM5aTests : IO (Array TestResult) := do
     pure ()
   ) "requires stride=1 and pad=same")
 
-  results := results.push (checkErr "m5a neg: fixed strip height on skip-halo mismatch graph rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5a neg: fixed strip height on skip-halo mismatch graph rejected" (do
     let _ ← Vane.Graph.compileGraph {
       target := .h17, stripMode := .fixed 4
       inputs := #[{ name := "x", shape := { c := 8, h := 16, w := 16 } }]
@@ -4116,7 +4214,7 @@ private def runM5aTests : IO (Array TestResult) := do
     pure ()
   ) "skip-halo interval mismatch")
 
-  results := results.push (checkErr "m5a neg: fixed strip height on broadcast pe2 graph rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5a neg: fixed strip height on broadcast pe2 graph rejected" (do
     let _ ← Vane.Graph.compileGraph {
       target := .h17, stripMode := .fixed 4
       inputs := #[
@@ -4134,27 +4232,27 @@ private def runM5aTests : IO (Array TestResult) := do
   let dummyTiling : Tiling := {
     logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 0, tileHeight := 1
   }
-  results := results.push (checkErr "m5a [M2] neg: PadMode.strip(1,0) with stride=2 rejected by validateConvShape" (do
+  tasks := tasks.push (fun () => checkErr "m5a [M2] neg: PadMode.strip(1,0) with stride=2 rejected by validateConvShape" (do
     validateConvShape { kernelSize := 3, mode := .dense, h := 8, w := 32, cin := 4, cout := 4, stride := 2, pad := .strip 1 0 }
   ) "requires stride=1")
 
-  results := results.push (checkErr "m5a [M2] neg: PadMode.strip(1,0) with stride=2 rejected by validateConvSafety" (do
+  tasks := tasks.push (fun () => checkErr "m5a [M2] neg: PadMode.strip(1,0) with stride=2 rejected by validateConvSafety" (do
     validateConvSafety .h17 { kernelSize := 3, mode := .dense, h := 8, w := 32, cin := 4, cout := 4, stride := 2, pad := .strip 1 0 } dummyTiling
   ) "requires stride=1")
 
-  results := results.push (checkErr "m5a [M2] neg: PadMode.strip(2,0) rejected by validateConvShape" (do
+  tasks := tasks.push (fun () => checkErr "m5a [M2] neg: PadMode.strip(2,0) rejected by validateConvShape" (do
     validateConvShape { kernelSize := 3, mode := .dense, h := 8, w := 32, cin := 4, cout := 4, stride := 1, pad := .strip 2 0 }
   ) "requires pt <= 1 and pb <= 1")
 
-  results := results.push (checkErr "m5a [M2] neg: PadMode.strip(0,2) rejected by validateConvSafety" (do
+  tasks := tasks.push (fun () => checkErr "m5a [M2] neg: PadMode.strip(0,2) rejected by validateConvSafety" (do
     validateConvSafety .h17 { kernelSize := 3, mode := .dense, h := 8, w := 32, cin := 4, cout := 4, stride := 1, pad := .strip 0 2 } dummyTiling
   ) "requires pt <= 1 and pb <= 1")
 
-  results := results.push (checkErr "m5a [M2] neg: PadMode.strip(1,0) with h=1 (h+pt+pb=2 < 3) rejected by validateConvShape" (do
+  tasks := tasks.push (fun () => checkErr "m5a [M2] neg: PadMode.strip(1,0) with h=1 (h+pt+pb=2 < 3) rejected by validateConvShape" (do
     validateConvShape { kernelSize := 3, mode := .dense, h := 1, w := 32, cin := 4, cout := 4, stride := 1, pad := .strip 1 0 }
   ) "requires H + pt + pb >= 3")
 
-  results := results.push (checkErr "m5a [M2] neg: PadMode.strip(0,0) with h=2 (h+pt+pb=2 < 3) rejected by validateConvSafety" (do
+  tasks := tasks.push (fun () => checkErr "m5a [M2] neg: PadMode.strip(0,0) with h=2 (h+pt+pb=2 < 3) rejected by validateConvSafety" (do
     validateConvSafety .h17 { kernelSize := 3, mode := .dense, h := 2, w := 32, cin := 4, cout := 4, stride := 1, pad := .strip 0 0 } dummyTiling
   ) "requires H + pt + pb >= 3")
 
@@ -4169,23 +4267,23 @@ private def runM5aTests : IO (Array TestResult) := do
     | .ok g => pure g
     | .error e => throw (IO.userError s!"baseC1StripConv setup failed: {e}")
 
-  results := results.push (checkErr "m5a [M2] neg: C=1 sub-height surface window baseOff pushed past remaining rows (baseOff+extent > cap) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5a [M2] neg: C=1 sub-height surface window baseOff pushed past remaining rows (baseOff+extent > cap) rejected" (do
     -- Surface is C=1, H_full=16, W=32 -> rowStride=64, span=cap=1024.
     -- Task 0 reads h=4 rows (extent=256); setting src1BaseLo = 13*64 = 832 gives 832 + 256 = 1088 > 1024.
     tamperM5aTaskReg baseC1StripConv.hwx baseC1StripConv.info 0 regSrc1BaseLo (13 * 64)
   ) "exceeds")
 
-  pure results
+  runTasks parallel tasks
 
 -- ===========================================================================
 -- Milestone 5B Tests: Pooling, Reductions, L2 PE2 Broadcast, Verifier Tampers
 -- ===========================================================================
 
-private def runM5bTests : IO (Array TestResult) := do
-  let mut results : Array TestResult := #[]
+private def runM5bTests (parallel : Bool := true) : IO (Array TestResult) := do
+  let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Positive: PE window pooling (H16 & H17) across max/avg, excl=true/false, valid/same/custom, multi-strip, H16 staged
-  results := results.push (checkOk "m5b: pePool H16 & H17 (max/avg, excl, valid/same/custom, multi-strip, H16 staged)" (do
+  tasks := tasks.push (fun () => checkOk "m5b: pePool H16 & H17 (max/avg, excl, valid/same/custom, multi-strip, H16 staged)" (do
     let cases : Array (PoolKind × TensorDims × Nat × Nat × Nat × Nat × PoolPad × Bool) := #[
       (.max, { c := 16, h := 16, w := 16 }, 2, 2, 2, 2, .valid, true),
       (.avg, { c := 16, h := 16, w := 16 }, 3, 3, 1, 1, .same, true),
@@ -4216,19 +4314,21 @@ private def runM5bTests : IO (Array TestResult) := do
   ))
 
   -- 2. Positive: PE tensor reductions (H16 & H17) across all 10 ops, all 7 axis subsets, multi-strip/multi-tile, sD > 1
-  results := results.push (checkOk "m5b: peReduce H16 & H17 (all 10 ops, all 7 axis subsets, multi-strip/multi-tile, sD>1)" (do
+  tasks := tasks.push (fun () => checkOk "m5b: peReduce H16 & H17 (all 10 ops, all 7 axis subsets, multi-strip/multi-tile, sD>1)" (do
     let allOps : Array ReduceOp := #[
       .sum, .mean, .max, .min, .l1, .sumSquare, .l2, .invSum, .rsqrtSumSquare, .rsqrtMeanSquare
     ]
+    let mut subChecks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       for op in allOps do
-        let eps : UInt16 := if op.usesEps then floatToF16CanonicalZero 0.001 else 0
-        let c ← compileReduce { target := tgt, op := op, dims := { c := 8, h := 6, w := 32 }, axes := { reduceW := true }, eps := eps }
-        if c.backend != .peReduce || c.outDims != { c := 8, h := 6, w := 1 } then
-          throw s!"peReduce {op.name} unexpected backend/outDims"
-        let s ← verifyHwxTasksSummary c.hwx c.info (requireKnownTask := true)
-        if s.peReduce != 1 then
-          throw s!"expected 1 peReduce task for {op.name}"
+        subChecks := subChecks.push fun () => do
+          let eps : UInt16 := if op.usesEps then floatToF16CanonicalZero 0.001 else 0
+          let c ← compileReduce { target := tgt, op := op, dims := { c := 8, h := 6, w := 32 }, axes := { reduceW := true }, eps := eps }
+          if c.backend != .peReduce || c.outDims != { c := 8, h := 6, w := 1 } then
+            throw s!"peReduce {op.name} unexpected backend/outDims"
+          let s ← verifyHwxTasksSummary c.hwx c.info (requireKnownTask := true)
+          if s.peReduce != 1 then
+            throw s!"expected 1 peReduce task for {op.name}"
       -- All 7 axis subsets (W-containing on W=16, and W=1 for h/c/ch)
       let axisCases : Array (TensorDims × ReduceAxes × TensorDims) := #[
         ({ c := 1, h := 6, w := 16 }, { reduceW := true }, { c := 1, h := 6, w := 1 }),   -- [W] C=1
@@ -4242,18 +4342,20 @@ private def runM5bTests : IO (Array TestResult) := do
         ({ c := 4, h := 6, w := 1 },  { reduceC := true, reduceH := true }, { c := 1, h := 1, w := 1 })
       ]
       for (dims, axes, expOut) in axisCases do
-        let c ← compileReduce { target := tgt, op := .mean, dims := dims, axes := axes }
-        if c.outDims != expOut then
-          throw s!"peReduce axes={axes.name} outDims={repr c.outDims} != {repr expOut}"
-        let _ ← verifyHwxTasksSummary c.hwx c.info (requireKnownTask := true)
+        subChecks := subChecks.push fun () => do
+          let c ← compileReduce { target := tgt, op := .mean, dims := dims, axes := axes }
+          if c.outDims != expOut then
+            throw s!"peReduce axes={axes.name} outDims={repr c.outDims} != {repr expOut}"
+          let _ ← verifyHwxTasksSummary c.hwx c.info (requireKnownTask := true)
       -- Multi-strip + multi-tile (W=512, C=64, H=64 -> exceeds 2 MiB single tile -> th < sH)
-      let big ← compileReduce { target := tgt, op := .sumSquare, dims := { c := 64, h := 64, w := 512 }, axes := { reduceH := true, reduceW := true } }
-      let _ ← verifyHwxTasksSummary big.hwx big.info (requireKnownTask := true)
-    pure ()
+      subChecks := subChecks.push fun () => do
+        let big ← compileReduce { target := tgt, op := .sumSquare, dims := { c := 64, h := 64, w := 512 }, axes := { reduceH := true, reduceW := true } }
+        let _ ← verifyHwxTasksSummary big.hwx big.info (requireKnownTask := true)
+    runChecks parallel subChecks
   ))
 
   -- 3. Positive: Weightless NE window pooling (7x7, 15x15, max/avg, s1/s2) + global pool fast-path
-  results := results.push (checkOk "m5b: nePool H16 & H17 (7x7, 15x15, max/avg, s1/s2) + global pool fast-path" (do
+  tasks := tasks.push (fun () => checkOk "m5b: nePool H16 & H17 (7x7, 15x15, max/avg, s1/s2) + global pool fast-path" (do
     let cases : Array (PoolKind × TensorDims × Nat × Nat × Nat × Nat × PoolPad × Bool) := #[
       (.max, { c := 16, h := 16, w := 16 }, 7, 7, 1, 1, .same, false),
       (.avg, { c := 16, h := 16, w := 16 }, 7, 7, 2, 2, .same, false),
@@ -4282,7 +4384,7 @@ private def runM5bTests : IO (Array TestResult) := do
   ))
 
   -- 4. Positive: Weightless NE channel reduction (max/min/sum/mean, odd C, multi-strip)
-  results := results.push (checkOk "m5b: neChannelReduce H16 & H17 (max/min/sum/mean, odd C=17, multi-strip W=160)" (do
+  tasks := tasks.push (fun () => checkOk "m5b: neChannelReduce H16 & H17 (max/min/sum/mean, odd C=17, multi-strip W=160)" (do
     for tgt in #[Target.h16, Target.h17] do
       for op in #[ReduceOp.max, .min, .sum, .mean] do
         for dims in #[({ c := 17, h := 8, w := 23 } : TensorDims), { c := 64, h := 12, w := 160 }] do
@@ -4299,89 +4401,95 @@ private def runM5bTests : IO (Array TestResult) := do
 
   -- 5. Positive: 100% L2-resident DAGs (rms_norm, layer_norm, softmax, channel-softmax prefix, ResNet block) on H16 & H17
   for tgt in #[Target.h16, Target.h17] do
-    results := results.push (checkOk s!"m5b: {tgt.name} 100% L2-resident rms_norm, layer_norm, softmax, channel-softmax & ResNet DAGs" (do
-      -- (a) RMSNorm along W (0 B scratch, 0 B kernel)
-      let rms ← Vane.Graph.compileGraph {
-        target := tgt, defaultPlacement := .auto
-        inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 64 } }]
-        nodes := #[
-          { id := "inv_rms", inputs := #["x"], op := .reduce .rsqrtMeanSquare { reduceW := true } (floatToF16CanonicalZero 0.001) },
-          { id := "out", inputs := #["x", "inv_rms"], op := .pe2 .mul false }
-        ]
-      }
-      let sRms ← verifyM5aGraph rms 2
-      if rms.scratchBytes != 0 || rms.kernelBytes != 0 || sRms.peReduce != 1 || sRms.peOp != 1 then
-        throw s!"rms_norm unexpected scratch={rms.scratchBytes} kern={rms.kernelBytes} summary={repr sRms}"
+    tasks := tasks.push (fun () => checkOk s!"m5b: {tgt.name} 100% L2-resident rms_norm, layer_norm, softmax, channel-softmax & ResNet DAGs" (
+      runChecks parallel #[
+        -- (a) RMSNorm along W (0 B scratch, 0 B kernel)
+        fun () => do
+          let rms ← Vane.Graph.compileGraph {
+            target := tgt, defaultPlacement := .auto
+            inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 64 } }]
+            nodes := #[
+              { id := "inv_rms", inputs := #["x"], op := .reduce .rsqrtMeanSquare { reduceW := true } (floatToF16CanonicalZero 0.001) },
+              { id := "out", inputs := #["x", "inv_rms"], op := .pe2 .mul false }
+            ]
+          }
+          let sRms ← verifyM5aGraph rms 2
+          if rms.scratchBytes != 0 || rms.kernelBytes != 0 || sRms.peReduce != 1 || sRms.peOp != 1 then
+            throw s!"rms_norm unexpected scratch={rms.scratchBytes} kern={rms.kernelBytes} summary={repr sRms}",
 
-      -- (b) LayerNorm along W (4 tasks, 0 B scratch, 0 B kernel)
-      let ln ← Vane.Graph.compileGraph {
-        target := tgt, defaultPlacement := .auto
-        inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 64 } }]
-        nodes := #[
-          { id := "mu", inputs := #["x"], op := .reduce .mean { reduceW := true } },
-          { id := "xc", inputs := #["x", "mu"], op := .pe2 .sub false },
-          { id := "inv_std", inputs := #["xc"], op := .reduce .rsqrtMeanSquare { reduceW := true } (floatToF16CanonicalZero 0.001) },
-          { id := "out", inputs := #["xc", "inv_std"], op := .pe2 .mul false }
-        ]
-      }
-      let sLn ← verifyM5aGraph ln 4
-      if ln.scratchBytes != 0 || ln.kernelBytes != 0 || sLn.peReduce != 2 || sLn.peOp != 2 then
-        throw s!"layer_norm unexpected scratch={ln.scratchBytes} kern={ln.kernelBytes} summary={repr sLn}"
+        -- (b) LayerNorm along W (4 tasks, 0 B scratch, 0 B kernel)
+        fun () => do
+          let ln ← Vane.Graph.compileGraph {
+            target := tgt, defaultPlacement := .auto
+            inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 64 } }]
+            nodes := #[
+              { id := "mu", inputs := #["x"], op := .reduce .mean { reduceW := true } },
+              { id := "xc", inputs := #["x", "mu"], op := .pe2 .sub false },
+              { id := "inv_std", inputs := #["xc"], op := .reduce .rsqrtMeanSquare { reduceW := true } (floatToF16CanonicalZero 0.001) },
+              { id := "out", inputs := #["xc", "inv_std"], op := .pe2 .mul false }
+            ]
+          }
+          let sLn ← verifyM5aGraph ln 4
+          if ln.scratchBytes != 0 || ln.kernelBytes != 0 || sLn.peReduce != 2 || sLn.peOp != 2 then
+            throw s!"layer_norm unexpected scratch={ln.scratchBytes} kern={ln.kernelBytes} summary={repr sLn}",
 
-      -- (c) Softmax along W (6 tasks, 0 B scratch)
-      let sm ← Vane.Graph.compileGraph {
-        target := tgt, defaultPlacement := .auto
-        inputs := #[{ name := "x", shape := { c := 8, h := 8, w := 64 } }]
-        nodes := #[
-          { id := "mx", inputs := #["x"], op := .reduce .max { reduceW := true } },
-          { id := "shifted", inputs := #["x", "mx"], op := .pe2 .sub false },
-          { id := "scaled", inputs := #["shifted"], op := .pe1 (PeOp.scalarMul fp16InvLn2Bits) },
-          { id := "ex", inputs := #["scaled"], op := .lut (.lut .exp2) },
-          { id := "inv_s", inputs := #["ex"], op := .reduce .invSum { reduceW := true } },
-          { id := "out", inputs := #["ex", "inv_s"], op := .pe2 .mul false }
-        ]
-      }
-      let sSm ← verifyM5aGraph sm 6
-      if sm.scratchBytes != 0 || sSm.peReduce != 2 || sSm.peOp != 3 || sSm.neAct != 1 then
-        throw s!"softmax unexpected scratch={sm.scratchBytes} summary={repr sSm}"
+        -- (c) Softmax along W (6 tasks, 0 B scratch)
+        fun () => do
+          let sm ← Vane.Graph.compileGraph {
+            target := tgt, defaultPlacement := .auto
+            inputs := #[{ name := "x", shape := { c := 8, h := 8, w := 64 } }]
+            nodes := #[
+              { id := "mx", inputs := #["x"], op := .reduce .max { reduceW := true } },
+              { id := "shifted", inputs := #["x", "mx"], op := .pe2 .sub false },
+              { id := "scaled", inputs := #["shifted"], op := .pe1 (PeOp.scalarMul fp16InvLn2Bits) },
+              { id := "ex", inputs := #["scaled"], op := .lut (.lut .exp2) },
+              { id := "inv_s", inputs := #["ex"], op := .reduce .invSum { reduceW := true } },
+              { id := "out", inputs := #["ex", "inv_s"], op := .pe2 .mul false }
+            ]
+          }
+          let sSm ← verifyM5aGraph sm 6
+          if sm.scratchBytes != 0 || sSm.peReduce != 2 || sSm.peOp != 3 || sSm.neAct != 1 then
+            throw s!"softmax unexpected scratch={sm.scratchBytes} summary={repr sSm}",
 
-      -- (d) Channel-axis softmax prefix (neChannelReduce -> pe2 C-broadcast sub -> smul -> lut exp2 -> neChannelReduce sum, 0 B scratch)
-      let csm ← Vane.Graph.compileGraph {
-        target := tgt, defaultPlacement := .auto
-        inputs := #[{ name := "x", shape := { c := 32, h := 8, w := 32 } }]
-        nodes := #[
-          { id := "mx", inputs := #["x"], op := .reduce .max { reduceC := true } },
-          { id := "shifted", inputs := #["x", "mx"], op := .pe2 .sub false },
-          { id := "scaled", inputs := #["shifted"], op := .pe1 (PeOp.scalarMul fp16InvLn2Bits) },
-          { id := "ex", inputs := #["scaled"], op := .lut (.lut .exp2) },
-          { id := "sum_ex", inputs := #["ex"], op := .reduce .sum { reduceC := true } }
-        ]
-      }
-      let sCsm ← verifyM5aGraph csm 5
-      if csm.scratchBytes != 0 || sCsm.neChannelReduce != 2 || sCsm.peOp != 2 || sCsm.neAct != 1 then
-        throw s!"channel-softmax unexpected scratch={csm.scratchBytes} summary={repr sCsm}"
+        -- (d) Channel-axis softmax prefix (neChannelReduce -> pe2 C-broadcast sub -> smul -> lut exp2 -> neChannelReduce sum, 0 B scratch)
+        fun () => do
+          let csm ← Vane.Graph.compileGraph {
+            target := tgt, defaultPlacement := .auto
+            inputs := #[{ name := "x", shape := { c := 32, h := 8, w := 32 } }]
+            nodes := #[
+              { id := "mx", inputs := #["x"], op := .reduce .max { reduceC := true } },
+              { id := "shifted", inputs := #["x", "mx"], op := .pe2 .sub false },
+              { id := "scaled", inputs := #["shifted"], op := .pe1 (PeOp.scalarMul fp16InvLn2Bits) },
+              { id := "ex", inputs := #["scaled"], op := .lut (.lut .exp2) },
+              { id := "sum_ex", inputs := #["ex"], op := .reduce .sum { reduceC := true } }
+            ]
+          }
+          let sCsm ← verifyM5aGraph csm 5
+          if csm.scratchBytes != 0 || sCsm.neChannelReduce != 2 || sCsm.peOp != 2 || sCsm.neAct != 1 then
+            throw s!"channel-softmax unexpected scratch={csm.scratchBytes} summary={repr sCsm}",
 
-      -- (e) ResNet block: conv3x3 -> max_pool 3x3 s2 -> conv1x1 + skip -> global avg_pool -> conv1x1 head
-      let resnet ← Vane.Graph.compileGraph {
-        target := tgt, defaultPlacement := .auto
-        inputs := #[{ name := "x", shape := { c := 16, h := 16, w := 16 } }]
-        nodes := #[
-          { id := "stem", inputs := #["x"], op := .conv3x3 .dense 16 16 1 .same (mkM5aW3x3 16 16 false) (some (mkM5aBias 16)) .relu },
-          { id := "pool", inputs := #["stem"], op := .pool .max 3 3 2 2 .same true },
-          { id := "proj", inputs := #["pool"], op := .conv1x1 16 16 (mkM5aW1x1 16 16 3) (some (mkM5aBias 16)) .relu },
-          { id := "skip", inputs := #["proj", "pool"], op := .pe2 .add false },
-          { id := "gap", inputs := #["skip"], op := .pool .avg 8 8 1 1 .valid true },
-          { id := "head", inputs := #["gap"], op := .conv1x1 16 8 (mkM5aW1x1 16 8 5) (some (mkM5aBias 8)) .none }
-        ]
-      }
-      let sRes ← verifyM5aGraph resnet 6
-      if resnet.scratchBytes != 0 || sRes.neConv != 3 || sRes.pePool != 1 || sRes.peOp != 1 || sRes.peReduce != 1 then
-        throw s!"resnet unexpected scratch={resnet.scratchBytes} summary={repr sRes}"
-      pure ()
+        -- (e) ResNet block: conv3x3 -> max_pool 3x3 s2 -> conv1x1 + skip -> global avg_pool -> conv1x1 head
+        fun () => do
+          let resnet ← Vane.Graph.compileGraph {
+            target := tgt, defaultPlacement := .auto
+            inputs := #[{ name := "x", shape := { c := 16, h := 16, w := 16 } }]
+            nodes := #[
+              { id := "stem", inputs := #["x"], op := .conv3x3 .dense 16 16 1 .same (mkM5aW3x3 16 16 false) (some (mkM5aBias 16)) .relu },
+              { id := "pool", inputs := #["stem"], op := .pool .max 3 3 2 2 .same true },
+              { id := "proj", inputs := #["pool"], op := .conv1x1 16 16 (mkM5aW1x1 16 16 3) (some (mkM5aBias 16)) .relu },
+              { id := "skip", inputs := #["proj", "pool"], op := .pe2 .add false },
+              { id := "gap", inputs := #["skip"], op := .pool .avg 8 8 1 1 .valid true },
+              { id := "head", inputs := #["gap"], op := .conv1x1 16 8 (mkM5aW1x1 16 8 5) (some (mkM5aBias 8)) .none }
+            ]
+          }
+          let sRes ← verifyM5aGraph resnet 6
+          if resnet.scratchBytes != 0 || sRes.neConv != 3 || sRes.pePool != 1 || sRes.peOp != 1 || sRes.peReduce != 1 then
+            throw s!"resnet unexpected scratch={resnet.scratchBytes} summary={repr sRes}"
+      ]
     ))
 
   -- 6. Positive: DRAM fallback when L2-resident PE2 broadcast cannot fit at th == out.h (auto-spill)
-  results := results.push (checkOk "m5b: auto-spill fallback to DRAM when L2 PE2 broadcast cannot fit th == out.h" (do
+  tasks := tasks.push (fun () => checkOk "m5b: auto-spill fallback to DRAM when L2 PE2 broadcast cannot fit th == out.h" (do
     -- x is 128x256x64 (4 MiB); inv_rms is 128x256x1 (512 KiB, fits in L2 alone),
     -- but at th == out.h = 256 even k=5 staging of x needs 2 MiB -> exceeds L2 -> spills inv_rms to DRAM!
     let bigRms ← Vane.Graph.compileGraph {
@@ -4399,7 +4507,7 @@ private def runM5bTests : IO (Array TestResult) := do
   ))
 
   -- 7. Negative compiler checks: StripMode rejects graphs containing pool or reduce; unsupported reduce/pool configs rejected
-  results := results.push (checkErr "m5b neg: StripMode.fixed rejects graph containing pool" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg: StripMode.fixed rejects graph containing pool" (do
     let _ ← Vane.Graph.compileGraph {
       target := .h17, stripMode := .fixed 4
       inputs := #[{ name := "x", shape := { c := 8, h := 16, w := 16 } }]
@@ -4408,7 +4516,7 @@ private def runM5bTests : IO (Array TestResult) := do
     pure ()
   ) "pool operation is not supported")
 
-  results := results.push (checkErr "m5b neg: StripMode.fixed rejects graph containing reduce" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg: StripMode.fixed rejects graph containing reduce" (do
     let _ ← Vane.Graph.compileGraph {
       target := .h17, stripMode := .fixed 4
       inputs := #[{ name := "x", shape := { c := 8, h := 16, w := 16 } }]
@@ -4417,15 +4525,15 @@ private def runM5bTests : IO (Array TestResult) := do
     pure ()
   ) "reduce operation is not supported")
 
-  results := results.push (checkErr "m5b neg: compiler rejects NE stride-1 max_pool k=9" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg: compiler rejects NE stride-1 max_pool k=9" (do
     compilePool { target := .h17, op := .max, dims := { c := 8, h := 16, w := 16 }, kh := 9, kw := 9, sh := 1, sw := 1, pad := .same }
   ) "stride-1 max_pool")
 
-  results := results.push (checkErr "m5b neg: compiler rejects NE stride-1 avg_pool odd k=9" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg: compiler rejects NE stride-1 avg_pool odd k=9" (do
     compilePool { target := .h17, op := .avg, dims := { c := 8, h := 16, w := 16 }, kh := 9, kw := 9, sh := 1, sw := 1, pad := .same, excludePad := false }
   ) "stride-1 avg_pool")
 
-  results := results.push (checkErr "m5b neg: compiler rejects reduce over H alone when W > 1" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg: compiler rejects reduce over H alone when W > 1" (do
     compileReduce { target := .h17, op := .sum, dims := { c := 8, h := 8, w := 16 }, axes := { reduceH := true } }
   ) "transpose")
 
@@ -4436,7 +4544,7 @@ private def runM5bTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"basePePool setup failed: {e}")
 
-  results := results.push (checkErr "m5b neg tamper: PE pool kh=6 (> 5) rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE pool kh=6 (> 5) rejected by verifier" (do
     let fCfg ← findM5aTaskRegOffset basePePool.hwx basePePool.info 0 regConvCfg
     let origCfg ← readU32LE basePePool.hwx fCfg
     -- Replace kh[12:6] with 6
@@ -4444,15 +4552,15 @@ private def runM5bTests : IO (Array TestResult) := do
     tamperM5aTaskReg basePePool.hwx basePePool.info 0 regConvCfg badCfg
   ) "must be in 1..5")
 
-  results := results.push (checkErr "m5b neg tamper: PE pool illegal 0x4500 opcode rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE pool illegal 0x4500 opcode rejected by verifier" (do
     tamperM5aTaskReg basePePool.hwx basePePool.info 0 regPeOp 0x00000005
   ) "illegal PE pool 0x4500")
 
-  results := results.push (checkErr "m5b neg tamper: PE pool 0x4100 cmpFlags mismatch rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE pool 0x4100 cmpFlags mismatch rejected by verifier" (do
     tamperM5aTaskReg basePePool.hwx basePePool.info 0 regCmpFlags cmpFlagMinValue
   ) "cmpFlags")
 
-  results := results.push (checkErr "m5b neg tamper: PE pool L2 overlap (resBase = src1Base) rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE pool L2 overlap (resBase = src1Base) rejected by verifier" (do
     tamperM5aTaskReg basePePool.hwx basePePool.info 0 regResBase 0
   ) "overlapping L2")
 
@@ -4462,14 +4570,14 @@ private def runM5bTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseNeMaxPool setup failed: {e}")
 
-  results := results.push (checkErr "m5b neg tamper: NE pool max_pool s1 k=9 rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE pool max_pool s1 k=9 rejected by verifier" (do
     let fCfg ← findM5aTaskRegOffset baseNeMaxPool.hwx baseNeMaxPool.info 0 regConvCfg
     let origCfg ← readU32LE baseNeMaxPool.hwx fCfg
     let badCfg := (origCfg &&& (~~~((0x7f : UInt32) <<< 6))) ||| ((9 : UInt32) <<< 6)
     tamperM5aTaskReg baseNeMaxPool.hwx baseNeMaxPool.info 0 regConvCfg badCfg
   ) "stride-1 max_pool unsupported")
 
-  results := results.push (checkErr "m5b neg tamper: NE pool kh=16 (> 15) rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE pool kh=16 (> 15) rejected by verifier" (do
     let fCfg ← findM5aTaskRegOffset baseNeMaxPool.hwx baseNeMaxPool.info 0 regConvCfg
     let origCfg ← readU32LE baseNeMaxPool.hwx fCfg
     let badCfg := (origCfg &&& (~~~((0x7f : UInt32) <<< 6))) ||| ((16 : UInt32) <<< 6)
@@ -4482,7 +4590,7 @@ private def runM5bTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseNeAvgPool setup failed: {e}")
 
-  results := results.push (checkErr "m5b neg tamper: NE pool avg_pool s1 odd k=9 rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE pool avg_pool s1 odd k=9 rejected by verifier" (do
     let fCfg ← findM5aTaskRegOffset baseNeAvgPool.hwx baseNeAvgPool.info 0 regConvCfg
     let origCfg ← readU32LE baseNeAvgPool.hwx fCfg
     let badCfg := (origCfg &&& (~~~((0x7f : UInt32) <<< 6))) ||| ((9 : UInt32) <<< 6)
@@ -4495,19 +4603,19 @@ private def runM5bTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"basePeRed setup failed: {e}")
 
-  results := results.push (checkErr "m5b neg tamper: PE reduce mismatched Wout != Win rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE reduce mismatched Wout != Win rejected by verifier" (do
     tamperM5aTaskReg basePeRed.hwx basePeRed.info 0 regWout 16
   ) "!= input dims")
 
-  results := results.push (checkErr "m5b neg tamper: PE reduce illegal 0x4500 opcode rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE reduce illegal 0x4500 opcode rejected by verifier" (do
     tamperM5aTaskReg basePeRed.hwx basePeRed.info 0 regPeOp 0x00000001
   ) "illegal PE reduce 0x4500")
 
-  results := results.push (checkErr "m5b neg tamper: PE reduce 0x4100 mismatch rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE reduce 0x4100 mismatch rejected by verifier" (do
     tamperM5aTaskReg basePeRed.hwx basePeRed.info 0 regCmpFlags cmpFlagMinValue
   ) "cmpFlags")
 
-  results := results.push (checkErr "m5b neg tamper: PE reduce th > sH rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE reduce th > sH rejected by verifier" (do
     tamperM5aTaskReg basePeRed.hwx basePeRed.info 0 regTH 7
   ) "tileHeight=7 out of range")
 
@@ -4517,15 +4625,15 @@ private def runM5bTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseNeChanRed setup failed: {e}")
 
-  results := results.push (checkErr "m5b neg tamper: NE channel reduce Cout != 1 rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE channel reduce Cout != 1 rejected by verifier" (do
     tamperM5aTaskReg baseNeChanRed.hwx baseNeChanRed.info 0 regCout 2
   ) "requires Cout=1")
 
-  results := results.push (checkErr "m5b neg tamper: NE channel reduce 0x0030 != (Cin << 16) rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE channel reduce 0x0030 != (Cin << 16) rejected by verifier" (do
     tamperM5aTaskReg baseNeChanRed.hwx baseNeChanRed.info 0 regDwGroups ((17 : UInt32) <<< 16)
   ) "chanCount=17 != Cin=16")
 
-  results := results.push (checkErr "m5b neg tamper: NE channel reduce unknown 0x4904 rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE channel reduce unknown 0x4904 rejected by verifier" (do
     tamperM5aTaskReg baseNeChanRed.hwx baseNeChanRed.info 0 regNeOp 0x00103c0f
   ) "unknown NE channel reduce neOp")
 
@@ -4541,7 +4649,7 @@ private def runM5bTests : IO (Array TestResult) := do
     | .ok g => pure g
     | .error e => throw (IO.userError s!"baseL2Bcast setup failed: {e}")
 
-  results := results.push (checkErr "m5b neg tamper: L2-resident PE2 broadcast consumer with th < outH rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: L2-resident PE2 broadcast consumer with th < outH rejected by verifier" (do
     let fTh ← findM5aTaskRegOffset baseL2Bcast.hwx baseL2Bcast.info 1 regTH
     let fTile ← findM5aTaskRegOffset baseL2Bcast.hwx baseL2Bcast.info 1 regPeTile
     let origTile ← readU32LE baseL2Bcast.hwx fTile
@@ -4557,7 +4665,7 @@ private def runM5bTests : IO (Array TestResult) := do
   ) "L2-resident PE2 broadcast")
 
   -- 9. Silicon-discovered DRAM-scratch sync rules: general PE/NE srcStageAhead & multi-batch (BatchN > 1) depKind=1
-  let baseLnDram ← match Vane.Graph.compileGraph {
+  let baseLnDramT ← spawnFixture parallel "baseLnDram" fun () => Vane.Graph.compileGraph {
       target := .h16, defaultPlacement := .dram
       inputs := #[{ name := "x", shape := { c := 8, h := 6, w := 32 } }]
       nodes := #[
@@ -4566,33 +4674,28 @@ private def runM5bTests : IO (Array TestResult) := do
         { id := "inv_std", inputs := #["xc"], op := .reduce .rsqrtMeanSquare { reduceW := true } (floatToF16CanonicalZero 0.001) },
         { id := "out", inputs := #["xc", "inv_std"], op := .pe2 .mul false }
       ]
-    } with
-    | .ok g => pure g
-    | .error e => throw (IO.userError s!"baseLnDram setup failed: {e}")
-
-  let baseRedToNeDram ← match Vane.Graph.compileGraph {
+    }
+  let baseRedToNeDramT ← spawnFixture parallel "baseRedToNeDram" fun () => Vane.Graph.compileGraph {
       target := .h16, defaultPlacement := .dram
       inputs := #[{ name := "x", shape := { c := 8, h := 6, w := 32 } }]
       nodes := #[
         { id := "mu", inputs := #["x"], op := .reduce .mean { reduceW := true } },
         { id := "proj", inputs := #["mu"], op := .conv1x1 8 8 (mkM5aW1x1 8 8 1) none .none }
       ]
-    } with
-    | .ok g => pure g
-    | .error e => throw (IO.userError s!"baseRedToNeDram setup failed: {e}")
-
-  let baseRedToPe1Dram ← match Vane.Graph.compileGraph {
+    }
+  let baseRedToPe1DramT ← spawnFixture parallel "baseRedToPe1Dram" fun () => Vane.Graph.compileGraph {
       target := .h16, defaultPlacement := .dram
       inputs := #[{ name := "x", shape := { c := 8, h := 6, w := 32 } }]
       nodes := #[
         { id := "mu", inputs := #["x"], op := .reduce .mean { reduceW := true } },
         { id := "scaled", inputs := #["mu"], op := .pe1 (PeOp.scalarMul 0x3800) }
       ]
-    } with
-    | .ok g => pure g
-    | .error e => throw (IO.userError s!"baseRedToPe1Dram setup failed: {e}")
+    }
+  let baseLnDram ← awaitFixture baseLnDramT
+  let baseRedToNeDram ← awaitFixture baseRedToNeDramT
+  let baseRedToPe1Dram ← awaitFixture baseRedToPe1DramT
 
-  results := results.push (checkOk "m5b: LayerNorm(axis=W) DRAM + peReduce(w)->PE/NE emit depKind=1 (BatchN>1) & waitPe22 (srcStageAhead)" (do
+  tasks := tasks.push (fun () => checkOk "m5b: LayerNorm(axis=W) DRAM + peReduce(w)->PE/NE emit depKind=1 (BatchN>1) & waitPe22 (srcStageAhead)" (do
     for tgt in #[Target.h16, Target.h17] do
       let lnDram ← Vane.Graph.compileGraph {
         target := tgt, defaultPlacement := .dram
@@ -4648,28 +4751,28 @@ private def runM5bTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m5b neg tamper: clearing PE src1Cfg bit 22 when src1Stage overlaps prior PE resStage rejected ([srcStageAhead])" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: clearing PE src1Cfg bit 22 when src1Stage overlaps prior PE resStage rejected ([srcStageAhead])" (do
     let fCfg1 ← findM5aTaskRegOffset baseLnDram.hwx baseLnDram.info 1 regSrc1Cfg
     let origCfg1 ← readU32LE baseLnDram.hwx fCfg1
     let stripped := origCfg1 &&& (~~~cfgBitWaitPe22)
     tamperM5aTaskReg baseLnDram.hwx baseLnDram.info 1 regSrc1Cfg stripped
   ) "[srcStageAhead]")
 
-  results := results.push (checkErr "m5b neg tamper: PE src2Dep reading BatchN>1 peReduce scratch with depKind=2 rejected ([multiBatchRaw])" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE src2Dep reading BatchN>1 peReduce scratch with depKind=2 rejected ([multiBatchRaw])" (do
     let fDep ← findM5aTaskRegOffset baseLnDram.hwx baseLnDram.info 1 regSrc2Dep
     let origDep ← readU32LE baseLnDram.hwx fDep
     let badDep := (origDep &&& (~~~((0x3 : UInt32) <<< 28))) ||| ((2 : UInt32) <<< 28)
     tamperM5aTaskReg baseLnDram.hwx baseLnDram.info 1 regSrc2Dep badDep
   ) "[multiBatchRaw]")
 
-  results := results.push (checkErr "m5b neg tamper: NE src1Dep reading BatchN>1 peReduce scratch with depKind=2 rejected ([multiBatchRaw])" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE src1Dep reading BatchN>1 peReduce scratch with depKind=2 rejected ([multiBatchRaw])" (do
     let fDep ← findM5aTaskRegOffset baseRedToNeDram.hwx baseRedToNeDram.info 1 regSrc1Dep
     let origDep ← readU32LE baseRedToNeDram.hwx fDep
     let badDep := (origDep &&& (~~~((0x3 : UInt32) <<< 28))) ||| ((2 : UInt32) <<< 28)
     tamperM5aTaskReg baseRedToNeDram.hwx baseRedToNeDram.info 1 regSrc1Dep badDep
   ) "[multiBatchRaw]")
 
-  results := results.push (checkErr "m5b neg tamper: PE src1Dep reading BatchN>1 peReduce scratch with depKind=2 rejected ([multiBatchRaw])" (do
+  tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE src1Dep reading BatchN>1 peReduce scratch with depKind=2 rejected ([multiBatchRaw])" (do
     let fDep ← findM5aTaskRegOffset baseRedToPe1Dram.hwx baseRedToPe1Dram.info 1 regSrc1Dep
     let origDep ← readU32LE baseRedToPe1Dram.hwx fDep
     let badDep := (origDep &&& (~~~((0x3 : UInt32) <<< 28))) ||| ((2 : UInt32) <<< 28)
@@ -4684,7 +4787,7 @@ private def runM5bTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseStagedPePoolH16 setup failed: {e}")
 
-  results := results.push (checkErr "m5b [M2] neg tamper: H16 multi-strip k=5 pePool resCfg/resDep direct=1 rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b [M2] neg tamper: H16 multi-strip k=5 pePool resCfg/resDep direct=1 rejected by verifier" (do
     let fCfg ← findM5aTaskRegOffset baseStagedPePoolH16.hwx baseStagedPePoolH16.info 0 regResCfg
     let fDep ← findM5aTaskRegOffset baseStagedPePoolH16.hwx baseStagedPePoolH16.info 0 regResDep
     let origCfg ← readU32LE baseStagedPePoolH16.hwx fCfg
@@ -4710,25 +4813,25 @@ private def runM5bTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"basePeRed4dW setup failed: {e}")
 
-  results := results.push (checkErr "m5b [M2] neg tamper: peReduce input 4D DMA stride (sD>1 0x4d20) inflated past input surface capacity rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5b [M2] neg tamper: peReduce input 4D DMA stride (sD>1 0x4d20) inflated past input surface capacity rejected" (do
     let fD ← findM5aTaskRegOffset basePeRed4dChw.hwx basePeRed4dChw.info 0 regSrc1DmaDStride
     let origD ← readU32LE basePeRed4dChw.hwx fD
     tamperM5aTaskReg basePeRed4dChw.hwx basePeRed4dChw.info 0 regSrc1DmaDStride (origD + 0x10000)
   ) "exceeds")
 
-  results := results.push (checkErr "m5b [M2] neg tamper: peReduce output 4D DMA stride (sN>1 0x511c) inflated past output surface capacity rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5b [M2] neg tamper: peReduce output 4D DMA stride (sN>1 0x511c) inflated past output surface capacity rejected" (do
     let fN ← findM5aTaskRegOffset basePeRed4dW.hwx basePeRed4dW.info 0 regResDmaNStride
     let origN ← readU32LE basePeRed4dW.hwx fN
     tamperM5aTaskReg basePeRed4dW.hwx basePeRed4dW.info 0 regResDmaNStride (origN + 0x10000)
   ) "exceeds")
 
-  results := results.push (checkErr "m5b [M2] neg tamper: L2-resident PE2 broadcast src2Cfg setting L2 handoff bit rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5b [M2] neg tamper: L2-resident PE2 broadcast src2Cfg setting L2 handoff bit rejected by verifier" (do
     let fCfg2 ← findM5aTaskRegOffset baseL2Bcast.hwx baseL2Bcast.info 1 regSrc2Cfg
     let origCfg2 ← readU32LE baseL2Bcast.hwx fCfg2
     tamperM5aTaskReg baseL2Bcast.hwx baseL2Bcast.info 1 regSrc2Cfg (origCfg2 ||| cfgBitHandoffPe)
   ) "must use whole-task wait, not L2 handoff")
 
-  pure results
+  runTasks parallel tasks
 
 /-- Re-validate an emitted program from its raw bytes (header, LOAD sections, static
     verifier) and check the verified task kinds. -/
@@ -4745,10 +4848,10 @@ private def matrixVerify (tgt : Target) (hwx : ByteArray) (secs : LoadSections)
 
 /-- Cross-target smoke matrix: representative programs compiled and independently
     verified for every target in `Target.all`, plus a tamper rejection per target. -/
-private def runTargetMatrixTests : IO (Array TestResult) := do
-  let mut results : Array TestResult := #[]
+private def runTargetMatrixTests (parallel : Bool := true) : IO (Array TestResult) := do
+  let mut tasks : Array (Unit → TestResult) := #[]
 
-  results := results.push (checkOk "matrix: Target.all is non-empty with distinct names and CPU subtypes" (do
+  tasks := tasks.push (fun () => checkOk "matrix: Target.all is non-empty with distinct names and CPU subtypes" (do
     if Target.all.isEmpty then
       throw "Target.all is empty"
     for t in Target.all do
@@ -4803,13 +4906,13 @@ private def runTargetMatrixTests : IO (Array TestResult) := do
   ))
 
   for tgt in Target.all do
-    results := results.push (checkOk s!"matrix ({tgt.name}): conv1x1 bias+relu compiles and verifies" (do
+    tasks := tasks.push (fun () => checkOk s!"matrix ({tgt.name}): conv1x1 bias+relu compiles and verifies" (do
       let sh : Conv1x1Shape := { h := 8, w := 16, cin := 16, cout := 16 }
       let c ← compileConv1x1 tgt sh (mkTaggedWeights 16 16) (some (mkTaggedBias 16)) true
       matrixVerify tgt c.hwx c.sections { total := 1, neConv := 1, neAct := 0, peOp := 0 }
     ))
 
-    results := results.push (checkOk s!"matrix ({tgt.name}): conv3x3 dense s=2 and depthwise compile and verify" (do
+    tasks := tasks.push (fun () => checkOk s!"matrix ({tgt.name}): conv3x3 dense s=2 and depthwise compile and verify" (do
       let dense : Conv3x3Shape := { mode := .dense, h := 11, w := 13, cin := 5, cout := 9, stride := 2, pad := .same }
       let cd ← compileConv3x3 tgt dense (mkTaggedWeights3x3 9 5 (withZeros := true)) (some (mkTaggedBias 9)) true
       matrixVerify tgt cd.hwx cd.sections { total := 1, neConv := 1, neAct := 0, peOp := 0 }
@@ -4818,20 +4921,20 @@ private def runTargetMatrixTests : IO (Array TestResult) := do
       matrixVerify tgt cw.hwx cw.sections { total := 1, neConv := 1, neAct := 0, peOp := 0 }
     ))
 
-    results := results.push (checkOk s!"matrix ({tgt.name}): NE LUT activations compile and verify" (do
+    tasks := tasks.push (fun () => checkOk s!"matrix ({tgt.name}): NE LUT activations compile and verify" (do
       for act in #[NeActSpec.lut .tanh, .lut .silu, .lut (.rsqrt 0.0625)] do
         let c ← compileNeAct tgt act 8 16 24
         matrixVerify tgt c.hwx c.sections { total := 1, neConv := 0, neAct := 1, peOp := 0 }
     ))
 
-    results := results.push (checkOk s!"matrix ({tgt.name}): PE unary and binary ops compile and verify" (do
+    tasks := tasks.push (fun () => checkOk s!"matrix ({tgt.name}): PE unary and binary ops compile and verify" (do
       let d : TensorDims := { c := 4, h := 8, w := 16 }
       for op in #[PeOp.abs, PeOp.scalarMul (floatToF16 (-0.5)), .binary .add d d false] do
         let c ← compilePe tgt op d
         matrixVerify tgt c.hwx c.sections { total := 1, neConv := 0, neAct := 0, peOp := 1 }
     ))
 
-    results := results.push (checkOk s!"matrix ({tgt.name}): multi-task graph conv -> pe1 -> lut -> conv -> pe2 verifies" (do
+    tasks := tasks.push (fun () => checkOk s!"matrix ({tgt.name}): multi-task graph conv -> pe1 -> lut -> conv -> pe2 verifies" (do
       let g ← Vane.Graph.compileGraph {
         target := tgt
         defaultPlacement := .auto
@@ -4849,15 +4952,19 @@ private def runTargetMatrixTests : IO (Array TestResult) := do
       matrixVerify tgt g.hwx g.sections { total := 5, neConv := 2, neAct := 1, peOp := 2 }
     ))
 
-    let baseConv ← match compileConv1x1 tgt { h := 8, w := 16, cin := 16, cout := 16 }
-        (mkTaggedWeights 16 16) (some (mkTaggedBias 16)) true with
-      | .ok c => pure c
-      | .error e => throw (IO.userError s!"matrix ({tgt.name}) base conv setup failed: {e}")
-    results := results.push (checkErr s!"matrix ({tgt.name}) neg: tampered L2 resBase past 2 MiB rejected by verifier" (do
-      tamperRegAndVerify baseConv regResBase 0x001fffe0
-    ) "exceeds 2 MiB")
+    tasks := tasks.push (fun () =>
+      match compileConv1x1 tgt { h := 8, w := 16, cin := 16, cout := 16 }
+          (mkTaggedWeights 16 16) (some (mkTaggedBias 16)) true with
+      | .error e =>
+        { name := s!"matrix ({tgt.name}) neg: tampered L2 resBase past 2 MiB rejected by verifier"
+          passed := false
+          detail := s!"matrix ({tgt.name}) base conv setup failed: {e}" }
+      | .ok baseConv =>
+        checkErr s!"matrix ({tgt.name}) neg: tampered L2 resBase past 2 MiB rejected by verifier" (do
+          tamperRegAndVerify baseConv regResBase 0x001fffe0
+        ) "exceeds 2 MiB")
 
-  return results
+  runTasks parallel tasks
 
 -- ===========================================================================
 -- Milestone 5C Tests: Views, Large-Channel Output-Split Conv1x1/Linear, S5 Multi-Writer
@@ -4898,11 +5005,11 @@ private def rebuildTaskWithExtraWrites
     kernelRelocs := kRelocs
   }
 
-private def runM5cTests : IO (Array TestResult) := do
-  let mut results : Array TestResult := #[]
+private def runM5cTests (parallel : Bool := true) : IO (Array TestResult) := do
+  let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Positive: transpose W-preserving (C<->H, N<->H, N<->C) on H16 & H17
-  results := results.push (checkOk "m5c: transpose W-preserving (C<->H, N<->H, N<->C) on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "m5c: transpose W-preserving (C<->H, N<->H, N<->C) on H16 & H17" (do
     let cases : Array (Shape4D × Array Nat) := #[
       ({ n := 1, c := 16, h := 8, w := 32 }, #[0, 2, 1, 3]),
       ({ n := 1, c := 13, h := 7, w := 19 }, #[0, 2, 1, 3]),
@@ -4919,7 +5026,7 @@ private def runM5cTests : IO (Array TestResult) := do
   ))
 
   -- 2. Positive: transpose T-mode (C<->W, c <= min(w, 128)) across direct & staged shapes checking F=4, logNE=4, wu=0, c <= 2^(F+ocg), shMax >= coverMin on H16 & H17
-  results := results.push (checkOk "m5c: transpose T-mode C<->W (direct c=4..128 & staged c=12 w=16, F=4/logNE=4/WU=0/coverMin) on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "m5c: transpose T-mode C<->W (direct c=4..128 & staged c=12 w=16, F=4/logNE=4/WU=0/coverMin) on H16 & H17" (do
     let cases : Array (Shape4D × Array Nat × Bool) := #[
       ({ n := 1, c := 4,   h := 4, w := 32  }, #[0, 3, 2, 1], true),  -- groupCode=1, direct=true
       ({ n := 1, c := 12,  h := 4, w := 16  }, #[0, 3, 2, 1], false), -- groupCode=1, 9<=c<=16 & w<32 -> staged direct=false
@@ -4952,7 +5059,7 @@ private def runM5cTests : IO (Array TestResult) := do
   ))
 
   -- 3. Positive: slice (N/C/H/32-aligned W + strided H) on H16 & H17
-  results := results.push (checkOk "m5c: slice (N, C, H, 32-aligned W, strided H) on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "m5c: slice (N, C, H, 32-aligned W, strided H) on H16 & H17" (do
     let cases : Array (Shape4D × Array Nat × Array Nat × Array Nat) := #[
       ({ n := 1, c := 32, h := 8, w := 32 }, #[0, 8, 0, 0],  #[1, 24, 8, 32], #[1, 1, 1, 1]),
       ({ n := 1, c := 16, h := 16, w := 32 }, #[0, 0, 4, 0], #[1, 16, 12, 32], #[1, 1, 1, 1]),
@@ -4969,7 +5076,7 @@ private def runM5cTests : IO (Array TestResult) := do
   ))
 
   -- 4. Positive: concat (C 2-input & 3-input, H, 32-aligned W) on H16 & H17
-  results := results.push (checkOk "m5c: concat (C 2/3-input, H, 32-aligned W) on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "m5c: concat (C 2/3-input, H, 32-aligned W) on H16 & H17" (do
     let cases : Array (Array Shape4D × Nat) := #[
       (#[( { n := 1, c := 16, h := 8, w := 32 } ), ( { n := 1, c := 24, h := 8, w := 32 } )], 1),
       (#[( { n := 1, c := 8, h := 6, w := 16 } ), ( { n := 1, c := 12, h := 6, w := 16 } ), ( { n := 1, c := 4, h := 6, w := 16 } )], 1),
@@ -4985,7 +5092,7 @@ private def runM5cTests : IO (Array TestResult) := do
   ))
 
   -- 5. Positive: split (C, H, 32-aligned W) & reshape (viewStrides) on H16 & H17
-  results := results.push (checkOk "m5c: split (C, H, 32-aligned W) & reshape (viewStrides) on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "m5c: split (C, H, 32-aligned W) & reshape (viewStrides) on H16 & H17" (do
     for tgt in #[Target.h16, Target.h17] do
       for part in [:3] do
         let vp ← planSplitPart { n := 1, c := 24, h := 8, w := 32 } 1 #[8, 8, 8] part
@@ -5012,7 +5119,7 @@ private def runM5cTests : IO (Array TestResult) := do
   ))
 
   -- 6. Positive: single-task conv1x1 bit-for-bit parity (chooseConv1x1OutputSlices == #[cout])
-  results := results.push (checkOk "m5c: small conv1x1 preserves single-task bit-for-bit parity with compileConv" (do
+  tasks := tasks.push (fun () => checkOk "m5c: small conv1x1 preserves single-task bit-for-bit parity with compileConv" (do
     for tgt in #[Target.h16, Target.h17] do
       let sh : Conv1x1Shape := { h := 8, w := 16, cin := 32, cout := 64 }
       let slices ← chooseConv1x1OutputSlices tgt sh.h sh.w sh.cin sh.cout 0 true
@@ -5028,26 +5135,28 @@ private def runM5cTests : IO (Array TestResult) := do
   ))
 
   -- 7. Positive: large-channel auto-split conv1x1 & linear on H16 & H17
-  results := results.push (checkOk "m5c: large-channel auto-split conv1x1 & linear (256->512, 512->512, 1024->512, 512->2048) on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "m5c: large-channel auto-split conv1x1 & linear (256->512, 512->512, 1024->512, 512->2048) on H16 & H17" (do
     let cases : Array (Nat × Nat × Nat × Nat × ConvActivation × Bool) := #[
       (4, 16, 256, 512, .relu, true),
       (4, 16, 512, 512, .lut .gelu, true),
       (4, 16, 1024, 512, .lut .gelu, true), -- > 64 KiB/chunk on both H16 & H17
       (1, 16, 512, 2048, .none, false)      -- > 512 Cout on both H16 & H17
     ]
+    let mut subChecks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       for (h, w, cin, cout, act, withBias) in cases do
-        let wts := mkM5aW1x1 cin cout 3
-        let bias? := if withBias then some (mkM5aBias cout) else none
-        let c ← compileLinear tgt w cin cout wts bias? h false act
-        if c.slices.foldl (· + ·) 0 != cout then
-          throw s!"{tgt.name} ({cin}->{cout}): slice sum != {cout}"
-        if ((cin == 1024 && cout == 512) || cout == 2048) && c.slices.size < 2 then
-          throw s!"{tgt.name} ({cin}->{cout}): expected multi-task split (>= 2 slices), got {c.slices}"
-        if tgt == .h16 && cout == 512 && c.slices.size < 2 then
-          throw s!"h16 ({cin}->512): expected multi-task split (> 256 Cout cap), got {c.slices}"
-        matrixVerify tgt c.hwx c.sections { total := c.slices.size, neConv := c.slices.size, neAct := 0, peOp := 0 }
-    pure ()
+        subChecks := subChecks.push fun () => do
+          let wts := mkM5aW1x1 cin cout 3
+          let bias? := if withBias then some (mkM5aBias cout) else none
+          let c ← compileLinear tgt w cin cout wts bias? h false act
+          if c.slices.foldl (· + ·) 0 != cout then
+            throw s!"{tgt.name} ({cin}->{cout}): slice sum != {cout}"
+          if ((cin == 1024 && cout == 512) || cout == 2048) && c.slices.size < 2 then
+            throw s!"{tgt.name} ({cin}->{cout}): expected multi-task split (>= 2 slices), got {c.slices}"
+          if tgt == .h16 && cout == 512 && c.slices.size < 2 then
+            throw s!"h16 ({cin}->512): expected multi-task split (> 256 Cout cap), got {c.slices}"
+          matrixVerify tgt c.hwx c.sections { total := c.slices.size, neConv := c.slices.size, neAct := 0, peOp := 0 }
+    runChecks parallel subChecks
   ))
 
   -- 8. Positive: U-Net skip-connection graph (conv3x3 -> conv1x1 -> concat(C) -> conv1x1) on H16 & H17
@@ -5064,7 +5173,7 @@ private def runM5cTests : IO (Array TestResult) := do
   } : Vane.Graph.GraphSpec)
 
   for tgt in #[Target.h16, Target.h17] do
-    results := results.push (checkOk s!"m5c: {tgt.name} U-Net skip-concat graph (conv3x3 -> conv1x1 -> concat -> conv1x1) verifies S1-S5" (do
+    tasks := tasks.push (fun () => checkOk s!"m5c: {tgt.name} U-Net skip-concat graph (conv3x3 -> conv1x1 -> concat -> conv1x1) verifies S1-S5" (do
       let g ← Vane.Graph.compileGraph (mkUnetSkipGraph tgt)
       if g.taskCount != 5 then
         throw s!"expected 5 tasks (conv3x3 + conv1x1 + 2 concat copies + conv1x1), got {g.taskCount}"
@@ -5073,7 +5182,7 @@ private def runM5cTests : IO (Array TestResult) := do
 
   -- 9. Positive: Large-hidden Transformer FFN graph (RMSNorm -> linear(256->1024)+GELU -> linear(1024->256) + residual) on H16 & H17
   for tgt in #[Target.h16, Target.h17] do
-    results := results.push (checkOk s!"m5c: {tgt.name} large-hidden Transformer FFN graph (RMSNorm -> linear 256->1024 GELU -> linear 1024->256 + add) verifies S1-S5" (do
+    tasks := tasks.push (fun () => checkOk s!"m5c: {tgt.name} large-hidden Transformer FFN graph (RMSNorm -> linear 256->1024 GELU -> linear 1024->256 + add) verifies S1-S5" (do
       let g ← Vane.Graph.compileGraph {
         target := tgt
         defaultPlacement := .auto
@@ -5098,7 +5207,7 @@ private def runM5cTests : IO (Array TestResult) := do
     ))
 
   -- 10. Positive: View-chained graphs (transpose -> slice -> reshape -> conv1x1, plus H/W concat -> conv1x1) on H16 & H17
-  results := results.push (checkOk "m5c: view-chained graphs (transpose->slice->reshape->conv1x1 & H/W concat->conv1x1) on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "m5c: view-chained graphs (transpose->slice->reshape->conv1x1 & H/W concat->conv1x1) on H16 & H17" (do
     for tgt in #[Target.h16, Target.h17] do
       let g1 ← Vane.Graph.compileGraph {
         target := tgt
@@ -5141,43 +5250,43 @@ private def runM5cTests : IO (Array TestResult) := do
   ))
 
   -- 11. Negative compiler checks: unsupported T-mode C > 128, C > W, non-32-aligned W views, non-contiguous reshape
-  results := results.push (checkErr "m5c neg: T-mode transpose C=129 (> 128) rejected by planTranspose" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg: T-mode transpose C=129 (> 128) rejected by planTranspose" (do
     let _ ← planTranspose { n := 1, c := 129, h := 2, w := 129 } #[0, 3, 2, 1]
     pure ()
   ) "128")
 
-  results := results.push (checkErr "m5c neg: T-mode transpose C=192 (> 128) rejected by planTranspose" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg: T-mode transpose C=192 (> 128) rejected by planTranspose" (do
     let _ ← planTranspose { n := 1, c := 192, h := 2, w := 192 } #[0, 3, 2, 1]
     pure ()
   ) "128")
 
-  results := results.push (checkErr "m5c neg: T-mode chooseViewTaskPlan rejects C=129 (> 128)" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg: T-mode chooseViewTaskPlan rejects C=129 (> 128)" (do
     let cp : ViewCopy := { n := 1, c := 129, h := 2, w := 129, transposeCW := true }
     let _ ← chooseViewTaskPlan .h17 cp []
     pure ()
   ) "128")
 
-  results := results.push (checkErr "m5c neg: T-mode transpose C > W exceeding ane_hx_dma_tile rejected by planTranspose" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg: T-mode transpose C > W exceeding ane_hx_dma_tile rejected by planTranspose" (do
     let _ ← planTranspose { n := 1, c := 64, h := 8, w := 16 } #[0, 3, 2, 1]
     pure ()
   ) "ane_hx_dma_tile")
 
-  results := results.push (checkErr "m5c neg: slice with non-32-aligned W begin rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg: slice with non-32-aligned W begin rejected" (do
     let _ ← planSlice { n := 1, c := 8, h := 8, w := 64 } #[0, 0, 0, 16] #[1, 8, 8, 48] #[1, 1, 1, 1]
     pure ()
   ) "multiple of 32")
 
-  results := results.push (checkErr "m5c neg: concat along W with non-32-aligned input width rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg: concat along W with non-32-aligned input width rejected" (do
     let _ ← planConcat #[{ n := 1, c := 8, h := 4, w := 16 }, { n := 1, c := 8, h := 4, w := 32 }] 3
     pure ()
   ) "multiple of 32")
 
-  results := results.push (checkErr "m5c neg: split along W with non-32-aligned part start rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg: split along W with non-32-aligned part start rejected" (do
     let _ ← planSplitPart { n := 1, c := 8, h := 4, w := 48 } 3 #[16, 32] 1
     pure ()
   ) "multiple of 32")
 
-  results := results.push (checkErr "m5c neg: reshape crossing 64B padded W boundary rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg: reshape crossing 64B padded W boundary rejected" (do
     let _ ← planReshape { n := 1, c := 4, h := 4, w := 24 } { n := 1, c := 4, h := 2, w := 48 }
     pure ()
   ) "non-contiguous")
@@ -5190,7 +5299,7 @@ private def runM5cTests : IO (Array TestResult) := do
     | .error e => throw (IO.userError s!"baseViewCopy setup failed: {e}")
 
   for (regAddr, regName) in #[(regSrc1DmaCrop, "0x4d84"), (regResDmaViewOff, "0x5150"), (regResDmaWarWait, "0x5104")] do
-    results := results.push (checkErr s!"m5c neg tamper: unmodelled DMA register {regName} rejected by verifier" (do
+    tasks := tasks.push (fun () => checkErr s!"m5c neg tamper: unmodelled DMA register {regName} rejected by verifier" (do
       let textBytes ← readSlice baseViewCopy.hwx baseViewCopy.info.textSection.offset.toNat baseViewCopy.info.textSection.size.toNat
       let decoded ← decodeTaskStream .h17 textBytes
       let td ← rebuildTaskWithExtraWrites decoded[0]! 1 #[{ byteAddr := regAddr, value := 0x00000040 }]
@@ -5211,43 +5320,43 @@ private def runM5cTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseTModeView setup failed: {e}")
 
-  results := results.push (checkErr "m5c neg tamper: neView out-of-bounds src1BaseLo (0x4d10) rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg tamper: neView out-of-bounds src1BaseLo (0x4d10) rejected by verifier" (do
     tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regSrc1BaseLo 0x1000
   ) "ane_hx_dma_tile bound")
 
-  results := results.push (checkErr "m5c neg tamper: neView out-of-bounds resBaseLo (0x5108) rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg tamper: neView out-of-bounds resBaseLo (0x5108) rejected by verifier" (do
     tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regResBaseLo 0x1000
   ) "ane_hx_dma_tile bound")
 
-  results := results.push (checkErr "m5c neg tamper: neView wrong dwGroups/groupCode rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg tamper: neView wrong dwGroups/groupCode rejected by verifier" (do
     let badDw ← encodeWord dwGroupsLayout #[("perGroupIn", 1)]
     tamperM5aTaskReg baseTModeView.hwx baseTModeView.info 0 regDwGroups badDw
   ) "groupCode=1 != expected 2")
 
-  results := results.push (checkErr "m5c neg tamper: neView missing transposeWideGroup bit 29 for C=24 rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg tamper: neView missing transposeWideGroup bit 29 for C=24 rejected by verifier" (do
     let fNc ← findM5aTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regNeCommon
     let orig ← readU32LE baseTModeView.hwx fNc
     tamperM5aTaskReg baseTModeView.hwx baseTModeView.info 0 regNeCommon (orig &&& (~~~((1 : UInt32) <<< 29)))
   ) "transposeWideGroup")
 
-  results := results.push (checkErr "m5c neg tamper: neView wrong neTile.ocg for T-mode rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg tamper: neView wrong neTile.ocg for T-mode rejected by verifier" (do
     let fNt ← findM5aTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regNeTile
     let orig ← readU32LE baseTModeView.hwx fNt
     -- clear ocg bits [2:0] to 0 instead of 1
     tamperM5aTaskReg baseTModeView.hwx baseTModeView.info 0 regNeTile (orig &&& (~~~(0x7 : UInt32)))
   ) "neTile ocg")
 
-  results := results.push (checkErr "m5c neg tamper: neView wrong neScale (!= 0x3c00) rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg tamper: neView wrong neScale (!= 0x3c00) rejected by verifier" (do
     tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regNeScale 0x00004000
   ) "neScale")
 
-  results := results.push (checkErr "m5c neg tamper: T-mode neView inflated resDmaPlaneStride exceeding ane_hx_dma_tile rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg tamper: T-mode neView inflated resDmaPlaneStride exceeding ane_hx_dma_tile rejected" (do
     let fPs ← findM5aTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regResDmaPlaneStride
     let orig ← readU32LE baseTModeView.hwx fPs
     tamperM5aTaskReg baseTModeView.hwx baseTModeView.info 0 regResDmaPlaneStride (orig + 0x400)
   ) "ane_hx_dma_tile bound")
 
-  results := results.push (checkErr "m5c neg tamper: T-mode neView F tampered down (C > 2^(F+ocg)) rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg tamper: T-mode neView F tampered down (C > 2^(F+ocg)) rejected by verifier" (do
     -- baseTModeView has C=24, W=32, ocg=1, F=4, logNE=4, fat=0, WU=0.
     -- Tamper F from 4 to 2 and WU from 0 to 2 (preserving WU+F+fat == logNE=4), so 2^(2+1)=8 < 24.
     let fNc ← findM5aTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regNeCommon
@@ -5263,7 +5372,7 @@ private def runM5cTests : IO (Array TestResult) := do
     pure ()
   ) "channel-group coverage")
 
-  results := results.push (checkErr "m5c neg tamper: T-mode neView shMax tampered below coverMin rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg tamper: T-mode neView shMax tampered below coverMin rejected by verifier" (do
     -- baseTModeView has C=24, W=32, fat=0, shPref=0, shMin=0, shMax=1 (coverMin(32, 128, 0) = 1).
     -- Tamper shMax bits [18:16] from 1 down to 0.
     let fNc ← findM5aTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regNeCommon
@@ -5277,7 +5386,7 @@ private def runM5cTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseSplitConv setup failed: {e}")
 
-  results := results.push (checkErr "m5c neg tamper: split conv1x1 out-of-bounds resBaseLo (0x5108) rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg tamper: split conv1x1 out-of-bounds resBaseLo (0x5108) rejected by verifier" (do
     let fRes ← findM5aTaskRegOffset baseSplitConv.hwx baseSplitConv.info 1 regResBaseLo
     let orig ← readU32LE baseSplitConv.hwx fRes
     tamperM5aTaskReg baseSplitConv.hwx baseSplitConv.info 1 regResBaseLo (orig + 0x1000)
@@ -5288,7 +5397,7 @@ private def runM5cTests : IO (Array TestResult) := do
     | .ok g => pure g
     | .error e => throw (IO.userError s!"baseUnetH17 setup failed: {e}")
 
-  results := results.push (checkErr "m5c neg tamper: S5 multi-writer scratch read with gap between concat writers rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg tamper: S5 multi-writer scratch read with gap between concat writers rejected" (do
     -- In mkUnetSkipGraph: task 2 writes concat slice 0 ([0, 16*512)), task 3 writes slice 1 ([16*512, 32*512)),
     -- task 4 (dec) reads [0, 32*512). Shrink task 2's Cin/Cout from 16 to 15 so [15*512, 16*512) is an unwritten gap!
     let fCin ← findM5aTaskRegOffset baseUnetH17.hwx baseUnetH17.info 2 regCin
@@ -5315,14 +5424,14 @@ private def runM5cTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseConcatH setup failed: {e}")
 
-  results := results.push (checkErr "m5c neg tamper: clearing waitNe5 on overlapping multi-writer H-concat rejected by S5" (do
+  tasks := tasks.push (fun () => checkErr "m5c neg tamper: clearing waitNe5 on overlapping multi-writer H-concat rejected by S5" (do
     let fCfg1 ← findM5aTaskRegOffset baseConcatH.hwx baseConcatH.info 1 regSrc1Cfg
     let orig ← readU32LE baseConcatH.hwx fCfg1
     tamperM5aTaskReg baseConcatH.hwx baseConcatH.info 1 regSrc1Cfg (orig &&& (~~~cfgBitWaitNe5))
   ) "S5 ")
 
   -- 17. Positive multi-task graph with T-mode transpose (C<->W, perm #[0, 3, 2, 1]) on H16 & H17
-  results := results.push (checkOk "m5c: multi-task graph conv1x1 -> T-mode transpose [0,3,2,1] -> conv1x1 on H16 & H17 (auto & dram)" (do
+  tasks := tasks.push (fun () => checkOk "m5c: multi-task graph conv1x1 -> T-mode transpose [0,3,2,1] -> conv1x1 on H16 & H17 (auto & dram)" (do
     for tgt in #[Target.h16, Target.h17] do
       for pl in #[Vane.Graph.EdgePlacementMode.auto, Vane.Graph.EdgePlacementMode.dram] do
         let g ← Vane.Graph.compileGraph {
@@ -5340,7 +5449,7 @@ private def runM5cTests : IO (Array TestResult) := do
   ))
 
   -- 18. [M2] Regression: multi-task NodeOp.lut .copy under tight L2 budget uses 64B src1ChanStride floor matching verifyNeViewTaskMulti
-  results := results.push (checkOk "m5c [M2]: multi-task lut .copy under tight L2 budget compiles & verifies on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "m5c [M2]: multi-task lut .copy under tight L2 budget compiles & verifies on H16 & H17" (do
     for tgt in #[Target.h16, Target.h17] do
       let g ← Vane.Graph.compileGraph {
         target := tgt
@@ -5368,7 +5477,7 @@ private def runM5cTests : IO (Array TestResult) := do
     | .ok g => pure g
     | .error e => throw (IO.userError s!"baseSingleViewGraph setup failed: {e}")
 
-  results := results.push (checkErr "m5c [B1] neg tamper: single strided-hole scratch write with full bounding box rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5c [B1] neg tamper: single strided-hole scratch write with full bounding box rejected" (do
     -- Task 0 originally writes C=4, H=4, W=32, outRowSt=64, outPlaneSt=256 (dense [0, 1024)).
     -- Tamper to C=3, outPlaneSt=384: bounding box is still [0, 2*384+256) = [0, 1024),
     -- yet [256, 384) and [640, 768) are unwritten holes!
@@ -5407,7 +5516,7 @@ private def runM5cTests : IO (Array TestResult) := do
     | .ok g => pure g
     | .error e => throw (IO.userError s!"baseConcatHGraph setup failed: {e}")
 
-  results := results.push (checkErr "m5c [B1] neg tamper: partial H-concat with interior channel gaps (full bbox union) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5c [B1] neg tamper: partial H-concat with interior channel gaps (full bbox union) rejected" (do
     -- Shrink task 0 Hin/Hout/TH from 4 to 3: bounding boxes [0, 3776) U [256, 4096) == [0, 4096),
     -- yet row 3 ([192, 256)) of every channel is unwritten!
     let fHin ← findM5aTaskRegOffset baseConcatHGraph.hwx baseConcatHGraph.info 0 regHin
@@ -5474,9 +5583,9 @@ private def runM5cTests : IO (Array TestResult) := do
     let _ ← verifyHwxTasksSummary h info (requireKnownTask := true)
     pure ()
 
-  results := results.push (checkOk "m5c [B1] pos: full dense BatchN=1 overwrite supersedes prior BatchN>1 scratch writer" (mkMbSupersedeHwx 0))
-  results := results.push (checkErr "m5c [B1+M3] neg tamper: partial dense overwrite fails to supersede BatchN>1 scratch writer ([multiBatchRaw])" (mkMbSupersedeHwx 1) "[multiBatchRaw]")
-  results := results.push (checkErr "m5c [B1+M3] neg tamper: strided-hole overwrite (full bbox) fails to supersede BatchN>1 scratch writer ([multiBatchRaw])" (mkMbSupersedeHwx 2) "[multiBatchRaw]")
+  tasks := tasks.push (fun () => checkOk "m5c [B1] pos: full dense BatchN=1 overwrite supersedes prior BatchN>1 scratch writer" (mkMbSupersedeHwx 0))
+  tasks := tasks.push (fun () => checkErr "m5c [B1+M3] neg tamper: partial dense overwrite fails to supersede BatchN>1 scratch writer ([multiBatchRaw])" (mkMbSupersedeHwx 1) "[multiBatchRaw]")
+  tasks := tasks.push (fun () => checkErr "m5c [B1+M3] neg tamper: strided-hole overwrite (full bbox) fails to supersede BatchN>1 scratch writer ([multiBatchRaw])" (mkMbSupersedeHwx 2) "[multiBatchRaw]")
 
   -- 22. [M3] Negative tamper: T-mode alignedActualOutEnd > cap while alignedKernelOutEnd <= cap
   let baseTModeSmallC ← match (do
@@ -5485,7 +5594,7 @@ private def runM5cTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseTModeSmallC setup failed: {e}")
 
-  results := results.push (checkErr "m5c [M3] neg tamper: T-mode actual output write range > cap while kernel ane_hx_dma_tile <= cap rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5c [M3] neg tamper: T-mode actual output write range > cap while kernel ane_hx_dma_tile <= cap rejected" (do
     -- Output surface cap = 32*4*64 = 8192. Kernel bound = 64 + 2048 = 2112 <= 8192,
     -- actual hardware write bound = alignUp(64 + 8144, 64) = 8256 > 8192.
     tamperM5aTaskReg baseTModeSmallC.hwx baseTModeSmallC.info 0 regResBaseLo 64
@@ -5498,7 +5607,7 @@ private def runM5cTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseTModeStaged setup failed: {e}")
 
-  results := results.push (checkErr "m5c [M3] neg tamper: T-mode staged neView resCfg/resDep direct=1 rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5c [M3] neg tamper: T-mode staged neView resCfg/resDep direct=1 rejected by verifier" (do
     let fCfg ← findM5aTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regResCfg
     let fDep ← findM5aTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regResDep
     let origCfg ← readU32LE baseTModeStaged.hwx fCfg
@@ -5511,33 +5620,33 @@ private def runM5cTests : IO (Array TestResult) := do
   ) "resCfg direct=true disagrees with expected direct=false")
 
   -- 24. [M3] Negative tamper: neView unaligned src1BaseLo/resBaseLo & unaligned DMA strides (% 64 != 0)
-  results := results.push (checkErr "m5c [M3] neg tamper: neView unaligned src1BaseLo (32 % 64 != 0) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5c [M3] neg tamper: neView unaligned src1BaseLo (32 % 64 != 0) rejected" (do
     tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regSrc1BaseLo 32
   ) "not 64-byte aligned")
 
-  results := results.push (checkErr "m5c [M3] neg tamper: neView unaligned resBaseLo (32 % 64 != 0) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5c [M3] neg tamper: neView unaligned resBaseLo (32 % 64 != 0) rejected" (do
     tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regResBaseLo 32
   ) "not 64-byte aligned")
 
-  results := results.push (checkErr "m5c [M3] neg tamper: neView unaligned src1DmaRowStride (% 64 != 0) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5c [M3] neg tamper: neView unaligned src1DmaRowStride (% 64 != 0) rejected" (do
     let fSt ← findM5aTaskRegOffset baseViewCopy.hwx baseViewCopy.info 0 regSrc1DmaRowStride
     let orig ← readU32LE baseViewCopy.hwx fSt
     tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regSrc1DmaRowStride (orig + 32)
   ) "not 64-byte aligned")
 
-  results := results.push (checkErr "m5c [M3] neg tamper: neView unaligned resDmaRowStride (% 64 != 0) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5c [M3] neg tamper: neView unaligned resDmaRowStride (% 64 != 0) rejected" (do
     let fSt ← findM5aTaskRegOffset baseViewCopy.hwx baseViewCopy.info 0 regResDmaRowStride
     let orig ← readU32LE baseViewCopy.hwx fSt
     tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regResDmaRowStride (orig + 32)
   ) "not 64-byte aligned")
 
   -- 25. [M3] Negative tamper: neView L2 staging overflow (> 2 MiB)
-  results := results.push (checkErr "m5c [M3] neg tamper: neView L2 resBase past 2 MiB rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5c [M3] neg tamper: neView L2 resBase past 2 MiB rejected" (do
     tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regResBase 0x001fffc0
   ) "exceeds 2 MiB")
 
   -- 26. [Q1] Staged neView with D > 1 rejected by both compiler (viewStageBasesForTh) and verifier
-  results := results.push (checkOk "m5c [Q1]: chooseViewTaskPlan uses staged shPref=0 for D=1 but forbids staged for D=2 (promotes shPref=1 direct=true)" (do
+  tasks := tasks.push (fun () => checkOk "m5c [Q1]: chooseViewTaskPlan uses staged shPref=0 for D=1 but forbids staged for D=2 (promotes shPref=1 direct=true)" (do
     let cp1 : ViewCopy := { n := 1, c := 12, h := 4, d := 1, w := 16, transposeCW := true }
     let p1 ← chooseViewTaskPlan .h17 cp1 []
     if p1.direct || p1.tiling.shPref != 0 then
@@ -5549,7 +5658,7 @@ private def runM5cTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m5c [Q1] neg tamper: staged neView with D=2 rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5c [Q1] neg tamper: staged neView with D=2 rejected by verifier" (do
     let fRow ← findM5aTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regSrc1RowStride
     let fRowB ← findM5aTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regSrc1RowBytesB
     let origRowA := (← readU32LE baseTModeStaged.hwx (← findM5aTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regSrc1RowBytesA)).toNat
@@ -5572,7 +5681,7 @@ private def runM5cTests : IO (Array TestResult) := do
     pure ()
   ) "staged mode (direct=false) requires D=1")
 
-  pure results
+  runTasks parallel tasks
 
 -- ===========================================================================
 -- Milestone 5D Tests: Dynamic MatMul, Multi-Head SDPA, Full Transformer Block,
@@ -5724,12 +5833,12 @@ private def mkTransformerBlockGraph (target : Target) : Vane.Graph.GraphSpec :=
     ]
   }
 
-private def runM5dTests : IO (Array TestResult) := do
-  let mut results : Array TestResult := #[]
+private def runM5dTests (parallel : Bool := true) : IO (Array TestResult) := do
+  let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Positive: standalone compileMatmul across H16 & H17 covering all modes (including Mi <= 16 row-slicing for M > 16)
   for tgt in Target.all do
-    results := results.push (checkOk s!"m5d ({tgt.name}): standalone compileMatmul matrix (B=1/4, M=1/8/16/20/32, trA/trB/both, scale)" (do
+    tasks := tasks.push (fun () => checkOk s!"m5d ({tgt.name}): standalone compileMatmul matrix (B=1/4, M=1/8/16/20/32, trA/trB/both, scale)" (do
       let scaleInvSqrt32 := floatToF16CanonicalZero (1.0 / Float.sqrt 32.0)
       let cases : Array (MatmulSpec × Nat × Nat) := #[
         ({ b := 1, m := 1,  k := 16, n := 16, transposeA := false, transposeB := false, scaleBits := f16PosOne }, 1, 0),
@@ -5743,7 +5852,7 @@ private def runM5dTests : IO (Array TestResult) := do
         ({ b := 1, m := 16, k := 32, n := 32, transposeA := true,  transposeB := false, scaleBits := f16PosOne }, 1, 1),
         ({ b := 4, m := 20, k := 32, n := 32, transposeA := true,  transposeB := true,  scaleBits := scaleInvSqrt32 }, 2, 2)
       ]
-      for (sp, expMm, expView) in cases do
+      runChecks parallel (cases.map fun (sp, expMm, expView) => fun () => do
         let expTasks := expMm + expView
         let c ← compileMatmul tgt sp
         if c.taskCount != expTasks then
@@ -5754,13 +5863,12 @@ private def runM5dTests : IO (Array TestResult) := do
         validateSectionsWithInfo info c.sections
         let s ← verifyHwxTasksSummary c.hwx info (requireKnownTask := true)
         if s.neMatmul != expMm || s.neView != expView || s.total != expTasks then
-          throw s!"{tgt.name} {repr sp}: summary mismatch {repr s} (expected mm={expMm}, view={expView})"
-      pure ()
+          throw s!"{tgt.name} {repr sp}: summary mismatch {repr s} (expected mm={expMm}, view={expView})")
     ))
 
   -- 2. Positive: Multi-Head Scaled Dot-Product Attention graph (`H=4, L=32, S=32, D=32`) on H16 & H17
   for tgt in Target.all do
-    results := results.push (checkOk s!"m5d ({tgt.name}): Multi-Head SDPA graph (H=4, L=32, S=32, D=32) compiles & passes S1-S5" (do
+    tasks := tasks.push (fun () => checkOk s!"m5d ({tgt.name}): Multi-Head SDPA graph (H=4, L=32, S=32, D=32) compiles & passes S1-S5" (do
       let g ← Vane.Graph.compileGraph (mkMultiHeadSdpaGraph tgt 4 32 32 32)
       let info ← validateHwx g.hwx
       validateSectionsWithInfo info g.sections
@@ -5785,7 +5893,7 @@ private def runM5dTests : IO (Array TestResult) := do
 
   -- 3. Positive: Full Transformer Block graph (RMSNorm + QKV + Multi-Head SDPA + O + Residual + RMSNorm + Wide FFN + Residual) on H16 & H17
   for tgt in Target.all do
-    results := results.push (checkOk s!"m5d ({tgt.name}): Full Transformer Block graph compiles & passes S1-S5" (do
+    tasks := tasks.push (fun () => checkOk s!"m5d ({tgt.name}): Full Transformer Block graph compiles & passes S1-S5" (do
       let g ← Vane.Graph.compileGraph (mkTransformerBlockGraph tgt)
       let info ← validateHwx g.hwx
       validateSectionsWithInfo info g.sections
@@ -5797,7 +5905,7 @@ private def runM5dTests : IO (Array TestResult) := do
 
   -- 4. Positive: single-head matmul in graph IR with L2-resident B & Y (auto) and DRAM mode, plus multi-slice linear -> matmul A
   for tgt in Target.all do
-    results := results.push (checkOk s!"m5d ({tgt.name}): single-head matmul L2/DRAM graph & multi-slice linear -> matmul kernel" (do
+    tasks := tasks.push (fun () => checkOk s!"m5d ({tgt.name}): single-head matmul L2/DRAM graph & multi-slice linear -> matmul kernel" (do
       for pl in #[Vane.Graph.EdgePlacementMode.auto, Vane.Graph.EdgePlacementMode.dram] do
         let g1 ← Vane.Graph.compileGraph {
           target := tgt
@@ -5835,7 +5943,7 @@ private def runM5dTests : IO (Array TestResult) := do
     ))
 
   -- 5. Negative compiler rejections: StripMode with matmul, M > 2048, K > 32768, non-finite scale, transposeA K > 128, transposeB N > 128
-  results := results.push (checkErr "m5d neg compiler: StripMode rejected on graph containing matmul" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg compiler: StripMode rejected on graph containing matmul" (do
     let _ ← Vane.Graph.compileGraph {
       target := .h17
       stripMode := .fixed 1
@@ -5850,27 +5958,27 @@ private def runM5dTests : IO (Array TestResult) := do
     pure ()
   ) "spatial strip fusion ineligible")
 
-  results := results.push (checkErr "m5d neg compiler: M > 2048 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg compiler: M > 2048 rejected" (do
     let _ ← compileMatmul .h17 { b := 1, m := 2049, k := 16, n := 16 }
     pure ()
   ) "1..2048")
 
-  results := results.push (checkErr "m5d neg compiler: chunkSize > 65536 (K=32769) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg compiler: chunkSize > 65536 (K=32769) rejected" (do
     let _ ← compileMatmul .h17 { b := 1, m := 16, k := 32769, n := 16 }
     pure ()
   ) "64 KiB")
 
-  results := results.push (checkErr "m5d neg compiler: non-finite scale (+Inf) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg compiler: non-finite scale (+Inf) rejected" (do
     let _ ← compileMatmul .h17 { b := 1, m := 16, k := 16, n := 16, scaleBits := f16PosInf }
     pure ()
   ) "finite")
 
-  results := results.push (checkErr "m5d neg compiler: transposeA with K=129 > 128 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg compiler: transposeA with K=129 > 128 rejected" (do
     let _ ← compileMatmul .h17 { b := 1, m := 16, k := 129, n := 16, transposeA := true }
     pure ()
   ) "128")
 
-  results := results.push (checkErr "m5d neg compiler: transposeB with N=129 > 128 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg compiler: transposeB with N=129 > 128 rejected" (do
     let _ ← compileMatmul .h17 { b := 1, m := 16, k := 16, n := 129, transposeB := true }
     pure ()
   ) "128")
@@ -5878,58 +5986,53 @@ private def runM5dTests : IO (Array TestResult) := do
   -- =========================================================================
   -- Dedicated Negative Verifier Tamper Tests for EVERY New Verifier Rule
   -- =========================================================================
-  let baseExtH16 ← match compileMatmul .h16 { b := 4, m := 16, k := 32, n := 32 } with
-    | .ok c => pure c
-    | .error e => throw (IO.userError s!"baseExtH16 setup failed: {e}")
-
-  let baseExtH17 ← match compileMatmul .h17 { b := 4, m := 16, k := 32, n := 32 } with
-    | .ok c => pure c
-    | .error e => throw (IO.userError s!"baseExtH17 setup failed: {e}")
-
-  let baseProdH17 ← match compileMatmul .h17 { b := 1, m := 8, k := 32, n := 32, transposeA := true } with
-    | .ok c => pure c
-    | .error e => throw (IO.userError s!"baseProdH17 setup failed: {e}")
+  let baseExtH16T ← spawnFixture parallel "baseExtH16" fun () => compileMatmul .h16 { b := 4, m := 16, k := 32, n := 32 }
+  let baseExtH17T ← spawnFixture parallel "baseExtH17" fun () => compileMatmul .h17 { b := 4, m := 16, k := 32, n := 32 }
+  let baseProdH17T ← spawnFixture parallel "baseProdH17" fun () => compileMatmul .h17 { b := 1, m := 8, k := 32, n := 32, transposeA := true }
+  let baseExtH16 ← awaitFixture baseExtH16T
+  let baseExtH17 ← awaitFixture baseExtH17T
+  let baseProdH17 ← awaitFixture baseProdH17T
 
   -- Tamper 1: Bad neCfg (H17 bit set on H16)
-  results := results.push (checkErr "m5d neg tamper #1: H17 neCfg (0x10010082) on H16 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #1: H17 neCfg (0x10010082) on H16 rejected" (do
     tamperM5aTaskReg baseExtH16.hwx baseExtH16.info 0 regNeCfg 0x10010082
   ) "neMatmulCfg")
 
   -- Tamper 2: Bad neCfg low bit (0x00010083)
-  results := results.push (checkErr "m5d neg tamper #2: corrupted neCfg (0x00010083) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #2: corrupted neCfg (0x00010083) rejected" (do
     tamperM5aTaskReg baseExtH16.hwx baseExtH16.info 0 regNeCfg 0x00010083
   ) "neMatmulCfg")
 
   -- Tamper 3: Missing H17 0x400 (h17Dyn) bit in kernelStage when M*B > 1
-  results := results.push (checkErr "m5d neg tamper #3: missing H17 0x400 bit in kernelStage (0x5500) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #3: missing H17 0x400 bit in kernelStage (0x5500) rejected" (do
     let fKs ← findM5aTaskRegOffset baseExtH17.hwx baseExtH17.info 0 regKernelStage
     let orig ← readU32LE baseExtH17.hwx fKs
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelStage (orig &&& (~~~kernelStageH17DynBit))
   ) "h17Dyn")
 
   -- Tamper 4: Spurious H17 0x400 bit on H16 kernelStage
-  results := results.push (checkErr "m5d neg tamper #4: spurious H17 0x400 bit on H16 kernelStage rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #4: spurious H17 0x400 bit on H16 kernelStage rejected" (do
     let fKs ← findM5aTaskRegOffset baseExtH16.hwx baseExtH16.info 0 regKernelStage
     let orig ← readU32LE baseExtH16.hwx fKs
     tamperM5aTaskReg baseExtH16.hwx baseExtH16.info 0 regKernelStage (orig ||| kernelStageH17DynBit)
   ) "h17Dyn")
 
   -- Tamper 5: Wrong common bit 29 (dynKern cleared when M*B > 1)
-  results := results.push (checkErr "m5d neg tamper #5: clearing common bit 29 (dynKern) when M*B > 1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #5: clearing common bit 29 (dynKern) when M*B > 1 rejected" (do
     let fNc ← findM5aTaskRegOffset baseExtH17.hwx baseExtH17.info 0 regNeCommon
     let orig ← readU32LE baseExtH17.hwx fNc
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeCommon (orig &&& (~~~((1 : UInt32) <<< 29)))
   ) "dynKern")
 
   -- Tamper 6: Wrong common bit 2 (lo2 cleared when alignUp(N, 8) <= 64)
-  results := results.push (checkErr "m5d neg tamper #6: wrong common lo2 bit rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #6: wrong common lo2 bit rejected" (do
     let fNc ← findM5aTaskRegOffset baseExtH17.hwx baseExtH17.info 0 regNeCommon
     let orig ← readU32LE baseExtH17.hwx fNc
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeCommon (orig &&& (~~~((1 : UInt32) <<< 2)))
   ) "lo2")
 
   -- Tamper 7: Missing BAR slot-4 relocation on external-input chunkSlot[0] (plain 0x21 instead of slot-4)
-  results := results.push (checkErr "m5d neg tamper #7: external-input chunkSlot[0] without BAR slot-4 relocation rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #7: external-input chunkSlot[0] without BAR slot-4 relocation rejected" (do
     let textBytes ← readSlice baseExtH17.hwx baseExtH17.info.textSection.offset.toNat baseExtH17.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     let td ← rebuildDynTask tasks[0]! 1 none fun ws =>
@@ -5943,7 +6046,7 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "BAR slot 4 config relocation")
 
   -- Tamper 8: Spurious BAR slot-4 relocation on scratch-produced chunkSlot[0] (0x41 with slot 4)
-  results := results.push (checkErr "m5d neg tamper #8: scratch-produced chunkSlot[0] with BAR slot-4 relocation rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #8: scratch-produced chunkSlot[0] with BAR slot-4 relocation rejected" (do
     let textBytes ← readSlice baseProdH17.hwx baseProdH17.info.textSection.offset.toNat baseProdH17.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     let td0 ← rebuildDynTask tasks[0]! 2
@@ -5962,7 +6065,7 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "plain register write")
 
   -- Tamper 9: Missing 10-word extended header on scratch-produced kernel (9-word header with 0x41)
-  results := results.push (checkErr "m5d neg tamper #9: scratch-produced kernel missing 10-word extended header rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #9: scratch-produced kernel missing 10-word extended header rejected" (do
     let textBytes ← readSlice baseProdH17.hwx baseProdH17.info.textSection.offset.toNat baseProdH17.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     let td0 ← rebuildDynTask tasks[0]! 2
@@ -5980,7 +6083,7 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "10-word extended header")
 
   -- Tamper 10: Spurious 10-word extended header on external-input kernel
-  results := results.push (checkErr "m5d neg tamper #10: external-input kernel with spurious 10-word extended header rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #10: external-input kernel with spurious 10-word extended header rejected" (do
     let g2 ← Vane.Graph.compileGraph {
       target := .h17, defaultPlacement := .dram
       inputs := #[
@@ -6009,7 +6112,7 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "forbids 10-word extended header")
 
   -- Tamper 11: Spurious 10-word extended header on non-matmul task (neView)
-  results := results.push (checkErr "m5d neg tamper #11: 10-word extended header on non-matmul (neView) task rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #11: 10-word extended header on non-matmul (neView) task rejected" (do
     let textBytes ← readSlice baseProdH17.hwx baseProdH17.info.textSection.offset.toNat baseProdH17.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     let td0 ← rebuildDynTask tasks[0]! 2 (extProdOverride := some (some 0))
@@ -6027,7 +6130,7 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "expected 9-word header")
 
   -- Tamper 12: Invalid producerTaskId >= taskId in 10-word extended header (`hdr[9] = taskId`)
-  results := results.push (checkErr "m5d neg tamper #12: extended header producerTaskId >= taskId rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #12: extended header producerTaskId >= taskId rejected" (do
     let textBytes ← readSlice baseProdH17.hwx baseProdH17.info.textSection.offset.toNat baseProdH17.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     let fHdr9 := baseProdH17.info.textSection.offset.toNat + tasks[1]!.startOffset + 4 * 9
@@ -6038,7 +6141,7 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "must be < taskId")
 
   -- Tamper 13: Extended header producerTaskId pointing to a non-ordering earlier task (S5 [kernelRaw] hazard)
-  results := results.push (checkErr "m5d neg tamper #13: wrong producerTaskId in extended header rejected by S5 [kernelRaw]" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #13: wrong producerTaskId in extended header rejected by S5 [kernelRaw]" (do
     -- Task 0: pe1 abs on B (writes scratch slot 0), Task 1: pe1 abs on A (writes scratch slot 1),
     -- Task 2: matmul reads A from slot 1 (producer=1) and B from slot 0.
     -- Tamper task 2's extProducerTask from 1 down to 0: task 1 writes slot 1 AFTER task 0, so hbEq 1 0 is false!
@@ -6064,12 +6167,12 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "[kernelRaw]")
 
   -- Tamper 14: Kernel DMA out-of-bounds (kernelBaseLo shifted past surface span)
-  results := results.push (checkErr "m5d neg tamper #14: kernel DMA out-of-bounds (kernelBaseLo shifted) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #14: kernel DMA out-of-bounds (kernelBaseLo shifted) rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelBaseLo 64
   ) "kernel DMA range")
 
   -- Tamper 15: Uninitialized BAR 3 scratch kernel read (kernelBaseLo pointed to unwritten scratch region)
-  results := results.push (checkErr "m5d neg tamper #15: uninitialized BAR 3 scratch kernel read rejected by S5" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #15: uninitialized BAR 3 scratch kernel read rejected by S5" (do
     -- In g3 (b1 writes [0, 2048), a1 writes [2048, 2560)): compile a 3-task graph with an extra unused
     -- tail in scratch by shifting mm's kernelBaseLo to a region never written by any task!
     let textBytes ← readSlice baseProdH17.hwx baseProdH17.info.textSection.offset.toNat baseProdH17.info.textSection.size.toNat
@@ -6092,7 +6195,7 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "uninitialized scratch")
 
   -- Tamper 16: Partially covered BAR 3 scratch kernel read (uninitialized gap in scratch kernel)
-  results := results.push (checkErr "m5d neg tamper #16: partially covered BAR 3 scratch kernel read rejected by S5" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #16: partially covered BAR 3 scratch kernel read rejected by S5" (do
     let textBytes ← readSlice baseProdH17.hwx baseProdH17.info.textSection.offset.toNat baseProdH17.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     let scSec := baseProdH17.info.scratchSection.get!
@@ -6113,30 +6216,30 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "partially covered")
 
   -- Tamper 17: chunkSize > 65536 (64 KiB cap) rejected by verifier
-  results := results.push (checkErr "m5d neg tamper #17: chunkSize > 65536 (Cin=32769) rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #17: chunkSize > 65536 (Cin=32769) rejected by verifier" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regCin 32769
   ) "exceeds hardware limit 65536B")
 
   -- Tamper 18: Non-finite neScale (+Inf and NaN) rejected by verifier
-  results := results.push (checkErr "m5d neg tamper #18a: non-finite neScale (+Inf 0x7c00) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #18a: non-finite neScale (+Inf 0x7c00) rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeScale 0x7c00
   ) "finite fp16")
 
-  results := results.push (checkErr "m5d neg tamper #18b: non-finite neScale (NaN 0x7e00) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #18b: non-finite neScale (NaN 0x7e00) rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeScale 0x7e00
   ) "finite fp16")
 
   -- Tamper 19: Wrong kernelBatchStride (0x5518) and kernelRoundStride (0x551c)
-  results := results.push (checkErr "m5d neg tamper #19a: wrong kernelBatchStride (0x5518) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #19a: wrong kernelBatchStride (0x5518) rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelBatchStride 64
   ) "kernelBatchStride")
 
-  results := results.push (checkErr "m5d neg tamper #19b: wrong kernelRoundStride (0x551c) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #19b: wrong kernelRoundStride (0x551c) rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelRoundStride 64
   ) "kernelRoundStride")
 
   -- Tamper 20: Missing disabled chunkSlot[15] (0x20) on taskId > 0 (carry-over check)
-  results := results.push (checkErr "m5d neg tamper #20: omitted disabled chunkSlot[15] on matmul taskId > 0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #20: omitted disabled chunkSlot[15] on matmul taskId > 0 rejected" (do
     let textBytes ← readSlice baseProdH17.hwx baseProdH17.info.textSection.offset.toNat baseProdH17.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     let td0 ← rebuildDynTask tasks[0]! 2
@@ -6155,7 +6258,7 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "carry-over")
 
   -- Tamper 21: kernelBase pointing to output surface rejected
-  results := results.push (checkErr "m5d neg tamper #21: kernelBase pointing to output surface rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #21: kernelBase pointing to output surface rejected" (do
     let textBytes ← readSlice baseExtH17.hwx baseExtH17.info.textSection.offset.toNat baseExtH17.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     -- Output surface y is BAR slot 8 (barSlotFirstSurface + 2)
@@ -6173,42 +6276,42 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "non-input surface")
 
   -- Tamper 22: Wrong chunkSlot encoding (0x41 on external input)
-  results := results.push (checkErr "m5d neg tamper #22: chunkSlot 0x41 on external-input kernel rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #22: chunkSlot 0x41 on external-input kernel rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 (regChunkSlot 0) 0x0041
   ) "must encode 0x21")
 
   -- Tamper 23: Cout > 16 on ocg = 0 neMatmul rejected (silicon 16-slot limit)
-  results := results.push (checkErr "m5d neg tamper #23a: ocg=0 neMatmul Cout=17 (> 16) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #23a: ocg=0 neMatmul Cout=17 (> 16) rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regCout 17
   ) "exceeds 16 chunk slots")
 
-  results := results.push (checkErr "m5d neg tamper #23b: ocg=0 neMatmul Cout=32 (> 16) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #23b: ocg=0 neMatmul Cout=32 (> 16) rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regCout 32
   ) "exceeds 16 chunk slots")
 
   -- Tamper 24: Bad neOp rejected
-  results := results.push (checkErr "m5d neg tamper #24: bad neOp (0x00103c01) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #24: bad neOp (0x00103c01) rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeOp 0x00103c01
   ) "neOp")
 
   -- Tamper 25: Invalid neTile (ocg != 0, fat != 0, WU != 0) rejected
-  results := results.push (checkErr "m5d neg tamper #25a: neTile ocg=1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #25a: neTile ocg=1 rejected" (do
     let w ← encodeWord neTileLayout #[("ocg", 1), ("fat", 0), ("WU", 0)]
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeTile w
   ) "ocg=0, fat=0, WU=0")
 
-  results := results.push (checkErr "m5d neg tamper #25b: neTile fat=1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #25b: neTile fat=1 rejected" (do
     let w ← encodeWord neTileLayout #[("ocg", 0), ("fat", 1), ("WU", 0)]
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeTile w
   ) "ocg=0, fat=0, WU=0")
 
-  results := results.push (checkErr "m5d neg tamper #25c: neTile WU=1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #25c: neTile WU=1 rejected" (do
     let w ← encodeWord neTileLayout #[("ocg", 0), ("fat", 0), ("WU", 1)]
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeTile w
   ) "ocg=0, fat=0, WU=0")
 
   -- Tamper 26: Under-provisioned 2^F < Mi rejected (M=16 with F=3, logNE=3 => 2^3=8 < 16)
-  results := results.push (checkErr "m5d neg tamper #26: under-provisioned 2^F < Mi (F=3, M=16) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #26: under-provisioned 2^F < Mi (F=3, M=16) rejected" (do
     let textBytes ← readSlice baseExtH17.hwx baseExtH17.info.textSection.offset.toNat baseExtH17.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     let td0 ← rebuildDynTask tasks[0]! 1 none fun ws =>
@@ -6227,7 +6330,7 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "2^F=")
 
   -- Tamper 27: kernelBase targeting static __KERN_0 rejected
-  results := results.push (checkErr "m5d neg tamper #27: kernelBase targeting __KERN_0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #27: kernelBase targeting __KERN_0 rejected" (do
     let textBytes ← readSlice baseExtH17.hwx baseExtH17.info.textSection.offset.toNat baseExtH17.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     -- With 3 surfaces (BAR slots 6, 7, 8) and a static kernel section, __KERN_0 gets BAR slot 9.
@@ -6289,21 +6392,21 @@ private def runM5dTests : IO (Array TestResult) := do
     let _ ← verifyHwxTasksSummary em.hwx em.info (requireKnownTask := true)
     pure ()
 
-  results := results.push (checkErr "m5d neg tamper #28a: Mach-O __KERN_0 reloc on neMatmul kernelBaseLo rejected" (
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #28a: Mach-O __KERN_0 reloc on neMatmul kernelBaseLo rejected" (
     rebuildConvMmWithMmReloc regKernelBaseLo
   ) "Mach-O __KERN_0 relocation")
 
-  results := results.push (checkErr "m5d neg tamper #28b: Mach-O __KERN_0 reloc on neMatmul non-kernelBaseLo reg rejected" (
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #28b: Mach-O __KERN_0 reloc on neMatmul non-kernelBaseLo reg rejected" (
     rebuildConvMmWithMmReloc regSrc1BaseLo
   ) "Mach-O __KERN_0 relocation")
 
   -- Tamper 29: Misaligned kernelBaseLo % 64 != 0 rejected
-  results := results.push (checkErr "m5d neg tamper #29: misaligned kernelBaseLo (32 % 64 != 0) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #29: misaligned kernelBaseLo (32 % 64 != 0) rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelBaseLo 32
   ) "not 64-byte aligned")
 
   -- Tamper 30: Spurious barSlot on non-BAR register rejected
-  results := results.push (checkErr "m5d neg tamper #30: spurious barSlot on non-BAR reg (neScale) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #30: spurious barSlot on non-BAR reg (neScale) rejected" (do
     let textBytes ← readSlice baseExtH17.hwx baseExtH17.info.textSection.offset.toNat baseExtH17.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     let td ← rebuildDynTask tasks[0]! 1 none fun ws =>
@@ -6317,23 +6420,23 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "unexpected BAR slot")
 
   -- Tamper 31: keepLive=1 (0xc1) on final task rejected
-  results := results.push (checkErr "m5d neg tamper #31: keepLive=1 (0xc1) on final scratch-produced task rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #31: keepLive=1 (0xc1) on final scratch-produced task rejected" (do
     let fSlot ← findM5aTaskRegOffset baseProdH17.hwx baseProdH17.info 1 (regChunkSlot 0)
     let orig ← readU32LE baseProdH17.hwx fSlot
     tamperM5aTaskReg baseProdH17.hwx baseProdH17.info 1 (regChunkSlot 0) (orig ||| ((1 : UInt32) <<< 7))
   ) "cannot set keepLive")
 
   -- Tamper 32a & 32b: Wrong chunkOffset[s] and wrong chunkSize[s]
-  results := results.push (checkErr "m5d neg tamper #32a: wrong chunkOffset[1] rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #32a: wrong chunkOffset[1] rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 (regChunkOffset 1) 128
   ) "chunkOffset[1]")
 
-  results := results.push (checkErr "m5d neg tamper #32b: wrong chunkSize[0] rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #32b: wrong chunkSize[0] rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 (regChunkSize 0) 128
   ) "chunkSize[0]")
 
   -- Tamper 33: Offset/size written on inactive chunk slot (slot 8 when M=8) rejected
-  results := results.push (checkErr "m5d neg tamper #33: chunkOffset on inactive slot 8 (M=8) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #33: chunkOffset on inactive slot 8 (M=8) rejected" (do
     let textBytes ← readSlice baseProdH17.hwx baseProdH17.info.textSection.offset.toNat baseProdH17.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     let td0 ← rebuildDynTask tasks[0]! 2
@@ -6352,21 +6455,21 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "inactive chunk slot 8")
 
   -- Tamper 34: neMatmul L2 overflow (> 2 MiB) rejected
-  results := results.push (checkErr "m5d neg tamper #34: neMatmul L2 resBase past 2 MiB rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #34: neMatmul L2 resBase past 2 MiB rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regResBase 0x001fffc0
   ) "exceeds 2 MiB")
 
   -- Tamper 35a & 35b: src1 DMA OOB and res DMA OOB rejected
-  results := results.push (checkErr "m5d neg tamper #35a: neMatmul src1 DMA out-of-bounds rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #35a: neMatmul src1 DMA out-of-bounds rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regSrc1BaseLo 64
   ) "input DMA range")
 
-  results := results.push (checkErr "m5d neg tamper #35b: neMatmul res DMA out-of-bounds rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #35b: neMatmul res DMA out-of-bounds rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regResBaseLo 64
   ) "output DMA range")
 
   -- Tamper 36: Intra-task BAR 3 scratch read/write overlap rejected
-  results := results.push (checkErr "m5d neg tamper #36: intra-task BAR 3 scratch kernel/res overlap rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #36: intra-task BAR 3 scratch kernel/res overlap rejected" (do
     let gIntra ← Vane.Graph.compileGraph {
       target := .h17, defaultPlacement := .dram
       inputs := #[
@@ -6385,7 +6488,7 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "intra-task BAR 3 scratch overlap")
 
   -- Tamper 37: Multi-batch consumer reading single-batch scratch producer with depKind=2 rejected ([multiBatchRaw])
-  results := results.push (checkErr "m5d neg tamper #37: multi-batch matmul consumer depKind=2 rejected by [multiBatchRaw]" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #37: multi-batch matmul consumer depKind=2 rejected by [multiBatchRaw]" (do
     let gMbCons ← Vane.Graph.compileGraph {
       target := .h17, defaultPlacement := .dram
       inputs := #[
@@ -6404,7 +6507,7 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "[multiBatchRaw]")
 
   -- Tamper 38: Coalesced 2-word BAR-4 record for chunkSlot[0..1] rejected (single-word granularity)
-  results := results.push (checkErr "m5d neg tamper #38: multi-word BAR-4 chunkSlot[0..1] record rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #38: multi-word BAR-4 chunkSlot[0..1] record rejected" (do
     let textBytes ← readSlice baseExtH17.hwx baseExtH17.info.textSection.offset.toNat baseExtH17.info.textSection.size.toNat
     let tasks ← decodeTaskStream .h17 textBytes
     let td0 ← rebuildDynTask tasks[0]! 1
@@ -6429,11 +6532,11 @@ private def runM5dTests : IO (Array TestResult) := do
   ) "single-word BAR slot 4")
 
   -- Tamper 39: Invalid resDmaNStride (< M * rowBN) rejected
-  results := results.push (checkErr "m5d neg tamper #39: invalid resDmaNStride (< M * rowBN) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m5d neg tamper #39: invalid resDmaNStride (< M * rowBN) rejected" (do
     tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regResDmaNStride 64
   ) "resDmaNStride")
 
-  pure results
+  runTasks parallel tasks
 
 -- ============================================================================
 -- Milestone 7B: Lean-Native SafeTensors, ONNX Proto3 & Transformer Frontend Tests
@@ -6559,11 +6662,11 @@ private def verifyCompiledOnnx (co : CompiledOnnx) : Except String TaskVerifySum
     throw s!"verified task count {s.total} != compiled taskCount {co.compiled.taskCount}"
   pure s
 
-private def runM7bTests : IO (Array TestResult) := do
-  let mut results : Array TestResult := #[]
+private def runM7bTests (parallel : Bool := true) : IO (Array TestResult) := do
+  let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. SafeTensors round-trip & dtype decoding (F16, BF16, F32, F64, I64, I32, BOOL)
-  results := results.push (checkOk "m7b safetensors: write/parse round-trip across F16, BF16, F32, F64, I64, I32, BOOL" (do
+  tasks := tasks.push (fun () => checkOk "m7b safetensors: write/parse round-trip across F16, BF16, F32, F64, I64, I32, BOOL" (do
     let blob ← writeSafeTensors #[
       { name := "w_f16", dtype := "F16", shape := #[2, 2], data := mkF16Bytes #[0.5, -1.0, 2.0, 0.25] },
       { name := "w_bf16", dtype := "BF16", shape := #[2], data := mkBF16Bytes #[1.5, -0.5] },
@@ -6594,33 +6697,33 @@ private def runM7bTests : IO (Array TestResult) := do
   ))
 
   -- 2. SafeTensors negative tests
-  results := results.push (checkErr "m7b neg safetensors: truncated header (< 8B) rejected" (
+  tasks := tasks.push (fun () => checkErr "m7b neg safetensors: truncated header (< 8B) rejected" (
     parseSafeTensors (ByteArray.mk #[1, 2, 3])
   ) "truncated")
 
-  results := results.push (checkErr "m7b neg safetensors: header_len == 0 rejected" (
+  tasks := tasks.push (fun () => checkErr "m7b neg safetensors: header_len == 0 rejected" (
     parseSafeTensors (pushU64LE ByteArray.empty 0)
   ) "header_len must be > 0")
 
-  results := results.push (checkErr "m7b neg safetensors: header_len > 100 MiB rejected" (
+  tasks := tasks.push (fun () => checkErr "m7b neg safetensors: header_len > 100 MiB rejected" (
     parseSafeTensors (pushU64LE ByteArray.empty (maxHeaderBytes + 1).toUInt64)
   ) "exceeds limit")
 
-  results := results.push (checkErr "m7b neg safetensors: strict mode rejects overlapping spans" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg safetensors: strict mode rejects overlapping spans" (do
     let hdr := "{\"a\":{\"dtype\":\"F16\",\"shape\":[2],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"F16\",\"shape\":[2],\"data_offsets\":[2,6]}}"
     let hBytes := hdr.toUTF8
     let buf := (pushU64LE ByteArray.empty hBytes.size.toUInt64) ++ hBytes ++ zeroBytes 6
     parseSafeTensors buf { strict := true }
   ) "overlapping")
 
-  results := results.push (checkErr "m7b neg safetensors: span != shape * dtypeBytes rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg safetensors: span != shape * dtypeBytes rejected" (do
     let hdr := "{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,4]}}"
     let hBytes := hdr.toUTF8
     let buf := (pushU64LE ByteArray.empty hBytes.size.toUInt64) ++ hBytes ++ zeroBytes 4
     parseSafeTensors buf
   ) "byte span")
 
-  results := results.push (checkErr "m7b neg safetensors: NaN weight rejected on toFp16" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg safetensors: NaN weight rejected on toFp16" (do
     let mut badF16 := ByteArray.empty
     badF16 := pushU16LE badF16 f16QNaN
     let blob ← writeSafeTensors #[{ name := "nan_w", dtype := "F16", shape := #[1], data := badF16 }]
@@ -6628,14 +6731,14 @@ private def runM7bTests : IO (Array TestResult) := do
     sf.toFp16 "nan_w"
   ) "non-finite")
 
-  results := results.push (checkErr "m7b neg safetensors: F32 overflow (> 65504) rejected on toFp16" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg safetensors: F32 overflow (> 65504) rejected on toFp16" (do
     let blob ← writeSafeTensors #[{ name := "big_w", dtype := "F32", shape := #[1], data := mkF32Bytes #[100000.0] }]
     let sf ← parseSafeTensors blob
     sf.toFp16 "big_w"
   ) "overflows fp16")
 
   -- 3. ONNX Proto3 decoder unit & negative tests (including FLOAT16 in int32_data, depth > 32, bad wire types)
-  results := results.push (checkOk "m7b onnx proto3: FLOAT16 int32_data + raw_data + packed/unpacked fields" (do
+  tasks := tasks.push (fun () => checkOk "m7b onnx proto3: FLOAT16 int32_data + raw_data + packed/unpacked fields" (do
     let tF16 := pbF16Int32Tensor "w16" #[2] #[floatToF16 1.5, floatToF16 (-0.25)]
     let tRaw := pbF32Tensor "w32" #[2] #[0.5, 2.0] (useRaw := true)
     let gb := pbGraph "g" #[pbVI "x" #[1, 2, 1, 1]] #[pbVI "y" #[1, 2, 1, 1]] #[tF16, tRaw] #[]
@@ -6648,19 +6751,19 @@ private def runM7bTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m7b neg onnx proto3: unsupported wire type 3 rejected" (
+  tasks := tasks.push (fun () => checkErr "m7b neg onnx proto3: unsupported wire type 3 rejected" (
     parseOnnx (ByteArray.mk #[((1 : UInt8) <<< 3) ||| 3])
   ) "unsupported wire type")
 
-  results := results.push (checkErr "m7b neg onnx proto3: truncated varint rejected" (
+  tasks := tasks.push (fun () => checkErr "m7b neg onnx proto3: truncated varint rejected" (
     parseOnnx (ByteArray.mk #[0x08, 0x80])
   ) "truncated varint")
 
-  results := results.push (checkErr "m7b neg onnx proto3: missing graph rejected" (
+  tasks := tasks.push (fun () => checkErr "m7b neg onnx proto3: missing graph rejected" (
     parseOnnx (ProtoBuilder.empty.writeInt64 1 9).bytes
   ) "missing graph")
 
-  results := results.push (checkErr "m7b neg onnx proto3: nesting depth > 32 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg onnx proto3: nesting depth > 32 rejected" (do
     -- Nest GraphProto -> NodeProto -> AttributeProto.g -> GraphProto 15 times (> 32 message levels)
     let mut g := ProtoBuilder.empty.writeString 2 "leaf"
     for _ in [:15] do
@@ -6671,7 +6774,7 @@ private def runM7bTests : IO (Array TestResult) := do
     parseOnnx m.bytes
   ) "recursion depth limit")
 
-  results := results.push (checkErr "m7b neg onnx: EXTERNAL data_location without SafeTensors override rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg onnx: EXTERNAL data_location without SafeTensors override rejected" (do
     let gb := pbGraph "ext_g" #[pbVI "x" #[1, 4, 4, 4]] #[pbVI "y" #[1, 4, 4, 4]]
       #[pbExternalTensor "w" #[4, 4, 1, 1]]
       #[pbNode "Conv" "c0" #["x", "w"] #["y"]]
@@ -6704,7 +6807,7 @@ private def runM7bTests : IO (Array TestResult) := do
     pbWrapModel 17 gb
 
   for tgt in #[Target.h16, Target.h17] do
-    results := results.push (checkOk s!"m7b ({tgt.name}): ResNet residual (Conv3x3+BN+Relu+Conv1x1+Add, fused & --no-fuse)" (do
+    tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): ResNet residual (Conv3x3+BN+Relu+Conv1x1+Add, fused & --no-fuse)" (do
       let m ← parseOnnx resnetOnnxBytes
       let co ← compileOnnx m { target := tgt, inputShapes := #[("x", { c := 16, h := 8, w := 8 })] }
       let _ ← verifyCompiledOnnx co
@@ -6735,7 +6838,7 @@ private def runM7bTests : IO (Array TestResult) := do
     pbWrapModel 17 gb
 
   for tgt in #[Target.h16, Target.h17] do
-    results := results.push (checkOk s!"m7b ({tgt.name}): Silu-pattern + MaxPool + AvgPool + GAP + Softmax" (do
+    tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): Silu-pattern + MaxPool + AvgPool + GAP + Softmax" (do
       let m ← parseOnnx poolRedSoftBytes
       let co ← compileOnnx m { target := tgt }
       let _ ← verifyCompiledOnnx co
@@ -6765,7 +6868,7 @@ private def runM7bTests : IO (Array TestResult) := do
     pbWrapModel 17 gb
 
   for tgt in #[Target.h16, Target.h17] do
-    results := results.push (checkOk s!"m7b ({tgt.name}): MLP (Gemm transB=1 + Relu + static MatMul+Add+Sigmoid + Log)" (do
+    tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): MLP (Gemm transB=1 + Relu + static MatMul+Add+Sigmoid + Log)" (do
       let m ← parseOnnx mlpBytes
       let co ← compileOnnx m { target := tgt }
       let _ ← verifyCompiledOnnx co
@@ -6819,7 +6922,7 @@ private def runM7bTests : IO (Array TestResult) := do
     pbWrapModel 17 gb
 
   for tgt in #[Target.h16, Target.h17] do
-    results := results.push (checkOk s!"m7b ({tgt.name}): Multi-Head SDPA 4D (fused Transpose+Div scale & --no-fuse), 3D, and head-stacked" (do
+    tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): Multi-Head SDPA 4D (fused Transpose+Div scale & --no-fuse), 3D, and head-stacked" (do
       let m4 ← parseOnnx sdpa4DBytes
       let co4 ← compileOnnx m4 { target := tgt }
       let s4 ← verifyCompiledOnnx co4
@@ -6910,7 +7013,7 @@ private def runM7bTests : IO (Array TestResult) := do
     pure ()
 
   for tgt in #[Target.h16, Target.h17] do
-    results := results.push (checkOk s!"m7b ({tgt.name}): Pre-LN Multi-Head Transformer Block with SafeTensors weights" (
+    tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): Pre-LN Multi-Head Transformer Block with SafeTensors weights" (
       transformerBlockTest tgt
     ))
 
@@ -6931,7 +7034,7 @@ private def runM7bTests : IO (Array TestResult) := do
     pbWrapModel 17 gb
 
   for tgt in #[Target.h16, Target.h17] do
-    results := results.push (checkOk s!"m7b ({tgt.name}): Unfused RMSNorm (Pow 2.0, -0.5, 1.0 elision)" (do
+    tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): Unfused RMSNorm (Pow 2.0, -0.5, 1.0 elision)" (do
       let m ← parseOnnx rmsNormBytes
       let co ← compileOnnx m { target := tgt }
       let _ ← verifyCompiledOnnx co
@@ -6940,7 +7043,7 @@ private def runM7bTests : IO (Array TestResult) := do
       pure ()
     ))
 
-  results := results.push (checkOk "m7b (h17): Pow(0.5) -> sqrt and Pow(-1.0) -> inverse" (do
+  tasks := tasks.push (fun () => checkOk "m7b (h17): Pow(0.5) -> sqrt and Pow(-1.0) -> inverse" (do
     let gb := pbGraph "pow_misc"
       #[pbVI "x" #[1, 8, 4, 8]]
       #[pbVI "y" #[1, 8, 4, 8]]
@@ -6955,7 +7058,7 @@ private def runM7bTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m7b neg: unsupported Pow(x, 3.0) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg: unsupported Pow(x, 3.0) rejected" (do
     let gb := pbGraph "pow_bad"
       #[pbVI "x" #[1, 8, 4, 8]]
       #[pbVI "y" #[1, 8, 4, 8]]
@@ -6995,7 +7098,7 @@ private def runM7bTests : IO (Array TestResult) := do
     pbWrapModel opset gb
 
   for tgt in #[Target.h16, Target.h17] do
-    results := results.push (checkOk s!"m7b ({tgt.name}): U-Net Conv->Split->Conv->Concat (opset 11, 13, 18, default views)" (do
+    tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): U-Net Conv->Split->Conv->Concat (opset 11, 13, 18, default views)" (do
       for (opset, mode) in #[(11, 0), (13, 1), (18, 2)] do
         let m ← parseOnnx (mkUNetSplitBytes opset mode)
         let co ← compileOnnx m { target := tgt } -- allowViewOps := true by default!
@@ -7004,12 +7107,12 @@ private def runM7bTests : IO (Array TestResult) := do
       pure ()
     ))
 
-  results := results.push (checkErr "m7b neg: U-Net Split/Concat rejected when --allow-view-ops=false" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg: U-Net Split/Concat rejected when --allow-view-ops=false" (do
     let m ← parseOnnx (mkUNetSplitBytes 18 2)
     lowerOnnx m { allowViewOps := false }
   ) "--allow-view-ops=true")
 
-  results := results.push (checkErr "m7b neg: W-axis Split with misaligned start offset (16 % 32 != 0) rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg: W-axis Split with misaligned start offset (16 % 32 != 0) rejected" (do
     let gb := pbGraph "w_split_bad"
       #[pbVI "x" #[1, 4, 4, 32]]
       #[pbVI "y" #[1, 4, 4, 32]]
@@ -7024,7 +7127,7 @@ private def runM7bTests : IO (Array TestResult) := do
 
   -- 11. LayerNormalization along C (H=W=1, non-uniform affine) and along W (uniform & runtime affine)
   for tgt in #[Target.h16, Target.h17] do
-    results := results.push (checkOk s!"m7b ({tgt.name}): LayerNormalization along C (H=W=1, non-uniform) and W (uniform & runtime)" (do
+    tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): LayerNormalization along C (H=W=1, non-uniform) and W (uniform & runtime)" (do
       -- Along C on [1, 16, 1, 1] (true ONNX suffix [16, 1, 1] semantics) with non-uniform constant scale & bias
       let scaleC := Array.ofFn (n := 16) fun i => 0.8 + 0.02 * Float.ofNat i.val
       let biasC := Array.ofFn (n := 16) fun i => -0.1 + 0.01 * Float.ofNat i.val
@@ -7058,7 +7161,7 @@ private def runM7bTests : IO (Array TestResult) := do
     ))
 
   -- 12. Gelu(approximate): "", "none" accepted; "tanh" (standalone & fused) and invalid explicitly rejected
-  results := results.push (checkOk "m7b: Gelu(approximate) '' and 'none' (exact erf)" (do
+  tasks := tasks.push (fun () => checkOk "m7b: Gelu(approximate) '' and 'none' (exact erf)" (do
     for approx in #["", "none"] do
       let attrs := if approx.isEmpty then #[] else #[pbAttrString "approximate" approx]
       let gb := pbGraph "gelu_exact" #[pbVI "x" #[1, 8, 4, 8]] #[pbVI "y" #[1, 8, 4, 8]] #[]
@@ -7070,14 +7173,14 @@ private def runM7bTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m7b neg: standalone Gelu(approximate='tanh') rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg: standalone Gelu(approximate='tanh') rejected" (do
     let gb := pbGraph "gelu_tanh" #[pbVI "x" #[1, 8, 4, 8]] #[pbVI "y" #[1, 8, 4, 8]] #[]
       #[pbNode "Gelu" "g0" #["x"] #["y"] #[pbAttrString "approximate" "tanh"]]
     let m ← parseOnnx (pbWrapModel 20 gb)
     lowerOnnx m {}
   ) "approximate='tanh' is not supported")
 
-  results := results.push (checkErr "m7b neg: fused Conv+Gelu(approximate='tanh') rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg: fused Conv+Gelu(approximate='tanh') rejected" (do
     let gb := pbGraph "conv_gelu_tanh" #[pbVI "x" #[1, 8, 4, 8]] #[pbVI "y" #[1, 8, 4, 8]]
       #[pbF32Tensor "w" #[8, 8, 1, 1] (mkDetF32 64 0.05)]
       #[
@@ -7088,7 +7191,7 @@ private def runM7bTests : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "approximate='tanh' is not supported")
 
-  results := results.push (checkErr "m7b neg: Gelu(approximate='bad') rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg: Gelu(approximate='bad') rejected" (do
     let gb := pbGraph "gelu_bad" #[pbVI "x" #[1, 8, 4, 8]] #[pbVI "y" #[1, 8, 4, 8]] #[]
       #[pbNode "Gelu" "g0" #["x"] #["y"] #[pbAttrString "approximate" "bad"]]
     let m ← parseOnnx (pbWrapModel 20 gb)
@@ -7096,21 +7199,21 @@ private def runM7bTests : IO (Array TestResult) := do
   ) "unsupported approximate")
 
   -- 13. Negative MatMul constraint checks (inner K mismatch, M > 2048, transposeB N > 128)
-  results := results.push (checkErr "m7b neg matmul: inner K mismatch rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg matmul: inner K mismatch rejected" (do
     let gb := pbGraph "mm_bad_k" #[pbVI "a" #[1, 2, 16, 32], pbVI "b" #[1, 2, 16, 32]] #[pbVI "y" #[1, 2, 16, 32]] #[]
       #[pbNode "MatMul" "mm" #["a", "b"] #["y"]]
     let m ← parseOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "inner dimension mismatch")
 
-  results := results.push (checkErr "m7b neg matmul: M > 2048 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg matmul: M > 2048 rejected" (do
     let gb := pbGraph "mm_big_m" #[pbVI "a" #[1, 1, 2049, 16], pbVI "b" #[1, 1, 16, 16]] #[pbVI "y" #[1, 1, 2049, 16]] #[]
       #[pbNode "MatMul" "mm" #["a", "b"] #["y"]]
     let m ← parseOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "M=2049")
 
-  results := results.push (checkErr "m7b neg matmul: transposeB with N > 128 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg matmul: transposeB with N > 128 rejected" (do
     let gb := pbGraph "mm_big_trb" #[pbVI "a" #[1, 2, 16, 32], pbVI "b" #[1, 2, 129, 32]] #[pbVI "y" #[1, 2, 16, 129]] #[]
       #[
         pbNode "Transpose" "bt" #["b"] #["b_t"] #[pbAttrInts "perm" #[0, 1, 3, 2]],
@@ -7121,7 +7224,7 @@ private def runM7bTests : IO (Array TestResult) := do
   ) "transposeB requires N=129 <= 128")
 
   -- Review regression #1: 4D MatMul must reject folded Transpose with [0,3,2,1] perm
-  results := results.push (checkErr "m7b neg matmul: 4D MatMul rejects folded [0,3,2,1] Transpose perm on RHS" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg matmul: 4D MatMul rejects folded [0,3,2,1] Transpose perm on RHS" (do
     let gb := pbGraph "mm_4d_bad_perm"
       #[pbVI "a" #[1, 4, 16, 4], pbVI "b" #[1, 4, 1, 4]]
       #[pbVI "y" #[1, 4, 16, 4]] #[]
@@ -7134,7 +7237,7 @@ private def runM7bTests : IO (Array TestResult) := do
   ) "4D MatMul RHS folded Transpose perm")
 
   -- Review regression #2: head-stacked MatMul (trA && trB) forces heads=1 (rejects A.C != B.W)
-  results := results.push (checkErr "m7b neg matmul: head-stacked MatMul (trA+trB) rejects multi-head A.C != B.W" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg matmul: head-stacked MatMul (trA+trB) rejects multi-head A.C != B.W" (do
     let gb := pbGraph "mm_hs_bad_trab"
       #[pbVI "a" #[1, 16, 1, 4], pbVI "b" #[1, 8, 1, 8]]
       #[pbVI "y" #[1, 4, 1, 8]] #[]
@@ -7148,7 +7251,7 @@ private def runM7bTests : IO (Array TestResult) := do
   ) "heads=1")
 
   -- Review regression #3: static-weight MatMul rejects 3D [H, M, K] input
-  results := results.push (checkErr "m7b neg matmul: static-weight MatMul rejects 3D [H,M,K] input" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg matmul: static-weight MatMul rejects 3D [H,M,K] input" (do
     let w := pbF32Tensor "w" #[8, 4] (mkDetF32 32 0.05)
     let gb := pbGraph "mm_static_3d" #[pbVI "x" #[2, 4, 8]] #[pbVI "y" #[2, 4, 4]] #[w]
       #[pbNode "MatMul" "mm" #["x", "w"] #["y"]]
@@ -7157,7 +7260,7 @@ private def runM7bTests : IO (Array TestResult) := do
   ) "requires 2D [1,C] or 4D [1,C,H,W]")
 
   -- Review regression #4: Gelu invalid UTF-8 bytes in approximate attribute rejected
-  results := results.push (checkErr "m7b neg gelu: invalid UTF-8 in approximate attribute rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg gelu: invalid UTF-8 in approximate attribute rejected" (do
     let badAttr := ((ProtoBuilder.empty.writeString 1 "approximate").writeBytes 4 (ByteArray.mk #[0xff, 0xfe])).writeInt64 20 attrString
     let gb := pbGraph "gelu_bad_utf8" #[pbVI "x" #[1, 8, 4, 8]] #[pbVI "y" #[1, 8, 4, 8]] #[]
       #[pbNode "Gelu" "g0" #["x"] #["y"] #[badAttr]]
@@ -7166,7 +7269,7 @@ private def runM7bTests : IO (Array TestResult) := do
   ) "invalid UTF-8")
 
   -- 14. External review Blocker 1 regressions: LayerNormalization axis=1 on 4D & Scale/B suffix validation
-  results := results.push (checkErr "m7b neg ln: LayerNormalization(axis=1) on 4D [1,16,4,8] rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg ln: LayerNormalization(axis=1) on 4D [1,16,4,8] rejected" (do
     let gb := pbGraph "ln_c_4d_bad"
       #[pbVI "x" #[1, 16, 4, 8]] #[pbVI "y" #[1, 16, 4, 8]]
       #[pbF32Tensor "g" #[16] (Array.replicate 16 1.0), pbF32Tensor "b" #[16] (Array.replicate 16 0.0)]
@@ -7175,7 +7278,7 @@ private def runM7bTests : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "only supported when H=1 and W=1")
 
-  results := results.push (checkErr "m7b neg ln: LayerNormalization Scale shape [2,8] rejected for C=16" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg ln: LayerNormalization Scale shape [2,8] rejected for C=16" (do
     let gb := pbGraph "ln_bad_scale_sh"
       #[pbVI "x" #[1, 16, 1, 1]] #[pbVI "y" #[1, 16, 1, 1]]
       #[pbF32Tensor "g" #[2, 8] (Array.replicate 16 1.0)]
@@ -7184,7 +7287,7 @@ private def runM7bTests : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "incompatible with normalized suffix")
 
-  results := results.push (checkErr "m7b neg ln: LayerNormalization runtime Scale [1,16,1,1] rejected for axis=-1" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg ln: LayerNormalization runtime Scale [1,16,1,1] rejected for axis=-1" (do
     let gb := pbGraph "ln_bad_rt_scale"
       #[pbVI "x" #[1, 8, 4, 16], pbVI "g" #[1, 16, 1, 1]] #[pbVI "y" #[1, 8, 4, 16]] #[]
       #[pbNode "LayerNormalization" "ln" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
@@ -7193,7 +7296,7 @@ private def runM7bTests : IO (Array TestResult) := do
   ) "incompatible with normalized suffix")
 
   -- 15. External review Blocker 2 regressions: Rank-3 [H,M,K] ops (Concat, Slice, Broadcast, Flatten, Output shape)
-  results := results.push (checkErr "m7b neg rank3: Concat rank-3 axis=1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg rank3: Concat rank-3 axis=1 rejected" (do
     let gb := pbGraph "cat3_ax1"
       #[pbVI "a" #[2, 4, 8], pbVI "b" #[2, 4, 8]] #[pbVI "y" #[2, 8, 8]] #[]
       #[pbNode "Concat" "cat" #["a", "b"] #["y"] #[pbAttrInt "axis" 1]]
@@ -7201,7 +7304,7 @@ private def runM7bTests : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "3D Concat axis 1 not supported")
 
-  results := results.push (checkErr "m7b neg rank3: Concat rank-3 axis=0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg rank3: Concat rank-3 axis=0 rejected" (do
     let gb := pbGraph "cat3_ax0"
       #[pbVI "a" #[2, 4, 8], pbVI "b" #[2, 4, 8]] #[pbVI "y" #[4, 4, 8]] #[]
       #[pbNode "Concat" "cat" #["a", "b"] #["y"] #[pbAttrInt "axis" 0]]
@@ -7209,7 +7312,7 @@ private def runM7bTests : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "3D Concat axis 0 not supported")
 
-  results := results.push (checkErr "m7b neg rank3: Concat rank-3 mismatched (H,M) [2,6,8]+[3,4,8] rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg rank3: Concat rank-3 mismatched (H,M) [2,6,8]+[3,4,8] rejected" (do
     let gb := pbGraph "cat3_bad_hm"
       #[pbVI "a" #[2, 6, 8], pbVI "b" #[3, 4, 8]] #[pbVI "y" #[2, 6, 16]] #[]
       #[pbNode "Concat" "cat" #["a", "b"] #["y"] #[pbAttrInt "axis" 2]]
@@ -7217,7 +7320,7 @@ private def runM7bTests : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "mismatched (H,M)")
 
-  results := results.push (checkOk "m7b rank3: Concat axis=2 and Slice axes=[2] on [2,4,64] compile and verify" (do
+  tasks := tasks.push (fun () => checkOk "m7b rank3: Concat axis=2 and Slice axes=[2] on [2,4,64] compile and verify" (do
     let gbCat := pbGraph "cat3_ax2"
       #[pbVI "a" #[2, 4, 32], pbVI "b" #[2, 4, 32]] #[pbVI "y" #[2, 4, 64]] #[]
       #[pbNode "Concat" "cat" #["a", "b"] #["y"] #[pbAttrInt "axis" 2]]
@@ -7237,7 +7340,7 @@ private def runM7bTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m7b neg rank3: Slice rank-3 axes=[1] rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg rank3: Slice rank-3 axes=[1] rejected" (do
     let gb := pbGraph "slice3_ax1"
       #[pbVI "x" #[2, 4, 64]] #[pbVI "y" #[2, 2, 64]]
       #[pbI64Tensor "st" #[1] #[0], pbI64Tensor "en" #[1] #[2], pbI64Tensor "ax" #[1] #[1]]
@@ -7246,7 +7349,7 @@ private def runM7bTests : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "3D Slice axis 1 not supported")
 
-  results := results.push (checkErr "m7b neg rank3: Slice rank-3 axes=[-2] rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg rank3: Slice rank-3 axes=[-2] rejected" (do
     let gb := pbGraph "slice3_axneg2"
       #[pbVI "x" #[2, 4, 64]] #[pbVI "y" #[2, 2, 64]]
       #[pbI64Tensor "st" #[1] #[0], pbI64Tensor "en" #[1] #[2], pbI64Tensor "ax" #[1] #[-2]]
@@ -7255,7 +7358,7 @@ private def runM7bTests : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "3D Slice axis -2 not supported")
 
-  results := results.push (checkErr "m7b neg rank3: Slice rank-3 axes=[3] out of range rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg rank3: Slice rank-3 axes=[3] out of range rejected" (do
     let gb := pbGraph "slice3_ax3"
       #[pbVI "x" #[2, 4, 64]] #[pbVI "y" #[2, 4, 32]]
       #[pbI64Tensor "st" #[1] #[0], pbI64Tensor "en" #[1] #[32], pbI64Tensor "ax" #[1] #[3]]
@@ -7264,7 +7367,7 @@ private def runM7bTests : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "out of range [0,2]")
 
-  results := results.push (checkErr "m7b neg rank3: elementwise broadcast [3,1,4]+[1,3,4] rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg rank3: elementwise broadcast [3,1,4]+[1,3,4] rejected" (do
     let gb := pbGraph "bcast3_bad"
       #[pbVI "a" #[3, 1, 4], pbVI "b" #[1, 3, 4]] #[pbVI "y" #[3, 3, 4]] #[]
       #[pbNode "Add" "add0" #["a", "b"] #["y"]]
@@ -7272,7 +7375,7 @@ private def runM7bTests : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "incompatible with ANE physical layout")
 
-  results := results.push (checkErr "m7b neg rank3: elementwise [2,3,4]+[3,2,4] rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg rank3: elementwise [2,3,4]+[3,2,4] rejected" (do
     let gb := pbGraph "bcast3_bad2"
       #[pbVI "a" #[2, 3, 4], pbVI "b" #[3, 2, 4]] #[pbVI "y" #[2, 3, 4]] #[]
       #[pbNode "Add" "add0" #["a", "b"] #["y"]]
@@ -7280,7 +7383,7 @@ private def runM7bTests : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "incompatible ONNX broadcast shapes")
 
-  results := results.push (checkOk "m7b rank3: elementwise [2,3,4]+[1,1,4] compiles and verifies" (do
+  tasks := tasks.push (fun () => checkOk "m7b rank3: elementwise [2,3,4]+[1,1,4] compiles and verifies" (do
     let gb := pbGraph "bcast3_ok"
       #[pbVI "a" #[2, 3, 4], pbVI "b" #[1, 1, 4]] #[pbVI "y" #[2, 3, 4]] #[]
       #[pbNode "Add" "add0" #["a", "b"] #["y"]]
@@ -7290,7 +7393,7 @@ private def runM7bTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m7b neg rank3: Flatten rank-3 [2,4,8] axis=1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg rank3: Flatten rank-3 [2,4,8] axis=1 rejected" (do
     let gb := pbGraph "flat3_bad"
       #[pbVI "x" #[2, 4, 8]] #[pbVI "y" #[2, 32]] #[]
       #[pbNode "Flatten" "fl" #["x"] #["y"] #[pbAttrInt "axis" 1]]
@@ -7298,7 +7401,7 @@ private def runM7bTests : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "batch dimension 2 != 1")
 
-  results := results.push (checkOk "m7b rank3: Flatten [1,8,1] axis=1 -> [1,8] compiles and verifies" (do
+  tasks := tasks.push (fun () => checkOk "m7b rank3: Flatten [1,8,1] axis=1 -> [1,8] compiles and verifies" (do
     let gb := pbGraph "flat3_ok"
       #[pbVI "x" #[1, 8, 1]] #[pbVI "y" #[1, 8]] #[]
       #[pbNode "Flatten" "fl" #["x"] #["y"] #[pbAttrInt "axis" 1]]
@@ -7308,7 +7411,7 @@ private def runM7bTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m7b neg output shape: declared output dim mismatch rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg output shape: declared output dim mismatch rejected" (do
     let gb := pbGraph "out_sh_bad"
       #[pbVI "x" #[1, 8, 4, 4]] #[pbVI "y" #[1, 4, 4, 4]] #[]
       #[pbNode "Relu" "r0" #["x"] #["y"]]
@@ -7316,7 +7419,7 @@ private def runM7bTests : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "declared output dim[1]=4")
 
-  results := results.push (checkErr "m7b neg output shape: declared output rank mismatch rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg output shape: declared output rank mismatch rejected" (do
     let gb := pbGraph "out_rk_bad"
       #[pbVI "x" #[1, 8, 1, 1]] #[pbVI "y" #[1, 8]] #[]
       #[pbNode "Relu" "r0" #["x"] #["y"]]
@@ -7325,54 +7428,54 @@ private def runM7bTests : IO (Array TestResult) := do
   ) "declared output rank 2")
 
   -- 16. Ported parser & lowering regression guards
-  results := results.push (checkErr "m7b neg onnx proto3: varint overflow (10th byte = 0x02) rejected" (
+  tasks := tasks.push (fun () => checkErr "m7b neg onnx proto3: varint overflow (10th byte = 0x02) rejected" (
     readVarint { buf := ByteArray.mk #[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02], pos := 0 }
   ) "varint overflow")
 
-  results := results.push (checkErr "m7b neg onnx proto3: truncated length-delimited field rejected" (
+  tasks := tasks.push (fun () => checkErr "m7b neg onnx proto3: truncated length-delimited field rejected" (
     -- Field 2 (producer_name, wire type 2 = bytes), length 10, only 2 bytes present
     parseOnnx (ByteArray.mk #[0x12, 0x0a, 0x01, 0x02])
   ) "exceeds remaining")
 
-  results := results.push (checkErr "m7b neg safetensors: header_len = 2^64 - 1 rejected" (
+  tasks := tasks.push (fun () => checkErr "m7b neg safetensors: header_len = 2^64 - 1 rejected" (
     parseSafeTensors ((pushU64LE ByteArray.empty 0xffffffffffffffff) ++ zeroBytes 8)
   ) "exceeds limit")
 
-  results := results.push (checkErr "m7b neg safetensors: header_len past EOF rejected" (
+  tasks := tasks.push (fun () => checkErr "m7b neg safetensors: header_len past EOF rejected" (
     parseSafeTensors ((pushU64LE ByteArray.empty 64) ++ zeroBytes 8)
   ) "exceeds remaining file size")
 
-  results := results.push (checkErr "m7b neg safetensors: data offset past EOF rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg safetensors: data offset past EOF rejected" (do
     let hdr := "{\"w\":{\"dtype\":\"F16\",\"shape\":[4],\"data_offsets\":[0,8]}}"
     let hBytes := hdr.toUTF8
     parseSafeTensors ((pushU64LE ByteArray.empty hBytes.size.toUInt64) ++ hBytes ++ zeroBytes 4)
   ) "exceeds data section size")
 
-  results := results.push (checkErr "m7b neg safetensors: begin > end rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg safetensors: begin > end rejected" (do
     let hdr := "{\"w\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[4,2]}}"
     let hBytes := hdr.toUTF8
     parseSafeTensors ((pushU64LE ByteArray.empty hBytes.size.toUInt64) ++ hBytes ++ zeroBytes 8)
   ) "begin 4 > end 2")
 
-  results := results.push (checkErr "m7b neg safetensors: shape-product overflow rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg safetensors: shape-product overflow rejected" (do
     let hdr := "{\"w\":{\"dtype\":\"F32\",\"shape\":[3037000500,3037000500],\"data_offsets\":[0,0]}}"
     let hBytes := hdr.toUTF8
     parseSafeTensors ((pushU64LE ByteArray.empty hBytes.size.toUInt64) ++ hBytes)
   ) "overflow")
 
-  results := results.push (checkErr "m7b neg safetensors: trailing non-JSON garbage rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg safetensors: trailing non-JSON garbage rejected" (do
     let hdr := "{\"w\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}} GARBAGE"
     let hBytes := hdr.toUTF8
     parseSafeTensors ((pushU64LE ByteArray.empty hBytes.size.toUInt64) ++ hBytes ++ zeroBytes 2)
   ) "invalid JSON")
 
-  results := results.push (checkErr "m7b neg safetensors: trailing JSON object rejected" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg safetensors: trailing JSON object rejected" (do
     let hdr := "{\"w\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}{\"extra\":1}"
     let hBytes := hdr.toUTF8
     parseSafeTensors ((pushU64LE ByteArray.empty hBytes.size.toUInt64) ++ hBytes ++ zeroBytes 2)
   ) "invalid JSON")
 
-  results := results.push (checkOk "m7b fusion guard: multi-consumer Conv+Relu, Conv+BN, and graph-output Conv not fused" (do
+  tasks := tasks.push (fun () => checkOk "m7b fusion guard: multi-consumer Conv+Relu, Conv+BN, and graph-output Conv not fused" (do
     let w := pbF32Tensor "w" #[2, 2, 1, 1] #[1.0, 0.0, 0.0, 1.0]
     -- Multi-consumer Conv -> Relu + Add(r_out, c_out)
     let gbMcRelu := pbGraph "mc_relu"
@@ -7416,7 +7519,7 @@ private def runM7bTests : IO (Array TestResult) := do
     pure ()
   ))
 
-  results := results.push (checkErr "m7b neg fusion guard: MatMul+Add spatial [1,1,2,2] constant not misfolded as channel bias" (do
+  tasks := tasks.push (fun () => checkErr "m7b neg fusion guard: MatMul+Add spatial [1,1,2,2] constant not misfolded as channel bias" (do
     let gb := pbGraph "mm_spatial_add"
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 4, 2, 2]]
       #[
@@ -7431,7 +7534,7 @@ private def runM7bTests : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "non-scalar constant")
 
-  pure results
+  runTasks parallel tasks
 
 -- ===========================================================================
 -- Milestone 8A Tests: Native NE Weight Quantization (int8, uint8, int4, uint4, pal*)
@@ -7459,11 +7562,11 @@ private def mkConstBiasBytes (cout : Nat) (val : Float) : ByteArray := Id.run do
     bs := pushU16LE bs h
   return bs
 
-private def runM8aTests : IO (Array TestResult) := do
-  let mut results : Array TestResult := #[]
+private def runM8aTests (parallel : Bool := true) : IO (Array TestResult) := do
+  let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Unit tests: packBitsLSB / unpackBitsLSB round-trip across widths {1, 2, 4, 6, 8}
-  results := results.push (checkOk "m8a: packBitsLSB / unpackBitsLSB lossless round-trip for widths {1, 2, 4, 6, 8}" (do
+  tasks := tasks.push (fun () => checkOk "m8a: packBitsLSB / unpackBitsLSB lossless round-trip for widths {1, 2, 4, 6, 8}" (do
     for w in #[1, 2, 4, 6, 8] do
       let mask : UInt8 := (((1 : Nat) <<< w) - 1).toUInt8
       for cnt in #[0, 1, 2, 3, 5, 7, 8, 9, 13, 16, 33] do
@@ -7487,7 +7590,7 @@ private def runM8aTests : IO (Array TestResult) := do
   ))
 
   -- 2. Unit tests: computePexp & computeBiasShift exact thresholds
-  results := results.push (checkOk "m8a: computePexp and computeBiasShift exact thresholds" (do
+  tasks := tasks.push (fun () => checkOk "m8a: computePexp and computeBiasShift exact thresholds" (do
     if Vane.Quant.computePexp #[0.0625] != 0 then
       throw "computePexp(0.0625) != 0"
     if Vane.Quant.computePexp #[ldexp 1.0 (-16)] != 0 then
@@ -7506,7 +7609,7 @@ private def runM8aTests : IO (Array TestResult) := do
 
   -- 3. Positive H16 & H17: int8 (per-tensor, per-channel, per-channel+ZP, tiny scale pexp>0, biasShift>0)
   for tgt in Target.all do
-    results := results.push (checkOk s!"m8a ({tgt.name}): int8 per-tensor, per-channel, per-channel+ZP, pexp>0, biasShift>0 compile & verify" (do
+    tasks := tasks.push (fun () => checkOk s!"m8a ({tgt.name}): int8 per-tensor, per-channel, per-channel+ZP, pexp>0, biasShift>0 compile & verify" (do
       let sh : Conv1x1Shape := { h := 8, w := 16, cin := 32, cout := 32 }
       let bias32 := mkM5aBias 32
       -- per-tensor
@@ -7573,7 +7676,7 @@ private def runM8aTests : IO (Array TestResult) := do
     ))
 
     -- 4. Positive H16 & H17: uint8+ZP, int4 (bias, nobias, 3x3 same & valid), uint4+ZP, pal1/2/4/6/8
-    results := results.push (checkOk s!"m8a ({tgt.name}): uint8+ZP, int4 (1x1/3x3), uint4+ZP, and pal1/pal2/pal4/pal6/pal8 compile & verify" (do
+    tasks := tasks.push (fun () => checkOk s!"m8a ({tgt.name}): uint8+ZP, int4 (1x1/3x3), uint4+ZP, and pal1/pal2/pal4/pal6/pal8 compile & verify" (do
       let sh : Conv1x1Shape := { h := 8, w := 16, cin := 32, cout := 32 }
       let bias32 := mkM5aBias 32
 
@@ -7632,50 +7735,63 @@ private def runM8aTests : IO (Array TestResult) := do
     ))
 
     -- 5. Positive H16 & H17: wide-Cout auto-output-split quantized linear & weight compression ratio
-    results := results.push (checkOk s!"m8a ({tgt.name}): wide-Cout auto-split linear (256->640 int4) & compression ratio" (do
+    tasks := tasks.push (fun () => checkOk s!"m8a ({tgt.name}): wide-Cout auto-split linear (256->640 int4) & compression ratio" (do
       let qWide : Vane.Quant.QuantWeightSpec := {
         format := .int4, codes := mkQuantCodes (640 * 256) 16 12, scales := mkQuantScales 640 0.0625
       }
-      let cWide ← compileLinearQuant tgt 16 256 640 qWide (some (mkM5aBias 640)) 1 true
-      if cWide.slices.size < 2 then
-        throw s!"{tgt.name}: expected wide 256->640 to split into >= 2 slices, got {cWide.slices}"
-      if cWide.slices.foldl (· + ·) 0 != 640 then
-        throw s!"{tgt.name}: split slice sum != 640"
-      matrixVerify tgt cWide.hwx cWide.sections { total := cWide.slices.size, neConv := cWide.slices.size, neAct := 0, peOp := 0 }
-      -- Verify mixed-biasShift split linear: slice 0 has biasShift=1, later slices explicitly reset 0x490c=0
+      let expectedSlices ← chooseConv1x1OutputSlicesQuant tgt 1 16 256 640 qWide true
+      if expectedSlices.size < 2 then
+        throw s!"{tgt.name}: expected wide 256->640 to split into >= 2 slices, got {expectedSlices}"
+      let slice0 := expectedSlices[0]!
       let mixedScales : Array Float := Array.ofFn (n := 640) fun i =>
-        if i.val < cWide.slices[0]! then ldexp 1.0 (-15) else 0.0625
-      let cWideMix ← compileLinearQuant tgt 16 256 640 { qWide with scales := mixedScales }
-        (some (mkConstBiasBytes 640 1.5)) 1 false
-      matrixVerify tgt cWideMix.hwx cWideMix.sections { total := cWideMix.slices.size, neConv := cWideMix.slices.size, neAct := 0, peOp := 0 }
-      let fSb0 ← findM5aTaskRegOffset cWideMix.hwx cWideMix.info 0 regScalarBias
-      let wSb0 ← readU32LE cWideMix.hwx fSb0
-      if wSb0 != 0x00010000 then
-        throw s!"{tgt.name}: mixed-biasShift slice 0 expected 0x490c=0x00010000, got {toHex wSb0.toNat}"
-      for si in [1 : cWideMix.slices.size] do
-        let fSbi ← findM5aTaskRegOffset cWideMix.hwx cWideMix.info si regScalarBias
-        let wSbi ← readU32LE cWideMix.hwx fSbi
-        if wSbi != 0 then
-          throw s!"{tgt.name}: mixed-biasShift slice {si} expected explicit 0x490c=0, got {toHex wSbi.toNat}"
-
-      -- Check compression ratios on 256->256 linear
-      let cFp16 ← compileLinear tgt 16 256 256 (mkM5aW1x1 256 256 1) none 1 false
-      let cI8 ← compileLinearQuant tgt 16 256 256 {
-        format := .int8, codes := mkQuantCodes (256 * 256) 256 1, scales := mkQuantScales 256 0.0625
-      } none 1 false
-      let cI4 ← compileLinearQuant tgt 16 256 256 {
-        format := .int4, codes := mkQuantCodes (256 * 256) 16 1, scales := mkQuantScales 256 0.0625
-      } none 1 false
-      let cP2 ← compileLinearQuant tgt 16 256 256 {
-        format := .pal 2, codes := mkQuantCodes (256 * 256) 4 1, palette := mkQuantPalette 2
-      } none 1 false
-      if !(cP2.kernelBytes < cI4.kernelBytes && cI4.kernelBytes < cI8.kernelBytes && cI8.kernelBytes < cFp16.kernelBytes) then
-        throw s!"{tgt.name}: expected pal2({cP2.kernelBytes}) < int4({cI4.kernelBytes}) < int8({cI8.kernelBytes}) < fp16({cFp16.kernelBytes})"
-      pure ()
+        if i.val < slice0 then ldexp 1.0 (-15) else 0.0625
+      runChecks parallel #[
+        fun () => do
+          let cWide ← compileLinearQuant tgt 16 256 640 qWide (some (mkM5aBias 640)) 1 true
+          if cWide.slices.size < 2 then
+            throw s!"{tgt.name}: expected wide 256->640 to split into >= 2 slices, got {cWide.slices}"
+          if cWide.slices.foldl (· + ·) 0 != 640 then
+            throw s!"{tgt.name}: split slice sum != 640"
+          matrixVerify tgt cWide.hwx cWide.sections { total := cWide.slices.size, neConv := cWide.slices.size, neAct := 0, peOp := 0 },
+        -- Verify mixed-biasShift split linear: slice 0 has biasShift=1, later slices explicitly reset 0x490c=0
+        fun () => do
+          let cWideMix ← compileLinearQuant tgt 16 256 640 { qWide with scales := mixedScales }
+            (some (mkConstBiasBytes 640 1.5)) 1 false
+          matrixVerify tgt cWideMix.hwx cWideMix.sections { total := cWideMix.slices.size, neConv := cWideMix.slices.size, neAct := 0, peOp := 0 }
+          let fSb0 ← findM5aTaskRegOffset cWideMix.hwx cWideMix.info 0 regScalarBias
+          let wSb0 ← readU32LE cWideMix.hwx fSb0
+          if wSb0 != 0x00010000 then
+            throw s!"{tgt.name}: mixed-biasShift slice 0 expected 0x490c=0x00010000, got {toHex wSb0.toNat}"
+          for si in [1 : cWideMix.slices.size] do
+            let fSbi ← findM5aTaskRegOffset cWideMix.hwx cWideMix.info si regScalarBias
+            let wSbi ← readU32LE cWideMix.hwx fSbi
+            if wSbi != 0 then
+              throw s!"{tgt.name}: mixed-biasShift slice {si} expected explicit 0x490c=0, got {toHex wSbi.toNat}",
+        -- Check compression ratios on 256->256 linear (compile 4 formats in parallel)
+        fun () => do
+          let compTasks : Array (Task (Except String Nat)) := #[
+            fun () => do pure (← compileLinear tgt 16 256 256 (mkM5aW1x1 256 256 1) none 1 false).kernelBytes,
+            fun () => do pure (← compileLinearQuant tgt 16 256 256 {
+              format := .int8, codes := mkQuantCodes (256 * 256) 256 1, scales := mkQuantScales 256 0.0625
+            } none 1 false).kernelBytes,
+            fun () => do pure (← compileLinearQuant tgt 16 256 256 {
+              format := .int4, codes := mkQuantCodes (256 * 256) 16 1, scales := mkQuantScales 256 0.0625
+            } none 1 false).kernelBytes,
+            fun () => do pure (← compileLinearQuant tgt 16 256 256 {
+              format := .pal 2, codes := mkQuantCodes (256 * 256) 4 1, palette := mkQuantPalette 2
+            } none 1 false).kernelBytes
+          ].map fun f => if parallel then Task.spawn (prio := .default) f else Task.pure (f ())
+          let kFp16 ← compTasks[0]!.get
+          let kI8 ← compTasks[1]!.get
+          let kI4 ← compTasks[2]!.get
+          let kP2 ← compTasks[3]!.get
+          if !(kP2 < kI4 && kI4 < kI8 && kI8 < kFp16) then
+            throw s!"{tgt.name}: expected pal2({kP2}) < int4({kI4}) < int8({kI8}) < fp16({kFp16})"
+      ]
     ))
 
     -- 6. Positive H16 & H17: multi-layer mixed-precision quantized graph + residual
-    results := results.push (checkOk s!"m8a ({tgt.name}): multi-layer quantized graph (int8 conv3x3 -> ReLU -> int4 conv1x1 -> pal4 linear + fp16 residual)" (do
+    tasks := tasks.push (fun () => checkOk s!"m8a ({tgt.name}): multi-layer quantized graph (int8 conv3x3 -> ReLU -> int4 conv1x1 -> pal4 linear + fp16 residual)" (do
       let qC1 : Vane.Quant.QuantWeightSpec := {
         format := .int8, codes := mkQuantCodes (16 * 16 * 9) 256 1,
         scales := mkQuantScales 16 0.0625, zeroPoints := some (mkQuantZps 16 64)
@@ -7704,54 +7820,40 @@ private def runM8aTests : IO (Array TestResult) := do
 
   -- 7. Dedicated Negative Verifier Tamper Tests (every new M8A verifier rule)
   let shBase : Conv1x1Shape := { h := 8, w := 16, cin := 32, cout := 32 }
-  let baseI8H17 ← match compileConv1x1Quant .h17 shBase {
+  let baseI8H17T ← spawnFixture parallel "baseI8H17" fun () => compileConv1x1Quant .h17 shBase {
       format := .int8, codes := mkQuantCodes (32 * 32) 256 1, scales := mkQuantScales 32 0.0625
-    } (some (mkM5aBias 32)) false with
-    | .ok c => pure c
-    | .error e => throw (IO.userError s!"baseI8H17 setup failed: {e}")
-
-  let baseI8PtH17 ← match compileConv1x1Quant .h17 shBase {
+    } (some (mkM5aBias 32)) false
+  let baseI8PtH17T ← spawnFixture parallel "baseI8PtH17" fun () => compileConv1x1Quant .h17 shBase {
       format := .int8, codes := mkQuantCodes (32 * 32) 256 2, scales := #[0.0625]
-    } (some (mkM5aBias 32)) false with
-    | .ok c => pure c
-    | .error e => throw (IO.userError s!"baseI8PtH17 setup failed: {e}")
-
-  let baseI8ZpH17 ← match compileConv1x1Quant .h17 shBase {
+    } (some (mkM5aBias 32)) false
+  let baseI8ZpH17T ← spawnFixture parallel "baseI8ZpH17" fun () => compileConv1x1Quant .h17 shBase {
       format := .int8, codes := mkQuantCodes (32 * 32) 256 3,
       scales := mkQuantScales 32 0.0625, zeroPoints := some (mkQuantZps 32 64)
-    } (some (mkM5aBias 32)) false with
-    | .ok c => pure c
-    | .error e => throw (IO.userError s!"baseI8ZpH17 setup failed: {e}")
-
-  let baseI8H16 ← match compileConv1x1Quant .h16 shBase {
+    } (some (mkM5aBias 32)) false
+  let baseI8H16T ← spawnFixture parallel "baseI8H16" fun () => compileConv1x1Quant .h16 shBase {
       format := .int8, codes := mkQuantCodes (32 * 32) 256 4, scales := mkQuantScales 32 0.0625
-    } (some (mkM5aBias 32)) false with
-    | .ok c => pure c
-    | .error e => throw (IO.userError s!"baseI8H16 setup failed: {e}")
-
-  let baseI4H17 ← match compileConv1x1Quant .h17 shBase {
+    } (some (mkM5aBias 32)) false
+  let baseI4H17T ← spawnFixture parallel "baseI4H17" fun () => compileConv1x1Quant .h17 shBase {
       format := .int4, codes := mkQuantCodes (32 * 32) 16 5, scales := mkQuantScales 32 0.125
-    } (some (mkM5aBias 32)) false with
-    | .ok c => pure c
-    | .error e => throw (IO.userError s!"baseI4H17 setup failed: {e}")
-
-  let baseU4H17 ← match compileConv1x1Quant .h17 shBase {
+    } (some (mkM5aBias 32)) false
+  let baseU4H17T ← spawnFixture parallel "baseU4H17" fun () => compileConv1x1Quant .h17 shBase {
       format := .uint4, codes := mkQuantCodes (32 * 32) 16 6, scales := mkQuantScales 32 0.125
-    } none false with
-    | .ok c => pure c
-    | .error e => throw (IO.userError s!"baseU4H17 setup failed: {e}")
-
-  let basePal4H17 ← match compileConv1x1Quant .h17 shBase {
+    } none false
+  let basePal4H17T ← spawnFixture parallel "basePal4H17" fun () => compileConv1x1Quant .h17 shBase {
       format := .pal 4, codes := mkQuantCodes (32 * 32) 16 7, palette := mkQuantPalette 4
-    } (some (mkM5aBias 32)) false with
-    | .ok c => pure c
-    | .error e => throw (IO.userError s!"basePal4H17 setup failed: {e}")
-
-  let baseBsH17 ← match compileConv1x1Quant .h17 { h := 8, w := 16, cin := 32, cout := 1 } {
+    } (some (mkM5aBias 32)) false
+  let baseBsH17T ← spawnFixture parallel "baseBsH17" fun () => compileConv1x1Quant .h17 { h := 8, w := 16, cin := 32, cout := 1 } {
       format := .int8, codes := mkQuantCodes 32 256 8, scales := #[ldexp 1.0 (-15)]
-    } (some (mkConstBiasBytes 1 1.5)) false with
-    | .ok c => pure c
-    | .error e => throw (IO.userError s!"baseBsH17 setup failed: {e}")
+    } (some (mkConstBiasBytes 1 1.5)) false
+
+  let baseI8H17 ← awaitFixture baseI8H17T
+  let baseI8PtH17 ← awaitFixture baseI8PtH17T
+  let baseI8ZpH17 ← awaitFixture baseI8ZpH17T
+  let baseI8H16 ← awaitFixture baseI8H16T
+  let baseI4H17 ← awaitFixture baseI4H17T
+  let baseU4H17 ← awaitFixture baseU4H17T
+  let basePal4H17 ← awaitFixture basePal4H17T
+  let baseBsH17 ← awaitFixture baseBsH17T
 
   -- Helper to verify a quantized tamper test matches a specific non-empty error substring
   let checkQuantTamper (name : String) (act : Except String Unit) (expectedSubstr : String) : TestResult :=
@@ -7778,45 +7880,45 @@ private def runM8aTests : IO (Array TestResult) := do
     pure ()
 
   -- Tamper 1a: Illegal (wKind, wWidth) = 0x31
-  results := results.push (checkQuantTamper "m8a neg tamper: illegal (wKind=1, wWidth=3) 0x31 in 0x4900 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: illegal (wKind=1, wWidth=3) 0x31 in 0x4900 rejected" (do
     tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeCfg 0x10000031
   ) "illegal weight format in neCfg (wKind=1, wWidth=3)")
 
   -- Tamper 1b: Illegal wKind = 7
-  results := results.push (checkQuantTamper "m8a neg tamper: illegal wKind=7 in 0x4900 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: illegal wKind=7 in 0x4900 rejected" (do
     tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeCfg 0x10000087
   ) "illegal weight format in neCfg (wKind=7, wWidth=8)")
 
   -- Tamper 1c: sparse = 1 on quantized int8 rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: sparse=1 on quantized int8 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: sparse=1 on quantized int8 rejected" (do
     let fCfg ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeCfg
     let orig ← readU32LE baseI8H17.hwx fCfg
     tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeCfg (orig ||| ((1 : UInt32) <<< 8))
   ) "neCfg sparse=1 is forbidden for quantized weights")
 
   -- Tamper 2: H17 0x4900 bit 28 left set when hasZP = 1
-  results := results.push (checkQuantTamper "m8a neg tamper: H17 0x4900 bit 28 set with hasZP=1 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: H17 0x4900 bit 28 set with hasZP=1 rejected" (do
     let fCfg ← findM5aTaskRegOffset baseI8ZpH17.hwx baseI8ZpH17.info 0 regNeCfg
     let orig ← readU32LE baseI8ZpH17.hwx fCfg
     tamperM5aTaskReg baseI8ZpH17.hwx baseI8ZpH17.info 0 regNeCfg (orig ||| ((1 : UInt32) <<< 28))
   ) "H17 quantized neCfg bit 28 (h17Flag=1) != expected 0")
 
   -- Tamper 3: H16 0x4900 bit 28 erroneously set
-  results := results.push (checkQuantTamper "m8a neg tamper: H16 0x4900 bit 28 set rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: H16 0x4900 bit 28 set rejected" (do
     let fCfg ← findM5aTaskRegOffset baseI8H16.hwx baseI8H16.info 0 regNeCfg
     let orig ← readU32LE baseI8H16.hwx fCfg
     tamperM5aTaskReg baseI8H16.hwx baseI8H16.info 0 regNeCfg (orig ||| ((1 : UInt32) <<< 28))
   ) "H16 neCfg bit 28 (h17Flag) must be 0")
 
   -- Tamper 4a: hasZP = 1 on pal4 rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: hasZP=1 on pal4 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: hasZP=1 on pal4 rejected" (do
     let fCfg ← findM5aTaskRegOffset basePal4H17.hwx basePal4H17.info 0 regNeCfg
     let orig ← readU32LE basePal4H17.hwx fCfg
     tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regNeCfg ((orig &&& (~~~((1 : UInt32) <<< 28))) ||| ((1 : UInt32) <<< 24))
   ) "neCfg hasZeroPoint=1 is forbidden for fp16 and palette weights")
 
   -- Tamper 4b: 0x003c bit 27 set on H17 quantized conv1x1 (without ZP) rejected (live H17 quarantine guard!)
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x003c bit 27 (wide3x3=1) on H17 quantized conv1x1 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x003c bit 27 (wide3x3=1) on H17 quantized conv1x1 rejected" (do
     let fCom ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeCommon
     let orig ← readU32LE baseI8H17.hwx fCom
     tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
@@ -7830,7 +7932,7 @@ private def runM8aTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseI43x3H16 setup failed: {e}")
 
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x003c bit 27 (wide3x3=1) on H16 quantized conv3x3 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x003c bit 27 (wide3x3=1) on H16 quantized conv3x3 rejected" (do
     let fCom ← findM5aTaskRegOffset baseI43x3H16.hwx baseI43x3H16.info 0 regNeCommon
     let orig ← readU32LE baseI43x3H16.hwx fCom
     tamperM5aTaskReg baseI43x3H16.hwx baseI43x3H16.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
@@ -7845,7 +7947,7 @@ private def runM8aTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseI8Zp3x3H17 setup failed: {e}")
 
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x003c bit 27 set on H17 3x3 with hasZP=1 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x003c bit 27 set on H17 3x3 with hasZP=1 rejected" (do
     let fCom ← findM5aTaskRegOffset baseI8Zp3x3H17.hwx baseI8Zp3x3H17.info 0 regNeCommon
     let orig ← readU32LE baseI8Zp3x3H17.hwx fCom
     tamperM5aTaskReg baseI8Zp3x3H17.hwx baseI8Zp3x3H17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
@@ -7859,122 +7961,122 @@ private def runM8aTests : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseU43x3H17 setup failed: {e}")
 
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x003c bit 27 set on H17 unsigned uint4 3x3 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x003c bit 27 set on H17 unsigned uint4 3x3 rejected" (do
     let fCom ← findM5aTaskRegOffset baseU43x3H17.hwx baseU43x3H17.info 0 regNeCommon
     let orig ← readU32LE baseU43x3H17.hwx fCom
     tamperM5aTaskReg baseU43x3H17.hwx baseU43x3H17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
   ) "neCommon bit 27 must be 0 when hasZeroPoint=false or unsigned weight kind (wKind=4)")
 
   -- Tamper 4f: 0x003c bit 27 left set on 1x1 with hasZP = 1 or unsigned uint4 rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x003c bit 27 set on 1x1 with hasZP=1 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x003c bit 27 set on 1x1 with hasZP=1 rejected" (do
     let fCom ← findM5aTaskRegOffset baseI8ZpH17.hwx baseI8ZpH17.info 0 regNeCommon
     let orig ← readU32LE baseI8ZpH17.hwx fCom
     tamperM5aTaskReg baseI8ZpH17.hwx baseI8ZpH17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
   ) "neCommon wide3x3=1 must be 0 for 1x1 conv")
 
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x003c bit 27 set on 1x1 unsigned uint4 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x003c bit 27 set on 1x1 unsigned uint4 rejected" (do
     let fCom ← findM5aTaskRegOffset baseU4H17.hwx baseU4H17.info 0 regNeCommon
     let orig ← readU32LE baseU4H17.hwx fCom
     tamperM5aTaskReg baseU4H17.hwx baseU4H17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
   ) "neCommon wide3x3=1 must be 0 for 1x1 conv")
 
   -- Tamper 4g: quantized weights combined with depthwise 3x3 conv rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: quantized int8 on depthwise 3x3 conv rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: quantized int8 on depthwise 3x3 conv rejected" (do
     let cDw ← compileConv3x3 .h17 { mode := .depthwise, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }
       (mkTaggedWeights3x3 16 1) none false
     tamperM5aTaskReg cDw.hwx cDw.info 0 regNeCfg 0x10000081
   ) "quantized weights (wKind=1) are only supported for dense convolutions")
 
   -- Tamper 4h: quantized weights combined with stride-2 sparse 3x3 conv rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: quantized int8 on stride-2 sparse 3x3 conv rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: quantized int8 on stride-2 sparse 3x3 conv rejected" (do
     let cS2 ← compileConv3x3 .h17 { mode := .dense, h := 12, w := 14, cin := 8, cout := 16, stride := 2, pad := .same }
       (mkTaggedWeights3x3 16 8) none false
     tamperM5aTaskReg cS2.hwx cS2.info 0 regNeCfg 0x10000081
   ) "quantized weights (wKind=1) are not supported for stride-2 sparse convolutions")
 
   -- Tamper 5a0: neOp base20 (bit 20) cleared rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x4904 base20 (bit 20) cleared on quantized int8 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 base20 (bit 20) cleared on quantized int8 rejected" (do
     let fOp ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeOp
     let orig ← readU32LE baseI8H17.hwx fOp
     tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig &&& (~~~((1 : UInt32) <<< 20)))
   ) "neOp base20 (bit 20) must be 1")
 
   -- Tamper 5a1: fused LUT (0x4904 bit 17) on quantized weights rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x4904 fused LUT bit 17 set on quantized int8 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 fused LUT bit 17 set on quantized int8 rejected" (do
     let fOp ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeOp
     let orig ← readU32LE baseI8H17.hwx fOp
     tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig ||| ((1 : UInt32) <<< 17))
   ) "fused LUT activation (0x4904 bit 17) is not supported for quantized weights")
 
   -- Tamper 5a: 0x4904 0x3c00 (unscaled) left set on scaled int8
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x4904 0x3c00 bits set on scaled int8 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 0x3c00 bits set on scaled int8 rejected" (do
     let fOp ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeOp
     let orig ← readU32LE baseI8H17.hwx fOp
     tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig ||| 0x00003c00)
   ) "neOp unscaledBits (0xf) must be 0 for scaled integer weights")
 
   -- Tamper 5b: 0x4904 perLaneScale=1 on pal4 rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x4904 perLaneScale=1 on pal4 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 perLaneScale=1 on pal4 rejected" (do
     let fOp ← findM5aTaskRegOffset basePal4H17.hwx basePal4H17.info 0 regNeOp
     let orig ← readU32LE basePal4H17.hwx fOp
     tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regNeOp (orig ||| 0x00004000)
   ) "neOp perLaneScale (bit 14) must be 0 for fp16 and palette weights")
 
   -- Tamper 5c: 0x4904 unscaled bits cleared on pal4 rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x4904 unscaled bits cleared on pal4 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 unscaled bits cleared on pal4 rejected" (do
     let fOp ← findM5aTaskRegOffset basePal4H17.hwx basePal4H17.info 0 regNeOp
     let orig ← readU32LE basePal4H17.hwx fOp
     tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regNeOp (orig &&& (~~~0x00003c00))
   ) "neOp unscaledBits (0x0) must be 0xf (0x3c00) for fp16 and palette weights")
 
   -- Tamper 6a: 0x4910 non-zero low 16 bits when perLaneScale = 1
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x4910 non-zero low 16 bits with perLaneScale=1 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4910 non-zero low 16 bits with perLaneScale=1 rejected" (do
     tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeScale 0x00003c00
   ) "neScale low 16 bits (0x3c00) must be 0 when perLaneScale=1")
 
   -- Tamper 6b: 0x4910 zero per-tensor scale rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x4910 zero per-tensor scale rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4910 zero per-tensor scale rejected" (do
     tamperM5aTaskReg baseI8PtH17.hwx baseI8PtH17.info 0 regNeScale 0x00000000
   ) "per-tensor neScale (0x0) must be a finite positive fp16 value")
 
   -- Tamper 6c: 0x4910 Inf / NaN / negative per-tensor scale rejected
   for (lbl, badVal, hexStr) in #[("+Inf", 0x00007c00, "0x7c00"), ("NaN", 0x00007e00, "0x7e00"), ("negative", 0x0000bc00, "0xbc00")] do
-    results := results.push (checkQuantTamper s!"m8a neg tamper: 0x4910 {lbl} per-tensor scale rejected" (do
+    tasks := tasks.push (fun () => checkQuantTamper s!"m8a neg tamper: 0x4910 {lbl} per-tensor scale rejected" (do
       tamperM5aTaskReg baseI8PtH17.hwx baseI8PtH17.info 0 regNeScale badVal
     ) s!"per-tensor neScale ({hexStr}) must be a finite positive fp16 value")
 
   -- Tamper 6d: 0x4910 pexp = 31 (> 30) rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x4910 pexp=31 (> 30) rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4910 pexp=31 (> 30) rejected" (do
     tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeScale ((31 : UInt32) <<< 16)
   ) "neScale pexp (31) exceeds maximum 30")
 
   -- Tamper 7a0: Missing 0x490c on quantized int8 rejected (prevents biasShift carry-over!)
-  results := results.push (checkQuantTamper "m8a neg tamper: missing 0x490c on quantized int8 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: missing 0x490c on quantized int8 rejected" (do
     stripRegAndVerify baseI8H17.hwx baseI8H17.info 32 32 8 16 regScalarBias
   ) "missing required register scalarBias (0x490c)")
 
   -- Tamper 7a1: Missing 0x490c on quantized pal4 rejected (prevents biasShift carry-over!)
-  results := results.push (checkQuantTamper "m8a neg tamper: missing 0x490c on quantized pal4 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: missing 0x490c on quantized pal4 rejected" (do
     stripRegAndVerify basePal4H17.hwx basePal4H17.info 32 32 8 16 regScalarBias
   ) "missing required register scalarBias (0x490c)")
 
   -- Tamper 7a: 0x490c biasShift = 16 (> 15) rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x490c biasShift=16 (> 15) rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x490c biasShift=16 (> 15) rejected" (do
     tamperM5aTaskReg baseBsH17.hwx baseBsH17.info 0 regScalarBias ((16 : UInt32) <<< 16)
   ) "scalarBias biasShift (16) exceeds maximum 15")
 
   -- Tamper 7a2: Integer 0x490c low 16 bits != 0 when biasInKernel=1 rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x490c low 16 bits != 0 with biasInKernel=1 on int8 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x490c low 16 bits != 0 with biasInKernel=1 on int8 rejected" (do
     tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regScalarBias 0x00003c00
   ) "scalarBias low 16 bits (0x3c00) must be 0 when biasInKernel=1")
 
   -- Tamper 7a3: Integer 0x490c low 16 bits != 0 when biasInKernel=0 and Cout != 1 rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x490c low 16 bits != 0 with biasInKernel=0 and Cout=32 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x490c low 16 bits != 0 with biasInKernel=0 and Cout=32 rejected" (do
     tamperM5aTaskReg baseU4H17.hwx baseU4H17.info 0 regScalarBias 0x00003c00
   ) "scalarBias low 16 bits only allowed for Cout=1 when biasInKernel=0")
 
   -- Tamper 7a4: Integer 0x490c non-finite low 16 bits when biasInKernel=0 and Cout=1 rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: non-finite 0x490c scalarBias on Cout=1 bias-free int8 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: non-finite 0x490c scalarBias on Cout=1 bias-free int8 rejected" (do
     let cI8C1 ← compileConv1x1Quant .h17 { h := 8, w := 16, cin := 32, cout := 1 } {
       format := .int8, codes := mkQuantCodes 32 256 15, scales := #[0.0625]
     } none false
@@ -7982,27 +8084,27 @@ private def runM8aTests : IO (Array TestResult) := do
   ) "scalarBias low 16 bits (0x7e00) must be finite fp16")
 
   -- Tamper 7b: 0x490c biasShift = 1 on pal4 rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x490c biasShift=1 on pal4 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x490c biasShift=1 on pal4 rejected" (do
     tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regScalarBias 0x00010000
   ) "scalarBias biasShift (1) must be 0 for palette weights")
 
   -- Tamper 7b1: 0x490c low 16 bits != 0 on pal4 when biasInKernel=1 or Cout != 1 rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x490c low 16 bits != 0 on pal4 Cout=32 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x490c low 16 bits != 0 on pal4 Cout=32 rejected" (do
     tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regScalarBias 0x00003c00
   ) "scalarBias low 16 bits (0x3c00) invalid for palette weights when biasInKernel=true or Cout=32")
 
   -- Tamper 7c: 0x4910 != 0x3c00 on pal4 rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x4910 != 0x3c00 on pal4 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4910 != 0x3c00 on pal4 rejected" (do
     tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regNeScale 0x00004000
   ) "!= expected fp16 1.0 (0x3c00) for palette weights")
 
   -- Tamper 7d: 0x4910 pexp = 1 on pal4 rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: 0x4910 pexp=1 on pal4 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4910 pexp=1 on pal4 rejected" (do
     tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regNeScale 0x00013c00
   ) "neScale pexp (1) must be 0 for palette weights")
 
   -- Tamper 8a: Corrupted int4 decode table byte in __KERN_0
-  results := results.push (checkQuantTamper "m8a neg tamper: corrupted int4 decode table byte in __KERN_0 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: corrupted int4 decode table byte in __KERN_0 rejected" (do
     let some kSec := baseI4H17.info.kernelSection | throw "missing kernel section"
     let badHwx ← putU8 baseI4H17.hwx (kSec.offset.toNat + 8) 0x77
     let badInfo ← validateHwx badHwx
@@ -8011,7 +8113,7 @@ private def runM8aTests : IO (Array TestResult) := do
   ) "corrupted int4 decode table byte[8]")
 
   -- Tamper 8b: Non-zero padding byte in int4 64B table pad (byte 20)
-  results := results.push (checkQuantTamper "m8a neg tamper: non-zero int4 decode table padding byte rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: non-zero int4 decode table padding byte rejected" (do
     let some kSec := baseI4H17.info.kernelSection | throw "missing kernel section"
     let badHwx ← putU8 baseI4H17.hwx (kSec.offset.toNat + 20) 0x01
     let badInfo ← validateHwx badHwx
@@ -8020,7 +8122,7 @@ private def runM8aTests : IO (Array TestResult) := do
   ) "non-zero int4 decode table padding byte[20]")
 
   -- Tamper 8a2: Corrupted uint4 decode table byte in __KERN_0
-  results := results.push (checkQuantTamper "m8a neg tamper: corrupted uint4 decode table byte in __KERN_0 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: corrupted uint4 decode table byte in __KERN_0 rejected" (do
     let some kSec := baseU4H17.info.kernelSection | throw "missing kernel section"
     let badHwx ← putU8 baseU4H17.hwx (kSec.offset.toNat + 8) 0x77
     let badInfo ← validateHwx badHwx
@@ -8029,7 +8131,7 @@ private def runM8aTests : IO (Array TestResult) := do
   ) "corrupted uint4 decode table byte[8]")
 
   -- Tamper 8b2: Non-zero padding byte in uint4 64B table pad (byte 20)
-  results := results.push (checkQuantTamper "m8a neg tamper: non-zero uint4 decode table padding byte rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: non-zero uint4 decode table padding byte rejected" (do
     let some kSec := baseU4H17.info.kernelSection | throw "missing kernel section"
     let badHwx ← putU8 baseU4H17.hwx (kSec.offset.toNat + 20) 0x01
     let badInfo ← validateHwx badHwx
@@ -8038,7 +8140,7 @@ private def runM8aTests : IO (Array TestResult) := do
   ) "non-zero uint4 decode table padding byte[20]")
 
   -- Tamper 8c: NaN entry in pal4 palette table in __KERN_0
-  results := results.push (checkQuantTamper "m8a neg tamper: NaN entry in pal4 table rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: NaN entry in pal4 table rejected" (do
     let some kSec := basePal4H17.info.kernelSection | throw "missing kernel section"
     let badHwx ← putU16LE basePal4H17.hwx (kSec.offset.toNat + 4) f16QNaN
     let badInfo ← validateHwx badHwx
@@ -8047,7 +8149,7 @@ private def runM8aTests : IO (Array TestResult) := do
   ) "pal4 palette entry[2] (0x7e00) is non-finite (NaN/Inf)")
 
   -- Tamper 8d: Non-zero padding byte in pal4 64B table pad (byte 40)
-  results := results.push (checkQuantTamper "m8a neg tamper: non-zero pal4 table padding byte rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: non-zero pal4 table padding byte rejected" (do
     let some kSec := basePal4H17.info.kernelSection | throw "missing kernel section"
     let badHwx ← putU8 basePal4H17.hwx (kSec.offset.toNat + 40) 0xff
     let badInfo ← validateHwx badHwx
@@ -8057,7 +8159,7 @@ private def runM8aTests : IO (Array TestResult) := do
 
   -- Tamper 8e: Per-lane fp16 scale entry tampered to NaN / 0 / negative in __KERN_0 rejected
   for (lbl, badScale, hexStr) in #[("NaN", f16QNaN, "0x7e00"), ("zero", f16PosZero, "0x0"), ("negative", f16NegOne, "0xbc00")] do
-    results := results.push (checkQuantTamper s!"m8a neg tamper: per-lane fp16 scale {lbl} in __KERN_0 rejected" (do
+    tasks := tasks.push (fun () => checkQuantTamper s!"m8a neg tamper: per-lane fp16 scale {lbl} in __KERN_0 rejected" (do
       let some kSec := baseI8H17.info.kernelSection | throw "missing kernel section"
       -- int8 has tableBytes=0, so block 0 per-lane scale[0] is at chunk offset 0!
       let badHwx ← putU16LE baseI8H17.hwx kSec.offset.toNat badScale
@@ -8067,7 +8169,7 @@ private def runM8aTests : IO (Array TestResult) := do
     ) s!"block 0 per-lane scale[0] ({hexStr}) must be a finite positive fp16 value")
 
   -- Tamper 8f: Non-finite scalarBias on Cout=1 bias-free pal4 rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: non-finite 0x490c scalarBias on Cout=1 pal4 rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: non-finite 0x490c scalarBias on Cout=1 pal4 rejected" (do
     let cPal1 ← compileConv1x1Quant .h17 { h := 8, w := 16, cin := 32, cout := 1 } {
       format := .pal 4, codes := mkQuantCodes 32 16 14, palette := mkQuantPalette 4
     } none false
@@ -8075,7 +8177,7 @@ private def runM8aTests : IO (Array TestResult) := do
   ) "scalarBias low 16 bits (0x7c00) must be finite fp16")
 
   -- Tamper 8g: Non-zero quantized chunk tail padding byte in __KERN_0 rejected
-  results := results.push (checkQuantTamper "m8a neg tamper: non-zero quantized chunk tail padding byte rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: non-zero quantized chunk tail padding byte rejected" (do
     -- Cout=1, Cin=32, int4 per-tensor no-bias: table=64B + 16B codes = 80B unpadded, 128B chunk -> tail pad is [80..127]
     let cTail ← compileConv1x1Quant .h17 { h := 8, w := 16, cin := 32, cout := 1 } {
       format := .int4, codes := mkQuantCodes 32 16 16, scales := #[0.125]
@@ -8088,13 +8190,13 @@ private def runM8aTests : IO (Array TestResult) := do
   ) "non-zero quantized chunk tail padding byte[80]=66")
 
   -- Tamper 9: Truncated/mismatched chunkSize[0] on quantized conv
-  results := results.push (checkQuantTamper "m8a neg tamper: mismatched chunkSize[0] on quantized conv rejected" (do
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: mismatched chunkSize[0] on quantized conv rejected" (do
     let fSz ← findM5aTaskRegOffset baseI4H17.hwx baseI4H17.info 0 (regChunkSize 0)
     let orig ← readU32LE baseI4H17.hwx fSz
     tamperM5aTaskReg baseI4H17.hwx baseI4H17.info 0 (regChunkSize 0) (orig - 64)
   ) "quantized size")
 
-  pure results
+  runTasks parallel tasks
 
 -- ============================================================================
 -- Milestone C1: Parameterized SSA TensorIR (HighOp -> CoreOp), Rewriter & PTQ
@@ -8121,11 +8223,11 @@ private def evalTensorToList (t : TensorVal Int) : List Int :=
   (List.range (shapeProd t.shape)).map fun i =>
     if h : i < shapeProd t.shape then t.data ⟨i, h⟩ else 0
 
-private def runC1Tests : IO (Array TestResult) := do
-  let mut results : Array TestResult := #[]
+private def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
+  let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. SSA Graph Validation: positive multi-input/multi-output + negative rejection rules
-  results := results.push (checkOk "c1 validate: valid multi-input multi-output SSAGraph CoreOp & HighOp" (do
+  tasks := tasks.push (fun () => checkOk "c1 validate: valid multi-input multi-output SSAGraph CoreOp & HighOp" (do
     let ty : TensorType := { shape := #[1, 8, 4, 4], dtype := .fp16 }
     let gCore : SSAGraph CoreOp := {
       target := .h17
@@ -8150,7 +8252,7 @@ private def runC1Tests : IO (Array TestResult) := do
     validateGraph gHigh
   ))
 
-  results := results.push (checkErr "c1 validate neg: non-dense input ValueIds rejected" (do
+  tasks := tasks.push (fun () => checkErr "c1 validate neg: non-dense input ValueIds rejected" (do
     let ty : TensorType := { shape := #[1, 4, 4, 4], dtype := .fp16 }
     let g : SSAGraph CoreOp := {
       target := .h17
@@ -8161,7 +8263,7 @@ private def runC1Tests : IO (Array TestResult) := do
     validateGraph g
   ) "dense")
 
-  results := results.push (checkErr "c1 validate neg: zero dimension in input shape rejected" (do
+  tasks := tasks.push (fun () => checkErr "c1 validate neg: zero dimension in input shape rejected" (do
     let g : SSAGraph CoreOp := {
       target := .h17
       inputs := #[(0, "x", { shape := #[1, 0, 4, 4], dtype := .fp16 })]
@@ -8171,7 +8273,7 @@ private def runC1Tests : IO (Array TestResult) := do
     validateGraph g
   ) "positive")
 
-  results := results.push (checkErr "c1 validate neg: duplicate output ValueId rejected" (do
+  tasks := tasks.push (fun () => checkErr "c1 validate neg: duplicate output ValueId rejected" (do
     let ty : TensorType := { shape := #[1, 4, 4, 4], dtype := .fp16 }
     let g : SSAGraph CoreOp := {
       target := .h17
@@ -8185,7 +8287,7 @@ private def runC1Tests : IO (Array TestResult) := do
     validateGraph g
   ) "duplicate")
 
-  results := results.push (checkErr "c1 validate neg: use-before-def / cycle rejected" (do
+  tasks := tasks.push (fun () => checkErr "c1 validate neg: use-before-def / cycle rejected" (do
     let ty : TensorType := { shape := #[1, 4, 4, 4], dtype := .fp16 }
     let g : SSAGraph CoreOp := {
       target := .h17
@@ -8199,7 +8301,7 @@ private def runC1Tests : IO (Array TestResult) := do
     validateGraph g
   ) "not defined before node")
 
-  results := results.push (checkErr "c1 validate neg: undefined graph output rejected" (do
+  tasks := tasks.push (fun () => checkErr "c1 validate neg: undefined graph output rejected" (do
     let ty : TensorType := { shape := #[1, 4, 4, 4], dtype := .fp16 }
     let g : SSAGraph CoreOp := {
       target := .h17
@@ -8211,7 +8313,7 @@ private def runC1Tests : IO (Array TestResult) := do
   ) "not defined in graph")
 
   -- 2. Polymorphic DCE on multi-output SSA graph
-  results := results.push (checkOk "c1 dce: multi-output SSA graph drops dead branches and preserves live outputs" (do
+  tasks := tasks.push (fun () => checkOk "c1 dce: multi-output SSA graph drops dead branches and preserves live outputs" (do
     let ty : TensorType := { shape := #[1, 8, 4, 4], dtype := .fp16 }
     let g : SSAGraph CoreOp := {
       target := .h17
@@ -8238,7 +8340,7 @@ private def runC1Tests : IO (Array TestResult) := do
   ))
 
   -- 3. Polymorphic ViewSimplify: Transpose(Transpose) / Reshape(Reshape) / full-span Slice
-  results := results.push (checkOk "c1 viewSimplify: ONNX inverse Transpose, round-trip Reshape & full-span Slice compile to 0 DMA view tasks" (do
+  tasks := tasks.push (fun () => checkOk "c1 viewSimplify: ONNX inverse Transpose, round-trip Reshape & full-span Slice compile to 0 DMA view tasks" (do
     let w1 := mkDetF32 (16 * 16) 0.05
     let b1 := mkDetF32 16 0.01
     for tgt in #[Target.h16, Target.h17] do
@@ -8287,7 +8389,7 @@ private def runC1Tests : IO (Array TestResult) := do
         throw s!"{tgt.name} full-span Slice not eliminated: summary={repr sSl}"
   ))
 
-  results := results.push (checkOk "c1 viewSimplify: non-identity Transpose(Transpose(x, p1), p2) composes to single Transpose" (do
+  tasks := tasks.push (fun () => checkOk "c1 viewSimplify: non-identity Transpose(Transpose(x, p1), p2) composes to single Transpose" (do
     let t0 : TensorType := { shape := #[1, 8, 4, 6], dtype := .fp16 }
     let t1 : TensorType := { shape := #[1, 4, 6, 8], dtype := .fp16 }
     let t2 : TensorType := { shape := #[1, 6, 8, 4], dtype := .fp16 }
@@ -8313,7 +8415,7 @@ private def runC1Tests : IO (Array TestResult) := do
   ))
 
   -- 4. Polymorphic ConstFold: Transpose(const), Reshape(const), scalar fold & fallback dequantize
-  results := results.push (checkOk "c1 constFold: Transpose(const), Reshape(const), scalar math & fallback dequantize" (do
+  tasks := tasks.push (fun () => checkOk "c1 constFold: Transpose(const), Reshape(const), scalar math & fallback dequantize" (do
     let vals : Array Float := #[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
     let g1 : SSAGraph CoreOp := {
       target := .h17
@@ -8397,7 +8499,7 @@ private def runC1Tests : IO (Array TestResult) := do
   ))
 
   -- 5. HighOp.rmsNorm decomposition + HighFuse + CoreFuse end-to-end
-  results := results.push (checkOk "c1 pipeline: HighOp.rmsNorm decomposes cleanly and compiles to verified HWX on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "c1 pipeline: HighOp.rmsNorm decomposes cleanly and compiles to verified HWX on H16 & H17" (do
     let ty : TensorType := { shape := #[1, 8, 4, 32], dtype := .fp16 }
     let scaleTy : TensorType := { shape := #[1, 1, 1, 32], dtype := .fp16 }
     let scaleVals : Array Float := Array.replicate 32 1.25
@@ -8422,7 +8524,7 @@ private def runC1Tests : IO (Array TestResult) := do
   ))
 
   -- 6. ONNX DequantizeLinear (INT8 & UINT8 with ZP) -> native M8A quantized Conv1x1 & Conv3x3
-  results := results.push (checkOk "c1 dequantizeLinear: ONNX INT8 & UINT8(zp) DequantizeLinear -> native M8A quantized HWX on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "c1 dequantizeLinear: ONNX INT8 & UINT8(zp) DequantizeLinear -> native M8A quantized HWX on H16 & H17" (do
     let wI8 := ByteArray.mk (Array.ofFn (n := 32 * 32) fun i => ((i.val * 7 + 3) % 251).toUInt8)
     let sc32 := Array.ofFn (n := 32) fun i => 0.03125 * Float.ofNat ((i.val % 4) + 1)
     let b32 := mkDetF32 32 0.01
@@ -8464,7 +8566,7 @@ private def runC1Tests : IO (Array TestResult) := do
   ))
 
   -- 7. Post-Training Quantization (--quantize int8/int4/pal4/pal2) + __KERN_0 compression + M8A LUT unfusion
-  results := results.push (checkOk "c1 ptq: --quantize int8/int4/pal4/pal2 compiles verified HWX, unfuses LUT, compresses __KERN_0 on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "c1 ptq: --quantize int8/int4/pal4/pal2 compiles verified HWX, unfuses LUT, compresses __KERN_0 on H16 & H17" (do
     let w1 := mkDetF32 (64 * 64) 0.05
     let b1 := mkDetF32 64 0.01
     let w2 := mkDetF32 (64 * 64 * 9) 0.03
@@ -8479,21 +8581,26 @@ private def runC1Tests : IO (Array TestResult) := do
         pbNode "Conv" "c2" #["h2", "w2", "b2"] #["h3"] #[pbAttrInts "pads" #[1, 1, 1, 1]],
         pbNode "Relu" "r2" #["h3"] #["y"]]
     let modelBytes := pbWrapModel 20 gPtq
-    for tgt in #[Target.h16, Target.h17] do
+    runChecks parallel (#[Target.h16, Target.h17].map fun tgt => fun () => do
       let coFp16 ← compileOnnxBytes modelBytes { target := tgt }
       let sFp16 ← verifyCompiledOnnx coFp16
       -- In FP16, c1+Gelu fuses into 1 neConv and c2+Relu fuses into 1 neConv (2 total tasks)
       if sFp16.neConv != 2 || sFp16.neAct != 0 then
         throw s!"{tgt.name} FP16 baseline expected 2 fused convs, got {repr sFp16}"
 
+      let qSpecs : Array (String × QuantFormat) := #[("int8", QuantFormat.int8), ("int4", .int4), ("pal4", .pal 4), ("pal2", .pal 2)]
+      let qTasks := qSpecs.map fun (lbl, fmt) =>
+        let thunk : Unit → Except String (String × Nat) := fun () => do
+          let coQ ← compileOnnxBytes modelBytes { target := tgt, quantize := some fmt }
+          let sQ ← verifyCompiledOnnx coQ
+          -- M8A rule: Gelu LUT must be unfused into a separate neAct task on quantized conv, while Relu stays fused!
+          if coQ.lowered.summary.quantizedConvCount != 2 || sQ.neConv != 2 || sQ.neAct != 1 then
+            throw s!"{tgt.name} PTQ {lbl} expected 2 quantized convs + 1 unfused Gelu LUT, got qCnt={coQ.lowered.summary.quantizedConvCount} s={repr sQ}"
+          pure (lbl, coQ.compiled.kernelBytes)
+        if parallel then Task.spawn (prio := .default) thunk else Task.pure (thunk ())
       let mut kernSizes : Array (String × Nat) := #[]
-      for (lbl, fmt) in #[("int8", QuantFormat.int8), ("int4", .int4), ("pal4", .pal 4), ("pal2", .pal 2)] do
-        let coQ ← compileOnnxBytes modelBytes { target := tgt, quantize := some fmt }
-        let sQ ← verifyCompiledOnnx coQ
-        -- M8A rule: Gelu LUT must be unfused into a separate neAct task on quantized conv, while Relu stays fused!
-        if coQ.lowered.summary.quantizedConvCount != 2 || sQ.neConv != 2 || sQ.neAct != 1 then
-          throw s!"{tgt.name} PTQ {lbl} expected 2 quantized convs + 1 unfused Gelu LUT, got qCnt={coQ.lowered.summary.quantizedConvCount} s={repr sQ}"
-        kernSizes := kernSizes.push (lbl, coQ.compiled.kernelBytes)
+      for qt in qTasks do
+        kernSizes := kernSizes.push (← qt.get)
 
       let kFp16 := coFp16.compiled.kernelBytes
       let kI8 := kernSizes[0]!.2
@@ -8501,11 +8608,11 @@ private def runC1Tests : IO (Array TestResult) := do
       let kP4 := kernSizes[2]!.2
       let kP2 := kernSizes[3]!.2
       if !(kP2 < kI4 && kI4 < kI8 && kI8 < kFp16 && kP4 < kI8) then
-        throw s!"{tgt.name} expected __KERN_0 compression pal2({kP2}) < int4({kI4}) < int8({kI8}) < fp16({kFp16}) and pal4({kP4}) < int8({kI8})"
+        throw s!"{tgt.name} expected __KERN_0 compression pal2({kP2}) < int4({kI4}) < int8({kI8}) < fp16({kFp16}) and pal4({kP4}) < int8({kI8})")
   ))
 
   -- 8. IR Dump (dumpHigh / dumpCore) & Polymorphic evalCore on TensorVal Int
-  results := results.push (checkOk "c1 semantics & dump-ir: dumpHigh/dumpCore formatting + exact TensorVal Int evalCore equivalence" (do
+  tasks := tasks.push (fun () => checkOk "c1 semantics & dump-ir: dumpHigh/dumpCore formatting + exact TensorVal Int evalCore equivalence" (do
     let w1 := mkDetF32 (16 * 16) 0.05
     let gOnnx := pbGraph "dump_check"
       #[pbVI "x" #[1, 16, 4, 8]]
@@ -8557,7 +8664,7 @@ private def runC1Tests : IO (Array TestResult) := do
   let wI8Dq := ByteArray.mk (Array.ofFn (n := 32 * 32) fun i => ((i.val * 7 + 3) % 251).toUInt8)
   let sc32Dq := Array.ofFn (n := 32) fun i => 0.03125 * Float.ofNat ((i.val % 4) + 1)
 
-  results := results.push (checkErr "c1 reg neg: DequantizeLinear block_size != 0 rejected" (do
+  tasks := tasks.push (fun () => checkErr "c1 reg neg: DequantizeLinear block_size != 0 rejected" (do
     let g := pbGraph "dq_bs" #[pbVI "x" #[1, 32, 8, 8]] #[pbVI "y" #[1, 32, 8, 8]]
       #[pbByteTensor "wq" onnxInt8 #[32, 32, 1, 1] wI8Dq, pbF32Tensor "sc" #[32] sc32Dq]
       #[pbNode "DequantizeLinear" "dq" #["wq", "sc"] #["w"] #[pbAttrInt "axis" 0, pbAttrInt "block_size" 16],
@@ -8565,7 +8672,7 @@ private def runC1Tests : IO (Array TestResult) := do
     compileOnnxBytes (pbWrapModel 21 g) { target := .h17 }
   ) "block_size=16 is not supported")
 
-  results := results.push (checkErr "c1 reg neg: DequantizeLinear per-channel default axis=1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "c1 reg neg: DequantizeLinear per-channel default axis=1 rejected" (do
     let g := pbGraph "dq_axis_def" #[pbVI "x" #[1, 32, 8, 8]] #[pbVI "y" #[1, 32, 8, 8]]
       #[pbByteTensor "wq" onnxInt8 #[32, 32, 1, 1] wI8Dq, pbF32Tensor "sc" #[32] sc32Dq]
       #[pbNode "DequantizeLinear" "dq" #["wq", "sc"] #["w"],
@@ -8573,7 +8680,7 @@ private def runC1Tests : IO (Array TestResult) := do
     compileOnnxBytes (pbWrapModel 18 g) { target := .h17 }
   ) "only axis=0")
 
-  results := results.push (checkErr "c1 reg neg: DequantizeLinear explicit axis=1 rejected" (do
+  tasks := tasks.push (fun () => checkErr "c1 reg neg: DequantizeLinear explicit axis=1 rejected" (do
     let g := pbGraph "dq_axis1" #[pbVI "x" #[1, 32, 8, 8]] #[pbVI "y" #[1, 32, 8, 8]]
       #[pbByteTensor "wq" onnxInt8 #[32, 32, 1, 1] wI8Dq, pbF32Tensor "sc" #[32] sc32Dq]
       #[pbNode "DequantizeLinear" "dq" #["wq", "sc"] #["w"] #[pbAttrInt "axis" 1],
@@ -8581,7 +8688,7 @@ private def runC1Tests : IO (Array TestResult) := do
     compileOnnxBytes (pbWrapModel 18 g) { target := .h17 }
   ) "only axis=0")
 
-  results := results.push (checkErr "c1 reg neg: DequantizeLinear zero_point dataType mismatch rejected" (do
+  tasks := tasks.push (fun () => checkErr "c1 reg neg: DequantizeLinear zero_point dataType mismatch rejected" (do
     let zpU8 := ByteArray.mk (Array.replicate 32 128)
     let g := pbGraph "dq_zp_dtype" #[pbVI "x" #[1, 32, 8, 8]] #[pbVI "y" #[1, 32, 8, 8]]
       #[pbByteTensor "wq" onnxInt8 #[32, 32, 1, 1] wI8Dq,
@@ -8592,7 +8699,7 @@ private def runC1Tests : IO (Array TestResult) := do
     compileOnnxBytes (pbWrapModel 18 g) { target := .h17 }
   ) "x_zero_point dataType")
 
-  results := results.push (checkErr "c1 reg neg: DequantizeLinear zero_point shape != scale shape rejected" (do
+  tasks := tasks.push (fun () => checkErr "c1 reg neg: DequantizeLinear zero_point shape != scale shape rejected" (do
     let zpI8 := ByteArray.mk (Array.replicate 32 0)
     let g := pbGraph "dq_zp_shape" #[pbVI "x" #[1, 32, 8, 8]] #[pbVI "y" #[1, 32, 8, 8]]
       #[pbByteTensor "wq" onnxInt8 #[32, 32, 1, 1] wI8Dq,
@@ -8603,7 +8710,7 @@ private def runC1Tests : IO (Array TestResult) := do
     compileOnnxBytes (pbWrapModel 18 g) { target := .h17 }
   ) "x_zero_point shape")
 
-  results := results.push (checkErr "c1 reg neg: DequantizeLinear bad 2D x_scale shape rejected" (do
+  tasks := tasks.push (fun () => checkErr "c1 reg neg: DequantizeLinear bad 2D x_scale shape rejected" (do
     let g := pbGraph "dq_sc_2d" #[pbVI "x" #[1, 32, 8, 8]] #[pbVI "y" #[1, 32, 8, 8]]
       #[pbByteTensor "wq" onnxInt8 #[32, 32, 1, 1] wI8Dq, pbF32Tensor "sc" #[32, 1] sc32Dq]
       #[pbNode "DequantizeLinear" "dq" #["wq", "sc"] #["w"] #[pbAttrInt "axis" 0],
@@ -8612,7 +8719,7 @@ private def runC1Tests : IO (Array TestResult) := do
   ) "x_scale shape")
 
   -- Blocker 2: 4D MatMul with folded Transpose([0,1,3,2]) when M=1, N=1 preserves exact [1,8,1,1] output
-  results := results.push (checkOk "c1 reg: 4D MatMul [1,8,1,16] @ Transpose([1,8,1,16],[0,1,3,2]) compiles with exact shape [1,8,1,1]" (do
+  tasks := tasks.push (fun () => checkOk "c1 reg: 4D MatMul [1,8,1,16] @ Transpose([1,8,1,16],[0,1,3,2]) compiles with exact shape [1,8,1,1]" (do
     let gMm := pbGraph "mm4d_m1n1"
       #[pbVI "q" #[1, 8, 1, 16], pbVI "k" #[1, 8, 1, 16]]
       #[pbVI "y" #[1, 8, 1, 1]]
@@ -8629,7 +8736,7 @@ private def runC1Tests : IO (Array TestResult) := do
   ))
 
   -- Blocker 3: 4D Conv + 1D/2D Add constant (W-axis broadcast) must NOT misfold into Conv channel bias
-  results := results.push (checkOk "c1 reg: 4D Conv + 1D/2D Add constant is never misfolded into Conv bias (while [1,C,1,1] and 2D [C] do fold)" (do
+  tasks := tasks.push (fun () => checkOk "c1 reg: 4D Conv + 1D/2D Add constant is never misfolded into Conv bias (while [1,C,1,1] and 2D [C] do fold)" (do
     let wTy : TensorType := { shape := #[16, 16, 1, 1], dtype := .f32 }
     let wPay := ConstPayload.f32 (mkDetF32 (16 * 16) 0.05)
     let bPay := ConstPayload.f32 (mkDetF32 16 0.01)
@@ -8700,7 +8807,7 @@ private def runC1Tests : IO (Array TestResult) := do
   ))
 
   -- Blocker 4: LayerNormalization with omitted Mean output ["Y", "", "InvStdDev"]
-  results := results.push (checkOk "c1 reg: LayerNormalization [\"Y\", \"\", \"InvStdDev\"] binds slot 2 to InvStdDev (not Mean)" (do
+  tasks := tasks.push (fun () => checkOk "c1 reg: LayerNormalization [\"Y\", \"\", \"InvStdDev\"] binds slot 2 to InvStdDev (not Mean)" (do
     let gLn := pbGraph "ln_skip_mean"
       #[pbVI "x" #[1, 8, 4, 32]]
       #[pbVI "out" #[1, 8, 4, 1]]
@@ -8723,7 +8830,7 @@ private def runC1Tests : IO (Array TestResult) := do
   ))
 
   -- Blocker 5: Rank-increasing scalar-constant elemBinary layout desync rejected
-  results := results.push (checkErr "c1 reg neg: rank-increasing scalar-constant elemBinary layout desync rejected" (do
+  tasks := tasks.push (fun () => checkErr "c1 reg neg: rank-increasing scalar-constant elemBinary layout desync rejected" (do
     let g : SSAGraph CoreOp := {
       target := .h17
       inputs := #[(0, "x", { shape := #[1, 8], dtype := .fp16 })]
@@ -8738,7 +8845,7 @@ private def runC1Tests : IO (Array TestResult) := do
 
   -- Additional cleanups & coverage:
   -- (a) DequantizeLinear fallback on non-quant-capable Conv (stride-2, depthwise) + Conv+Gelu unfusion
-  results := results.push (checkOk "c1 reg: DequantizeLinear fallback on stride-2 & depthwise Conv3x3 + Conv+Gelu LUT unfusion" (do
+  tasks := tasks.push (fun () => checkOk "c1 reg: DequantizeLinear fallback on stride-2 & depthwise Conv3x3 + Conv+Gelu LUT unfusion" (do
     let w3Dense := ByteArray.mk (Array.ofFn (n := 16 * 16 * 9) fun i => ((i.val * 3 + 11) % 251).toUInt8)
     let w3Dw := ByteArray.mk (Array.ofFn (n := 16 * 1 * 9) fun i => ((i.val * 5 + 7) % 251).toUInt8)
     let sc16 := Array.ofFn (n := 16) fun i => 0.0625 * Float.ofNat ((i.val % 3) + 1)
@@ -8777,7 +8884,7 @@ private def runC1Tests : IO (Array TestResult) := do
   ))
 
   -- (b) Multi-consumer non-fusion in HighFuse & CoreFuse + --quantize PTQ with Conv + BatchNorm
-  results := results.push (checkOk "c1 reg: multi-consumer Conv non-fusion in HighFuse/CoreFuse + PTQ on Conv+BatchNorm" (do
+  tasks := tasks.push (fun () => checkOk "c1 reg: multi-consumer Conv non-fusion in HighFuse/CoreFuse + PTQ on Conv+BatchNorm" (do
     let w1 := mkDetF32 (16 * 16) 0.05
     let gamma := Array.replicate 16 1.2
     let beta := Array.replicate 16 0.1
@@ -8813,7 +8920,7 @@ private def runC1Tests : IO (Array TestResult) := do
   ))
 
   -- (c) Cleanups: CoreFuse phase 4b skips overflowing MatMul scale; rmsNorm bad scale; ToGraph rank-3 conv & bad slice len; ruleTransposeId rank mismatch
-  results := results.push (checkOk "c1 reg: CoreFuse skips overflowing MatMul scale & continues; ViewSimplify preserves rank-mismatched Transpose" (do
+  tasks := tasks.push (fun () => checkOk "c1 reg: CoreFuse skips overflowing MatMul scale & continues; ViewSimplify preserves rank-mismatched Transpose" (do
     let mTy : TensorType := { shape := #[2, 4, 4], dtype := .fp16 }
     let g2Mm : SSAGraph CoreOp := {
       target := .h17
@@ -8846,7 +8953,7 @@ private def runC1Tests : IO (Array TestResult) := do
       throw "ruleTransposeId must not fire when perm.size != input rank"
   ))
 
-  results := results.push (checkErr "c1 reg neg: HighOp.rmsNorm rejects incompatible constant Scale shape" (do
+  tasks := tasks.push (fun () => checkErr "c1 reg neg: HighOp.rmsNorm rejects incompatible constant Scale shape" (do
     let ty : TensorType := { shape := #[1, 8, 4, 32], dtype := .fp16 }
     let gHigh : SSAGraph HighOp := {
       target := .h17
@@ -8861,7 +8968,7 @@ private def runC1Tests : IO (Array TestResult) := do
     runStandardPipeline gHigh {}
   ) "RMSNorm Scale shape")
 
-  results := results.push (checkErr "c1 reg neg: ToGraph rejects rank-3 input on CoreOp.conv" (do
+  tasks := tasks.push (fun () => checkErr "c1 reg neg: ToGraph rejects rank-3 input on CoreOp.conv" (do
     let g : SSAGraph CoreOp := {
       target := .h17
       inputs := #[(0, "x", { shape := #[4, 4, 16], dtype := .fp16 })]
@@ -8876,7 +8983,7 @@ private def runC1Tests : IO (Array TestResult) := do
     Vane.IR.ToGraph.coreGraphToGraphSpec g
   ) "conv requires 4D")
 
-  results := results.push (checkErr "c1 reg neg: ToGraph rejects CoreOp.slice with mismatched param length" (do
+  tasks := tasks.push (fun () => checkErr "c1 reg neg: ToGraph rejects CoreOp.slice with mismatched param length" (do
     let g : SSAGraph CoreOp := {
       target := .h17
       inputs := #[(0, "x", { shape := #[1, 8, 4, 4], dtype := .fp16 })]
@@ -8891,7 +8998,7 @@ private def runC1Tests : IO (Array TestResult) := do
 
   -- PR #15 review blocker: rank-increasing [1,1,1,1] Mul/Div after 3D MatMul([1,1,16], [1,16,1]) -> [1,1,1]
   -- must preserve logical output shape [1,1,1,1] with both fusion ON and OFF, while same-rank scalar Mul still folds.
-  results := results.push (checkOk "c1 reg: 3D MatMul + [1,1,1,1] Mul/Div preserves [1,1,1,1] output (fusion ON & OFF); same-rank scalar Mul folds" (do
+  tasks := tasks.push (fun () => checkOk "c1 reg: 3D MatMul + [1,1,1,1] Mul/Div preserves [1,1,1,1] output (fusion ON & OFF); same-rank scalar Mul folds" (do
     for opName in #["Mul", "Div"] do
       let gBcast := pbGraph s!"mm3d_bcast4d_{opName}"
         #[pbVI "a" #[1, 1, 16], pbVI "b" #[1, 16, 1]]
@@ -8931,12 +9038,46 @@ private def runC1Tests : IO (Array TestResult) := do
           throw s!"{tgt.name} same-rank scalar Mul (noFuse=true) unexpected: fused={coOff.lowered.summary.fusedMatmulCount} s={repr sOff}"
   ))
 
-  pure results
+  runTasks parallel tasks
 
 end C1Tests
 
-def main : IO UInt32 := do
-  let results := (← runAllTests) ++ (← runM4Tests) ++ (← runM5aTests) ++ (← runM5bTests) ++ (← runM5cTests) ++ (← runM5dTests) ++ (← runM7bTests) ++ (← runM8aTests) ++ (← C1Tests.runC1Tests) ++ (← runTargetMatrixTests)
+def main (args : List String) : IO UInt32 := do
+  let mut parallel := true
+  let mut timings := false
+  for arg in args do
+    match arg with
+    | "--sequential" => parallel := false
+    | "--parallel" => parallel := true
+    | "--timings" => timings := true
+    | "-h" | "--help" =>
+      IO.println "Usage: vane-test [--parallel | --sequential] [--timings]"
+      return 0
+    | other =>
+      IO.eprintln s!"unknown option: {other}"
+      IO.eprintln "Usage: vane-test [--parallel | --sequential] [--timings]"
+      return 2
+  let timedSuite (label : String) (f : Unit → IO (Array TestResult)) : Unit → IO (Array TestResult) :=
+    if !timings then f
+    else fun () => do
+      let t0 ← IO.monoMsNow
+      let rs ← f ()
+      let t1 ← IO.monoMsNow
+      IO.eprintln s!"[TIME] {label}: {t1 - t0}ms ({rs.size} tests)"
+      return rs
+  let suites : Array (Unit → IO (Array TestResult)) := #[
+    timedSuite "runAllTests" (fun () => runAllTests parallel),
+    timedSuite "runM4Tests" (fun () => runM4Tests parallel),
+    timedSuite "runM5aTests" (fun () => runM5aTests parallel),
+    timedSuite "runM5bTests" (fun () => runM5bTests parallel),
+    timedSuite "runM5cTests" (fun () => runM5cTests parallel),
+    timedSuite "runM5dTests" (fun () => runM5dTests parallel),
+    timedSuite "runM7bTests" (fun () => runM7bTests parallel),
+    timedSuite "runM8aTests" (fun () => runM8aTests parallel),
+    timedSuite "C1Tests.runC1Tests" (fun () => C1Tests.runC1Tests parallel),
+    timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
+  ]
+  let results ← runSuites parallel suites
   let mut passed := 0
   let mut failed := 0
   for r in results do
