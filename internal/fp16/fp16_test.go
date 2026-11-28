@@ -192,3 +192,58 @@ func TestValInH17AndRNA16(t *testing.T) {
 		t.Fatalf("PrevF16 negative mismatch")
 	}
 }
+
+func TestRNA16PESubnormalTwoStep(t *testing.T) {
+	// Device: square(0x1784) = 0x0039 on H16 and H17. Exact square is 56.4846 * 2^-24;
+	// 11-bit rounding gives 56.5 * 2^-24, which then rounds away to 57.
+	v := ToFloat64(0x1784)
+	if got := RNA16PE(v * v); got != 0x0039 {
+		t.Fatalf("RNA16PE(square(0x1784)) = 0x%04x, want 0x0039", got)
+	}
+	if got := RNA16(v * v); got != 0x0038 {
+		t.Fatalf("RNA16(square(0x1784)) = 0x%04x, want 0x0038 (one-step)", got)
+	}
+	sub := math.Ldexp(56.4846, -24)
+	if got := RNA16PE(-sub); got != 0x8039 {
+		t.Fatalf("RNA16PE(-56.4846*2^-24) = 0x%04x, want 0x8039", got)
+	}
+	// RNA16PE agrees with RNA16 on every fp16 value and on normal-range ties and specials.
+	for i := 0; i <= 0xffff; i++ {
+		h := uint16(i)
+		if IsNaN(h) {
+			continue
+		}
+		f := ToFloat64(h)
+		if RNA16PE(f) != RNA16(f) {
+			t.Fatalf("RNA16PE(0x%04x) = 0x%04x, RNA16 = 0x%04x", h, RNA16PE(f), RNA16(f))
+		}
+	}
+	for _, f := range []float64{1.0 + math.Ldexp(1, -11), 65520, -65520, 65519, math.NaN(), math.Copysign(0, -1), math.Ldexp(1, -25), math.Ldexp(1, -26), math.Ldexp(1023.5, -24)} {
+		if RNA16PE(f) != RNA16(f) {
+			t.Fatalf("RNA16PE(%g) = 0x%04x, RNA16 = 0x%04x", f, RNA16PE(f), RNA16(f))
+		}
+	}
+}
+
+func TestRNA16StepKeepsSubnormalIntermediateAt11Bits(t *testing.T) {
+	// 349.42578125 * 2^-24 rounds to 349.5 * 2^-24 (11 bits), not onto the 2^-24 grid.
+	in := math.Ldexp(349.42578125, -24)
+	if got, want := RNA16Step(in), math.Ldexp(349.5, -24); got != want {
+		t.Fatalf("RNA16Step(349.42578125*2^-24) = %g, want %g", got, want)
+	}
+	if got, want := RNA16Step(-in), math.Ldexp(-349.5, -24); got != want {
+		t.Fatalf("RNA16Step(-349.42578125*2^-24) = %g, want %g", got, want)
+	}
+	// Far below the fp16 range the 11-bit value is kept, not flushed.
+	tiny := math.Ldexp(1025.5, -50)
+	if got, want := RNA16Step(tiny), math.Ldexp(1026, -50); got != want {
+		t.Fatalf("RNA16Step(1025.5*2^-50) = %g, want %g", got, want)
+	}
+	// In the normal fp16 range it equals RNA16.
+	for i := 0x0400; i < 0x7c00; i++ {
+		f := ToFloat64(uint16(i)) * 1.0001
+		if got, want := RNA16Step(f), ToFloat64(RNA16(f)); f < 65520 && got != want {
+			t.Fatalf("RNA16Step(%g) = %g, RNA16 gives %g", f, got, want)
+		}
+	}
+}

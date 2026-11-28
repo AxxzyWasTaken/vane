@@ -10,7 +10,7 @@ import (
 )
 
 // ============================================================================
-// Planar Engine (PE) Reference Models (H17 exact ValInH17 / RNA16 semantics)
+// Planar Engine (PE) Reference Models (H17 exact ValInH17 / RNA16PE semantics)
 // ============================================================================
 
 // PeUnary evaluates 1-source PE unary ops ("abs", "square") with exact H17 PE arithmetic.
@@ -22,12 +22,12 @@ func PeUnary(op string, x Tensor) (Tensor, error) {
 	switch op {
 	case "abs":
 		for i, h := range x.Data {
-			out.Data[i] = fp16.RNA16(math.Abs(fp16.ValInH17(h)))
+			out.Data[i] = fp16.RNA16PE(math.Abs(fp16.ValInH17(h)))
 		}
 	case "square":
 		for i, h := range x.Data {
 			v := fp16.ValInH17(h)
-			out.Data[i] = fp16.RNA16(v * v)
+			out.Data[i] = fp16.RNA16PE(v * v)
 		}
 	default:
 		return Tensor{}, fmt.Errorf("unsupported PE unary op %q (expected abs or square)", op)
@@ -37,7 +37,7 @@ func PeUnary(op string, x Tensor) (Tensor, error) {
 
 // PeChain evaluates a 1-source PE affine/scalar chain:
 // optional inScale -> optional bias -> optional scale, using RNA16Step intermediates
-// and final RNA16 writeback.
+// and final RNA16PE writeback.
 func PeChain(x Tensor, inScale, bias, scale *uint16) (Tensor, error) {
 	if err := x.Validate(); err != nil {
 		return Tensor{}, err
@@ -57,7 +57,7 @@ func PeChain(x Tensor, inScale, bias, scale *uint16) (Tensor, error) {
 		if scale != nil {
 			t = fp16.RNA16Step(t * fp16.ValInH17(*scale))
 		}
-		out.Data[i] = fp16.RNA16(t)
+		out.Data[i] = fp16.RNA16PE(t)
 	}
 	return out, nil
 }
@@ -102,7 +102,7 @@ func broadcastAxis(a, b int, axis string) (int, error) {
 
 // PeBinary evaluates a 2-source PE binary op ("add", "sub", "rsub", "mul", "max", "min")
 // with full broadcasting across (C, H, W) and optional operand reversal (rev=true computes z op x),
-// using exact H17 ValInH17 + RNA16 semantics.
+// using exact H17 ValInH17 + RNA16PE semantics.
 func PeBinary(op string, x, z Tensor, rev bool) (Tensor, error) {
 	if err := x.Validate(); err != nil {
 		return Tensor{}, err
@@ -197,7 +197,7 @@ func PeBinary(op string, x, z Tensor, rev bool) (Tensor, error) {
 							y = b
 						}
 					}
-					out.Data[out.Index(n, c, h, w)] = fp16.RNA16(y)
+					out.Data[out.Index(n, c, h, w)] = fp16.RNA16PE(y)
 				}
 			}
 		}

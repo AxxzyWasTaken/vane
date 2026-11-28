@@ -212,12 +212,44 @@ func RNA16(x float64) uint16 {
 	return h
 }
 
-// RNA16Step models H17 1-source PE chain intermediate rounding:
-// identical to RNA16 for |x| < 65520, and preserves the extended exponent-31
-// binade [65520, 131072) with 11-bit ties-away rounding (step 64) before saturating
-// to +-inf at >= 131040 (halfway to 131072).
-func RNA16Step(x float64) float64 {
+// round11 rounds x to an 11-bit significand (10 fraction bits plus the leading bit) at
+// x's own exponent, ties away from zero, with no lower exponent bound. The result is
+// exact in float64 for every finite x whose 11-bit grid lies above 2^-1074, which covers
+// every product, sum or quotient of fp16 operands.
+func round11(x float64) float64 {
+	if x == 0 || math.IsNaN(x) || math.IsInf(x, 0) {
+		return x
+	}
+	m, e := math.Frexp(x) // x = m * 2^e, 0.5 <= |m| < 1
+	return math.Ldexp(math.Round(math.Ldexp(m, 11)), e-11)
+}
+
+// RNA16PE rounds a float64 to binary16 the way the Planar Engine (PE) writes results.
+// Every PE operation rounds its result to an 11-bit significand at the result's own
+// exponent, ties away from zero, however small; only the output writeback converts that
+// value to fp16 (RNA16: subnormal grid of 2^-24, ties away; overflow, -0 and NaN as
+// RNA16). Device probes of 2026-11-29 on H16 and H17. For normal results this equals
+// RNA16; for subnormal ones it rounds twice. For example the exact square of 0x1784 is
+// 56.4846 * 2^-24; the first step gives 56.5 * 2^-24 and the second 57 * 2^-24 (0x0039),
+// where RNA16 gives 56 * 2^-24 (0x0038).
+//
+// RNA16PE is for PE results only: other engines have not been probed and use RNA16.
+func RNA16PE(x float64) uint16 {
 	if math.IsNaN(x) {
+		return PosZero
+	}
+	return RNA16(round11(x))
+}
+
+// RNA16Step models PE 1-source chain intermediate rounding: each step's result is
+// rounded to an 11-bit significand at its own exponent, ties away from zero, and carried
+// to the next step at that precision. Intermediates are not put on the fp16 grid: below
+// 2^-14 they keep 11 bits with an unbounded exponent (device probe of 2026-11-29, H16 and
+// H17). At the top, the extended exponent-31 binade [65520, 131072) is preserved with
+// 11-bit ties-away rounding (step 64) before saturating to +-inf at >= 131040 (halfway
+// to 131072). The final writeback of a chain goes through RNA16PE.
+func RNA16Step(x float64) float64 {
+	if math.IsNaN(x) || x == 0 {
 		return 0.0
 	}
 	if math.IsInf(x, 0) {
@@ -225,7 +257,7 @@ func RNA16Step(x float64) float64 {
 	}
 	mag := math.Abs(x)
 	if mag < 65520.0 {
-		return ToFloat64(RNA16(x))
+		return round11(x)
 	}
 	sign := 1.0
 	if x < 0 {
