@@ -9,6 +9,50 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
+
+      fs = nixpkgs.lib.fileset;
+
+      leanFileset = fs.unions [
+        (fs.fileFilter (f: f.hasExt "lean") ./.)
+        ./lakefile.toml
+        (fs.maybeMissing ./lake-manifest.json)
+        (fs.maybeMissing ./lean-toolchain)
+      ];
+
+      goFileset = fs.unions [
+        ./go.mod
+        (fs.maybeMissing ./go.sum)
+        (fs.fileFilter (f: f.hasExt "go") ./.)
+        ./cmd
+        ./internal
+      ];
+
+      leanSrc = fs.toSource {
+        root = ./.;
+        fileset = leanFileset;
+      };
+
+      goSrc = fs.toSource {
+        root = ./.;
+        fileset = goFileset;
+      };
+
+      # cmd/lean-guard's TestRepoRootChecks runs `forbidden` and `tcb` against
+      # the repository root, so go-tests needs the Lean sources alongside Go.
+      goTestSrc = fs.toSource {
+        root = ./.;
+        fileset = fs.unions [
+          goFileset
+          (fs.fileFilter (f: f.hasExt "lean") ./.)
+        ];
+      };
+
+      # lean-guard tcb inspects Vane/Verify.lean and its allowlisted imports
+      # under Vane/.
+      tcbSrc = fs.toSource {
+        root = ./.;
+        fileset = ./Vane;
+      };
     in
     {
       packages = forAllSystems (system: pkgs:
@@ -16,7 +60,7 @@
           vane = pkgs.stdenv.mkDerivation {
             pname = "vane";
             version = "0.1.0";
-            src = self;
+            src = leanSrc;
 
             nativeBuildInputs = [ pkgs.lean4 ];
             dontConfigure = true;
@@ -50,7 +94,7 @@
           vane-runner = pkgs.buildGoModule {
             pname = "vane-runner";
             version = "0.1.0";
-            src = self;
+            src = goSrc;
             vendorHash = null;
             subPackages = [ "cmd/vane-runner" ];
             env.CGO_ENABLED = "0";
@@ -67,7 +111,7 @@
           vane-runner-arm64 = pkgs.stdenv.mkDerivation {
             pname = "vane-runner-arm64";
             version = "0.1.0";
-            src = self;
+            src = goSrc;
 
             nativeBuildInputs = [ pkgs.go ];
             dontConfigure = true;
@@ -105,6 +149,11 @@
             pkgs.lean4
             pkgs.go
           ];
+          shellHook = ''
+            if [ -n "''${LD_LIBRARY_PATH:-}" ]; then
+              export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:$LD_LIBRARY_PATH"
+            fi
+          '';
         };
       });
 
@@ -115,17 +164,17 @@
           leanGuard = pkgs.buildGoModule {
             pname = "lean-guard";
             version = "0.1.0";
-            src = self;
+            src = goSrc;
             vendorHash = null;
             subPackages = [ "cmd/lean-guard" ];
             env.CGO_ENABLED = "0";
             doCheck = false;
           };
 
-          goCheck = name: script: pkgs.runCommandCC name {
+          goCheck = name: src: script: pkgs.runCommandCC name {
             nativeBuildInputs = [ pkgs.go ];
           } ''
-            cp -r ${self} work
+            cp -r ${src} work
             chmod -R u+w work
             cd work
             export HOME="$TMPDIR"
@@ -150,18 +199,18 @@
             export LEAN_PATH=${vanePkg}/lib/lean:${pkgs.lean4}/lib/lean
             ${vanePkg}/bin/vane-audit
             ${leanGuard}/bin/lean-guard selftest
-            ${leanGuard}/bin/lean-guard forbidden ${self}
+            ${leanGuard}/bin/lean-guard forbidden ${leanSrc}
             ${pkgs.lean4}/bin/leanchecker Vane Vane.Proofs
             touch $out
           '';
 
           # The verifier's import closure must stay inside the TCB allowlist.
           tcb-check = pkgs.runCommand "vane-tcb-check" { } ''
-            ${leanGuard}/bin/lean-guard tcb ${self}
+            ${leanGuard}/bin/lean-guard tcb ${tcbSrc}
             touch $out
           '';
 
-          go-lint = goCheck "vane-go-lint" ''
+          go-lint = goCheck "vane-go-lint" goSrc ''
             unformatted="$(gofmt -l .)"
             if [ -n "$unformatted" ]; then
               echo "gofmt: these files need formatting (run gofmt -w .):" >&2
@@ -181,7 +230,7 @@
             echo "[PASS] go-lint: gofmt clean, go vet clean, zero external dependencies"
           '';
 
-          go-tests = goCheck "vane-go-tests" ''
+          go-tests = goCheck "vane-go-tests" goTestSrc ''
             CGO_ENABLED=1 VANE_BIN=${vanePkg}/bin/vane go test -race -v ./...
           '';
         });
