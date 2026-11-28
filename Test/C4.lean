@@ -244,7 +244,7 @@ private def assertCoreConvsNative (g : SSAGraph CoreOp) (ctx : String) : Except 
         throw s!"{ctx}: non-native conv remaining after pipeline: {nd.name} ({kh}x{kw} s={sh}x{sw} p={pads.toList} g={groups})"
     | _ => pure ()
 
-private def mkNonUniformF32 (n : Nat) (scale : Float := 0.125) (seed : Nat := 1) : Array Float :=
+def mkNonUniformF32 (n : Nat) (scale : Float := 0.125) (seed : Nat := 1) : Array Float :=
   Array.ofFn (n := n) fun i =>
     let k : Int := (((i.val * 17 + seed * 13) % 23) : Int) - 11
     Float.ofInt k * scale
@@ -280,7 +280,7 @@ private def checkMaxAbsErr (got ref : Array Float) (tol : Float) (ctx : String) 
 /-- Build a realistic 3-input 3-output Llama/Qwen-style KV-cache LLM Transformer Decoder Block
     (opset-23 RMSNormalization, Q/K/V/O projections, RoPE, KV-cache Concat, GQA 5D Expand + Tile,
      scaled dot-product attention + additive causal mask, SwiGLU FFN, residual Adds) with SafeTensors. -/
-private def buildKvCacheLlmDecoderModel : Except String (OnnxModel × SafeTensorsFile) := do
+def buildKvCacheLlmDecoderModel : Except String (OnnxModel × SafeTensorsFile) := do
   -- C = 128, n_q = 4, n_kv = 2 (GQA 2:1), D = 64 (D/2 = 32 aligned!), L_new = 8, L_past = 8, L_total = 16, FFN = 256
   let c := 128; let nq := 4; let nkv := 2; let d := 64; let lNew := 8; let lPast := 8; let lTot := 16; let ffn := 256
   let halfD := d / 2

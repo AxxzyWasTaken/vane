@@ -22,6 +22,7 @@ open Vane.Graph
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
+open Vane.Semantics.AneMachine
 
 private def usage : String :=
   "Usage:\n" ++
@@ -62,7 +63,9 @@ private def usage : String :=
   "                    [--placement auto|l2|dram] [--strip-height <off|auto|N>] [--no-fuse]\n" ++
   "                    [--allow-view-ops=true|false] [--quantize <int8|int4|pal4|pal2>]\n" ++
   "                    [--dump-ir[=high|core|ane|machine|all]] [--emit-graph-dir <dir>] --out-dir <dir>\n" ++
-  "  vane inspect-safetensors --file <path> [--export-dir <dir>] [--strict] [--json]\n"
+  "  vane inspect-safetensors --file <path> [--export-dir <dir>] [--strict] [--json]\n" ++
+  "  vane sim-hwx --hwx <program.hwx> [--manifest <manifest.json>] --input <in0.bin>...\n" ++
+  "               [--output-out|--out <out.bin>...] [--expected <exp.bin>...] [--atol F] [--rtol F]\n"
 
 private def requireArgValue (flag : String) (rest : List String) : Except String (String × List String) :=
   match rest with
@@ -3507,6 +3510,291 @@ private def cmdInspectSafeTensors (args : List String) : IO UInt32 := do
     IO.println s!"exported {exported.size} fp16 tensor files to {exportDir.getD ""}"
   return 0
 
+private def rotr32 (x : UInt32) (n : UInt32) : UInt32 :=
+  (x >>> n) ||| (x <<< (32 - n))
+
+private def sha256K : Array UInt32 := #[
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+private def hexCharOfNibble (n : Nat) : Char :=
+  match n with
+  | 0 => '0' | 1 => '1' | 2 => '2' | 3 => '3' | 4 => '4' | 5 => '5' | 6 => '6' | 7 => '7'
+  | 8 => '8' | 9 => '9' | 10 => 'a' | 11 => 'b' | 12 => 'c' | 13 => 'd' | 14 => 'e' | _ => 'f'
+
+private def u32ToHex8 (v : UInt32) : String := Id.run do
+  let mut s := ""
+  for i in [:8] do
+    let shift : UInt32 := (28 - 4 * i).toUInt32
+    let nib := ((v >>> shift) &&& 0xf).toNat
+    s := s.push (hexCharOfNibble nib)
+  return s
+
+private def sha256Hex (bs : ByteArray) : String := Id.run do
+  let bitLen : UInt64 := bs.size.toUInt64 * 8
+  let mut msg := bs.push 0x80
+  let rem := msg.size % 64
+  let padZeros := if rem <= 56 then 56 - rem else 120 - rem
+  msg := pushZeros msg padZeros
+  for i in [:8] do
+    let shift : UInt64 := (56 - 8 * i).toUInt64
+    msg := msg.push ((bitLen >>> shift) &&& 0xff).toUInt8
+
+  let mut h0 : UInt32 := 0x6a09e667
+  let mut h1 : UInt32 := 0xbb67ae85
+  let mut h2 : UInt32 := 0x3c6ef372
+  let mut h3 : UInt32 := 0xa54ff53a
+  let mut h4 : UInt32 := 0x510e527f
+  let mut h5 : UInt32 := 0x9b05688c
+  let mut h6 : UInt32 := 0x1f83d9ab
+  let mut h7 : UInt32 := 0x5be0cd19
+
+  let numBlocks := msg.size / 64
+  let mut w : Array UInt32 := Array.replicate 64 0
+  for bi in [:numBlocks] do
+    let base := bi * 64
+    for i in [:16] do
+      let o := base + 4 * i
+      let b0 := msg.data[o]!.toUInt32
+      let b1 := msg.data[o + 1]!.toUInt32
+      let b2 := msg.data[o + 2]!.toUInt32
+      let b3 := msg.data[o + 3]!.toUInt32
+      w := w.set! i ((b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3)
+    for i in [16 : 64] do
+      let w15 := w[i - 15]!
+      let w2 := w[i - 2]!
+      let s0 := (rotr32 w15 7) ^^^ (rotr32 w15 18) ^^^ (w15 >>> 3)
+      let s1 := (rotr32 w2 17) ^^^ (rotr32 w2 19) ^^^ (w2 >>> 10)
+      w := w.set! i (w[i - 16]! + s0 + w[i - 7]! + s1)
+    let mut a := h0; let mut b := h1; let mut c := h2; let mut d := h3
+    let mut e := h4; let mut f := h5; let mut g := h6; let mut h := h7
+    for i in [:64] do
+      let s1 := (rotr32 e 6) ^^^ (rotr32 e 11) ^^^ (rotr32 e 25)
+      let ch := (e &&& f) ^^^ ((~~~e) &&& g)
+      let temp1 := h + s1 + ch + sha256K[i]! + w[i]!
+      let s0 := (rotr32 a 2) ^^^ (rotr32 a 13) ^^^ (rotr32 a 22)
+      let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
+      let temp2 := s0 + maj
+      h := g; g := f; f := e; e := d + temp1
+      d := c; c := b; b := a; a := temp1 + temp2
+    h0 := h0 + a; h1 := h1 + b; h2 := h2 + c; h3 := h3 + d
+    h4 := h4 + e; h5 := h5 + f; h6 := h6 + g; h7 := h7 + h
+
+  u32ToHex8 h0 ++ u32ToHex8 h1 ++ u32ToHex8 h2 ++ u32ToHex8 h3 ++
+    u32ToHex8 h4 ++ u32ToHex8 h5 ++ u32ToHex8 h6 ++ u32ToHex8 h7
+
+private structure ManifestOutputSpec where
+  name : String
+  offset : Nat
+  bytes : Nat
+  deriving Repr, BEq, Inhabited
+
+private def parseManifestOutputs (raw : String) : Except String (Array ManifestOutputSpec) := do
+  let j ← Json.parse raw
+  match j.getObjVal? "outputs" with
+  | .error _ => pure #[]
+  | .ok outsJ =>
+    let arr ← outsJ.getArr?
+    let mut specs : Array ManifestOutputSpec := Array.mkEmpty arr.size
+    for oi in [:arr.size] do
+      let item := arr[oi]!
+      let nm := match item.getObjValAs? String "name" with | .ok s => s | .error _ => s!"out{oi}"
+      let off ← item.getObjValAs? Nat "offset"
+      let sz ← item.getObjValAs? Nat "bytes"
+      if off % 64 != 0 then
+        throw s!"manifest output[{oi}] ({nm}) offset {off} is not 64-byte aligned"
+      if sz == 0 then
+        throw s!"manifest output[{oi}] ({nm}) bytes must be > 0"
+      specs := specs.push { name := nm, offset := off, bytes := sz }
+    for oi in [:specs.size] do
+      for oj in [oi + 1 : specs.size] do
+        let a := specs[oi]!
+        let b := specs[oj]!
+        if a.offset < b.offset + b.bytes && b.offset < a.offset + a.bytes then
+          throw s!"manifest outputs[{oi}] ({a.name}) and [{oj}] ({b.name}) overlap"
+    pure specs
+
+private def cmdSimHwx (args : List String) : IO UInt32 := do
+  let mut hwxPath : Option String := none
+  let mut manifestPath : Option String := none
+  let mut inputPaths : Array String := #[]
+  let mut outputOutPaths : Array String := #[]
+  let mut expectedPaths : Array String := #[]
+  let mut atol : Float := 1e-3
+  let mut rtol : Float := 1e-3
+  let mut rest := args
+
+  while !rest.isEmpty do
+    match rest with
+    | "--hwx" :: tl =>
+      match requireArgValue "--hwx" tl with
+      | .ok (v, tl') => hwxPath := some v; rest := tl'
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    | "--manifest" :: tl =>
+      match requireArgValue "--manifest" tl with
+      | .ok (v, tl') => manifestPath := some v; rest := tl'
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    | "--input" :: tl =>
+      match requireArgValue "--input" tl with
+      | .ok (v, tl') => inputPaths := inputPaths.push v; rest := tl'
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    | "--output-out" :: tl =>
+      match requireArgValue "--output-out" tl with
+      | .ok (v, tl') => outputOutPaths := outputOutPaths.push v; rest := tl'
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    | "--out" :: tl =>
+      match requireArgValue "--out" tl with
+      | .ok (v, tl') => outputOutPaths := outputOutPaths.push v; rest := tl'
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    | "--expected" :: tl =>
+      match requireArgValue "--expected" tl with
+      | .ok (v, tl') => expectedPaths := expectedPaths.push v; rest := tl'
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    | "--atol" :: tl =>
+      match requireArgValue "--atol" tl with
+      | .ok (v, tl') =>
+        match parseFloatArg "--atol" v with
+        | .ok f => atol := f; rest := tl'
+        | .error e => IO.eprintln s!"error: {e}"; return 1
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    | "--rtol" :: tl =>
+      match requireArgValue "--rtol" tl with
+      | .ok (v, tl') =>
+        match parseFloatArg "--rtol" v with
+        | .ok f => rtol := f; rest := tl'
+        | .error e => IO.eprintln s!"error: {e}"; return 1
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    | flag :: _ =>
+      IO.eprintln s!"error: unknown argument '{flag}' for sim-hwx"
+      IO.eprintln usage
+      return 1
+    | [] => break
+
+  let some hPath := hwxPath
+    | do IO.eprintln "error: --hwx <program.hwx> is required"; return 1
+  if inputPaths.isEmpty then
+    IO.eprintln "error: at least one --input <in.bin> is required"
+    return 1
+
+  let hwxBytes ← try IO.FS.readBinFile hPath catch e =>
+    IO.eprintln s!"error: failed to read '{hPath}': {e}"; return 1
+
+  let mut inputPayloads : Array ByteArray := Array.mkEmpty inputPaths.size
+  for p in inputPaths do
+    let bs ← try IO.FS.readBinFile p catch e =>
+      IO.eprintln s!"error: failed to read input '{p}': {e}"; return 1
+    inputPayloads := inputPayloads.push bs
+
+  let mut expectedPayloads : Array ByteArray := Array.mkEmpty expectedPaths.size
+  for p in expectedPaths do
+    let bs ← try IO.FS.readBinFile p catch e =>
+      IO.eprintln s!"error: failed to read expected '{p}': {e}"; return 1
+    expectedPayloads := expectedPayloads.push bs
+
+  let manifestOutputs ← match manifestPath with
+    | none => pure #[]
+    | some mPath =>
+      let rawMan ← try IO.FS.readFile mPath catch e =>
+        IO.eprintln s!"error: failed to read manifest '{mPath}': {e}"; return 1
+      match parseManifestOutputs rawMan with
+      | .ok specs => pure specs
+      | .error e => IO.eprintln s!"error: parse manifest '{mPath}': {e}"; return 1
+
+  let multiPacked := manifestOutputs.size > 1
+  if !multiPacked then
+    if outputOutPaths.size > 1 then
+      IO.eprintln s!"error: provided {outputOutPaths.size} --output-out paths without a multi-output --manifest"
+      return 1
+    if expectedPayloads.size > 1 then
+      IO.eprintln s!"error: provided {expectedPayloads.size} --expected paths without a multi-output --manifest"
+      return 1
+  else
+    if outputOutPaths.size > manifestOutputs.size then
+      IO.eprintln s!"error: provided {outputOutPaths.size} --output-out paths, manifest declares {manifestOutputs.size} logical outputs"
+      return 1
+    if expectedPayloads.size > manifestOutputs.size then
+      IO.eprintln s!"error: provided {expectedPayloads.size} --expected paths, manifest declares {manifestOutputs.size} logical outputs"
+      return 1
+
+  let simRes ← match execHwxBytesWithStats hwxBytes inputPayloads with
+    | .ok r => pure r
+    | .error e =>
+      IO.eprintln s!"error: ANE machine simulation failed: {e}"
+      return 1
+
+  let outBytes := simRes.outputs.getD 0 ByteArray.empty
+  let mut outSlices : Array (String × Nat × ByteArray) := #[]
+  if multiPacked then
+    for oi in [:manifestOutputs.size] do
+      let spec := manifestOutputs[oi]!
+      if spec.offset + spec.bytes > outBytes.size then
+        IO.eprintln s!"error: manifest output[{oi}] ({spec.name}) range [{spec.offset}, {spec.offset + spec.bytes}) exceeds packed HWX output size {outBytes.size}"
+        return 1
+      let sl := outBytes.extract spec.offset (spec.offset + spec.bytes)
+      outSlices := outSlices.push (spec.name, spec.offset, sl)
+  else if manifestOutputs.size == 1 then
+    let spec := manifestOutputs[0]!
+    if spec.offset + spec.bytes > outBytes.size then
+      IO.eprintln s!"error: manifest output[0] ({spec.name}) range [{spec.offset}, {spec.offset + spec.bytes}) exceeds HWX output size {outBytes.size}"
+      return 1
+    let sl := outBytes.extract spec.offset (spec.offset + spec.bytes)
+    outSlices := #[(spec.name, spec.offset, sl)]
+  else
+    outSlices := #[("y", 0, outBytes)]
+
+  for oi in [:outputOutPaths.size] do
+    let outPath := System.FilePath.mk outputOutPaths[oi]!
+    try
+      if let some parent := outPath.parent then
+        if parent.toString != "" then
+          IO.FS.createDirAll parent
+      IO.FS.writeBinFile outPath outSlices[oi]!.2.2
+    catch e =>
+      IO.eprintln s!"error: failed to write output '{outPath}': {e}"
+      return 1
+
+  let st := simRes.stats
+  let fullSha := sha256Hex outBytes
+  IO.println (
+    s!"sim-hwx: target={simRes.info.target.name} tasks={st.tasksExecuted} " ++
+    s!"(conv={st.neConvTasks}, ne_act={st.neActTasks}, ne_matmul={st.neMatmulTasks}, ne_view={st.neViewTasks}, " ++
+    s!"pe={st.peOpTasks}, pe_pool={st.pePoolTasks}, pe_reduce={st.peReduceTasks}, " ++
+    s!"ne_pool={st.nePoolTasks}, ne_chan_reduce={st.neChannelReduceTasks}) " ++
+    s!"l2_peak={st.peakL2Bytes}B scratch_peak={st.peakScratchBytes}B " ++
+    s!"hazards_checked={st.hazardChecks} traps=0 out={outBytes.size}B sha256={fullSha}"
+  )
+
+  let mut allPassed := true
+  if multiPacked then
+    for oi in [:outSlices.size] do
+      let (nm, off, sl) := outSlices[oi]!
+      IO.println s!"output[{oi}] ({nm}): offset={off} size={sl.size} sha256={sha256Hex sl}"
+      if oi < expectedPayloads.size then
+        match compareFp16Bytes sl expectedPayloads[oi]! atol rtol with
+        | .error e =>
+          IO.eprintln s!"error: reference comparison failed for output[{oi}] ({nm}): {e}"
+          return 1
+        | .ok c =>
+          IO.println s!"reference[{oi}]: passed={c.passed} max_abs={c.maxAbs} max_rel={c.maxRel} rmse={c.rmse} max_ulp={c.maxUlp} exact={c.exactCount}/{c.totalElements}"
+          if !c.passed then allPassed := false
+  else if expectedPayloads.size == 1 then
+    match compareFp16Bytes outSlices[0]!.2.2 expectedPayloads[0]! atol rtol with
+    | .error e =>
+      IO.eprintln s!"error: reference comparison failed: {e}"
+      return 1
+    | .ok c =>
+      IO.println s!"reference: passed={c.passed} max_abs={c.maxAbs} max_rel={c.maxRel} rmse={c.rmse} max_ulp={c.maxUlp} exact={c.exactCount}/{c.totalElements}"
+      if !c.passed then allPassed := false
+
+  return if allPassed then 0 else 1
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | "validate" :: rest => cmdValidate rest
@@ -3524,6 +3812,7 @@ def main (args : List String) : IO UInt32 := do
   | "compile-graph" :: rest => cmdCompileGraph rest
   | "compile-onnx" :: rest => cmdCompileOnnx rest
   | "inspect-safetensors" :: rest => cmdInspectSafeTensors rest
+  | "sim-hwx" :: rest => cmdSimHwx rest
   | "--help" :: _ | "-h" :: _ | [] =>
     IO.println usage
     return 0
