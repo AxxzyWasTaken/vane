@@ -21,7 +21,10 @@ namespace Vane.Proofs
        and satisfies `syncStateConverged`;
    (c) the guarded entry point `computeSynchronizationChecked` used by `syncAndEmit` only ever returns
        converged schedules, and it returns exactly `computeSynchronization pre donations` whenever
-       `SyncPreWellFormed pre` holds (its executable check is sound and complete).
+       `SyncPreWellFormed pre` holds (its executable check is sound and complete);
+   (d) every task array produced by `buildPreparedEmitTasks` (the input `syncAndEmit` synchronizes) is
+       `SyncPreWellFormed`, so on compiler output the guarded entry never rejects and the schedule is
+       always converged (stated exactly as `C5WholePass.compilerPrepared_sync_converges`).
 2. Whole-pass `planMemory` soundness: `planMemory prog = .ok mp → MemoryPlanSound mp` (L2 and BAR 3
    disjointness/capacity/alignment, subview containment, temp staging non-overlap, packed multi-output
    bounds, donation safety).
@@ -51,6 +54,7 @@ theorem c5b_whole_pass_complete :
       (C5WholePass.SyncPreWellFormed pre →
         Backend.SyncAndEmit.computeSynchronizationChecked pre donations =
           .ok (Backend.SyncAndEmit.computeSynchronization pre donations))) ∧
+    (type_of% @C5WholePass.compilerPrepared_sync_converges) ∧
     (∀ (prog : Ane.AneProgram) (mp : Machine.MachineProgram),
       Backend.MemoryPlan.planMemory prog = .ok mp → C5WholePass.MemoryPlanSound mp) ∧
     (type_of% @C5WholePass.emitPeTask_verifyPeTaskMulti_sound) ∧
@@ -64,6 +68,7 @@ theorem c5b_whole_pass_complete :
      fun hWf => C5WholePass.computeSynchronization_terminates_and_converges pre donations hWf,
      fun syncs h => C5WholePass.computeSynchronizationChecked_converges pre donations syncs h,
      fun hWf => C5WholePass.computeSynchronizationChecked_eq_of_wf pre donations hWf⟩,
+   @C5WholePass.compilerPrepared_sync_converges,
    fun prog mp h => C5WholePass.planMemory_sound prog mp h,
    @C5WholePass.emitPeTask_verifyPeTaskMulti_sound,
    @C5WholePass.emitNeActTask_verifyNeActTaskMulti_sound,
