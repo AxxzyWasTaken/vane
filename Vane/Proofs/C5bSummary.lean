@@ -29,7 +29,12 @@ namespace Vane.Proofs
    `emitNeConvTask`, `emitDmaViewTask`, `emitNeMatmulTask`), each stated exactly as the corresponding
    `C5WholePass.*_sound` theorem (conjoined here via `type_of%`): a single first-and-last task with
    surface input/output and default sync bits, for the op/tiling configurations listed in each
-   theorem's hypotheses, passes the real `Vane.Verify.verify*TaskMulti` checker. -/
+   theorem's hypotheses, passes the real `Vane.Verify.verify*TaskMulti` checker.
+4. HWX container round trip, stated exactly as `C5HwxRoundTrip.emitHwx_validateHwx_roundTrip`: the real
+   TCB parser `Vane.Hwx.validateHwx` accepts every `Vane.Hwx.emitHwx prog` output, and the decoded
+   `HwxInfo` agrees with `prog` on target, ident, note version, every surface's names / direction /
+   shape / strides, scratch usable size, relocation patch offsets, kernel/scratch section presence, and
+   `Vane.Verify.resolveBarTarget` of the config-zero, surface, kernel and scratch BAR slots. -/
 theorem c5b_whole_pass_complete :
     (∀ (pre : Array Backend.SyncAndEmit.PreparedEmitTask) (donations : Array Machine.BufferDonation),
       (∃ solved : Array Vane.Verify.TaskSyncInfo,
@@ -52,7 +57,8 @@ theorem c5b_whole_pass_complete :
     (type_of% @C5WholePass.emitNeActTask_verifyNeActTaskMulti_sound) ∧
     (type_of% @C5WholePass.emitNeConvTask_verifyConvTaskMulti_sound) ∧
     (type_of% @C5WholePass.emitDmaViewTask_verifyNeViewTaskMulti_sound) ∧
-    (type_of% @C5WholePass.emitNeMatmulTask_verifyNeMatmulTaskMulti_sound) :=
+    (type_of% @C5WholePass.emitNeMatmulTask_verifyNeMatmulTaskMulti_sound) ∧
+    (type_of% @C5HwxRoundTrip.emitHwx_validateHwx_roundTrip) :=
   ⟨fun pre donations =>
     ⟨C5WholePass.computeSynchronization_reaches_fixpoint pre donations,
      fun hWf => C5WholePass.computeSynchronization_terminates_and_converges pre donations hWf,
@@ -63,6 +69,7 @@ theorem c5b_whole_pass_complete :
    @C5WholePass.emitNeActTask_verifyNeActTaskMulti_sound,
    @C5WholePass.emitNeConvTask_verifyConvTaskMulti_sound,
    @C5WholePass.emitDmaViewTask_verifyNeViewTaskMulti_sound,
-   @C5WholePass.emitNeMatmulTask_verifyNeMatmulTaskMulti_sound⟩
+   @C5WholePass.emitNeMatmulTask_verifyNeMatmulTaskMulti_sound,
+   @C5HwxRoundTrip.emitHwx_validateHwx_roundTrip⟩
 
 end Vane.Proofs
