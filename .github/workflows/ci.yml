@@ -36,8 +36,10 @@ jobs:
 
       - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
         with:
-          # Pin v0.1.5: v0.1.6 runs Args::parse() before checking OUT_PATHS, breaking post-build-hook.
-          source-tag: v0.1.5
+          # v0.1.6 breaks the post-build hook (Args::parse() before the OUT_PATHS check), and v0.1.5
+          # sends an empty startup notification, so the action never learns the daemon address.
+          # This revision does both correctly; prebuilt binaries exist for x86_64 and aarch64.
+          source-revision: 12fb09b6126680552ebf1918102d65d832554057
           use-gha-cache: true
           use-flakehub: false
           diagnostic-endpoint: ""
