@@ -18,3 +18,4 @@ import Vane.Proofs.C3Composition
 import Vane.Proofs.C4Conv
 import Vane.Proofs.C5SemanticPasses
 import Vane.Proofs.C5Summary
+import Vane.Proofs.C5bSummary
