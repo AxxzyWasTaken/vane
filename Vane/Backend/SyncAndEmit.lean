@@ -723,6 +723,33 @@ def buildSyncFootprints (pre : Array PreparedEmitTask) (syncs : Array TaskSyncIn
     sync := syncs[i.val]!
   }
 
+/-- Finite-lattice rank for `src1DepKind`: `0 (rank 0) < 2 (rank 1) < 1 (rank 2)`.
+    `depKind = 1` (multi-batch scratch coherence) strictly dominates `depKind = 2`
+    (standard DMA coherence), eliminating any `1 ↔ 2` oscillation. -/
+def depKindRank (k : Nat) : Nat :=
+  if k == 1 then 2 else if k == 2 then 1 else 0
+
+/-- Monotone join on the `src1DepKind` finite lattice (`0 < 2 < 1`). -/
+def depKindJoin (cur want : Nat) : Nat :=
+  if cur == 1 || want == 1 then 1
+  else if cur == 2 || want == 2 then 2
+  else 0
+
+/-- Lattice satisfaction predicate: `cur` satisfies `want` iff `cur` is at least as strong as `want`
+    (`1` satisfies both `1` and `2`; `2` satisfies `2`). -/
+def depKindSatisfies (cur want : Nat) : Bool :=
+  if want == 1 then cur == 1
+  else if want == 2 then cur == 1 || cur == 2
+  else true
+
+/-- Monotone update of `(src1DepKind, src1DepDist)` in the finite lattice `0 < 2 < 1` and `dist → 0`. -/
+def syncSetSrc1Dep (s : TaskSyncInfo) (wantDepKind : Nat) : TaskSyncInfo × Bool :=
+  let newKind := depKindJoin s.src1DepKind wantDepKind
+  if newKind != s.src1DepKind || s.src1DepDist != 0 then
+    ({ s with src1DepKind := newKind, src1DepDist := 0 }, true)
+  else
+    (s, false)
+
 /-- Required `src1DepKind` (`1` for multi-batch scratch coherence, else `2`) on an NE `src1Dma` read. -/
 def syncDramWantDepKind (pre : Array PreparedEmitTask) (ti : VerifiedTaskFootprint) (i : Nat)
     (b : VerifiedDramAccess) : Nat :=
@@ -744,7 +771,7 @@ def syncDramPairSatisfied
     | none => true
   else if ti.engine == .ne && b.port == .src1Dma then
     let wantDepKind := syncDramWantDepKind pre ti i b
-    ti.sync.src1DepKind == wantDepKind && ti.sync.src1DepDist == 0 && hbEq k (i - 1)
+    depKindSatisfies ti.sync.src1DepKind wantDepKind && ti.sync.src1DepDist == 0 && hbEq k (i - 1)
   else if ti.engine == .pe && b.port == .src2Dma then
     vSrc2Kind fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i || vDramRawKind fps hbEq k i
   else if a.isWrite && !b.isWrite then
@@ -845,121 +872,193 @@ def syncStateConverged
       syncDonationSatisfied hbTbl d
     else true) donations.size
 
+/-- Total ascending fold over `i ∈ [0, n)` (matching `syncAllLt` order). -/
+def syncFoldLt {α : Type} (n : Nat) (init : α) (f : Nat → α → α) : α :=
+  let rec go (i : Nat) (acc : α) : α :=
+    if _ : i < n then go (i + 1) (f i acc) else acc
+  termination_by n - i
+  go 0 init
+
+/-- Checked in-bounds monotone update of `syncs[idx]`, preserving array length. -/
+def syncUpdateAt (syncs : Array TaskSyncInfo) (changed : Bool) (idx : Nat)
+    (upd : TaskSyncInfo → TaskSyncInfo × Bool) : Array TaskSyncInfo × Bool :=
+  if h : idx < syncs.size then
+    let (s', ch) := upd syncs[idx]
+    if ch then (syncs.set idx s', true) else (syncs, changed)
+  else
+    (syncs, changed)
+
+/-- One monotone fixpoint update for a single DRAM access pair `(a, b)` on `k < i`. -/
+def syncStepDramPair
+    (pre : Array PreparedEmitTask) (fps : Array VerifiedTaskFootprint)
+    (hbTbl : Array (Array Bool)) (latestPe : Option Nat)
+    (k i : Nat) (a b : VerifiedDramAccess)
+    (st : Array TaskSyncInfo × Bool) : Array TaskSyncInfo × Bool :=
+  if a.resource == b.resource && (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
+    if !syncDramPairSatisfied pre fps hbTbl latestPe k i a b then
+      let ti := fps[i]!
+      let tk := fps[k]!
+      if b.port == .kernel then
+        match ti.extProducerTask with
+        | some p => syncUpdateAt st.1 st.2 p (fun s => syncSetSrc1Wait s tk.engine)
+        | none => st
+      else if ti.engine == .ne && b.port == .src1Dma then
+        let wantDepKind := syncDramWantDepKind pre ti i b
+        let st1 := syncUpdateAt st.1 st.2 i (fun s => syncSetSrc1Dep s wantDepKind)
+        let hbEq := fun x y => x == y || reachB hbTbl x y
+        if !hbEq k (i - 1) then
+          syncUpdateAt st1.1 st1.2 (i - 1) (fun s => syncSetSrc1Wait s tk.engine)
+        else
+          st1
+      else if ti.engine == .pe && b.port == .src2Dma then
+        syncUpdateAt st.1 st.2 i (fun s => syncSetSrc2Wait s tk.engine)
+      else
+        syncUpdateAt st.1 st.2 i (fun s => syncSetSrc1Wait s tk.engine)
+    else st
+  else st
+
+/-- One monotone fixpoint update for a single L2 access pair `(a, b)` on `k < i`. -/
+def syncStepL2Pair
+    (fps : Array VerifiedTaskFootprint) (hbTbl hblTbl : Array (Array Bool))
+    (latestNe latestPe : Option Nat)
+    (k i : Nat) (a b : VerifiedL2Access)
+    (st : Array TaskSyncInfo × Bool) : Array TaskSyncInfo × Bool :=
+  if (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
+    if !syncL2PairSatisfied fps hbTbl hblTbl latestNe latestPe k i a b then
+      let ti := fps[i]!
+      let tk := fps[k]!
+      if ti.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then
+        syncUpdateAt st.1 st.2 i (fun s => syncSetSrc2Wait s tk.engine)
+      else
+        syncUpdateAt st.1 st.2 i (fun s => syncSetSrc1Wait s tk.engine)
+    else st
+  else st
+
+/-- One monotone fixpoint update for an active `BufferDonation` targeting task `i`. -/
+def syncStepDonation
+    (pre : Array PreparedEmitTask) (hbTbl : Array (Array Bool))
+    (i : Nat) (d : BufferDonation)
+    (st : Array TaskSyncInfo × Bool) : Array TaskSyncInfo × Bool :=
+  if d.firstWriteTask == i && d.lastReadTask < i then
+    if !syncDonationSatisfied hbTbl d then
+      syncUpdateAt st.1 st.2 i (fun s => syncSetSrc1Wait s pre[d.lastReadTask]!.task.engine)
+    else st
+  else st
+
 /-- One monotone fixpoint iteration of `computeSynchronization`. -/
 def syncStep
     (pre : Array PreparedEmitTask) (donations : Array BufferDonation)
-    (initSyncs : Array TaskSyncInfo) : Array TaskSyncInfo × Bool := Id.run do
+    (initSyncs : Array TaskSyncInfo) : Array TaskSyncInfo × Bool :=
   let n := pre.size
-  let mut syncs := initSyncs
-  let fps := buildSyncFootprints pre syncs
+  let fps := buildSyncFootprints pre initSyncs
   let (hbTbl, hblTbl) := buildHBReachTables fps
   let (latestNeArr, latestPeArr) := vLatestEngArrays fps
-  let hbEq := fun a b => a == b || reachB hbTbl a b
-  let mut changed := false
+  syncFoldLt n (initSyncs, false) fun i st0 =>
+    if i == 0 then st0
+    else
+      let ti := fps[i]!
+      let latestNe := latestNeArr[i]!
+      let latestPe := latestPeArr[i]!
+      let st1 := syncFoldLt i st0 fun k stK =>
+        let tk := fps[k]!
+        let stDram := syncFoldLt tk.dramAccesses.size stK fun ia stA =>
+          let a := tk.dramAccesses[ia]!
+          syncFoldLt ti.dramAccesses.size stA fun ib stB =>
+            syncStepDramPair pre fps hbTbl latestPe k i a ti.dramAccesses[ib]! stB
+        syncFoldLt tk.l2Accesses.size stDram fun ia stA =>
+          let a := tk.l2Accesses[ia]!
+          syncFoldLt ti.l2Accesses.size stA fun ib stB =>
+            syncStepL2Pair fps hbTbl hblTbl latestNe latestPe k i a ti.l2Accesses[ib]! stB
+      syncFoldLt donations.size st1 fun di stD =>
+        syncStepDonation pre hbTbl i donations[di]! stD
 
-  for i in [1 : n] do
-    let ti := fps[i]!
-    let latestNe := latestNeArr[i]!
-    let latestPe := latestPeArr[i]!
-    for k in [:i] do
-      let tk := fps[k]!
+/-- Seed initial per-task `TaskSyncInfo` (L2 handoff bits + PE BAR 3 scratch coherence). -/
+def seedTaskSync (pre : Array PreparedEmitTask) (i : Nat) : TaskSyncInfo :=
+  let s0 : TaskSyncInfo := {
+    hasSrc1Dma := pre[i]!.hasSrc1Dma
+    hasSrc2Dma := pre[i]!.hasSrc2Dma
+  }
+  if i == 0 then s0
+  else
+    let s1 : TaskSyncInfo :=
+      match pre[i]!.src1Storage with
+      | .l2 _ _ =>
+        let isBcastSrc1 : Bool := match pre[i]!.task.tilePlan with
+          | .pe pp => pp.hwSrc2?.isSome && pp.hwSrc1 != pp.outDims
+          | _ => false
+        match pre[i]!.src1L2Producer? with
+        | some prod =>
+          let prodEng := pre[prod]!.task.engine
+          if isBcastSrc1 then
+            if prodEng == .ne then { s0 with src1WaitNe5 := true }
+            else { s0 with src1WaitPe22 := true }
+          else if prodEng == .ne && latestEngineBefore pre .ne i == some prod then
+            { s0 with src1HandoffNe := true }
+          else if prodEng == .pe && latestEngineBefore pre .pe i == some prod then
+            { s0 with src1HandoffPe := true }
+          else s0
+        | none => s0
+      | _ => s0
+    if pre[i]!.task.engine == .pe then
+      pre[i]!.dramAccesses.foldl (fun s b =>
+        if b.resource == .scratch && !b.isWrite then
+          match latestScratchWriterBefore pre i b.lo b.hi with
+          | some j =>
+            let depKind := if pre[i]!.task.isMultiBatch || anyActiveMultiBatchScratchWriterBefore pre i b.lo b.hi then 1 else 2
+            let dist := min 15 (i - j - 1)
+            if b.port == .src1Dma then
+              { s with src1DepKind := depKind, src1DepDist := dist }
+            else if b.port == .src2Dma then
+              { s with src2DepKind := depKind, src2DepDist := dist }
+            else s
+          | none => s
+        else s) s1
+    else s1
 
-      -- A. DRAM conflicts
-      for a in tk.dramAccesses do
-        for b in ti.dramAccesses do
-          if a.resource == b.resource && (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
-            if !syncDramPairSatisfied pre fps hbTbl latestPe k i a b then
-              if b.port == .kernel then
-                if let some p := ti.extProducerTask then
-                  let (s', ch) := syncSetSrc1Wait syncs[p]! tk.engine
-                  if ch then syncs := syncs.set! p s'; changed := true
-              else if ti.engine == .ne && b.port == .src1Dma then
-                let wantDepKind := syncDramWantDepKind pre ti i b
-                if syncs[i]!.src1DepKind != wantDepKind || syncs[i]!.src1DepDist != 0 then
-                  syncs := syncs.set! i { syncs[i]! with src1DepKind := wantDepKind, src1DepDist := 0 }; changed := true
-                if !hbEq k (i - 1) then
-                  let prev := i - 1
-                  let (s', ch) := syncSetSrc1Wait syncs[prev]! tk.engine
-                  if ch then syncs := syncs.set! prev s'; changed := true
-              else if ti.engine == .pe && b.port == .src2Dma then
-                let (s', ch) := syncSetSrc2Wait syncs[i]! tk.engine
-                if ch then syncs := syncs.set! i s'; changed := true
-              else
-                let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
-                if ch then syncs := syncs.set! i s'; changed := true
-
-      -- B. L2 conflicts (including cross-strip WAR/WAW when Vane.Alloc reuses rolling L2 slots!)
-      for a in tk.l2Accesses do
-        for b in ti.l2Accesses do
-          if (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
-            if !syncL2PairSatisfied fps hbTbl hblTbl latestNe latestPe k i a b then
-              if ti.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then
-                let (s', ch) := syncSetSrc2Wait syncs[i]! tk.engine
-                if ch then syncs := syncs.set! i s'; changed := true
-              else
-                let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
-                if ch then syncs := syncs.set! i s'; changed := true
-
-    -- C. Explicit happens-before edge for every active BufferDonation (`lastReadTask < firstWriteTask`)
-    for d in donations do
-      if d.firstWriteTask == i && d.lastReadTask < i then
-        if !syncDonationSatisfied hbTbl d then
-          let (s', ch) := syncSetSrc1Wait syncs[i]! pre[d.lastReadTask]!.task.engine
-          if ch then syncs := syncs.set! i s'; changed := true
-
-  return (syncs, changed)
+/-- Bounded monotone fixpoint loop for `computeSynchronization`. -/
+def syncFixpointLoop (pre : Array PreparedEmitTask) (donations : Array BufferDonation) :
+    Nat → Array TaskSyncInfo → Array TaskSyncInfo
+  | 0, syncs => syncs
+  | fuel + 1, syncs =>
+    let (nextSyncs, changed) := syncStep pre donations syncs
+    if !changed then nextSyncs
+    else syncFixpointLoop pre donations fuel nextSyncs
 
 /-- Compute exact monotone S1–S5 barrier/dependency bits across all `MachineTask`s, uniformly
     covering DRAM RAW/WAR/WAW, L2 RAW/WAR/WAW (including cross-strip slot reuse!),
     multi-batch `depKind = 1`, BAR 3 scratch coherence, and multi-output surface writes. -/
 def computeSynchronization (pre : Array PreparedEmitTask)
-    (donations : Array BufferDonation := #[]) : Array TaskSyncInfo := Id.run do
+    (donations : Array BufferDonation := #[]) : Array TaskSyncInfo :=
   let n := pre.size
-  let mut syncs : Array TaskSyncInfo := Array.ofFn (n := n) fun i => {
-    hasSrc1Dma := pre[i.val]!.hasSrc1Dma
-    hasSrc2Dma := pre[i.val]!.hasSrc2Dma
-  }
+  let seeded : Array TaskSyncInfo := Array.ofFn (n := n) fun i => seedTaskSync pre i.val
+  let solved := syncFixpointLoop pre donations (8 * n + 2) seeded
+  solved.map cleanupRedundantHandoffs
 
-  -- 1. Seed L2 handoff bits (or whole-task wait on PE2 L2 broadcast src1)
-  for i in [1 : n] do
-    if let .l2 _ _ := pre[i]!.src1Storage then
-      let isBcastSrc1 : Bool := match pre[i]!.task.tilePlan with
-        | .pe pp => pp.hwSrc2?.isSome && pp.hwSrc1 != pp.outDims
-        | _ => false
-      if let some prod := pre[i]!.src1L2Producer? then
-        let prodEng := pre[prod]!.task.engine
-        if isBcastSrc1 then
-          if prodEng == .ne then syncs := syncs.set! i { syncs[i]! with src1WaitNe5 := true }
-          else syncs := syncs.set! i { syncs[i]! with src1WaitPe22 := true }
-        else if prodEng == .ne && latestEngineBefore pre .ne i == some prod then
-          syncs := syncs.set! i { syncs[i]! with src1HandoffNe := true }
-        else if prodEng == .pe && latestEngineBefore pre .pe i == some prod then
-          syncs := syncs.set! i { syncs[i]! with src1HandoffPe := true }
+/-- Executable check of the kernel-scratch producer ordering that `computeSynchronization` needs to
+    converge: for every earlier task `k < i` with a DRAM access conflicting with a kernel-port read of
+    task `i`, task `i`'s extended-header producer `p` (if any) satisfies `k ≤ p < pre.size`. -/
+def syncPreWellFormedB (pre : Array PreparedEmitTask) : Bool :=
+  syncAllLt (fun i =>
+    syncAllLt (fun k =>
+      syncAllLt (fun ia =>
+        syncAllLt (fun ib =>
+          let a := pre[k]!.dramAccesses[ia]!
+          let b := pre[i]!.dramAccesses[ib]!
+          if decide (a.resource = b.resource) && (a.isWrite || b.isWrite) &&
+              vIntervalsOverlap a.lo a.hi b.lo b.hi && decide (b.port = .kernel) then
+            match pre[i]!.extProducerTask? with
+            | some p => decide (k ≤ p) && decide (p < pre.size)
+            | none => true
+          else true) pre[i]!.dramAccesses.size) pre[k]!.dramAccesses.size) i) pre.size
 
-  -- 2. Seed BAR 3 scratch read coherence on PE tasks (depKind = 1 for multi-batch, else 2)
-  for i in [1 : n] do
-    if pre[i]!.task.engine == .pe then
-      for b in pre[i]!.dramAccesses do
-        if b.resource == .scratch && !b.isWrite then
-          if let some j := latestScratchWriterBefore pre i b.lo b.hi then
-            let depKind := if pre[i]!.task.isMultiBatch || anyActiveMultiBatchScratchWriterBefore pre i b.lo b.hi then 1 else 2
-            let dist := min 15 (i - j - 1)
-            if b.port == .src1Dma then
-              syncs := syncs.set! i { syncs[i]! with src1DepKind := depKind, src1DepDist := dist }
-            else if b.port == .src2Dma then
-              syncs := syncs.set! i { syncs[i]! with src2DepKind := depKind, src2DepDist := dist }
-
-  -- 3. Monotone fixpoint loop
-  for _ in [:8 * n + 2] do
-    if syncStateConverged pre donations syncs then break
-    let (nextSyncs, changed) := syncStep pre donations syncs
-    syncs := nextSyncs
-    if !changed then break
-
-  -- Clean up redundant handoff bits when stronger whole-task wait bits are set
-  for i in [:n] do
-    syncs := syncs.set! i (cleanupRedundantHandoffs syncs[i]!)
-  return syncs
+/-- `computeSynchronization` guarded by `syncPreWellFormedB`: malformed prepared tasks are rejected
+    explicitly instead of yielding a schedule that might not satisfy `syncStateConverged`. -/
+def computeSynchronizationChecked (pre : Array PreparedEmitTask)
+    (donations : Array BufferDonation := #[]) : Except String (Array TaskSyncInfo) :=
+  if syncPreWellFormedB pre then
+    .ok (computeSynchronization pre donations)
+  else
+    .error "internal error: prepared tasks violate the kernel-scratch producer ordering required by synchronization"
 
 -- ============================================================================
 -- Pure Per-Engine Register-Word Encoders (Called by Emitters & Formal Proofs)
@@ -1052,7 +1151,7 @@ private def resolvedToPoolPortLoc (ctx : String) : ResolvedStorage → Except St
   | .l2 base _ => .ok (.l2 base)
 
 /-- Emitter 1: `AneOp.neConv` (fp16 1x1, 3x3 dense/depthwise, stride-1/2, quantized M8A, fused ReLU/LUT). -/
-private def emitNeConvTask
+def emitNeConvTask
     (target : Target) (totalTasks : Nat) (kernelBarSlot : UInt8)
     (pt : PreparedEmitTask) (sync : TaskSyncInfo) (act : ConvActivation) (cp : ConvTaskPlan) :
     Except String TaskDesc := do
@@ -1237,7 +1336,7 @@ private def emitNeConvTask
   }
 
 /-- Emitter 2: `AneOp.neAct` (`relu`, `copy`, LUT activations, NE pool, NE channel reduce). -/
-private def emitNeActTask
+def emitNeActTask
     (target : Target) (totalTasks : Nat) (kernelBarSlot : UInt8) (buffers : Array BufferStorage)
     (pt : PreparedEmitTask) (sync : TaskSyncInfo) (kind : NeActKind) : Except String TaskDesc := do
   let taskId := pt.task.id
@@ -1402,7 +1501,7 @@ private def emitNeActTask
   | _, _ => throw s!"internal error: neAct op/plan mismatch on '{pt.task.name}'"
 
 /-- Emitter 3: `AneOp.neMatmul` (batched dynamic runtime-kernel NE matmul). -/
-private def emitNeMatmulTask
+def emitNeMatmulTask
     (target : Target) (totalTasks : Nat) (pt : PreparedEmitTask) (sync : TaskSyncInfo)
     (heads m k nCols : Nat) (scaleBits : UInt16) (m0 totalM : Nat) (mmPlan : MatmulTaskPlan)
     (kernKeepLive : Bool) : Except String TaskDesc := do
@@ -1426,7 +1525,7 @@ private def emitNeMatmulTask
     (toMmSrcLoc pt.src1Storage) (toMmResLoc pt.resStorage) sync pt.task.liveL2Mask kernKeepLive effTotalM
 
 /-- Emitter 4: `AneOp.dmaView` (general strided 4D/batched DMA view — supports DMA↔DMA, Surface→L2, L2→Surface). -/
-private def emitDmaViewTask
+def emitDmaViewTask
     (target : Target) (totalTasks : Nat) (pt : PreparedEmitTask) (sync : TaskSyncInfo)
     (vp : ViewTaskPlan) (cp : ViewCopy) : Except String TaskDesc := do
   let taskId := pt.task.id
@@ -1556,7 +1655,7 @@ private def emitDmaViewTask
   }
 
 /-- Emitter 5: `AneOp.pe` (unary, binary broadcast, PE pool, PE reduce). -/
-private def emitPeTask
+def emitPeTask
     (target : Target) (totalTasks : Nat) (buffers : Array BufferStorage)
     (pt : PreparedEmitTask) (sync : TaskSyncInfo) (peOp : PeMachineOp) : Except String TaskDesc := do
   let taskId := pt.task.id
@@ -1863,7 +1962,7 @@ def syncAndEmit (mp : MachineProgram) : Except String CompiledMachineProgram := 
   let kernelBarSlot : UInt8 := barSlotFirstSurface + allSurfs.size.toUInt8
 
   let (preTasks, kernBuf) ← buildPreparedEmitTasks mp
-  let syncs := computeSynchronization preTasks mp.donations
+  let syncs ← computeSynchronizationChecked preTasks mp.donations
 
   let mut taskDescs : Array TaskDesc := Array.mkEmpty n
   let mut syncedTasks : Array MachineTask := Array.mkEmpty n

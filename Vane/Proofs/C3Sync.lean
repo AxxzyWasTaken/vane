@@ -648,8 +648,11 @@ theorem syncDramPairSatisfied_implies_vDramPairOrdered
       simp only [Bool.and_eq_true, beq_iff_eq] at hSat
       have hDk := syncDramWantDepKind_one_or_two pre fps[i]! i b
       have hDk12 : (fps[i]!.sync.src1DepKind == 1 || fps[i]!.sync.src1DepKind == 2) = true := by
-        rw [hSat.1.1]
-        rcases hDk with h1 | h1 <;> simp [h1]
+        have hSatDep := hSat.1.1
+        unfold depKindSatisfies at hSatDep
+        rcases hDk with h1 | h1
+        · rw [h1] at hSatDep; simp only [beq_self_eq_true, ↓reduceIte] at hSatDep; simp [hSatDep]
+        · rw [h1] at hSatDep; simpa using hSatDep
       rw [hAW]; simp only [Bool.true_and]
       unfold vDramRawKind
       dsimp only

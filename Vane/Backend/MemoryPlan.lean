@@ -544,24 +544,51 @@ private def isLogicalBufL2Eligible
   let _ := vidToOwner
   return true
 
+/-- Scan `inputs[j..)` of task `ti` to update `lastRead?` whenever an input resolves to input surface `inIdx`. -/
+def computeDonationTaskBoundsInputs
+    (buffers : Array BufferStorage) (inputs : Array BufferId) (inIdx ti : Nat)
+    (j : Nat) (lastRead? : Option Nat) : Except String (Option Nat) :=
+  if h : j < inputs.size then do
+    let lr' ← match ← resolveBufferStorage buffers inputs[j] with
+      | .surface sIdx .input _ _ _ _ =>
+        if sIdx == inIdx then
+          pure (some (match lastRead? with | some prev => max prev ti | none => ti))
+        else
+          pure lastRead?
+      | _ => pure lastRead?
+    computeDonationTaskBoundsInputs buffers inputs inIdx ti (j + 1) lr'
+  else
+    .ok lastRead?
+termination_by inputs.size - j
+
+/-- Scan tasks `[ti, machineTasks.size)` to compute `(lastRead?, firstWrite?)` for `(inIdx -> outIdx)`. -/
+def computeDonationTaskBoundsAux
+    (buffers : Array BufferStorage)
+    (machineTasks : Array MachineTask)
+    (taskOutSurfIdx : Array (Option Nat))
+    (inIdx outIdx ti : Nat)
+    (lastRead? firstWrite? : Option Nat) : Except String (Option Nat × Option Nat) :=
+  if h : ti < machineTasks.size then do
+    let mt := machineTasks[ti]
+    let lr' ← computeDonationTaskBoundsInputs buffers mt.inputs inIdx ti 0 lastRead?
+    let fw' :=
+      if taskOutSurfIdx[ti]! == some outIdx then
+        some (match firstWrite? with | some prev => min prev ti | none => ti)
+      else
+        firstWrite?
+    computeDonationTaskBoundsAux buffers machineTasks taskOutSurfIdx inIdx outIdx (ti + 1) lr' fw'
+  else
+    .ok (lastRead?, firstWrite?)
+termination_by machineTasks.size - ti
+
 /-- Compute `(lastReadTask, firstWriteTask)` bounds for a candidate `(inIdx -> outIdx)` donation. -/
 def computeDonationTaskBounds
     (buffers : Array BufferStorage)
     (machineTasks : Array MachineTask)
     (taskOutSurfIdx : Array (Option Nat))
     (inIdx outIdx : Nat) : Except String (Nat × Nat) := do
-  let mut lastRead? : Option Nat := none
-  let mut firstWrite? : Option Nat := none
-  for ti in [:machineTasks.size] do
-    let mt := machineTasks[ti]!
-    for inBid in mt.inputs do
-      match ← resolveBufferStorage buffers inBid with
-      | .surface sIdx .input _ _ _ _ =>
-        if sIdx == inIdx then
-          lastRead? := some (match lastRead? with | some prev => max prev ti | none => ti)
-      | _ => pure ()
-    if taskOutSurfIdx[ti]! == some outIdx then
-      firstWrite? := some (match firstWrite? with | some prev => min prev ti | none => ti)
+  let (lastRead?, firstWrite?) ←
+    computeDonationTaskBoundsAux buffers machineTasks taskOutSurfIdx inIdx outIdx 0 none none
   let some lr := lastRead?
     | throw s!"MemoryPlan: buffer donation ({inIdx} -> {outIdx}) has no task reading input surface {inIdx}"
   let some fw := firstWrite?
@@ -631,11 +658,95 @@ def validateDonations
   validateDonationsAux inputSurfs outSlots hwxOutSpanBytes inSurfBufIds outSurfBufId
     buffers machineTasks taskOutSurfIdx [] [] #[] rawDonations.toList
 
-/-- Run L3 bufferization, zero-copy subview resolution, exact live-interval analysis,
-    `Vane.Alloc.allocate` L2 rolling/ping-pong slot packing, selective L2↔DRAM BAR 3 spilling,
-    and ABI v3 single-output-surface multi-output packing on a value-semantic `AneProgram`,
-    emitting a `MachineProgram` with explicit `MemoryPlanWitness`. -/
-def planMemory (prog : AneProgram) : Except String MachineProgram := do
+/-- Total bounded universal quantifier over `0 ≤ i < n`. -/
+def memPlanAllLt (p : Nat → Bool) : Nat → Bool
+  | 0 => true
+  | n + 1 => memPlanAllLt p n && p n
+
+/-- Physical/logical byte span of a `BufferStorage` entry (identical to `C3MemoryPlan.storageByteSpan`). -/
+def bufferByteSpan : BufferStorage → Nat
+  | .surface _ _ _ sh _ => sh.span
+  | .l2 _ bytes _ => bytes
+  | .dramScratch _ bytes _ => bytes
+  | .subview _ _ sh _ => sh.span
+
+/-- Check that every buffer in `buffers` is 64B-aligned and every `.subview` lies strictly
+    within its strictly-earlier parent buffer's byte span. -/
+def checkBuffersWellFormed (buffers : Array BufferStorage) : Bool :=
+  memPlanAllLt (fun i =>
+    match buffers[i]? with
+    | none => false
+    | some (.surface _ _ _ _ _) => true
+    | some (.l2 base bytes _) => base % dmaLineBytes == 0 && bytes % dmaLineBytes == 0
+    | some (.dramScratch off bytes _) => off % dmaLineBytes == 0 && bytes % dmaLineBytes == 0
+    | some (.subview parent subOff sh _) =>
+      match buffers[parent]? with
+      | none => false
+      | some p =>
+        parent < i && subOff % dmaLineBytes == 0 && subOff + sh.span <= bufferByteSpan p)
+    buffers.size
+
+/-- Check that a list of ranges is pairwise `Apart`. -/
+def rangeListPairwiseApart : List Range → Bool
+  | [] => true
+  | r :: rest => rest.all (fun q => decide (Apart r q)) && rangeListPairwiseApart rest
+
+/-- Check that every task's `tempL2` staging ranges are 64B-aligned, fit inside `[0, l2CapacityBytes)`,
+    are pairwise disjoint, and are disjoint from all live L2 buffers at that task. -/
+def checkTempL2NonOverlap (placedL2 : List PlacedBuf) (tasks : Array MachineTask) : Bool :=
+  memPlanAllLt (fun ti =>
+    match tasks[ti]? with
+    | none => false
+    | some mt =>
+      let live := liveAt placedL2 ti
+      mt.tempL2.all (fun tr =>
+        tr.base % dmaLineBytes == 0 && tr.hi % dmaLineBytes == 0 &&
+        tr.hi <= l2CapacityBytes &&
+        live.all (fun r => decide (Apart r tr))) &&
+      rangeListPairwiseApart mt.tempL2)
+    tasks.size
+
+/-- Check that all packed logical output slots are non-empty, 64B-aligned, and fit inside `hwxOutSpanBytes`. -/
+def checkPackedOutSlotsFit (outSlots : Array OutputSlot) (hwxOutSpanBytes : Nat) : Bool :=
+  !outSlots.isEmpty &&
+  memPlanAllLt (fun oi =>
+    match outSlots[oi]? with
+    | none => false
+    | some sl =>
+      sl.byteSize > 0 && sl.byteOffset % dmaLineBytes == 0 &&
+      sl.byteOffset + sl.byteSize <= hwxOutSpanBytes)
+    outSlots.size
+
+/-- Check that `inSurfBufIds` and `outSurfBufId` index valid input/output surface buffers in `buffers`. -/
+def checkDonationSurfaceBufs
+    (inputSurfs : Array SurfaceSpec) (inSurfBufIds : Array BufferId)
+    (outSurfBufId : BufferId) (buffers : Array BufferStorage) : Bool :=
+  inSurfBufIds.size == inputSurfs.size &&
+  memPlanAllLt (fun ii =>
+    match inSurfBufIds[ii]? with
+    | none => false
+    | some bid =>
+      match buffers[bid]? with
+      | some (.surface sIdx .input _ _ _) => sIdx == ii
+      | _ => false)
+    inputSurfs.size &&
+  match buffers[outSurfBufId]? with
+  | some (.surface sIdx .output _ _ _) => sIdx == inputSurfs.size
+  | _ => false
+
+/-- Stage 1 intermediate state: validated graph signature, surface short names, zero-copy subview map,
+    expanded flat `PrepTask`s (before multi-output packing), and logical output shapes. -/
+structure MemoryPlanFront where
+  inShorts : Array String
+  outShorts : Array String
+  shMap : Array (ValueId × Shape4D)
+  readSubviewOf : Array (ValueId × ValueId × Nat × Shape4D)
+  sharedParents : Array ValueId
+  prepTasks0 : Array PrepTask
+  nextVirtVid : Nat
+  outLogicalShapes : Array Shape4D
+
+def planMemoryFront (prog : AneProgram) : Except String MemoryPlanFront := do
   let g := prog.graph
   if g.inputs.isEmpty || g.inputs.size > 3 then
     throw s!"MemoryPlan: graph must have 1..3 network inputs, got {g.inputs.size}"
@@ -681,9 +792,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
   -- Detect zero-copy aliasable `concat(axis=1)` joins (e.g., SOK channel split, matmul m>16 join)
   -- and zero-copy aliasable contiguous C-axis `slice` views!
   let mut skippedNodes : Array Bool := Array.replicate g.nodes.size false
-  -- Producer node `ni` redirected to write a subview `(parentOutVid, byteOffset)`
   let mut prodSubviewOf : Array (Option (ValueId × Nat)) := Array.replicate g.nodes.size none
-  -- Slice output ValueId redirected to `(parentInVid, byteOffset, sliceShape)`
   let mut readSubviewOf : Array (ValueId × ValueId × Nat × Shape4D) := #[]
   let mut sharedParents : Array ValueId := #[]
 
@@ -694,9 +803,6 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       if desc.aliasable then
         match desc.concatAxis? with
         | some 1 =>
-          -- Zero-copy concat(axis=1) if every input has a single consumer (this concat)
-          -- and is produced by an op that supports writing at an explicit `outByteOffset`
-          -- (`neConv 1x1`, `neMatmul`, or `neConv 3x3` when writing to scratch).
           let mut canAlias : Bool := nd.inputs.size >= 2
           let mut offsets : Array Nat := Array.mkEmpty nd.inputs.size
           let mut prodIdxs : Array Nat := Array.mkEmpty nd.inputs.size
@@ -737,8 +843,6 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
             for k in [:prodIdxs.size] do
               prodSubviewOf := prodSubviewOf.set! prodIdxs[k]! (some (outVid, offsets[k]!))
         | none =>
-          -- Zero-copy contiguous C-axis slice if NOT a graph output, input is a graph input surface,
-          -- and ALL consumers are `neConv 1x1`!
           let outVid := nd.outputs[0]!.1
           let inVid := nd.inputs[0]!
           let inIsInputSurf := g.inputs.any fun e => e.1 == inVid
@@ -758,7 +862,6 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         | _ => pure ()
     | _ => pure ()
 
-  -- Expand remaining `g.nodes` into flat `PrepTask`s (expanding non-aliased `concat` into `m` `dmaView` copy tasks)
   let mut prepTasks : Array PrepTask := #[]
   let mut nextVirtVid := g.nextValueId + 1
   for ni in [:g.nodes.size] do
@@ -776,7 +879,6 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     | .dmaView desc lbl =>
       match desc.concatAxis? with
       | some ax =>
-        -- Non-aliased concat: expand into `nd.inputs.size` `dmaView` copy tasks writing into shared `outVid`
         let inShapes := desc.concatInShapes
         let vp ← planConcat inShapes ax
         sharedParents := sharedParents.push outVid
@@ -841,8 +943,6 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         stripOutputIdx? := ndMeta.stripOutputIdx?
       }
 
-  -- Determine full logical output shapes and canonical 64B-strided `OutputSlot` packing
-  -- inside the SINGLE ABI v3 HWX output surface (`buf_id = 4`).
   let mut outLogicalShapes : Array Shape4D := Array.replicate g.outputs.size { n := 1, c := 1, h := 1, w := 1 }
   for oi in [:g.outputs.size] do
     let ov := g.outputs[oi]!
@@ -857,23 +957,50 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           fullSh := desc.outShape
     outLogicalShapes := outLogicalShapes.set! oi fullSh
 
-  let (outSlots, packOffset) := packOutputSlots outLogicalShapes prog.outputNames
-  for oi in [:outSlots.size] do
-    if outSlots[oi]!.byteSize == 0 then
-      throw s!"MemoryPlan: logical output[{oi}] has zero byte size"
+  pure {
+    inShorts := inShorts
+    outShorts := outShorts
+    shMap := shMap
+    readSubviewOf := readSubviewOf
+    sharedParents := sharedParents
+    prepTasks0 := prepTasks
+    nextVirtVid := nextVirtVid
+    outLogicalShapes := outLogicalShapes
+  }
 
-  -- Determine the single ABI v3 HWX output surface shape:
-  -- - Single output: exact legacy `[1, C, H, W]` shape (zero overhead).
-  -- - Multi-output homogeneous `(H, W)` with `sum(C) <= 65535`: `[1, sum(C), H, W]` (zero padding; direct zero-copy for conv1x1 & dmaView).
-  -- - Multi-output heterogeneous `(H, W)`: `[1, cPack, hPack, 32]` (`rowStride=64B`, `span >= packOffset`).
-  let (hwxOutShape, isHomogeneousPack) ← computeHwxOutShape outSlots packOffset
+/-- Stage 2 intermediate state: routed multi-output tasks, live-interval tables, L2/DRAM partitions,
+    and pre-validated LUT payloads. -/
+structure MemoryPlanPrep where
+  shMap : Array (ValueId × Shape4D)
+  prepTasks : Array PrepTask
+  vidToOwner : Array (ValueId × Sum Nat Nat)
+  taskOutSurfIdx : Array (Option Nat)
+  firstTaskOf : Array Nat
+  lastTaskOf : Array Nat
+  isRepBuf : Array Bool
+  repOfTask : Array Nat
+  bufShapeOf : Array Shape4D
+  bufMinDramOf : Array Nat
+  pinnedL2 : Array Nat
+  autoL2 : Array Nat
+  dramIds : Array Nat
+  taskLutPayloads : Array (Option LutPayload)
 
-  -- For multi-output programs (`g.outputs.size >= 2`), route each logical output `oi` either:
-  -- 1. Zero-copy directly into `outSlots[oi].byteOffset` of the packed output surface (when homogeneous,
-  --    not an input, not duplicated, not read downstream, and every writer is `neConv 1x1` or `dmaView`), OR
-  -- 2. For H-stripped outputs (`resWin.fullH > 0`), insert a per-strip `pack_out_{oi}_s{si}` `dmaView` store
-  --    immediately after each strip writer so L2 strip buffers die immediately for rolling reuse, OR
-  -- 3. For unstripped outputs, append a `pack_out_{oi}` `dmaView` store task (supporting `n >= 1`).
+def planMemoryPrepareTasks
+    (prog : AneProgram) (front : MemoryPlanFront)
+    (outSlots : Array OutputSlot) (isHomogeneousPack : Bool) : Except String MemoryPlanPrep := do
+  let g := prog.graph
+  let mut shMap := front.shMap
+  let mut prepTasks := front.prepTasks0
+  let mut nextVirtVid := front.nextVirtVid
+  let readSubviewOf := front.readSubviewOf
+  let sharedParents := front.sharedParents
+
+  let getSh := fun (m : Array (ValueId × Shape4D)) (v : ValueId) (ctx : String) => do
+    match lookupAssoc m v with
+    | some s => pure s
+    | none => throw s!"MemoryPlan ({ctx}): missing shape for %{v}"
+
   let mut directMultiOutMap : Array (Option Nat) := Array.replicate prepTasks.size none
   if g.outputs.size >= 2 then
     let origTaskCount := prepTasks.size
@@ -911,7 +1038,6 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           let ti := writerIdxs[si]!
           let pt := origTasks[ti]!
           let rowOff := pt.resWin.rowOffset
-          -- Strip producer now writes its strip to L2/DRAM; clear `resWin` & `stripOutputIdx?`
           origTasks := origTasks.set! ti { pt with stripOutputIdx? := none, resWin := {} }
           let stripSh := pt.outShape
           let inPSt := stripSh.h * slot.rowStride
@@ -949,7 +1075,6 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           }
           insertAfter := insertAfter.set! ti (insertAfter[ti]!.push (packTask, oi))
       else
-        -- Clear stripOutputIdx? on producer tasks if any, and append `pack_out_{oi}` dmaView store task
         for ti in writerIdxs do
           let pt := origTasks[ti]!
           if pt.stripOutputIdx? == some oi then
@@ -985,7 +1110,6 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           stripOutputIdx? := some oi
           explicitViewCopy? := some cp
         }, oi)
-    -- Rebuild `prepTasks` and `directMultiOutMap` preserving exact interleaved strip order
     let mut rebuiltTasks : Array PrepTask := #[]
     let mut rebuiltOutMap : Array (Option Nat) := #[]
     for ti in [:origTaskCount] do
@@ -1007,8 +1131,6 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     if prepTasks[ti]!.op.usesKernel && ti >= 255 then
       throw s!"node '{prepTasks[ti]!.name}' (taskId={ti}) uses __KERN_0, which requires taskId < 255"
 
-  -- Map each logical ValueId to either `.inl inputSurfIdx` or `.inr repTaskIdx`
-  -- (for shared parents written by multiple subview tasks, `repTaskIdx` is the first writer's task index)
   let mut vidToOwner : Array (ValueId × Sum Nat Nat) := #[]
   for ii in [:g.inputs.size] do
     vidToOwner := vidToOwner.push (g.inputs[ii]!.1, .inl ii)
@@ -1023,7 +1145,6 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     if let some owner := lookupAssoc vidToOwner parentInVid then
       vidToOwner := vidToOwner.push (slVid, owner)
 
-  -- Map each task `ti` to its logical output index `0..g.outputs.size-1` (when writing to the HWX output surface)
   let mut taskOutSurfIdx : Array (Option Nat) := Array.replicate n none
   if g.outputs.size == 1 then
     for ti in [:n] do
@@ -1037,16 +1158,13 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
   else
     taskOutSurfIdx := directMultiOutMap
 
-  -- Verify every declared logical output slot has at least one writer task
   for oi in [:g.outputs.size] do
     if !taskOutSurfIdx.any (· == some oi) then
       throw s!"MemoryPlan: logical output[{oi}] ('{outSlots[oi]!.name}') has no writer task"
 
-  -- Ensure final task writes to the HWX output surface (required by Vane.Verify S1/S2)
   if taskOutSurfIdx[n - 1]!.isNone then
     throw s!"MemoryPlan: final task {n - 1} ('{prepTasks[n - 1]!.name}') does not write to an output surface"
 
-  -- Compute exact live intervals `[firstTask, lastTask]` for every non-output intermediate logical buffer
   let mut firstTaskOf : Array Nat := Array.ofFn (n := n) fun i => i.val
   let mut lastTaskOf : Array Nat := Array.replicate n 0
   let mut isRepBuf : Array Bool := Array.replicate n false
@@ -1063,7 +1181,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     repOfTask := repOfTask.set! ti rep
     if rep == ti && taskOutSurfIdx[ti]!.isNone then
       isRepBuf := isRepBuf.set! rep true
-      let fullSh ← getSh keyVid pt.name
+      let fullSh ← getSh shMap keyVid pt.name
       bufShapeOf := bufShapeOf.set! rep fullSh
     if rep != ti then
       firstTaskOf := firstTaskOf.set! rep (min firstTaskOf[rep]! ti)
@@ -1071,19 +1189,16 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     bufMinDramOf := bufMinDramOf.set! rep (max bufMinDramOf[rep]! pt.minDramBytes)
 
     for iv in pt.inputs do
-      -- Follow readSubviewOf if present
       let effIv := match readSubviewOf.find? fun e => e.1 == iv with
         | some (_, par, _, _) => par
         | none => iv
       if let some (.inr prodRep) := lookupAssoc vidToOwner effIv then
         lastTaskOf := lastTaskOf.set! prodRep (max lastTaskOf[prodRep]! ti)
 
-  -- Check every non-output intermediate logical buffer is consumed (no dead L2 writes!)
   for rep in [:n] do
     if isRepBuf[rep]! && lastTaskOf[rep]! <= rep then
       throw s!"intermediate node '{prepTasks[rep]!.logicalId}' (task {rep}) is never consumed by any later node"
 
-  -- Partition intermediate buffers into pinnedL2, autoL2, dramIds
   let mut pinnedL2 : Array Nat := #[]
   let mut autoL2 : Array Nat := #[]
   let mut dramIds : Array Nat := #[]
@@ -1103,7 +1218,6 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       if eligible then autoL2 := autoL2.push rep
       else dramIds := dramIds.push rep
 
-  -- Pre-validate conv LUT payloads once (deterministic)
   let mut taskLutPayloads : Array (Option LutPayload) := Array.mkEmpty n
   for ti in [:n] do
     let lp? ← match prepTasks[ti]!.op with
@@ -1112,133 +1226,191 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       | _ => pure none
     taskLutPayloads := taskLutPayloads.push lp?
 
-  -- Helper: try planning all `n` tasks against a candidate `placedL2`
-  let tryPlanAll (placedL2 : List PlacedBuf) : Except (Nat × String) (Array MachineTilePlan × Nat) := do
-    let mut plans : Array MachineTilePlan := Array.mkEmpty n
-    let mut peakL2 : Nat := topOf placedL2
-    let isVidL2 := fun (v : ValueId) =>
-      if readSubviewOf.any (fun e => e.1 == v) then false
-      else match lookupAssoc vidToOwner v with
-        | some (.inr r) => (lookupPlaced placedL2 r).isSome
-        | _ => false
+  pure {
+    shMap := shMap
+    prepTasks := prepTasks
+    vidToOwner := vidToOwner
+    taskOutSurfIdx := taskOutSurfIdx
+    firstTaskOf := firstTaskOf
+    lastTaskOf := lastTaskOf
+    isRepBuf := isRepBuf
+    repOfTask := repOfTask
+    bufShapeOf := bufShapeOf
+    bufMinDramOf := bufMinDramOf
+    pinnedL2 := pinnedL2
+    autoL2 := autoL2
+    dramIds := dramIds
+    taskLutPayloads := taskLutPayloads
+  }
 
-    for t in [:n] do
-      let pt := prepTasks[t]!
-      let liveRanges := liveAt placedL2 t
-      let resIsL2 := taskOutSurfIdx[t]!.isNone && (lookupPlaced placedL2 repOfTask[t]!).isSome
-      let lp? := taskLutPayloads[t]!
-      let planRes : Except String MachineTilePlan := match pt.op with
-        | .neConv kh _ sh _ pad mode cin cout weight bias _ _ _ _ => do
-          let inSh ← getSh pt.inputs[0]! pt.name
-          let cMode ← match mode.toConv3x3Mode? with
-            | some cm => pure cm
-            | none => throw s!"node '{pt.name}': grouped conv mode '{mode.name}' is not supported"
-          let inH := if pt.src1Win.fullH > 0 then
-            -- Input surface window height equals expected input height for this strip
-            if kh == 1 then pt.outShape.h
-            else match pad with
-              | .strip ptop pbot => pt.outShape.h + 2 - ptop - pbot
-              | _ => inSh.h
-            else inSh.h
-          let cs : ConvSpec := {
-            kernelSize := kh, mode := cMode, h := inH, w := inSh.w,
-            cin := cin, cout := cout, stride := sh, pad := pad
+def tryPlanAllTasks
+    (target : Target) (front : MemoryPlanFront) (prep : MemoryPlanPrep)
+    (placedL2 : List PlacedBuf) : Except (Nat × String) (Array MachineTilePlan × Nat) := do
+  let n := prep.prepTasks.size
+  let getSh := fun (v : ValueId) (ctx : String) => do
+    match lookupAssoc prep.shMap v with
+    | some s => pure s
+    | none => throw s!"MemoryPlan ({ctx}): missing shape for %{v}"
+  let mut plans : Array MachineTilePlan := Array.mkEmpty n
+  let mut peakL2 : Nat := topOf placedL2
+  let isVidL2 := fun (v : ValueId) =>
+    if front.readSubviewOf.any (fun e => e.1 == v) then false
+    else match lookupAssoc prep.vidToOwner v with
+      | some (.inr r) => (lookupPlaced placedL2 r).isSome
+      | _ => false
+
+  for t in [:n] do
+    let pt := prep.prepTasks[t]!
+    let liveRanges := liveAt placedL2 t
+    let resIsL2 := prep.taskOutSurfIdx[t]!.isNone && (lookupPlaced placedL2 prep.repOfTask[t]!).isSome
+    let lp? := prep.taskLutPayloads[t]!
+    let planRes : Except String MachineTilePlan := match pt.op with
+      | .neConv kh _ sh _ pad mode cin cout weight bias _ _ _ _ => do
+        let inSh ← getSh pt.inputs[0]! pt.name
+        let cMode ← match mode.toConv3x3Mode? with
+          | some cm => pure cm
+          | none => throw s!"node '{pt.name}': grouped conv mode '{mode.name}' is not supported"
+        let inH := if pt.src1Win.fullH > 0 then
+          if kh == 1 then pt.outShape.h
+          else match pad with
+            | .strip ptop pbot => pt.outShape.h + 2 - ptop - pbot
+            | _ => inSh.h
+          else inSh.h
+        let cs : ConvSpec := {
+          kernelSize := kh, mode := cMode, h := inH, w := inSh.w,
+          cin := cin, cout := cout, stride := sh, pad := pad
+        }
+        let srcIsL2 := isVidL2 pt.inputs[0]!
+        let extraLut := if lp?.isSome then lutTableBytes else 0
+        let shiftBits? := lp?.bind (·.inputShiftBits)
+        let scalarBiasMode := cs.effMode == Conv3x3Mode.dense && cs.cout == 1
+        let hasEffBias := bias.isSome || shiftBits?.isSome
+        let biasInKernel := match weight with
+          | .quant _ => bias.isSome
+          | .fp16 _ => hasEffBias && !scalarBiasMode
+        let qp? := match weight with
+          | .quant q => some (quantChunkParamsFor q cs.cout bias.isSome)
+          | .fp16 _ => none
+        let cp ← chooseConvTaskPlan target cs extraLut biasInKernel srcIsL2 resIsL2 liveRanges qp?
+        pure (.neConv cp lp? biasInKernel)
+      | .neAct kind _ _ => do
+        let inSh ← getSh pt.inputs[0]! pt.name
+        let inDims : TensorDims := { c := inSh.c, h := pt.outShape.h, w := pt.outShape.w }
+        let srcIsL2 := isVidL2 pt.inputs[0]!
+        match kind with
+        | .act actSpec =>
+          let srcFloor32 := actSpec == NeActSpec.copy && n > 1
+          let ap ← chooseNeActTaskPlan target inDims.c inDims.h inDims.w srcIsL2 resIsL2 liveRanges srcFloor32
+          pure (.neAct ap lp?)
+        | .channelReduce _ =>
+          let fullInDims := shape4DToDims inSh
+          let np ← chooseNeChannelReduceTilingForL2 target fullInDims srcIsL2 resIsL2 liveRanges
+          pure (.neChannelReduce np)
+        | .nePool op kh kw sh sw pad excl =>
+          let pspec : PoolSpec := {
+            target := target, op := op, dims := shape4DToDims inSh,
+            kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl
           }
+          let (_, gh, gw) ← resolvePoolBackend pspec
+          let np ← chooseNePoolTilingForL2 target inSh.c gh gw srcIsL2 resIsL2 liveRanges
+          pure (.nePool np gh gw)
+      | .neMatmul _ m k nCols _ _ _ _ _ => do
+        let srcIsL2 := isVidL2 pt.inputs[1]!
+        let mp ← chooseMatmulTaskPlan target m k nCols srcIsL2 resIsL2 liveRanges
+        pure (.neMatmul mp)
+      | .dmaView desc _ => do
+        let cp := pt.explicitViewCopy?.getD desc.toViewCopy
+        let srcIsL2 := isVidL2 pt.inputs[0]!
+        let vp ← chooseDmaViewTaskPlan target cp srcIsL2 resIsL2 liveRanges
+        pure (.dmaView vp cp srcIsL2 resIsL2)
+      | .pe peOp _ => do
+        match peOp with
+        | .unary _ =>
+          let outDims := shape4DToDims pt.outShape
           let srcIsL2 := isVidL2 pt.inputs[0]!
-          let extraLut := if lp?.isSome then lutTableBytes else 0
-          let shiftBits? := lp?.bind (·.inputShiftBits)
-          let scalarBiasMode := cs.effMode == Conv3x3Mode.dense && cs.cout == 1
-          let hasEffBias := bias.isSome || shiftBits?.isSome
-          let biasInKernel := match weight with
-            | .quant _ => bias.isSome
-            | .fp16 _ => hasEffBias && !scalarBiasMode
-          let qp? := match weight with
-            | .quant q => some (quantChunkParamsFor q cs.cout bias.isSome)
-            | .fp16 _ => none
-          let cp ← chooseConvTaskPlan g.target cs extraLut biasInKernel srcIsL2 resIsL2 liveRanges qp?
-          pure (.neConv cp lp? biasInKernel)
-        | .neAct kind _ _ => do
+          let pp ← choosePeTaskPlan target outDims outDims none srcIsL2 false resIsL2 liveRanges
+          pure (.pe pp)
+        | .binary _ rev =>
+          let d1Full ← getSh pt.inputs[0]! pt.name
+          let d2Full ← getSh pt.inputs[1]! pt.name
+          let outDims := shape4DToDims pt.outShape
+          let d1 : TensorDims := { c := d1Full.c, h := if pt.src1Win.fullH > 0 then outDims.h else d1Full.h, w := d1Full.w }
+          let d2 : TensorDims := { c := d2Full.c, h := if pt.src2Win.fullH > 0 then outDims.h else d2Full.h, w := d2Full.w }
+          let (hw1, hw2, v1, v2) := if rev then (d2, d1, pt.inputs[1]!, pt.inputs[0]!) else (d1, d2, pt.inputs[0]!, pt.inputs[1]!)
+          let s1L2 := isVidL2 v1
+          let s2L2 := isVidL2 v2
+          let pp ← choosePeTaskPlan target outDims hw1 (some hw2) s1L2 s2L2 resIsL2 liveRanges
+          pure (.pe pp)
+        | .pool op kh kw sh sw pad excl =>
           let inSh ← getSh pt.inputs[0]! pt.name
-          let inDims : TensorDims := { c := inSh.c, h := pt.outShape.h, w := pt.outShape.w }
+          let pspec : PoolSpec := {
+            target := target, op := op, dims := shape4DToDims inSh,
+            kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl
+          }
+          let (_, gh, gw) ← resolvePoolBackend pspec
           let srcIsL2 := isVidL2 pt.inputs[0]!
-          match kind with
-          | .act actSpec =>
-            let srcFloor32 := actSpec == NeActSpec.copy && n > 1
-            let ap ← chooseNeActTaskPlan g.target inDims.c inDims.h inDims.w srcIsL2 resIsL2 liveRanges srcFloor32
-            pure (.neAct ap lp?)
-          | .channelReduce _ =>
-            let fullInDims := shape4DToDims inSh
-            let np ← chooseNeChannelReduceTilingForL2 g.target fullInDims srcIsL2 resIsL2 liveRanges
-            pure (.neChannelReduce np)
-          | .nePool op kh kw sh sw pad excl =>
-            let pspec : PoolSpec := {
-              target := g.target, op := op, dims := shape4DToDims inSh,
-              kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl
-            }
-            let (_, gh, gw) ← resolvePoolBackend pspec
-            let np ← chooseNePoolTilingForL2 g.target inSh.c gh gw srcIsL2 resIsL2 liveRanges
-            pure (.nePool np gh gw)
-        | .neMatmul _ m k nCols _ _ _ _ _ => do
-          let srcIsL2 := isVidL2 pt.inputs[1]!
-          let mp ← chooseMatmulTaskPlan g.target m k nCols srcIsL2 resIsL2 liveRanges
-          pure (.neMatmul mp)
-        | .dmaView desc _ => do
-          let cp := pt.explicitViewCopy?.getD desc.toViewCopy
+          let pp ← choosePePoolTilingForL2 target inSh.c gh gw srcIsL2 resIsL2 liveRanges
+          pure (.pePool pp gh gw)
+        | .reduce _ axes _ =>
+          let inSh ← getSh pt.inputs[0]! pt.name
+          let ax := peReduceAxes inSh.c inSh.h axes.reduceC axes.reduceH
           let srcIsL2 := isVidL2 pt.inputs[0]!
-          let vp ← chooseDmaViewTaskPlan g.target cp srcIsL2 resIsL2 liveRanges
-          pure (.dmaView vp cp srcIsL2 resIsL2)
-        | .pe peOp _ => do
-          match peOp with
-          | .unary _ =>
-            let outDims := shape4DToDims pt.outShape
-            let srcIsL2 := isVidL2 pt.inputs[0]!
-            let pp ← choosePeTaskPlan g.target outDims outDims none srcIsL2 false resIsL2 liveRanges
-            pure (.pe pp)
-          | .binary _ rev =>
-            let d1Full ← getSh pt.inputs[0]! pt.name
-            let d2Full ← getSh pt.inputs[1]! pt.name
-            let outDims := shape4DToDims pt.outShape
-            -- Respect strip height when reading surface window on stripped DAG
-            let d1 : TensorDims := { c := d1Full.c, h := if pt.src1Win.fullH > 0 then outDims.h else d1Full.h, w := d1Full.w }
-            let d2 : TensorDims := { c := d2Full.c, h := if pt.src2Win.fullH > 0 then outDims.h else d2Full.h, w := d2Full.w }
-            let (hw1, hw2, v1, v2) := if rev then (d2, d1, pt.inputs[1]!, pt.inputs[0]!) else (d1, d2, pt.inputs[0]!, pt.inputs[1]!)
-            let s1L2 := isVidL2 v1
-            let s2L2 := isVidL2 v2
-            let pp ← choosePeTaskPlan g.target outDims hw1 (some hw2) s1L2 s2L2 resIsL2 liveRanges
-            pure (.pe pp)
-          | .pool op kh kw sh sw pad excl =>
-            let inSh ← getSh pt.inputs[0]! pt.name
-            let pspec : PoolSpec := {
-              target := g.target, op := op, dims := shape4DToDims inSh,
-              kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl
-            }
-            let (_, gh, gw) ← resolvePoolBackend pspec
-            let srcIsL2 := isVidL2 pt.inputs[0]!
-            let pp ← choosePePoolTilingForL2 g.target inSh.c gh gw srcIsL2 resIsL2 liveRanges
-            pure (.pePool pp gh gw)
-          | .reduce _ axes _ =>
-            let inSh ← getSh pt.inputs[0]! pt.name
-            let ax := peReduceAxes inSh.c inSh.h axes.reduceC axes.reduceH
-            let srcIsL2 := isVidL2 pt.inputs[0]!
-            let pr ← choosePeReduceTilingForL2 g.target inSh.w ax srcIsL2 resIsL2 liveRanges
-            pure (.peReduce pr)
-      match planRes with
-      | .ok pl =>
-        peakL2 := max peakL2 pl.l2Peak
-        plans := plans.push pl
-      | .error msg =>
-        throw (t, msg)
-    pure (plans, peakL2)
+          let pr ← choosePeReduceTilingForL2 target inSh.w ax srcIsL2 resIsL2 liveRanges
+          pure (.peReduce pr)
+    match planRes with
+    | .ok pl =>
+      peakL2 := max peakL2 pl.l2Peak
+      plans := plans.push pl
+    | .error msg =>
+      throw (t, msg)
+  pure (plans, peakL2)
 
-  -- Selective L2 <-> DRAM spilling loop (total, bounded by `autoL2.size + 1` iterations!)
-  let mut curAutoL2 := autoL2
-  let mut placedL2 : List PlacedBuf := []
-  let mut taskPlans : Array MachineTilePlan := #[]
-  let mut peakL2 : Nat := 0
-  let mut solved := false
-  let mut lastErr : String := "memory planning failed"
+private def pickL2SpillVictim
+    (l2Ids curAutoL2 : Array Nat) (firstTaskOf lastTaskOf : Array Nat)
+    (bufShapeOf : Array Shape4D) (failTask? : Option Nat) : Nat := Id.run do
+  let liveAuto : Array Nat := match failTask? with
+    | some ft => curAutoL2.filter fun rep => firstTaskOf[rep]! <= ft && ft <= lastTaskOf[rep]!
+    | none => #[]
+  let pool : Array Nat := if liveAuto.isEmpty then curAutoL2 else liveAuto
+  let overCapHits : Nat → Nat :=
+    if failTask?.isSome then fun _ => 0
+    else fun cand => Id.run do
+      let mut cnt := 0
+      for t in [firstTaskOf[cand]! : lastTaskOf[cand]! + 1] do
+        let mut sumB := 0
+        for j in l2Ids do
+          if firstTaskOf[j]! <= t && t <= lastTaskOf[j]! then
+            sumB := sumB + l2ResidentBytes4D bufShapeOf[j]!
+        if sumB > l2CapacityBytes then cnt := cnt + 1
+      return cnt
+  let spillCost := fun (rep : Nat) =>
+    let bytes := l2ResidentBytes4D bufShapeOf[rep]!
+    let life := max 1 (lastTaskOf[rep]! - firstTaskOf[rep]!)
+    bytes * life
+  let mut victim := pool[0]!
+  let mut bestHits := overCapHits victim
+  let mut bestCost := spillCost victim
+  for cand in pool do
+    let h := overCapHits cand
+    let c := spillCost cand
+    if h > bestHits || (h == bestHits && (c > bestCost || (c == bestCost && cand > victim))) then
+      victim := cand
+      bestHits := h
+      bestCost := c
+  return victim
 
-  for _ in [:autoL2.size + 1] do
+/-- Pure total recursive selective L2 <-> DRAM spilling loop returning
+    `(l2LiveBufs, placedL2, taskPlans, peakL2, finalDramIds)` with `placedL2 = allocateL2Buffers l2LiveBufs`. -/
+def solveL2SpillLoop
+    (pinnedL2 : Array Nat)
+    (firstTaskOf lastTaskOf : Array Nat)
+    (bufShapeOf : Array Shape4D)
+    (tryPlanAll : List PlacedBuf → Except (Nat × String) (Array MachineTilePlan × Nat)) :
+    Nat → Array Nat → Array Nat → String →
+    Except String (List LiveBuf × List PlacedBuf × Array MachineTilePlan × Nat × Array Nat)
+  | 0, _, _, lastErr =>
+    .error s!"MemoryPlan: failed to fit within 2 MiB L2: {lastErr}"
+  | fuel + 1, curAutoL2, dramIds, _ =>
     let l2Ids := pinnedL2 ++ curAutoL2
     let liveBufs : List LiveBuf := l2Ids.toList.map fun rep => {
       id := rep
@@ -1256,99 +1428,47 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         match tryPlanAll trialPlaced with
         | .ok res => .ok res
         | .error (failTask, msg) => .error (some failTask, msg)
-
     match attempt with
-    | .ok (ps, pk) =>
-      placedL2 := trialPlaced
-      taskPlans := ps
-      peakL2 := pk
-      solved := true
-      break
+    | .ok (ps, pk) => .ok (liveBufs, trialPlaced, ps, pk, dramIds)
     | .error (failTask?, msg) =>
-      lastErr := msg
       if curAutoL2.isEmpty then
         if !pinnedL2.isEmpty then
-          throw s!"forced L2 placement exceeds 2 MiB capacity: {msg}"
+          .error s!"forced L2 placement exceeds 2 MiB capacity: {msg}"
         else
-          throw s!"graph compilation failed even with all intermediates in DRAM: {msg}"
-      -- Selective spill: pick highest-cost (`bytes * lifetime`, weighted by over-cap hits on aggregate overflow)
-      -- among live auto-L2 candidates at `failTask?` so long skips spill first while hot ops stay in L2!
-      let liveAuto : Array Nat := match failTask? with
-        | some ft => curAutoL2.filter fun rep => firstTaskOf[rep]! <= ft && ft <= lastTaskOf[rep]!
-        | none => #[]
-      let pool : Array Nat := if liveAuto.isEmpty then curAutoL2 else liveAuto
-      let overCapHits : Nat → Nat :=
-        if failTask?.isSome then fun _ => 0
-        else fun cand => Id.run do
-          let mut cnt := 0
-          for t in [firstTaskOf[cand]! : lastTaskOf[cand]! + 1] do
-            let mut sumB := 0
-            for j in l2Ids do
-              if firstTaskOf[j]! <= t && t <= lastTaskOf[j]! then
-                sumB := sumB + l2ResidentBytes4D bufShapeOf[j]!
-            if sumB > l2CapacityBytes then cnt := cnt + 1
-          return cnt
-      let spillCost := fun (rep : Nat) =>
-        let bytes := l2ResidentBytes4D bufShapeOf[rep]!
-        let life := max 1 (lastTaskOf[rep]! - firstTaskOf[rep]!)
-        bytes * life
-      let mut victim := pool[0]!
-      let mut bestHits := overCapHits victim
-      let mut bestCost := spillCost victim
-      for cand in pool do
-        let h := overCapHits cand
-        let c := spillCost cand
-        if h > bestHits || (h == bestHits && (c > bestCost || (c == bestCost && cand > victim))) then
-          victim := cand
-          bestHits := h
-          bestCost := c
-      curAutoL2 := curAutoL2.filter fun x => x != victim
-      dramIds := dramIds.push victim
+          .error s!"graph compilation failed even with all intermediates in DRAM: {msg}"
+      else
+        let victim := pickL2SpillVictim l2Ids curAutoL2 firstTaskOf lastTaskOf bufShapeOf failTask?
+        solveL2SpillLoop pinnedL2 firstTaskOf lastTaskOf bufShapeOf tryPlanAll fuel
+          (curAutoL2.filter fun x => x != victim) (dramIds.push victim) msg
 
-  if !solved then
-    throw s!"MemoryPlan: failed to fit within 2 MiB L2: {lastErr}"
+def planMemoryBuildBuffersAndTasks
+    (prog : AneProgram) (front : MemoryPlanFront) (prep : MemoryPlanPrep)
+    (placedL2 placedScratch : List PlacedBuf) (taskPlans : Array MachineTilePlan)
+    (outSlots : Array OutputSlot) (hwxOutShape : Shape4D) :
+    Except String (Array SurfaceSpec × SurfaceSpec × Array BufferId × BufferId × Array BufferStorage × Array MachineTask) := do
+  let g := prog.graph
+  let n := prep.prepTasks.size
+  let getSh := fun (v : ValueId) (ctx : String) => do
+    match lookupAssoc prep.shMap v with
+    | some s => pure s
+    | none => throw s!"MemoryPlan ({ctx}): missing shape for %{v}"
 
-  -- Pack spilled DRAM intermediates into BAR 3 scratch via `Vane.Alloc.allocate` for interval reuse!
-  let dramLiveBufs : List LiveBuf := dramIds.toList.map fun rep => {
-    id := rep
-    bytes := max (dramScratchBytes4D bufShapeOf[rep]!) bufMinDramOf[rep]!
-    first := firstTaskOf[rep]!
-    last := lastTaskOf[rep]!
-    priority := lastTaskOf[rep]! - firstTaskOf[rep]!
-  }
-  let (placedScratch, scratchBytes) := allocateScratchBuffers dramLiveBufs
-
-  -- Build SurfaceSpecs: 1..3 input surfaces + SINGLE ABI v3 HWX output surface (`buf_id = 4`)
   let mut inputSurfs : Array SurfaceSpec := Array.mkEmpty g.inputs.size
   for ii in [:g.inputs.size] do
     let (vid, nm, _) := g.inputs[ii]!
     let sh ← getSh vid nm
-    let s ← makeFp16Surface g.target inShorts[ii]! s!"input_{nm}" .input sh.c sh.h sh.w sh.n
+    let s ← makeFp16Surface g.target front.inShorts[ii]! s!"input_{nm}" .input sh.c sh.h sh.w sh.n
     inputSurfs := inputSurfs.push s
 
   let hwxOutSym :=
     if g.outputs.size == 1 then s!"output_{outSlots[0]!.name}"
     else "output_packed"
-  let hwxOutSurf ← makeFp16Surface g.target outShorts[0]! hwxOutSym .output
+  let hwxOutSurf ← makeFp16Surface g.target front.outShorts[0]! hwxOutSym .output
     hwxOutShape.c hwxOutShape.h hwxOutShape.w hwxOutShape.n
-  let outputSurfs : Array SurfaceSpec := #[hwxOutSurf]
 
-  -- Verify all packed logical output slots fit cleanly and pairwise non-overlapping inside `hwxOutSurf`
-  let hwxOutSpanBytes := hwxOutSurf.batchStride.toNat * hwxOutSurf.n.toNat
-  for oi in [:outSlots.size] do
-    let sl := outSlots[oi]!
-    if sl.byteOffset % dmaLineBytes != 0 || sl.byteOffset + sl.byteSize > hwxOutSpanBytes then
-      throw s!"MemoryPlan: packed output[{oi}] [{sl.byteOffset}, {sl.byteOffset + sl.byteSize}) exceeds HWX output surface span {hwxOutSpanBytes}"
-    for oj in [oi + 1 : outSlots.size] do
-      let sj := outSlots[oj]!
-      if sl.byteOffset < sj.byteOffset + sj.byteSize && sj.byteOffset < sl.byteOffset + sl.byteSize then
-        throw s!"MemoryPlan: packed outputs {oi} and {oj} overlap in output surface"
-
-  -- Allocate `BufferId`s in `buffers : Array BufferStorage`
   let mut buffers : Array BufferStorage := #[]
   let mut vidToBuf : Array (ValueId × BufferId) := #[]
 
-  -- 1. Input surface buffers (BAR slots `6 .. 6 + inputs.size - 1`)
   let mut inSurfBufIds : Array BufferId := Array.mkEmpty g.inputs.size
   for ii in [:g.inputs.size] do
     let (vid, nm, _) := g.inputs[ii]!
@@ -1358,18 +1478,16 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     vidToBuf := vidToBuf.push (vid, bid)
     inSurfBufIds := inSurfBufIds.push bid
 
-  -- 2. Single ABI v3 HWX output surface buffer (BAR slot `6 + inputs.size`)
   let outSurfIdx := g.inputs.size
   let outSurfBufId := buffers.size
   buffers := buffers.push (.surface outSurfIdx .output (barSlotFirstSurface + outSurfIdx.toUInt8) hwxOutShape {})
   if g.outputs.size == 1 && prog.stripCount == 1 && prog.stripHeight == 0 then
     vidToBuf := vidToBuf.push (g.outputs[0]!, outSurfBufId)
 
-  -- 3. Intermediate L2 and BAR 3 DRAM scratch buffers (one per representative `rep`)
   let mut repBufIds : Array (Option BufferId) := Array.replicate n none
   for rep in [:n] do
-    if !isRepBuf[rep]! then continue
-    let sh := bufShapeOf[rep]!
+    if !prep.isRepBuf[rep]! then continue
+    let sh := prep.bufShapeOf[rep]!
     let bid := buffers.size
     match lookupPlaced placedL2 rep with
     | some pb =>
@@ -1381,24 +1499,21 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       | none =>
         throw s!"internal error: representative buffer {rep} missing from L2 and scratch placements"
     repBufIds := repBufIds.set! rep (some bid)
-    let keyVid := prepTasks[rep]!.parentVid?.getD prepTasks[rep]!.outVid
+    let keyVid := prep.prepTasks[rep]!.parentVid?.getD prep.prepTasks[rep]!.outVid
     vidToBuf := vidToBuf.push (keyVid, bid)
 
-  -- 4. Zero-copy read subviews (contiguous C-axis slice aliases!)
-  for (slVid, parentInVid, byteOff, slSh) in readSubviewOf do
+  for (slVid, parentInVid, byteOff, slSh) in front.readSubviewOf do
     let some parentBid := lookupAssoc vidToBuf parentInVid
       | throw s!"internal error: read subview parent %{parentInVid} missing buffer"
     let bid := buffers.size
     buffers := buffers.push (.subview parentBid byteOff slSh {})
     vidToBuf := vidToBuf.push (slVid, bid)
 
-  -- 5. Build `MachineTask`s with explicit input/output `BufferId`s (using zero-copy subviews for strips, SOK, & packed multi-outputs!)
   let mut machineTasks : Array MachineTask := Array.mkEmpty n
   for ti in [:n] do
-    let pt := prepTasks[ti]!
+    let pt := prep.prepTasks[ti]!
     let pl := taskPlans[ti]!
 
-    -- Resolve input BufferIds (adding zero-copy SurfaceWindow subviews when reading a strip band of an input surface)
     let mut inBufs : Array BufferId := Array.mkEmpty pt.inputs.size
     for slot in [:pt.inputs.size] do
       let iv := pt.inputs[slot]!
@@ -1418,8 +1533,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       else
         inBufs := inBufs.push baseBid
 
-    -- Resolve output BufferId (single HWX output surface, subview into packed output surface, or intermediate L2/DRAM)
-    let outBid ← match taskOutSurfIdx[ti]! with
+    let outBid ← match prep.taskOutSurfIdx[ti]! with
       | some _ =>
         if pt.subviewByteOff > 0 || pt.resWin.fullH > 0 then
           let subBid := buffers.size
@@ -1428,7 +1542,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         else
           pure outSurfBufId
       | none =>
-        let rep := repOfTask[ti]!
+        let rep := prep.repOfTask[ti]!
         let some parBid := repBufIds[rep]!
           | throw s!"internal error: task '{pt.name}' missing intermediate BufferId for rep {rep}"
         if pt.subviewByteOff > 0 then
@@ -1446,17 +1560,15 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       | .dmaView .., .dmaView _ cp _ _ => (.ne, false, cp.n > 1)
       | .dmaView desc _, _ => (.ne, false, desc.batchN > 1)
       | .pe (.reduce _ axes _) _, _ =>
-        let inSh := (lookupAssoc shMap pt.inputs[0]!).getD pt.outShape
+        let inSh := (lookupAssoc prep.shMap pt.inputs[0]!).getD pt.outShape
         (.pe, false, (peReduceAxes inSh.c inSh.h axes.reduceC axes.reduceH).sN > 1)
       | .pe .., _ => (.pe, false, false)
 
-    -- Compute header[7] liveL2Mask (exact 64 KiB blocks for all L2 buffers live at task `ti`)
     let mut l2Mask : UInt32 := 0
     if ti + 1 < n then
       for r in liveAt placedL2 ti do
         l2Mask := l2Mask ||| l2BlockMask r.base r.hi
 
-    -- Record task temporary L2 staging ranges for ALL MachineTilePlan variants (self-describing MachineIR!)
     let src1IsL2Buf := isBufferL2 buffers inBufs[0]!
     let resIsL2Buf := isBufferL2 buffers outBid
     let tempL2 : List Range := match pl with
@@ -1583,10 +1695,30 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       liveL2Mask := l2Mask
     }
 
-  -- 6. Validate optional buffer donations with strict liveness safety
-  let donations ← validateDonations prog.donations inputSurfs outSlots hwxOutSpanBytes
-    inSurfBufIds outSurfBufId buffers machineTasks taskOutSurfIdx
+  pure (inputSurfs, hwxOutSurf, inSurfBufIds, outSurfBufId, buffers, machineTasks)
 
+/-- Finalize and verify whole-pass `MachineProgram` invariants (packed output slot bounds,
+    buffer subview containment & alignment, temp L2 staging non-overlap, donation safety,
+    and L2 capacity witness). -/
+def planMemoryFinalize
+    (target : Target) (stripCount stripHeight : Nat) (rawDonations : Array (Nat × Nat))
+    (inputSurfs : Array SurfaceSpec) (hwxOutSurf : SurfaceSpec)
+    (outSlots : Array OutputSlot) (inSurfBufIds : Array BufferId) (outSurfBufId : BufferId)
+    (buffers : Array BufferStorage) (machineTasks : Array MachineTask)
+    (taskOutSurfIdx : Array (Option Nat))
+    (placedL2 placedScratch : List PlacedBuf) (peakL2 scratchBytes : Nat) :
+    Except String MachineProgram := do
+  let hwxOutSpanBytes := hwxOutSurf.batchStride.toNat * hwxOutSurf.n.toNat
+  if !checkPackedOutSlotsFit outSlots hwxOutSpanBytes then
+    throw s!"MemoryPlan: packed output slot bounds or alignment violated against HWX output surface span {hwxOutSpanBytes}"
+  if !checkBuffersWellFormed buffers then
+    throw "MemoryPlan: buffer table alignment or subview containment invariant violated"
+  if !checkTempL2NonOverlap placedL2 machineTasks then
+    throw "MemoryPlan: task temporary L2 staging overlaps live L2 buffers or exceeds 2 MiB capacity"
+  if !checkDonationSurfaceBufs inputSurfs inSurfBufIds outSurfBufId buffers then
+    throw "MemoryPlan: internal surface buffer table mismatch"
+  let donations ← validateDonations rawDonations inputSurfs outSlots hwxOutSpanBytes
+    inSurfBufIds outSurfBufId buffers machineTasks taskOutSurfIdx
   let witness : MemoryPlanWitness := {
     l2Placed := placedL2
     scratchPlaced := placedScratch
@@ -1595,21 +1727,50 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
   }
   if !witness.l2WithinCapacity then
     throw s!"MemoryPlan witness violation: l2Peak={peakL2}B exceeds {l2CapacityBytes}B"
-
   pure {
-    target := g.target
+    target := target
     inputSurfaces := inputSurfs
-    outputSurfaces := outputSurfs
+    outputSurfaces := #[hwxOutSurf]
     outputs := outSlots
     buffers := buffers
     tasks := machineTasks
     kernelBytes := 0
     scratchBytes := scratchBytes
     l2PeakBytes := peakL2
-    stripCount := prog.stripCount
-    stripHeight := prog.stripHeight
+    stripCount := stripCount
+    stripHeight := stripHeight
     donations := donations
     witness := witness
   }
+
+/-- Run L3 bufferization, zero-copy subview resolution, exact live-interval analysis,
+    `Vane.Alloc.allocate` L2 rolling/ping-pong slot packing, selective L2↔DRAM BAR 3 spilling,
+    and ABI v3 single-output-surface multi-output packing on a value-semantic `AneProgram`,
+    emitting a `MachineProgram` with explicit `MemoryPlanWitness`. -/
+def planMemory (prog : AneProgram) : Except String MachineProgram := do
+  let front ← planMemoryFront prog
+  let (outSlots, packOffset) := packOutputSlots front.outLogicalShapes prog.outputNames
+  for oi in [:outSlots.size] do
+    if outSlots[oi]!.byteSize == 0 then
+      throw s!"MemoryPlan: logical output[{oi}] has zero byte size"
+  let (hwxOutShape, isHomogeneousPack) ← computeHwxOutShape outSlots packOffset
+  let prep ← planMemoryPrepareTasks prog front outSlots isHomogeneousPack
+  let (_, placedL2, taskPlans, peakL2, finalDramIds) ←
+    solveL2SpillLoop prep.pinnedL2 prep.firstTaskOf prep.lastTaskOf prep.bufShapeOf
+      (tryPlanAllTasks prog.graph.target front prep) (prep.autoL2.size + 1)
+      prep.autoL2 prep.dramIds "memory planning failed"
+  let dramLiveBufs : List LiveBuf := finalDramIds.toList.map fun rep => {
+    id := rep
+    bytes := alignUp (max (dramScratchBytes4D prep.bufShapeOf[rep]!) prep.bufMinDramOf[rep]!) dmaLineBytes
+    first := prep.firstTaskOf[rep]!
+    last := prep.lastTaskOf[rep]!
+    priority := prep.lastTaskOf[rep]! - prep.firstTaskOf[rep]!
+  }
+  let (placedScratch, scratchBytes) := allocateScratchBuffers dramLiveBufs
+  let (inputSurfs, hwxOutSurf, inSurfBufIds, outSurfBufId, buffers, machineTasks) ←
+    planMemoryBuildBuffersAndTasks prog front prep placedL2 placedScratch taskPlans outSlots hwxOutShape
+  planMemoryFinalize prog.graph.target prog.stripCount prog.stripHeight prog.donations
+    inputSurfs hwxOutSurf outSlots inSurfBufIds outSurfBufId buffers machineTasks
+    prep.taskOutSurfIdx placedL2 placedScratch peakL2 scratchBytes
 
 end Vane.Backend.MemoryPlan
