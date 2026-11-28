@@ -4,3 +4,6 @@
 
 # Workflows and repository configuration need an Owner's review.
 /.github/ @niteria @RyanTheTide @DjDeveloperr
+
+# Core v0 spec files are frozen once reviewed; changes need an Owner's review.
+/Vane/Spec/ @niteria @RyanTheTide @DjDeveloperr
