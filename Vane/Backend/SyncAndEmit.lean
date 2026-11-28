@@ -160,7 +160,45 @@ private def surfNameAt (allSurfs : Array SurfaceSpec) (idx : Nat) : String :=
   | some s => s.shortName
   | none => s!"s{idx}"
 
-private def buildPreparedEmitTasks (mp : MachineProgram) :
+/-- `anyLtB p n` is `true` iff `p i` holds for some `i < n`. -/
+def anyLtB (p : Nat → Bool) : Nat → Bool
+  | 0 => false
+  | n + 1 => anyLtB p n || p n
+
+/-- Task `k`'s DRAM accesses conflict with a kernel-port read of task `i` (same resource, at least one
+    write, overlapping ranges). -/
+def kernConflict (pre : Array PreparedEmitTask) (k i : Nat) : Bool :=
+  anyLtB (fun ia =>
+    anyLtB (fun ib =>
+      let a := pre[k]!.dramAccesses[ia]!
+      let b := pre[i]!.dramAccesses[ib]!
+      decide (a.resource = b.resource) && (a.isWrite || b.isWrite) &&
+        vIntervalsOverlap a.lo a.hi b.lo b.hi && decide (b.port = .kernel)) pre[i]!.dramAccesses.size)
+    pre[k]!.dramAccesses.size
+
+/-- Scan `k = n-1, n-2, …, 0` for the latest task conflicting with task `i`'s kernel reads. -/
+def latestKernProducerAux (pre : Array PreparedEmitTask) (i : Nat) : Nat → Option Nat
+  | 0 => none
+  | k + 1 => if kernConflict pre k i then some k else latestKernProducerAux pre i k
+
+/-- Latest earlier task whose DRAM accesses conflict with a kernel-port read of task `i`. -/
+def latestKernProducer (pre : Array PreparedEmitTask) (i : Nat) : Option Nat :=
+  latestKernProducerAux pre i i
+
+/-- Post-pass fixing each extended-header kernel producer to `latestKernProducer`: for every task that
+    reads its kernel from BAR 3 scratch (`extProducerTask?.isSome`), the producer is the latest earlier
+    task with a conflicting DRAM access (for a scratch-kernel matmul this is exactly the latest earlier
+    overlapping scratch writer, as computed during preparation). -/
+def assignKernProducers (pre : Array PreparedEmitTask) : Except String (Array PreparedEmitTask) :=
+  if anyLtB (fun i => pre[i]!.extProducerTask?.isSome && (latestKernProducer pre i).isNone) pre.size then
+    .error "internal error: scratch-kernel task has no prior conflicting scratch writer"
+  else
+    .ok (Array.ofFn (n := pre.size) fun i =>
+      if pre[i.val]!.extProducerTask?.isSome then
+        { pre[i.val]! with extProducerTask? := latestKernProducer pre i.val }
+      else pre[i.val]!)
+
+def buildPreparedEmitTasksRaw (mp : MachineProgram) :
     Except String (Array PreparedEmitTask × ByteArray) := do
   let allSurfs := mp.allSurfaces
   let n := mp.tasks.size
@@ -641,6 +679,13 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
       extProducerTask? := extProd?
     }
   pure (out, kernBuf)
+
+/-- Prepare every task (storage, footprints, packed kernels) and fix the kernel-scratch producers. -/
+def buildPreparedEmitTasks (mp : MachineProgram) :
+    Except String (Array PreparedEmitTask × ByteArray) := do
+  let (pre, kernBuf) ← buildPreparedEmitTasksRaw mp
+  let pre ← assignKernProducers pre
+  pure (pre, kernBuf)
 
 -- ============================================================================
 -- Phase 2: Unified S1–S5 Synchronization & Barrier Fixpoint Solver
