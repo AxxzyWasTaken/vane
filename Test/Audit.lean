@@ -45,6 +45,47 @@ structure Report where
   constants : Nat := 0
   errors : Array String := #[]
 
+/-- Multi-source DFS over the kernel environment collecting the union of all
+axioms transitively reachable from `roots`. Mirrors `Lean.CollectAxioms.collect`
+with a single shared `visited` set so the happy path runs in O(V + E) instead of
+re-traversing shared dependencies once per constant. -/
+def collectAllAxioms (env : Environment) (roots : Array Name) : NameSet :=
+  let kenv := (env.setExporting false).checked.get
+  Id.run do
+    let mut visited : NameHashSet := {}
+    let mut axioms : NameSet := {}
+    let mut stack : Array Name := roots
+    while true do
+      let some c := stack.back? | break
+      stack := stack.pop
+      if visited.contains c then
+        continue
+      visited := visited.insert c
+      let pushExpr (s : Array Name) (e : Expr) : Array Name :=
+        e.foldConsts s fun n acc => if visited.contains n then acc else acc.push n
+      match kenv.find? c with
+      | some (.axiomInfo v) =>
+        axioms := axioms.insert c
+        stack := pushExpr stack v.type
+      | some (.defnInfo v) =>
+        stack := pushExpr (pushExpr stack v.type) v.value
+      | some (.thmInfo v) =>
+        stack := pushExpr (pushExpr stack v.type) v.value
+      | some (.opaqueInfo v) =>
+        stack := pushExpr (pushExpr stack v.type) v.value
+      | some (.quotInfo _) => pure ()
+      | some (.ctorInfo v) =>
+        stack := pushExpr stack v.type
+      | some (.recInfo v) =>
+        stack := pushExpr stack v.type
+      | some (.inductInfo v) =>
+        stack := pushExpr stack v.type
+        for ctor in v.ctors do
+          if !visited.contains ctor then
+            stack := stack.push ctor
+      | none => pure ()
+    return axioms
+
 def audit : CoreM Report := do
   let env ← getEnv
   let modules := env.header.moduleNames
@@ -57,6 +98,10 @@ def audit : CoreM Report := do
     if isVaneModule m then
       decls := decls.push (m, n, ci)
   decls := decls.qsort fun a b => Name.lt a.2.1 b.2.1
+  -- Phase 1: O(V + E) multi-source DFS across all Vane.* declarations.
+  let allAxioms := collectAllAxioms env (decls.map fun (_, n, _) => n)
+  let badAll := (allAxioms.toArray.filter fun a => !standardAxioms.contains a).qsort Name.lt
+  let mut reportedBadAxiom := false
   let mut r : Report := {}
   for (m, n, ci) in decls do
     r := { r with constants := r.constants + 1 }
@@ -68,15 +113,20 @@ def audit : CoreM Report := do
       r := { r with errors := r.errors.push s!"implemented_by attribute on {n} ({m}) -> {impl}" }
     if Lean.isExtern env n then
       r := { r with errors := r.errors.push s!"extern attribute on {n} ({m})" }
-    let axs ← collectAxioms n
-    let bad := axs.filter fun a => !standardAxioms.contains a
-    unless bad.isEmpty do
-      r := { r with errors := r.errors.push s!"{n} ({m}) depends on non-standard axioms {bad.toList}" }
+    -- Phase 2: only attribute per-constant axioms when Phase 1 finds a non-standard axiom.
+    if !badAll.isEmpty then
+      let axs ← collectAxioms n
+      let bad := axs.filter fun a => !standardAxioms.contains a
+      unless bad.isEmpty do
+        reportedBadAxiom := true
+        r := { r with errors := r.errors.push s!"{n} ({m}) depends on non-standard axioms {bad.toList}" }
     if let .thmInfo _ := ci then
       if ← isUserTheorem n then
         r := { r with vaneTheorems := r.vaneTheorems + 1 }
         if m == proofsModule then
           r := { r with proofsTheorems := r.proofsTheorems + 1 }
+  if !badAll.isEmpty && !reportedBadAxiom then
+    r := { r with errors := r.errors.push s!"Vane.* constants depend on non-standard axioms {badAll.toList}" }
   if r.proofsTheorems < minProofTheorems then
     let msg := s!"only {r.proofsTheorems} theorems found in {proofsModule}; expected at least {minProofTheorems}"
     r := { r with errors := r.errors.push msg }
