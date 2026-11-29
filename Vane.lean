@@ -42,4 +42,5 @@ import Vane.Spec.Semantics
 import Vane.Spec.Frozen
 import Vane.Spec.FrozenPe
 import Vane.Proofs.Core.PeEmit
+import Vane.Proofs.Core.PeS
 import Vane.Proofs.Core.V0

@@ -9,7 +9,10 @@ Independent of the op a task computes:
 * `decodePort_ok`, `checkPort_ok`: when the model resolves a port and accepts its bounds;
 * `Port.coordOf_offset`: `coordOf` inverts `offset` on a port whose strides do not overlap;
 * the compiler's surface layout (`surfRow`, `surfPlane`, `surfSpan`, `surfOffset`) as the port
-  `surfPort`, with `checkPort_surfPort` and `elem_surfaceOf`.
+  `surfPort`, with `checkPort_surfPort` and `elem_surfaceOf`;
+* `portTable`, the output surface every task tabulates through its result port, with
+  `elem_portTable`;
+* `elem_surfaceOf_bget`: a read at a broadcast index is the tensor's broadcast read.
 -/
 
 namespace Vane.Proofs.Core
@@ -157,6 +160,69 @@ theorem checkPort_surfPort (d : TensorDims) (name : String) (dir : SurfaceDirect
     hw (Nat.le_refl _) ?_
   simp only [surfPort, Nat.zero_add]
   rw [hS.span] at hsz ⊢
+  omega
+
+/-! ## The tabulated output surface -/
+
+/-- The output surface a task tabulates: cell `i` holds `val` at the coordinate whose result-port
+    offset is byte `2 * i`, and no value outside the port's coordinates. -/
+def portTable {α : Type} (dst : Port) (c h w n : Nat) (val : Nat → Nat → Nat → Option α) : Surface α :=
+  Array.ofFn (n := n) fun i =>
+    match dst.coordOf c h w (2 * i.val) with
+    | some (ch, y, x) => val ch y x
+    | none => none
+
+/-- One element of an output surface tabulated through `surfPort d`. -/
+theorem elem_portTable {α : Type} (d : TensorDims) (val : Nat → Nat → Nat → Option α) (ch : Fin d.c)
+    (r : Fin d.h) (col : Fin d.w) :
+    elem d (portTable (surfPort d) d.c d.h d.w (surfSpan d / 2) val) ch r col = val ch r col := by
+  obtain ⟨hlt, h2⟩ := surfOffset_cell d ch.isLt r.isLt col.isLt
+  have hco : (surfPort d).coordOf d.c d.h d.w (2 * (surfOffset d ch r col / 2)) = some (ch.val, r.val, col.val) := by
+    rw [h2, ← surfPort_offset]
+    exact Port.coordOf_offset (surfPort d) (surfRow_ge d) (Nat.le_refl _) ch.isLt r.isLt col.isLt
+  unfold elem portTable
+  rw [Array.getD_eq_getD_getElem?, Array.getElem?_ofFn]
+  simp [hlt, hco]
+
+/-! ## Broadcast reads -/
+
+theorem bcastIdx_lt {n i : Nat} (h : i < n ∨ n = 1) : bcastIdx n i < n := by
+  unfold bcastIdx
+  split <;> simp_all <;> omega
+
+/-- On an axis of the output size, the broadcast index is the index. -/
+theorem bcastIdx_of_lt {n i : Nat} (h : i < n) : bcastIdx n i = i := by
+  unfold bcastIdx
+  split <;> simp_all
+
+/-- A read of `surfaceOf d t` at the broadcast index of a coordinate is the broadcast read of
+    `t`, whenever each index is in range or its axis has size 1. -/
+theorem elem_surfaceOf_bget {α : Type} (d : TensorDims) (t : Tensor α d) {ch y x : Nat}
+    (hc : ch < d.c ∨ d.c = 1) (hy : y < d.h ∨ d.h = 1) (hx : x < d.w ∨ d.w = 1) :
+    elem d (surfaceOf d t) (bcastIdx d.c ch) (bcastIdx d.h y) (bcastIdx d.w x) = t.bget ch y x := by
+  have h1 := bcastIdx_lt hc
+  have h2 := bcastIdx_lt hy
+  have h3 := bcastIdx_lt hx
+  have e := elem_surfaceOf d t ⟨_, h1⟩ ⟨_, h2⟩ ⟨_, h3⟩
+  simp only [bcastIdx, beq_iff_eq] at h1 h2 h3 e ⊢
+  simp only [e, Tensor.bget, h1, h2, h3, ↓reduceDIte]
+
+/-- A read of `surfaceOf d t` at an in-range coordinate is the broadcast read of `t`. -/
+theorem elem_surfaceOf_bget_of_lt {α : Type} (d : TensorDims) (t : Tensor α d) {ch y x : Nat}
+    (hc : ch < d.c) (hy : y < d.h) (hx : x < d.w) : elem d (surfaceOf d t) ch y x = t.bget ch y x := by
+  have e := elem_surfaceOf_bget d t (Or.inl hc) (Or.inl hy) (Or.inl hx)
+  rwa [bcastIdx_of_lt hc, bcastIdx_of_lt hy, bcastIdx_of_lt hx] at e
+
+/-- The broadcast read at an index of the tensor is its element. -/
+theorem bget_fin {α : Type} {d : TensorDims} (t : Tensor α d) (ch : Fin d.c) (y : Fin d.h) (x : Fin d.w) :
+    t.bget ch y x = some (t ch y x) :=
+  (elem_surfaceOf_bget_of_lt d t ch.isLt y.isLt x.isLt).symm.trans (elem_surfaceOf d t ch y x)
+
+/-- A source that fits the output shape is read in range, or along an axis of size 1, at every
+    output coordinate. -/
+theorem BcastInto.idx {s o : TensorDims} (h : BcastInto s o) {ch y x : Nat} (hc : ch < o.c) (hy : y < o.h)
+    (hx : x < o.w) : (ch < s.c ∨ s.c = 1) ∧ (y < s.h ∨ s.h = 1) ∧ (x < s.w ∨ s.w = 1) := by
+  obtain ⟨h1, h2, h3⟩ := h
   omega
 
 end Vane.Proofs.Core
