@@ -1,0 +1,1581 @@
+import Test.Harness
+
+open Vane.Binary
+open Vane.Float16
+open Vane.TaskStream
+open Vane.Hwx
+open Vane.Sections
+open Vane.Register
+open Vane.Tiling
+open Vane.Program
+open Vane.Verify
+open Vane.Pe
+open Vane.Lut
+open Vane.Pool
+open Vane.Conv
+open Vane.Conv1x1
+open Vane.Conv3x3
+open Vane.View
+open Vane.Matmul
+open Vane.Frontend.SafeTensors
+open Vane.Frontend.Onnx
+open Vane.Frontend.Lower
+
+private def roundTrip (prog : HwxProgram) : Except String (ByteArray × HwxInfo × LoadSections) := do
+  let hwx ← emitHwx prog
+  let info ← validateHwx hwx
+  let secs ← buildSections hwx
+  validateSections hwx secs
+  pure (hwx, info, secs)
+
+-- Helper: build baseline H16 linear program (2 inputs, 1 output, seq + bitmask records)
+private def h16LinearProg : HwxProgram :=
+  let in0 := SurfaceSpec.packed "in0" "tensor_in_0" .input 1 8 4 4
+  let in1 := SurfaceSpec.packed "in1" "tensor_in_1" .input 1 8 4 4
+  let out0 := SurfaceSpec.packed "out0" "tensor_out_0" .output 1 8 4 4
+  let recs : Array RegRecord := #[
+    .sequential 0x0000 (some 6) #[0x1, 0x2],
+    .sequential 0x1040 (some 7) #[0x3, 0x4],
+    .sequential 0x1140 (some 8) #[0x5],
+    .bitmask 0x1240 0x0003 #[0x10, 0x20, 0x30],
+    -- Config-word BAR slot 15 (program descriptor base is 0; excluded from OPERATION)
+    .sequential 0x1134 (some 15) #[0x99]
+  ]
+  {
+    target := .h16
+    surfaces := #[in0, in1, out0]
+    constants := zeroBytes 32
+    taskStream := { prologue := 1, tasks := #[Task.mk9 recs] }
+    ident := some "vane"
+  }
+
+-- Helper: build H16 kernel-table program with relocations
+private def h16KernelProg : Except String HwxProgram := do
+  let in0 := SurfaceSpec.packed "x" "input_x" .input 1 16 4 4
+  let out0 := SurfaceSpec.packed "y" "output_y" .output 1 16 4 4
+  let mut kernel := zeroBytes 512
+  kernel ← putU32LE kernel 0 0x11223344
+  kernel ← putU32LE kernel 128 0x55667788
+  let recs : Array RegRecord := #[
+    .sequential 0x0000 (some 6) #[0x1],
+    .sequential 0x1040 (some 7) #[0x2],
+    -- Kernel is at BAR slot 8 (2 surfaces => slots 6, 7; kernel => slot 8)
+    .sequential 0x1340 (some 8) #[0x00000080, 0x00000004]
+  ]
+  let stream : TaskStream := { prologue := 1, tasks := #[Task.mk9 recs] }
+  let enc ← encodeTaskStream .h16 stream
+  let some (_, _, _, off0) := enc.payloadSites.find? (fun (t, r, p, _) => t == 0 && r == 2 && p == 0)
+    | throw "missing payload site 0"
+  let some (_, _, _, off1) := enc.payloadSites.find? (fun (t, r, p, _) => t == 0 && r == 2 && p == 1)
+    | throw "missing payload site 1"
+  pure {
+    target := .h16
+    surfaces := #[in0, out0]
+    constants := zeroBytes 16
+    kernel := some kernel
+    taskStream := stream
+    relocations := #[{ patchOffset := off0.toUInt32 }, { patchOffset := off1.toUInt32 }]
+    ident := none
+  }
+
+-- Helper: build H17 scratch-backed multi-task program with 10-word task header and __KERN_0
+private def h17ScratchMultiTaskProg : Except String HwxProgram := do
+  let in0 := SurfaceSpec.packed "a" "input_a" .input 1 8 8 8
+  let out0 := SurfaceSpec.packed "b" "output_b" .output 1 8 8 8
+  let kernel := zeroBytes 256
+  let t0 := Task.mk9 #[
+    .sequential 0x0000 (some 6) #[0x1, 0x2],
+    .sequential 0x1240 (some 3) #[0x40] -- scratch BAR slot 3
+  ]
+  let t1 := Task.mk10 #[
+    .sequential 0x1340 (some 8) #[0x20], -- kernel BAR slot 8
+    .bitmask 0x1440 0x0005 #[0x10, 0x20, 0x30],
+    .sequential 0x1540 (some 7) #[0x99] -- output BAR slot 7
+  ] (leadingZeroBlocks := 1)
+  let stream : TaskStream := { prologue := 1, tasks := #[t0, t1], trailingZeroBlocks := 1 }
+  let enc ← encodeTaskStream .h17 stream
+  let some (_, _, _, relOff) := enc.payloadSites.find? (fun (t, r, p, _) => t == 1 && r == 0 && p == 0)
+    | throw "missing task 1 kernel payload site"
+  pure {
+    target := .h17
+    surfaces := #[in0, out0]
+    constants := zeroBytes 64
+    kernel := some kernel
+    scratch := some { size := 0x4000, usable := 0x3000 }
+    taskStream := stream
+    relocations := #[{ patchOffset := relOff.toUInt32 }]
+    ident := some "vane-h17"
+    noteVersion := some 1
+  }
+
+-- Helper: find offset of first load command matching predicate
+private def findLoadCmd (bs : ByteArray) (pred : UInt32 → Nat → Bool) : Except String (Nat × Nat) := do
+  let ncmds ← readU32LE bs 0x10
+  let mut cursor := 32
+  for _ in [:ncmds.toNat] do
+    let cmd ← readU32LE bs cursor
+    let cmdsize ← readU32LE bs (cursor + 4)
+    if pred cmd cursor then
+      return (cursor, cmdsize.toNat)
+    cursor := cursor + cmdsize.toNat
+  throw "load command not found"
+
+-- Helper: brute-force tile scan reference for inRows3x3
+private def inRows3x3Brute (sh : Conv3x3Shape) (th : Nat) : Nat := Id.run do
+  let ho := sh.outH
+  let pt := sh.padTop
+  if th == 0 || ho == 0 then return 0
+  let nTiles := ceilDiv ho th
+  let mut best := 0
+  for i in [:nTiles] do
+    let r := tileInRows3x3 sh.h sh.stride pt ho th i
+    if r > best then best := r
+  return best
+
+def runCoreM0M2Tests (parallel : Bool := true) : IO (Array TestResult) := do
+  let mut tasks : Array (Unit → TestResult) := #[]
+
+  -- =========================================================================
+  -- M0 Positive round-trip tests
+  -- =========================================================================
+
+  -- 1. H16 linear program (2 inputs, 1 output, sequential + bitmask records)
+  tasks := tasks.push (fun () => checkOk "pos: H16 linear 2-in 1-out (seq + bitmask)" (do
+    let (_, info, secs) ← roundTrip h16LinearProg
+    if info.target != .h16 then throw "expected target h16"
+    if info.surfaces.size != 3 then throw "expected 3 surfaces"
+    if info.programDescSize != 0x8a0 then throw "expected 0x8a0 program descriptor"
+    if secs.generic.size != 0x208 + 3 * 0x30 then throw "unexpected generic size"
+    pure ()
+  ))
+
+  -- 2a. H17 linear program with prologue 0
+  tasks := tasks.push (fun () => checkOk "pos: H17 linear prologue=0" (do
+    let prog : HwxProgram := {
+      h16LinearProg with
+      target := .h17
+      taskStream := { h16LinearProg.taskStream with prologue := 0 }
+    }
+    let (_, info, _) ← roundTrip prog
+    if info.taskStream.prologue != 0 then throw "expected prologue 0"
+    pure ()
+  ))
+
+  -- 2b. H17 linear program with prologue 1 and BAR table at slot 5 (+0x60)
+  tasks := tasks.push (fun () => checkOk "pos: H17 linear prologue=1 barTableSlot=5" (do
+    let in0 := SurfaceSpec.packed "in0" "input_0" .input 1 4 4 4
+    let out0 := SurfaceSpec.packed "out0" "output_0" .output 1 4 4 4
+    let prog : HwxProgram := {
+      target := .h17
+      surfaces := #[in0, out0]
+      taskStream := {
+        prologue := 1
+        tasks := #[Task.mk9 #[
+          .sequential 0x0000 (some 5) #[0x1],
+          .sequential 0x1040 (some 6) #[0x2]
+        ]]
+      }
+      barTableSlot := 5
+      noteVersion := some 42
+    }
+    let (_, info, _) ← roundTrip prog
+    if info.barTableOffset != 0x60 then throw "expected barTableOffset 0x60"
+    if info.noteVersion != some 42 then throw "expected noteVersion 42"
+    pure ()
+  ))
+
+  -- 3. H16 kernel-table program (__KERN_0 + relocations into __text payload words)
+  tasks := tasks.push (fun () => checkOk "pos: H16 kernel-table + relocations" (do
+    let prog ← h16KernelProg
+    let (_, info, _) ← roundTrip prog
+    if info.relocCount != 2 then throw s!"expected 2 relocs, got {info.relocCount}"
+    if info.kernelSection.isNone then throw "expected kernel section"
+    pure ()
+  ))
+
+  -- 4. H17 scratch-backed multi-task program (0x8c0, __KERN_0, 10-word task header)
+  tasks := tasks.push (fun () => checkOk "pos: H17 scratch-backed multi-task + 10-word header" (do
+    let prog ← h17ScratchMultiTaskProg
+    let (_, info, secs) ← roundTrip prog
+    if info.programDescSize != 0x8c0 then throw "expected 0x8c0 program descriptor"
+    if info.taskStream.taskCount != 2 then throw "expected 2 tasks"
+    if info.scratchSection.isNone then throw "expected scratch section"
+    if secs.generic.size != 0x208 + 3 * 0x30 then throw "expected 3 GENERIC entries"
+    pure ()
+  ))
+
+  -- 5. Boundary shapes & non-trivial surface strides
+  tasks := tasks.push (fun () => checkOk "pos: boundary shapes & non-trivial strides" (do
+    let sIn : SurfaceSpec := {
+      shortName := "in_s"
+      symbolName := "strided_input_surface"
+      direction := .input
+      n := 2
+      channels := 3
+      height := 7
+      width := 5
+      rowStride := 64
+      planeStride := 512
+      batchStride := 2048
+      sectionSize := some 8192
+      allocSize := some 0x8000
+    }
+    let sOut : SurfaceSpec := {
+      shortName := "out_s"
+      symbolName := "strided_output_surface"
+      direction := .output
+      n := 1
+      channels := 1
+      height := 1
+      width := 1
+      rowStride := 64
+      planeStride := 64
+      batchStride := 64
+    }
+    let prog : HwxProgram := {
+      target := .h16
+      surfaces := #[sIn, sOut]
+      taskStream := {
+        prologue := 1
+        tasks := #[Task.mk9 #[
+          .sequential 0x0016 (some 6) #[0x1],
+          .sequential 0x164b (some 7) #[0x2]
+        ]]
+      }
+    }
+    let (_, info, _) ← roundTrip prog
+    if info.surfaces[0]!.span != 4096 then throw "unexpected span"
+    if info.surfaces[0]!.vmSize != 0x8000 then throw "unexpected vmSize"
+    pure ()
+  ))
+
+  -- 6. Canonical ascending BAR slot ordering in OPERATION regardless of encounter order
+  tasks := tasks.push (fun () => checkOk "pos: OPERATION BAR bindings sorted ascending" (do
+    let in0 := SurfaceSpec.packed "in0" "input_0" .input 1 8 4 4
+    let out0 := SurfaceSpec.packed "out0" "output_0" .output 1 8 4 4
+    let recs : Array RegRecord := #[
+      .sequential 0x1340 (some 8) #[0x00000010],
+      .sequential 0x0000 (some 6) #[0x00000001],
+      .sequential 0x1240 (some 3) #[0x00000000],
+      .sequential 0x1040 (some 7) #[0x00000002]
+    ]
+    let prog : HwxProgram := {
+      target := .h17
+      surfaces := #[in0, out0]
+      constants := zeroBytes 16
+      kernel := some (zeroBytes 128)
+      scratch := some { size := 0x4000, usable := 0x2000 }
+      taskStream := { prologue := 1, tasks := #[Task.mk9 recs] }
+    }
+    let (_, _, secs) ← roundTrip prog
+    let refCount ← readU32LE secs.operation 0x0c
+    if refCount != 4 then throw s!"expected 4 BAR bindings, got {refCount}"
+    let mut emittedSlots : Array UInt32 := #[]
+    let mut emittedTags : Array UInt32 := #[]
+    for j in [:4] do
+      emittedSlots := emittedSlots.push (← readU32LE secs.operation (0x10 + 8 * j))
+      emittedTags := emittedTags.push (← readU32LE secs.operation (0x14 + 8 * j))
+    if emittedSlots != #[3, 6, 7, 8] then
+      throw s!"expected ascending BAR slots [3, 6, 7, 8], got {emittedSlots.toList}"
+    if emittedTags != #[6, 5, 4, 1007] then
+      throw s!"expected tags [6, 5, 4, 1007], got {emittedTags.toList}"
+    pure ()
+  ))
+
+  -- Prepare valid baseline binaries for mutation-based M0 negative tests
+  let baseLinearHwx ← unwrap "baseLinearHwx" (emitHwx h16LinearProg)
+  let baseLinearInfo ← unwrap "baseLinearInfo" (validateHwx baseLinearHwx)
+  let baseLinearSecs ← unwrap "baseLinearSecs" (buildSections baseLinearHwx)
+
+  let baseKernProg ← unwrap "baseKernProg" h16KernelProg
+  let baseKernHwx ← unwrap "baseKernHwx" (emitHwx baseKernProg)
+  let baseKernInfo ← unwrap "baseKernInfo" (validateHwx baseKernHwx)
+  let baseKernSecs ← unwrap "baseKernSecs" (buildSections baseKernHwx)
+
+  -- =========================================================================
+  -- M0 Negative validator tests
+  -- =========================================================================
+
+  tasks := tasks.push (fun () => checkErr "neg: bad magic" (do
+    let bad ← putU32LE baseLinearHwx 0x00 0xdeadbeef
+    validateHwx bad
+  ) "magic")
+
+  tasks := tasks.push (fun () => checkErr "neg: bad CPU subtype" (do
+    let bad ← putU32LE baseLinearHwx 0x08 8
+    validateHwx bad
+  ) "subtype")
+
+  tasks := tasks.push (fun () => checkErr "neg: bad header flags" (do
+    let bad ← putU32LE baseLinearHwx 0x18 0x100000
+    validateHwx bad
+  ) "flags")
+
+  tasks := tasks.push (fun () => checkErr "neg: missing __PAGEZERO" (do
+    let (off, _) ← findLoadCmd baseLinearHwx (fun c _ => c == lcSegment64)
+    let badName ← encodeFixedAscii "__BADSEG" 16 "badseg"
+    let bad ← putBytes baseLinearHwx (off + 8) badName
+    validateHwx bad
+  ))
+
+  tasks := tasks.push (fun () => checkErr "neg: overlapping segment VM ranges" (do
+    let (off, _) ← findLoadCmd baseLinearHwx fun c cur =>
+      c == lcSegment64 && (readFixedAscii baseLinearHwx (cur + 8) 16 "seg").toOption == some "__TEXT"
+    let origVm ← readU64LE baseLinearHwx (off + 0x18)
+    let delta := origVm
+    let mut bad ← putU64LE baseLinearHwx (off + 0x18) 0
+    let s0Addr ← readU64LE bad (off + 72 + 0x20)
+    let s1Addr ← readU64LE bad (off + 72 + 80 + 0x20)
+    bad ← putU64LE bad (off + 72 + 0x20) (s0Addr - delta)
+    bad ← putU64LE bad (off + 72 + 80 + 0x20) (s1Addr - delta)
+    validateHwx bad
+  ) "overlapping")
+
+  tasks := tasks.push (fun () => checkErr "neg: overlapping file ranges" (do
+    let (symOff, _) ← findLoadCmd baseLinearHwx (fun c _ => c == lcSymtab)
+    let bad ← putU32LE baseLinearHwx (symOff + 8) baseLinearInfo.textSection.offset
+    validateHwx bad
+  ) "overlapping")
+
+  tasks := tasks.push (fun () => checkErr "neg: 0 output surfaces" (do
+    let s0 := SurfaceSpec.packed "in0" "input_0" .input 1 4 4 4
+    let s1 := SurfaceSpec.packed "in1" "input_1" .input 1 4 4 4
+    let prog : HwxProgram := { h16LinearProg with surfaces := #[s0, s1] }
+    emitHwx prog
+  ) "output")
+
+  tasks := tasks.push (fun () => checkErr "neg: 2 output surfaces (validator)" (do
+    let (off, _) ← findLoadCmd baseLinearHwx fun c cur =>
+      c == lcSegment64 &&
+      (readFixedAscii baseLinearHwx (cur + 8) 16 "seg").toOption == some "__FVMLIB" &&
+      (readU32LE baseLinearHwx (cur + 0x3c)).toOption == some 1
+    let mut bad ← putU32LE baseLinearHwx (off + 0x38) 2
+    bad ← putU32LE bad (off + 0x3c) 2
+    let dataName ← encodeFixedAscii "__data" 16 "sect"
+    bad ← putBytes bad (off + 72) dataName
+    bad ← putU32LE bad (off + 72 + 0x40) 0x23
+    validateHwx bad
+  ) "output")
+
+  tasks := tasks.push (fun () => checkErr "neg: invalid register address (sequential)" (do
+    let badText : ByteArray := Id.run do
+      let hdr := pushZeros (pushU32LE ByteArray.empty 1) 12
+      let taskWords : UInt32 := 11
+      let mut t := pushU32LE hdr (taskWords <<< 16)
+      t := pushZeros t (8 * 4)
+      t := pushU32LE t 0x0017
+      t := pushU32LE t 0xdeadbeef
+      return t
+    validateTaskStream .h16 badText
+  ) "outside allowed blocks")
+
+  tasks := tasks.push (fun () => checkErr "neg: invalid register address (bitmask)" (do
+    let badText : ByteArray := Id.run do
+      let hdr := pushZeros (pushU32LE ByteArray.empty 1) 12
+      let taskWords : UInt32 := 12
+      let mut t := pushU32LE hdr (taskWords <<< 16)
+      t := pushZeros t (8 * 4)
+      let recHdr : UInt32 := ((1 : UInt32) <<< 31) ||| ((1 : UInt32) <<< 15) ||| 0x0016
+      t := pushU32LE t recHdr
+      t := pushU32LE t 0x1
+      t := pushU32LE t 0x2
+      return t
+    validateTaskStream .h16 badText
+  ) "outside allowed blocks")
+
+  tasks := tasks.push (fun () => checkErr "neg: H16 trailing zero padding after final task" (do
+    let enc ← encodeTaskStream .h16 h16LinearProg.taskStream
+    let padded := padToAlign enc.bytes 16 ++ zeroBytes 16
+    validateTaskStream .h16 padded
+  ) "trailing")
+
+  tasks := tasks.push (fun () => checkErr "neg: relocation targeting task header" (do
+    let reloff := baseKernInfo.textSection.reloff.toNat
+    let bad ← putU32LE baseKernHwx reloff 16
+    validateHwx bad
+  ) "payload")
+
+  tasks := tasks.push (fun () => checkErr "neg: relocation targeting register-record header" (do
+    let reloff := baseKernInfo.textSection.reloff.toNat
+    let bad ← putU32LE baseKernHwx reloff 52
+    validateHwx bad
+  ) "payload")
+
+  tasks := tasks.push (fun () => checkErr "neg: out-of-bounds relocation addend" (do
+    let reloff := baseKernInfo.textSection.reloff.toNat
+    let patchOff ← readU32LE baseKernHwx reloff
+    let textFileOff := baseKernInfo.textSection.offset.toNat
+    let kSize := baseKernInfo.kernelSection.get!.size.toUInt32
+    let bad ← putU32LE baseKernHwx (textFileOff + patchOff.toNat) kSize
+    validateHwx bad
+  ) "addend")
+
+  tasks := tasks.push (fun () => checkErr "neg: non-zero reserved byte in program descriptor" (do
+    let pdOff := baseLinearInfo.programDescOffset
+    let bad ← putU8 baseLinearHwx (pdOff + 0x100) 1
+    validateHwx bad
+  ) "program descriptor")
+
+  tasks := tasks.push (fun () => checkErr "neg: tensor span > section.size" (do
+    let (off, _) ← findLoadCmd baseLinearHwx fun c cur =>
+      c == lcSegment64 &&
+      (readFixedAscii baseLinearHwx (cur + 8) 16 "seg").toOption == some "__FVMLIB"
+    let bad ← putU64LE baseLinearHwx (off + 72 + 0x28) 4
+    validateHwx bad
+  ) "span")
+
+  tasks := tasks.push (fun () => checkErr "neg: GENERIC reserved buffer ID 2" (do
+    let badGen ← putU32LE baseLinearSecs.generic (0x208 + 0x04) 2
+    validateSections baseLinearHwx { baseLinearSecs with generic := badGen }
+  ) "reserved")
+
+  tasks := tasks.push (fun () => checkErr "neg: GENERIC reserved buffer ID 3" (do
+    let badGen ← putU32LE baseLinearSecs.generic (0x208 + 0x04) 3
+    validateSections baseLinearHwx { baseLinearSecs with generic := badGen }
+  ) "reserved")
+
+  tasks := tasks.push (fun () => checkErr "neg: GENERIC duplicate buffer ID" (do
+    let bid0 ← readU32LE baseLinearSecs.generic (0x208 + 0x04)
+    let badGen ← putU32LE baseLinearSecs.generic (0x208 + 0x30 + 0x04) bid0
+    validateSections baseLinearHwx { baseLinearSecs with generic := badGen }
+  ) "duplicate")
+
+  tasks := tasks.push (fun () => checkErr "neg: OPERATION missing kernel binding 1007" (do
+    let mut badOp ← putU32LE baseKernSecs.operation 0x0c 2
+    badOp ← putU32LE badOp (0x10 + 8 * 2) 0
+    badOp ← putU32LE badOp (0x14 + 8 * 2) 0
+    validateSections baseKernHwx { baseKernSecs with operation := badOp }
+  ))
+
+  tasks := tasks.push (fun () => checkErr "neg: OPERATION BAR slot bound to wrong VM base" (do
+    let badOp ← putU32LE baseLinearSecs.operation 0x14 4
+    validateSections baseLinearHwx { baseLinearSecs with operation := badOp }
+  ) "VM base")
+
+  -- =========================================================================
+  -- M1 Register Schema & Bitfield Encoder Tests
+  -- =========================================================================
+
+  tasks := tasks.push (fun () => checkOk "m1: register bitfield encode/decode round-trip" (do
+    let wConv ← encodeWord convCfgLayout #[
+      ("kw", 1), ("kh", 1), ("sx", 1), ("sy", 1),
+      ("pl", 0), ("pt", 0), ("hx", 1), ("vy", 1)
+    ]
+    if wConv != 0x5000a041 then
+      throw s!"convCfg={toHex wConv.toNat} != 0x5000a041"
+    if (← decodeFieldChecked convCfgLayout wConv "hx") != 1 then
+      throw "hx decode mismatch"
+
+    let wTile ← encodeWord neTileLayout #[("ocg", 4), ("fat", 1), ("WU", 3)]
+    if wTile != 0x3c then
+      throw s!"neTile={toHex wTile.toNat} != 0x3c"
+    if (← decodeFieldChecked neTileLayout wTile "ocg") != 4 then throw "ocg mismatch"
+    if (← decodeFieldChecked neTileLayout wTile "fat") != 1 then throw "fat mismatch"
+    if (← decodeFieldChecked neTileLayout wTile "WU") != 3 then throw "WU mismatch"
+
+    let wSrc1 ← encodeWord src1CfgLayout #[("mode", 2), ("P", 1)]
+    if wSrc1 != 0x00500172 then throw s!"src1Cfg={toHex wSrc1.toNat}"
+    let wResDir ← encodeWord resCfgLayout #[("mode", 2), ("direct", 1), ("P", 1)]
+    if wResDir != 0x0050017a then throw s!"resCfg(direct)={toHex wResDir.toNat}"
+    let wResStg ← encodeWord resCfgLayout #[("mode", 2), ("direct", 0), ("P", 1)]
+    if wResStg != 0x00500172 then throw s!"resCfg(staged)={toHex wResStg.toNat}"
+
+    let wOp ← encodeWord neOpLayout #[("biasInKernel", 1), ("relu", 1), ("lut", 0)]
+    if wOp != 0x00113c10 then throw s!"neOp={toHex wOp.toNat}"
+
+    let hdr ← encodeTaskHeader9 0 64 4
+    if hdr[0]! != ((64 : UInt32) <<< 16) then throw s!"hdr[0]={toHex hdr[0]!.toNat}"
+    if hdr[8]! != 0x00050009 then throw s!"hdr[8]={toHex hdr[8]!.toNat}"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: bitfield WU=4 overflow rejected" (do
+    encodeWord neTileLayout #[("ocg", 0), ("fat", 0), ("WU", 4)]
+  ) "exceeds 2-bit")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: bitfield overlapping layout rejected" (do
+    let badLayout : WordLayout := {
+      name := "overlap"
+      fields := #[
+        { name := "a", lo := 0, width := 4 },
+        { name := "b", lo := 3, width := 2 }
+      ]
+    }
+    encodeWord badLayout #[("a", 1), ("b", 1)]
+  ) "overlaps")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: bitfield >32 bits rejected" (do
+    let badLayout : WordLayout := {
+      name := "wide"
+      fields := #[{ name := "a", lo := 30, width := 4 }]
+    }
+    encodeWord badLayout #[("a", 1)]
+  ) "exceeds 32")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: bitfield overlapping fixedMask rejected" (do
+    let badLayout : WordLayout := {
+      name := "fixedOverlap"
+      fixedMask := 0x00000010
+      fixedValue := 0x00000010
+      fields := #[{ name := "a", lo := 4, width := 2 }]
+    }
+    encodeWord badLayout #[("a", 1)]
+  ) "overlaps fixed")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: non-zero reserved bits in neTile rejected on decode" (do
+    -- Bit 6 set (as if WU=4 overflowed into bit 6)
+    decodeFieldChecked neTileLayout 0x00000040 "WU"
+  ) "reserved")
+
+  -- =========================================================================
+  -- M1 Tiling Legality & Independent Tile Chooser Tests
+  -- =========================================================================
+
+  tasks := tasks.push (fun () => checkOk "m1: legal H16 & H17 tilings accepted" (do
+    let sh : Conv1x1Shape := { h := 16, w := 32, cin := 16, cout := 32 }
+    let t16 : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 1, shPref := 0, shMax := 2, tileHeight := 16 }
+    validateTiling .h16 sh t16
+    validateTiling .h17 sh t16
+    -- H17 2-round covering Cout=512 at F=4, ocg=4, fat=0
+    let sh512 : Conv1x1Shape := { h := 8, w := 16, cin := 16, cout := 512 }
+    let t512 : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 3, tileHeight := 8 }
+    validateTiling .h17 sh512 t512
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects WU=4" (do
+    let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 1 }
+    let t : Tiling := { logNE := 4, f := 0, fat := 0, ocg := 0, shPref := 0, shMax := 3, tileHeight := 8 }
+    validateTiling .h17 sh t
+  ) "WU=4")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects ocg=5 at F=0, fat=1 on H17" (do
+    let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 32 }
+    let t : Tiling := { logNE := 4, f := 0, fat := 1, ocg := 5, shPref := 0, shMax := 4, tileHeight := 8 }
+    validateTiling .h17 sh t
+  ) "ocg=5")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects ocg=5 at F=4, fat=0 on H17" (do
+    let sh : Conv1x1Shape := { h := 8, w := 8, cin := 64, cout := 600 }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 5, shPref := 0, shMax := 4, tileHeight := 8 }
+    validateTiling .h17 sh t
+  ) "ocg=5")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects ocg=5 on H16" (do
+    let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 256 }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 5, shPref := 0, shMax := 3, tileHeight := 8 }
+    validateTiling .h16 sh t
+  ) "ocg=5")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects shPref > shMax" (do
+    let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 16 }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 3, shMax := 2, tileHeight := 8 }
+    validateTiling .h17 sh t
+  ) "shPref")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects coverMin > shMax" (do
+    -- W = 24 => aligned multiples 24, 32, 32, 64 => with T=128, fat=0: coverMin = 1 (from 64 = 128>>1)
+    let sh : Conv1x1Shape := { h := 8, w := 24, cin := 8, cout := 16 }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 0, tileHeight := 8 }
+    validateTiling .h17 sh t
+  ) "coverMin")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects L2 > 2 MiB" (do
+    -- srcRowStride = 1024 * 2 * 128 = 262144 bytes; TH=9 => 2,359,296 > 2 MiB
+    let sh : Conv1x1Shape := { h := 16, w := 128, cin := 1024, cout := 16 }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 0, tileHeight := 9 }
+    validateTiling .h17 sh t
+  ) "2 MiB")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects TH=0" (do
+    let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 16 }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 3, tileHeight := 0 }
+    validateTiling .h17 sh t
+  ) "tileHeight")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects TH > H" (do
+    let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 16 }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 3, tileHeight := 9 }
+    validateTiling .h17 sh t
+  ) "tileHeight")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects Cout exceeding H16 coverage" (do
+    let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 257 }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 3, tileHeight := 8 }
+    validateTiling .h16 sh t
+  ) "coverage")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: tiling rejects Cout exceeding H17 coverage" (do
+    let sh : Conv1x1Shape := { h := 8, w := 16, cin := 8, cout := 513 }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 3, tileHeight := 8 }
+    validateTiling .h17 sh t
+  ) "coverage")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg: chooseTiling rejects H17 Cout=600 (> 512)" (do
+    chooseTiling .h17 { h := 8, w := 8, cin := 64, cout := 600 }
+  ) "no legal")
+
+  -- Tile chooser across diverse shapes on H16 and H17
+  tasks := tasks.push (fun () => checkOk "m1: chooseTiling across diverse shapes on H16 and H17" (do
+    let commonShapes : Array Conv1x1Shape := #[
+      { h := 1, w := 1, cin := 1, cout := 1 },
+      { h := 4, w := 4, cin := 8, cout := 8 },
+      { h := 13, w := 17, cin := 7, cout := 11 },
+      { h := 7, w := 37, cin := 19, cout := 23 },
+      { h := 4, w := 300, cin := 16, cout := 16 },
+      { h := 512, w := 16, cin := 16, cout := 16 },
+      { h := 8, w := 8, cin := 16, cout := 1 },
+      { h := 8, w := 8, cin := 1, cout := 16 },
+      { h := 16, w := 64, cin := 256, cout := 256 },
+      { h := 128, w := 128, cin := 128, cout := 64 },
+      { h := 32, w := 25, cin := 32, cout := 32 } -- odd W exercising coverMin
+    ]
+    for sh in commonShapes do
+      let t16 ← chooseTiling .h16 sh
+      validateTiling .h16 sh t16
+      let t17 ← chooseTiling .h17 sh
+      validateTiling .h17 sh t17
+
+    -- H17 2-round shapes (256 < Cout <= 512)
+    let h17OnlyShapes : Array Conv1x1Shape := #[
+      { h := 8, w := 16, cin := 64, cout := 300 },
+      { h := 16, w := 32, cin := 256, cout := 512 }
+    ]
+    for sh in h17OnlyShapes do
+      let t17 ← chooseTiling .h17 sh
+      validateTiling .h17 sh t17
+      if t17.ocg > 4 then throw s!"chosen ocg={t17.ocg} exceeds 4"
+      -- Verify H16 properly rejects Cout > 256
+      match chooseTiling .h16 sh with
+      | .ok _ => throw s!"expected H16 to reject Cout={sh.cout}"
+      | .error _ => pure ()
+
+    -- Verify H17 rejects Cout > 512 in single-task chooser
+    for badCout in #[513, 600, 1024] do
+      match chooseTiling .h17 { h := 8, w := 8, cin := 64, cout := badCout } with
+      | .ok _ => throw s!"expected H17 to reject single-task Cout={badCout}"
+      | .error _ => pure ()
+
+    -- Verify a shape that forces staged mode (shMax=4, fat=0, W=40 => (128>>4)=8 < min(32,40)=32)
+    let stagedShape : Conv1x1Shape := { h := 8, w := 40, cin := 16, cout := 16 }
+    let stagedT : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 4, shMax := 4, tileHeight := 8 }
+    if isDirect .h16 stagedShape stagedT then throw "expected staged mode on H16"
+    if isDirect .h17 stagedShape stagedT then throw "expected staged mode on H17"
+    validateTiling .h16 stagedShape stagedT
+    validateTiling .h17 stagedShape stagedT
+
+    pure ()
+  ))
+
+  -- =========================================================================
+  -- M1 Kernel Packer Tests
+  -- =========================================================================
+
+  tasks := tasks.push (fun () => checkOk "m1: kernel packer exact placement (Cout=1, indivisible, multi-round, H16 rep vs H17)" (do
+    -- Case 1: Cout=1 with bias -> scalarBiasBits set, biasInKernel=false, weights only in chunk
+    let sh1 : Conv1x1Shape := { h := 4, w := 4, cin := 5, cout := 1 }
+    let t1 ← chooseTiling .h17 sh1
+    let w1 := mkTaggedWeights 1 5
+    let b1 := mkTaggedBias 1
+    let pk1 ← packKernelChunks .h17 sh1 t1 w1 (some b1)
+    if pk1.biasInKernel then throw "Cout=1 must not put bias in kernel"
+    let expectedScalar ← readU16LE b1 0
+    if pk1.scalarBiasBits != expectedScalar then throw "Cout=1 scalarBiasBits mismatch"
+    if pk1.slots.size != 1 then throw s!"H17 Cout=1 expected 1 slot, got {pk1.slots.size}"
+    if pk1.slots[0]!.size != 64 then throw s!"Cout=1 chunk size {pk1.slots[0]!.size} != 64"
+    for c in [:5] do
+      let got ← readU16LE pk1.bytes (2 * c)
+      let exp ← readU16LE w1 (2 * c)
+      if got != exp then throw s!"Cout=1 weight c={c} mismatch"
+
+    -- Case 2: Cout=11 indivisible by 2^F=16 with bias on H17 (11 active slots, 5 omitted)
+    let sh2 : Conv1x1Shape := { h := 4, w := 4, cin := 7, cout := 11 }
+    let t2 : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 4, tileHeight := 4 }
+    let w2 := mkTaggedWeights 11 7
+    let b2 := mkTaggedBias 11
+    let pk2 ← packKernelChunks .h17 sh2 t2 w2 (some b2)
+    if !pk2.biasInKernel then throw "Cout=11 with bias must embed bias in kernel"
+    if pk2.slots.size != 11 then throw s!"expected 11 active slots for Cout=11/F=4, got {pk2.slots.size}"
+    for g in [:11] do
+      let cs := pk2.slots[g]!
+      if cs.slot != g then throw s!"expected slot {g}, got {cs.slot}"
+      if cs.size % 64 != 0 then throw "chunk size not 64-byte padded"
+      -- Bias for output g at word 0
+      let gotB ← readU16LE pk2.bytes cs.offset
+      let expB ← readU16LE b2 (2 * g)
+      if gotB != expB then throw s!"Cout=11 group {g} bias mismatch"
+      for c in [:7] do
+        let gotW ← readU16LE pk2.bytes (cs.offset + 2 * (1 + c))
+        let expW ← readU16LE w2 (2 * (g * 7 + c))
+        if gotW != expW then throw s!"Cout=11 group {g} c={c} weight mismatch"
+
+    -- Case 3: Multi-round Cout=300 on H17 (F=4, ocg=4 -> round=256, full=1, rem=44)
+    let sh3 : Conv1x1Shape := { h := 4, w := 16, cin := 3, cout := 300 }
+    let t3 ← chooseTiling .h17 sh3
+    let w3 := mkTaggedWeights 300 3
+    let b3 := mkTaggedBias 300
+    let pk3 ← packKernelChunks .h17 sh3 t3 w3 (some b3)
+    let groups3 := (1 : Nat) <<< t3.f
+    if pk3.slots.size != groups3 then throw s!"expected {groups3} slots, got {pk3.slots.size}"
+    -- Verify every single (o, c) weight and bias B[o] appears at its exact spec position
+    let mut seenOut : Array Bool := Array.replicate 300 false
+    for g in [:groups3] do
+      let cs := pk3.slots[g]!
+      let blocks := groupOutputBlocks 300 t3.f t3.ocg g
+      let mut pos := cs.offset
+      for (o0, n) in blocks do
+        for k in [:n] do
+          let o := o0 + k
+          let gotB ← readU16LE pk3.bytes (pos + 2 * k)
+          let expB ← readU16LE b3 (2 * o)
+          if gotB != expB then throw s!"multi-round bias mismatch at o={o}"
+          if seenOut[o]! then throw s!"duplicate output channel {o}"
+          seenOut := seenOut.set! o true
+        pos := pos + 2 * n
+        for c in [:3] do
+          for k in [:n] do
+            let o := o0 + k
+            let gotW ← readU16LE pk3.bytes (pos + 2 * k)
+            let expW ← readU16LE w3 (2 * (o * 3 + c))
+            if gotW != expW then throw s!"multi-round weight mismatch at o={o}, c={c}"
+          pos := pos + 2 * n
+      -- Trailing padding must be zero
+      for p in [pos : cs.offset + cs.size] do
+        if pk3.bytes.get! p != 0 then throw s!"non-zero padding byte at {p}"
+    if seenOut.any (!·) then throw "not all 300 outputs covered by kernel chunks"
+
+    -- Case 4: H17 single-slot vs H16 rep-replicated chunks (Cout=4, logNE=4, F=2 => rep=4)
+    let sh4 : Conv1x1Shape := { h := 4, w := 16, cin := 4, cout := 4 }
+    let t4 : Tiling := { logNE := 4, f := 2, fat := 0, ocg := 0, shPref := 0, shMax := 3, tileHeight := 4 }
+    let w4 := mkTaggedWeights 4 4
+    let pk17 ← packKernelChunks .h17 sh4 t4 w4 none
+    let pk16 ← packKernelChunks .h16 sh4 t4 w4 none
+    let slots17 := pk17.slots.map (·.slot)
+    if slots17 != #[0, 4, 8, 12] then throw s!"H17 expected slots [0,4,8,12], got {slots17.toList}"
+    if pk16.slots.size != 16 then throw s!"H16 expected 16 replicated slots, got {pk16.slots.size}"
+    for g in [:4] do
+      let refChunk := pk17.bytes.extract pk17.slots[g]!.offset (pk17.slots[g]!.offset + pk17.slots[g]!.size)
+      for j in [:4] do
+        let cs := pk16.slots[g * 4 + j]!
+        if cs.slot != g * 4 + j then throw s!"H16 slot order mismatch at {g*4+j}"
+        let gotChunk := pk16.bytes.extract cs.offset (cs.offset + cs.size)
+        if gotChunk != refChunk then throw s!"H16 replicated chunk mismatch at slot {cs.slot}"
+
+    pure ()
+  ))
+
+  -- =========================================================================
+  -- M1 Full compileConv1x1 Round-Trip & Static Verifier Tests
+  -- =========================================================================
+
+  tasks := tasks.push (fun () => checkOk "m1: compileConv1x1 round-trip matrix (H16 & H17, bias/relu, Cout=1, staged, 2-round)" (do
+    let cases : Array (Target × Conv1x1Shape × Bool × Bool × Option Tiling) := #[
+      (.h16, { h := 8, w := 16, cin := 16, cout := 16 }, false, false, none),
+      (.h16, { h := 7, w := 13, cin := 9, cout := 11 }, true, true, none),
+      (.h16, { h := 4, w := 8, cin := 16, cout := 1 }, true, false, none),
+      (.h16, { h := 4, w := 8, cin := 16, cout := 1 }, false, true, none),
+      (.h16, { h := 8, w := 40, cin := 16, cout := 16 }, true, false,
+        some { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 4, shMax := 4, tileHeight := 8 }),
+      (.h17, { h := 8, w := 16, cin := 16, cout := 16 }, false, false, none),
+      (.h17, { h := 7, w := 13, cin := 9, cout := 11 }, true, true, none),
+      (.h17, { h := 4, w := 8, cin := 16, cout := 1 }, true, false, none),
+      (.h17, { h := 4, w := 8, cin := 1, cout := 16 }, true, true, none),
+      (.h17, { h := 8, w := 16, cin := 32, cout := 300 }, true, true, none),
+      (.h17, { h := 8, w := 40, cin := 16, cout := 16 }, true, true,
+        some { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 4, shMax := 4, tileHeight := 8 })
+    ]
+    let checkCase := fun (target : Target) (sh : Conv1x1Shape) (withBias relu : Bool) (tOverride : Option Tiling) => do
+      let ws := mkTaggedWeights sh.cout sh.cin
+      let bs? := if withBias then some (mkTaggedBias sh.cout) else none
+      let compiled ← compileConv1x1 target sh ws bs? relu tOverride
+      let info ← validateHwx compiled.hwx
+      validateSectionsWithInfo info compiled.sections
+      let nVerified ← verifyHwxTasks compiled.hwx info (requireConvTask := true)
+      if nVerified != 1 then throw "expected 1 verified conv task"
+
+      -- Verify target-specific prologue, __const size/alignment, and surface section sizing
+      let expPrologue : UInt32 := match target with | .h16 => 1 | .h17 => 0
+      if info.taskStream.prologue != expPrologue then
+        throw s!"{target.name}: prologue {info.taskStream.prologue} != {expPrologue}"
+      if info.constSection.size != 0x4000 then
+        throw s!"__TEXT,__const size {info.constSection.size} != 0x4000"
+      if info.constSection.align != 6 then
+        throw s!"__TEXT,__const align {info.constSection.align} != 6"
+      for surf in info.surfaces do
+        match target with
+        | .h16 =>
+          if surf.sect.size != surf.vmSize || surf.sect.size.toNat % 0x4000 != 0 then
+            throw s!"H16 surface '{surf.shortName}' section size {surf.sect.size} not 16 KiB rounded"
+        | .h17 =>
+          if surf.sect.size != surf.span then
+            throw s!"H17 surface '{surf.shortName}' section size {surf.sect.size} != span {surf.span}"
+    runChecks parallel (cases.map fun (target, sh, withBias, relu, tOverride) => fun () =>
+      checkCase target sh withBias relu tOverride)
+  ))
+
+  -- Negative tampering tests on emitted conv1x1 HWX binaries
+  let baseConvShape : Conv1x1Shape := { h := 8, w := 16, cin := 16, cout := 16 }
+  let baseConv ← unwrap "baseConv" (compileConv1x1 .h17 baseConvShape (mkTaggedWeights 16 16) (some (mkTaggedBias 16)) true)
+
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered neTile WU=4 (bit 6 set)" (do
+    -- Set bit 6 on 0x40 (neTile)
+    tamperRegAndVerify baseConv regNeTile 0x00000040
+  ) "reserved")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered neTile ocg=5 (F=4, fat=0)" (do
+    -- Set ocg=5, fat=0, WU=0 on 0x40 (neTile)
+    tamperRegAndVerify baseConv regNeTile 0x00000005
+  ) "ocg=5")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered chunk slot disabled while size written" (do
+    -- Clear enable bit 0 on chunk slot 0 (0x5520 = 0x20 instead of 0x21)
+    tamperRegAndVerify baseConv (regChunkSlot 0) 0x00000020
+  ) "enable bit 0")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered chunk size exceeds kernel" (do
+    tamperRegAndVerify baseConv (regChunkSize 0) (baseConv.kernelBytes + 64).toUInt32
+  ) "exceeds kernel")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered L2 resBase overlapping source" (do
+    -- Set resBase = 0 (overlaps src1Base = 0)
+    tamperRegAndVerify baseConv regResBase 0
+  ) "overlapping L2")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered L2 resBase exceeding 2 MiB" (do
+    -- Set resBase near 2 MiB so resBase + resBytes > 2 MiB
+    tamperRegAndVerify baseConv regResBase 0x001fffe0
+  ) "exceeds 2 MiB")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered TH > H" (do
+    tamperRegAndVerify baseConv regTH 9
+  ) "tileHeight")
+
+  tasks := tasks.push (fun () => checkErr "m1 neg verifier: tampered input DMA stride exceeds surface" (do
+    tamperRegAndVerify baseConv regSrc1DmaRowStride 0x10000
+  ) "DMA")
+
+  -- Verify M0 demo program still passes unified verifyConvHwxTasks when requireConvTask := false
+  tasks := tasks.push (fun () => checkOk "m1: M0 demo passes non-forced task verification" (do
+    let checked ← verifyConvHwxTasks baseLinearHwx baseLinearInfo (requireConvTask := false)
+    if checked != 0 then throw s!"expected 0 conv tasks in M0 demo, got {checked}"
+    pure ()
+  ))
+
+  -- =========================================================================
+  -- M2 Register Schema & Bitfield Tests (0x0030, 0x003c[27], 0x4900[8], 0x5500[5])
+  -- =========================================================================
+
+  tasks := tasks.push (fun () => checkOk "m2: bitfields round-trip (dwGroups, neCommon wide3x3, neCfg sparse, kernelStage sparse)" (do
+    let wDw ← encodeWord dwGroupsLayout #[("perGroupIn", 1)]
+    if wDw != 0x00014000 then throw s!"dwGroups={toHex wDw.toNat} != 0x00014000"
+    if (← decodeFieldChecked dwGroupsLayout wDw "perGroupIn") != 1 then
+      throw "dwGroups perGroupIn decode mismatch"
+
+    let wConv3Same ← encodeWord convCfgLayout #[
+      ("kw", 3), ("kh", 3), ("sx", 1), ("sy", 1),
+      ("pl", 1), ("pt", 1), ("hx", 1), ("vy", 1)
+    ]
+    if wConv3Same != 0x5042a0c3 then
+      throw s!"convCfg(3x3 s=1 same)={toHex wConv3Same.toNat} != 0x5042a0c3"
+
+    let wCom0 ← encodeWord neCommonLayout #[
+      ("kind", 0), ("shPref", 1), ("shMin", 1), ("shMax", 3), ("F", 4), ("wide3x3", 0)
+    ]
+    let wCom1 ← encodeWord neCommonLayout #[
+      ("kind", 0), ("shPref", 1), ("shMin", 1), ("shMax", 3), ("F", 4), ("wide3x3", 1)
+    ]
+    if wCom1 != (wCom0 ||| ((1 : UInt32) <<< 27)) then
+      throw s!"wide3x3 bit 27 mismatch: {toHex wCom0.toNat} vs {toHex wCom1.toNat}"
+    if (← decodeFieldChecked neCommonLayout wCom0 "wide3x3") != 0 then throw "wide3x3=0 decode mismatch"
+    if (← decodeFieldChecked neCommonLayout wCom1 "wide3x3") != 1 then throw "wide3x3=1 decode mismatch"
+
+    let wNeCfg16Dense ← encodeWord (neCfgLayout .h16) #[("sparse", 0)]
+    let wNeCfg16Sparse ← encodeWord (neCfgLayout .h16) #[("sparse", 1)]
+    let wNeCfg17Dense ← encodeWord (neCfgLayout .h17) #[("sparse", 0)]
+    let wNeCfg17Sparse ← encodeWord (neCfgLayout .h17) #[("sparse", 1)]
+    if wNeCfg16Dense != 0x00000082 then throw s!"h16 neCfg dense={toHex wNeCfg16Dense.toNat}"
+    if wNeCfg16Sparse != 0x00000182 then throw s!"h16 neCfg sparse={toHex wNeCfg16Sparse.toNat}"
+    if wNeCfg17Dense != 0x10000082 then throw s!"h17 neCfg dense={toHex wNeCfg17Dense.toNat}"
+    if wNeCfg17Sparse != 0x10000182 then throw s!"h17 neCfg sparse={toHex wNeCfg17Sparse.toNat}"
+    if (← decodeFieldChecked (neCfgLayout .h17) wNeCfg17Sparse "sparse") != 1 then throw "neCfg sparse decode mismatch"
+
+    let wKsDense ← encodeWord kernelStageLayout #[("sparse", 0), ("stage", 1)]
+    let wKsSparse ← encodeWord kernelStageLayout #[("sparse", 1), ("stage", 1)]
+    if wKsDense != 0x000102c0 then throw s!"kernelStage dense={toHex wKsDense.toNat}"
+    if wKsSparse != 0x000102e0 then throw s!"kernelStage sparse={toHex wKsSparse.toNat}"
+    if (← decodeFieldChecked kernelStageLayout wKsSparse "sparse") != 1 then throw "kernelStage sparse decode mismatch"
+    if (← decodeFieldChecked kernelStageLayout wKsSparse "stage") != 1 then throw "kernelStage stage decode mismatch"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: dwGroups bad fixed low bits rejected" (do
+    decodeFieldChecked dwGroupsLayout 0x00014001 "perGroupIn"
+  ) "fixed bits")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: neCommon wide3x3=2 overflow rejected" (do
+    encodeWord neCommonLayout #[
+      ("kind", 0), ("shPref", 0), ("shMin", 0), ("shMax", 0), ("F", 0), ("wide3x3", 2)
+    ]
+  ) "exceeds 1-bit")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: neCommon reserved bit 28 rejected on decode" (do
+    decodeFieldChecked neCommonLayout ((1 : UInt32) <<< 28) "wide3x3"
+  ) "reserved")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: neCfg reserved bit rejected on decode" (do
+    decodeFieldChecked (neCfgLayout .h17) 0x10000282 "sparse"
+  ) "fixed bits")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: kernelStage bad form bit rejected on decode" (do
+    decodeFieldChecked kernelStageLayout 0x000102c1 "sparse"
+  ) "fixed bits")
+
+  -- =========================================================================
+  -- M2 inRows3x3 O(1) vs Brute-Force Equivalence Tests
+  -- =========================================================================
+
+  tasks := tasks.push (fun () => checkOk "m2: inRows3x3 O(1) matches brute-force across diverse (H, s, pad, TH)" (do
+    let heights : Array Nat := #[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 23, 32, 63, 64, 127, 128, 255]
+    let strides : Array Nat := #[1, 2]
+    let pads : Array PadMode := #[.same, .valid]
+    for h in heights do
+      for s in strides do
+        for pad in pads do
+          if !(pad == .valid && h < 3) then
+            let sh : Conv3x3Shape := {
+              mode := .dense, h := h, w := max h 3, cin := 1, cout := 1, stride := s, pad := pad
+            }
+            let ho := sh.outH
+            let thList : Array Nat :=
+              if ho <= 20 then
+                Id.run do
+                  let mut arr : Array Nat := #[]
+                  for th in [1 : ho + 1] do arr := arr.push th
+                  return arr
+              else
+                #[1, 2, 3, 4, 5, 7, 8, 13, 16, ho / 3, ho / 2, ho - 2, ho - 1, ho]
+            for th in thList do
+              if th >= 1 && th <= ho then
+                let fast := inRows3x3 sh th
+                let brute := inRows3x3Brute sh th
+                if fast != brute then
+                  throw s!"inRows3x3 mismatch for H={h}, s={s}, pad={pad.name}, TH={th}: O(1)={fast} != brute={brute}"
+    pure ()
+  ))
+
+  -- =========================================================================
+  -- M2 Sparse Encoder / Decoder Round-Trip Tests
+  -- =========================================================================
+
+  tasks := tasks.push (fun () => checkOk "m2: sparse stream encode/decode round-trip (zeros, -0.0, mixed, non-16, LCG)" (do
+    let checkRoundTrip (label : String) (slots : Array (Option UInt16)) : Except String Unit := do
+      let enc ← encodeSparseStream slots
+      let (dec, consumed) ← decodeSparseStream enc 0
+      if consumed != enc.size then
+        throw s!"{label}: consumed {consumed} != encoded size {enc.size}"
+      let expLen := alignUp slots.size 16
+      if dec.size != expLen then
+        throw s!"{label}: decoded len {dec.size} != alignUp({slots.size}, 16)={expLen}"
+      -- Verify u24 byte-length prefix
+      let b0 := (enc.get! 0).toNat
+      let b1 := (enc.get! 1).toNat
+      let b2 := (enc.get! 2).toNat
+      let u24 := b0 ||| (b1 <<< 8) ||| (b2 <<< 16)
+      if u24 + 3 != enc.size then
+        throw s!"{label}: u24 prefix {u24} + 3 != encoded size {enc.size}"
+      for i in [:expLen] do
+        let exp : UInt16 :=
+          if i < slots.size then
+            match slots[i]! with
+            | some w => if (w &&& 0x7fff) != 0 then w else 0
+            | none => 0
+          else 0
+        if dec[i]! != exp then
+          throw s!"{label}: slot {i} got {toHex dec[i]!.toNat} != expected {toHex exp.toNat}"
+      pure ()
+
+    -- All zeros (including +0.0, -0.0, and none)
+    let allZero : Array (Option UInt16) := #[
+      some 0x0000, some 0x8000, none, some 0x0000,
+      some 0x8000, none, some 0x0000, some 0x8000,
+      none, none, some 0x0000, some 0x8000,
+      some 0x0000, none, some 0x8000, some 0x0000
+    ]
+    let encZero ← encodeSparseStream allZero
+    -- 16 all-zero slots => 3-byte u24 (= 2) + 1 mask u16 (0x0000) = 5 bytes
+    if encZero.size != 5 then throw s!"allZero encoded size {encZero.size} != 5"
+    checkRoundTrip "allZero" allZero
+
+    -- Non-multiple-of-16 mixed stream with -0.0 skipped
+    let mixed : Array (Option UInt16) := #[
+      some 0x3c00, some 0x8000, none, some 0xbc00,
+      some 0x0000, some 0x4000, some 0x0001, some 0x8001,
+      none, some 0x7bff, some 0x8000, some 0x3800,
+      some 0x0000, some 0x4200, none, some 0x4400,
+      some 0x3c00, some 0x8000, some 0x4500 -- 19 entries -> padded to 32
+    ]
+    checkRoundTrip "mixed19" mixed
+
+    -- Boundary 16 exact
+    let boundary16 : Array (Option UInt16) := Id.run do
+      let mut arr : Array (Option UInt16) := #[]
+      for i in [:16] do
+        arr := arr.push (some (0x3c00 + i.toUInt16))
+      return arr
+    let encFull ← encodeSparseStream boundary16
+    -- 16 non-zero slots => 3 + 2*(1 + 16) = 37 bytes
+    if encFull.size != 37 then throw s!"boundary16 encoded size {encFull.size} != 37"
+    checkRoundTrip "boundary16" boundary16
+
+    -- Deterministic LCG pseudorandom stream (length 137)
+    let randStream : Array (Option UInt16) := Id.run do
+      let mut arr : Array (Option UInt16) := #[]
+      let mut state : Nat := 0x1234567
+      for _ in [:137] do
+        state := (state * 1103515245 + 12345) % 0x80000000
+        let kind := state % 5
+        if kind == 0 then arr := arr.push none
+        else if kind == 1 then arr := arr.push (some 0x0000)
+        else if kind == 2 then arr := arr.push (some 0x8000)
+        else arr := arr.push (some ((state / 5) % 65536).toUInt16)
+      return arr
+    checkRoundTrip "lcg137" randStream
+
+    pure ()
+  ))
+
+  -- =========================================================================
+  -- M2 3x3 Tiling Validator & Independent O(1) Chooser Tests
+  -- =========================================================================
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects stride=3" (do
+    let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 8, cout := 8, stride := 3, pad := .same }
+    let t : Tiling := { logNE := 4, f := 3, fat := 0, ocg := 0, shPref := 0, shMax := 4, tileHeight := 1 }
+    validateConv3x3Tiling .h17 sh t
+  ) "stride")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects depthwise Cin != Cout" (do
+    let sh : Conv3x3Shape := { mode := .depthwise, h := 8, w := 8, cin := 8, cout := 16, stride := 1, pad := .same }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 4, tileHeight := 8 }
+    validateConv3x3Tiling .h17 sh t
+  ) "depthwise")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects depthwise ocg != 0" (do
+    let sh : Conv3x3Shape := { mode := .depthwise, h := 8, w := 8, cin := 16, cout := 16, stride := 1, pad := .same }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 1, shPref := 0, shMax := 4, tileHeight := 8 }
+    validateConv3x3Tiling .h17 sh t
+  ) "ocg=0")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects valid pad with H < 3" (do
+    let sh : Conv3x3Shape := { mode := .dense, h := 2, w := 8, cin := 8, cout := 8, stride := 1, pad := .valid }
+    let t : Tiling := { logNE := 4, f := 3, fat := 0, ocg := 0, shPref := 0, shMax := 4, tileHeight := 1 }
+    validateConv3x3Tiling .h17 sh t
+  ) "valid-padded")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects WU > 3" (do
+    let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 8, cout := 1, stride := 1, pad := .same }
+    let t : Tiling := { logNE := 4, f := 0, fat := 0, ocg := 0, shPref := 0, shMax := 4, tileHeight := 8 }
+    validateConv3x3Tiling .h17 sh t
+  ) "WU=4")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects ocg > 4" (do
+    let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 8, cout := 32, stride := 1, pad := .same }
+    let t : Tiling := { logNE := 4, f := 0, fat := 1, ocg := 5, shPref := 0, shMax := 4, tileHeight := 8 }
+    validateConv3x3Tiling .h17 sh t
+  ) "ocg=5")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects shPref > shMax" (do
+    let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 8, cout := 16, stride := 1, pad := .same }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 3, shMax := 2, tileHeight := 8 }
+    validateConv3x3Tiling .h17 sh t
+  ) "shPref")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects coverMin(Wo) > shMax" (do
+    -- W=24, s=1, same => Wo=24 => coverMin(24, 128, 0) = 1 > shMax=0
+    let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 24, cin := 8, cout := 16, stride := 1, pad := .same }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 0, tileHeight := 8 }
+    validateConv3x3Tiling .h17 sh t
+  ) "coverMin")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects TH > Ho" (do
+    let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 8, cout := 16, stride := 2, pad := .same }
+    -- Ho = 4; TH = 5 rejected
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 4, tileHeight := 5 }
+    validateConv3x3Tiling .h17 sh t
+  ) "tileHeight")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects L2 > 2 MiB" (do
+    -- W=128, s=1, same, Cin=1024, T=128 => srcPx=128, chs=256, srcRowStride=262144; TH=8 => inRows=8 => 2097152 + resBytes > 2 MiB
+    let sh : Conv3x3Shape := { mode := .dense, h := 16, w := 128, cin := 1024, cout := 16, stride := 1, pad := .same }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 0, shPref := 0, shMax := 0, tileHeight := 8 }
+    validateConv3x3Tiling .h17 sh t
+  ) "2 MiB")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects stride-2 Cout > 256" (do
+    let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 8, cout := 257, stride := 2, pad := .same }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 4, tileHeight := 4 }
+    validateConv3x3Tiling .h17 sh t
+  ) "coverage")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects H17 dense s=1 ocg=4 (Cout=256)" (do
+    let sh : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 64, cout := 256, stride := 1, pad := .same }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 4, tileHeight := 16 }
+    validateConv3x3Tiling .h17 sh t
+  ) "ocg=4")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects H17 Cout=320 with ocg=4 (must use ocg=3)" (do
+    let sh : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 8, cout := 320, stride := 1, pad := .same }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 4, tileHeight := 8 }
+    validateConv3x3Tiling .h17 sh t
+  ) "ocg=4")
+
+  tasks := tasks.push (fun () => checkOk "m2: H16 dense s=1 and H17 dense s=2 still accept ocg=4" (do
+    let shS1 : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 64, cout := 256, stride := 1, pad := .same }
+    let tS1 : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 4, tileHeight := 16 }
+    validateConv3x3Tiling .h16 shS1 tS1
+    let shS2 : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 64, cout := 256, stride := 2, pad := .same }
+    let tS2 : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 4, tileHeight := 8 }
+    validateConv3x3Tiling .h17 shS2 tS2
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "m2: chooseConv3x3Tiling matrix (H16 & H17, dense/dw, s=1/2, same/valid, boundary, multi-tile, Cout=320)" (do
+    let commonShapes : Array Conv3x3Shape := #[
+      -- Dense stride 1 & 2, same & valid, even/odd/prime, Cout=1, Cin=1, Cout=256
+      { mode := .dense, h := 1, w := 1, cin := 1, cout := 1, stride := 1, pad := .same },
+      { mode := .dense, h := 1, w := 1, cin := 1, cout := 1, stride := 2, pad := .same },
+      { mode := .dense, h := 8, w := 8, cin := 16, cout := 1, stride := 1, pad := .same },
+      { mode := .dense, h := 9, w := 13, cin := 7, cout := 11, stride := 1, pad := .same },
+      { mode := .dense, h := 9, w := 13, cin := 7, cout := 11, stride := 1, pad := .valid },
+      { mode := .dense, h := 16, w := 16, cin := 16, cout := 32, stride := 2, pad := .same },
+      { mode := .dense, h := 15, w := 17, cin := 9, cout := 19, stride := 2, pad := .same },
+      { mode := .dense, h := 16, w := 16, cin := 16, cout := 32, stride := 2, pad := .valid },
+      { mode := .dense, h := 15, w := 17, cin := 9, cout := 1, stride := 2, pad := .valid },
+      { mode := .dense, h := 16, w := 32, cin := 64, cout := 256, stride := 1, pad := .same },
+      { mode := .dense, h := 16, w := 32, cin := 64, cout := 256, stride := 2, pad := .same },
+      -- Tall multi-tile 128x128 forcing TH < Ho
+      { mode := .dense, h := 128, w := 128, cin := 64, cout := 64, stride := 1, pad := .same },
+      { mode := .dense, h := 128, w := 128, cin := 64, cout := 64, stride := 2, pad := .same },
+      -- Depthwise C=1 (normalized to dense), C=7, C=16, C=29, C=64, stride 1 & 2, same & valid
+      { mode := .depthwise, h := 8, w := 8, cin := 1, cout := 1, stride := 1, pad := .same },
+      { mode := .depthwise, h := 8, w := 8, cin := 1, cout := 1, stride := 2, pad := .same },
+      { mode := .depthwise, h := 9, w := 11, cin := 7, cout := 7, stride := 1, pad := .same },
+      { mode := .depthwise, h := 9, w := 11, cin := 7, cout := 7, stride := 2, pad := .valid },
+      { mode := .depthwise, h := 16, w := 16, cin := 16, cout := 16, stride := 1, pad := .same },
+      { mode := .depthwise, h := 16, w := 16, cin := 16, cout := 16, stride := 2, pad := .same },
+      { mode := .depthwise, h := 13, w := 19, cin := 29, cout := 29, stride := 1, pad := .valid },
+      { mode := .depthwise, h := 13, w := 19, cin := 29, cout := 29, stride := 2, pad := .same },
+      { mode := .depthwise, h := 128, w := 128, cin := 64, cout := 64, stride := 1, pad := .same }
+    ]
+    for sh in commonShapes do
+      let t16 ← chooseConv3x3Tiling .h16 sh
+      validateConv3x3Tiling .h16 sh t16
+      let t17 ← chooseConv3x3Tiling .h17 sh
+      validateConv3x3Tiling .h17 sh t17
+      -- Verify maxTileHeight3x3 is truly maximal (th + 1 must exceed L2 whenever th < Ho)
+      if t17.tileHeight < sh.outH then
+        let nextCand : Tiling := { t17 with tileHeight := t17.tileHeight + 1 }
+        if l2UseBytes3x3 .h17 sh nextCand <= l2CapacityBytes then
+          throw s!"chooser did not find maximal TH for {repr sh}: chose {t17.tileHeight} but {t17.tileHeight + 1} fits"
+
+    -- Verify 128x128 Cin=64 actually triggers multi-tile TH < Ho
+    let tallSh : Conv3x3Shape := { mode := .dense, h := 128, w := 128, cin := 64, cout := 64, stride := 1, pad := .same }
+    let tTall ← chooseConv3x3Tiling .h17 tallSh
+    if tTall.tileHeight >= tallSh.outH then
+      throw s!"expected multi-tile TH < 128 for 128x128 Cin=64, got TH={tTall.tileHeight}"
+
+    -- H17 dense stride-1 Cout=256 picks F=4, ocg=3 (while H16 s=1 and H17 s=2 pick F=4, ocg=4)
+    let sh256s1 : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 64, cout := 256, stride := 1, pad := .same }
+    let t256H17 ← chooseConv3x3Tiling .h17 sh256s1
+    if t256H17.f != 4 || t256H17.ocg != 3 then
+      throw s!"expected H17 dense s=1 Cout=256 to pick F=4, ocg=3, got F={t256H17.f}, ocg={t256H17.ocg}"
+    let t256H16 ← chooseConv3x3Tiling .h16 sh256s1
+    if t256H16.f != 4 || t256H16.ocg != 4 then
+      throw s!"expected H16 dense s=1 Cout=256 to pick F=4, ocg=4, got F={t256H16.f}, ocg={t256H16.ocg}"
+    let sh256s2 : Conv3x3Shape := { sh256s1 with stride := 2 }
+    let t256H17s2 ← chooseConv3x3Tiling .h17 sh256s2
+    if t256H17s2.f != 4 || t256H17s2.ocg != 4 then
+      throw s!"expected H17 dense s=2 Cout=256 to pick F=4, ocg=4, got F={t256H17s2.f}, ocg={t256H17s2.ocg}"
+
+    -- H17 dense stride-1 Cout=320 uses F=4, ocg=3; H16 rejects Cout=320
+    let sh320 : Conv3x3Shape := { mode := .dense, h := 8, w := 16, cin := 16, cout := 320, stride := 1, pad := .same }
+    let t320 ← chooseConv3x3Tiling .h17 sh320
+    validateConv3x3Tiling .h17 sh320 t320
+    if t320.f != 4 || t320.ocg != 3 then
+      throw s!"expected H17 Cout=320 to pick F=4, ocg=3, got F={t320.f}, ocg={t320.ocg}"
+    match chooseConv3x3Tiling .h16 sh320 with
+    | .ok _ => throw "expected H16 to reject dense 3x3 Cout=320"
+    | .error _ => pure ()
+
+    -- Both H16 and H17 reject dense stride-2 Cout=320
+    let sh320s2 : Conv3x3Shape := { sh320 with stride := 2 }
+    match chooseConv3x3Tiling .h17 sh320s2 with
+    | .ok _ => throw "expected H17 to reject stride-2 dense Cout=320"
+    | .error _ => pure ()
+
+    pure ()
+  ))
+
+  -- =========================================================================
+  -- M2 3x3 Kernel Packer Exact Layout & Sparse Decode Tests
+  -- =========================================================================
+
+  tasks := tasks.push (fun () => checkOk "m2: 3x3 kernel packer (dense s=1/s=2, depthwise F=4/F<4/C=1, H16 rep vs H17)" (do
+    -- 1. Depthwise C=1 normalized to dense: scalarBiasMode=true, biasInKernel=false
+    let shDw1 : Conv3x3Shape := { mode := .depthwise, h := 6, w := 6, cin := 1, cout := 1, stride := 1, pad := .same }
+    let tDw1 ← chooseConv3x3Tiling .h17 shDw1
+    let wDw1 := mkTaggedWeights3x3 1 1
+    let bDw1 := mkTaggedBias 1
+    let pkDw1 ← packConv3x3KernelChunks .h17 shDw1 tDw1 wDw1 (some bDw1)
+    if pkDw1.biasInKernel then throw "depthwise C=1 must use scalarBias, not biasInKernel"
+    if pkDw1.scalarBiasBits != (← readU16LE bDw1 0) then throw "depthwise C=1 scalarBiasBits mismatch"
+    for tp in [:9] do
+      let got ← readU16LE pkDw1.bytes (2 * tp)
+      let exp ← readU16LE wDw1 (2 * tp)
+      if got != exp then throw s!"depthwise C=1 tap {tp} mismatch"
+
+    -- 2. Depthwise C=24 stride-1 (F=4 => group g gets channels g, g+16 as (o,1) blocks)
+    let shDw24 : Conv3x3Shape := { mode := .depthwise, h := 8, w := 8, cin := 24, cout := 24, stride := 1, pad := .same }
+    let tDw24 ← chooseConv3x3Tiling .h17 shDw24
+    let wDw24 := mkTaggedWeights3x3 24 1
+    let bDw24 := mkTaggedBias 24
+    let pkDw24 ← packConv3x3KernelChunks .h17 shDw24 tDw24 wDw24 (some bDw24)
+    if !pkDw24.biasInKernel then throw "depthwise C=24 must embed bias in kernel"
+    if pkDw24.slots.size != 16 then throw s!"depthwise C=24 expected 16 slots, got {pkDw24.slots.size}"
+    for g in [:16] do
+      let cs := pkDw24.slots[g]!
+      let blocks := groupOutputBlocks3x3 shDw24 tDw24 g
+      let mut pos := cs.offset
+      for (o0, n) in blocks do
+        if n != 1 then throw s!"depthwise F=4 expected block size 1, got {n}"
+        let gotB ← readU16LE pkDw24.bytes pos
+        let expB ← readU16LE bDw24 (2 * o0)
+        if gotB != expB then throw s!"depthwise C=24 o={o0} bias mismatch"
+        pos := pos + 2
+        for tp in [:9] do
+          let gotW ← readU16LE pkDw24.bytes (pos + 2 * tp)
+          let expW ← readU16LE wDw24 (2 * (o0 * 9 + tp))
+          if gotW != expW then throw s!"depthwise C=24 o={o0} tp={tp} weight mismatch"
+        pos := pos + 18
+
+    -- 3. Dense stride-2 with bias + zeros/-0.0: verify raw bias before u24 + sparse tap-slot decode
+    let shS2 : Conv3x3Shape := { mode := .dense, h := 10, w := 10, cin := 3, cout := 5, stride := 2, pad := .same }
+    let tS2 : Tiling := { logNE := 4, f := 2, fat := 0, ocg := 1, shPref := 0, shMax := 4, tileHeight := 5 }
+    let wS2 := mkTaggedWeights3x3 5 3 (withZeros := true)
+    let bS2 := mkTaggedBias 5
+    let pkS2 ← packConv3x3KernelChunks .h17 shS2 tS2 wS2 (some bS2)
+    if !pkS2.biasInKernel then throw "dense Cout=5 stride-2 must embed bias in kernel"
+    let groups := (1 : Nat) <<< tS2.f
+    for g in [:groups] do
+      let cs := pkS2.slots[g]!
+      let blocks := groupOutputBlocks3x3 shS2 tS2 g
+      let mut pos := cs.offset
+      for (o0, n) in blocks do
+        -- Raw uncompressed bias comes immediately before u24
+        for k in [:n] do
+          let gotB ← readU16LE pkS2.bytes (pos + 2 * k)
+          let expB ← readU16LE bS2 (2 * (o0 + k))
+          if gotB != expB then throw s!"stride-2 bias mismatch at g={g}, o={o0 + k}"
+        pos := pos + 2 * n
+        let (dec, consumed) ← decodeSparseStream pkS2.bytes pos
+        pos := pos + consumed
+        let ev := alignUp n 2
+        let mut sIdx := 0
+        for ci in [:3] do
+          for tpOpt in stride2TapSlots do
+            for l in [:ev] do
+              let exp : UInt16 :=
+                match tpOpt with
+                | some tp =>
+                  if l < n then
+                    let raw := (readU16LE wS2 (2 * (((o0 + l) * 3 + ci) * 9 + tp))).toOption.get!
+                    if (raw &&& 0x7fff) != 0 then raw else 0
+                  else 0
+                | none => 0
+              if dec[sIdx]! != exp then
+                throw s!"stride-2 sparse slot {sIdx} mismatch at g={g}, ci={ci}, l={l}"
+              sIdx := sIdx + 1
+
+    -- 4. H16 rep-replicated chunks vs H17 single-slot chunks (Cout=4, logNE=4, F=2 => rep=4)
+    let shRep : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 4, cout := 4, stride := 2, pad := .same }
+    let tRep : Tiling := { logNE := 4, f := 2, fat := 0, ocg := 0, shPref := 0, shMax := 4, tileHeight := 4 }
+    let wRep := mkTaggedWeights3x3 4 4 (withZeros := true)
+    let pk17 ← packConv3x3KernelChunks .h17 shRep tRep wRep none
+    let pk16 ← packConv3x3KernelChunks .h16 shRep tRep wRep none
+    if pk17.slots.map (·.slot) != #[0, 4, 8, 12] then throw "H17 3x3 slots mismatch"
+    if pk16.slots.size != 16 then throw s!"H16 3x3 expected 16 replicated slots, got {pk16.slots.size}"
+    for g in [:4] do
+      let refChunk := pk17.bytes.extract pk17.slots[g]!.offset (pk17.slots[g]!.offset + pk17.slots[g]!.size)
+      for j in [:4] do
+        let cs := pk16.slots[g * 4 + j]!
+        let gotChunk := pk16.bytes.extract cs.offset (cs.offset + cs.size)
+        if gotChunk != refChunk then throw s!"H16 3x3 replicated chunk mismatch at slot {cs.slot}"
+
+    pure ()
+  ))
+
+  -- =========================================================================
+  -- M2 Full compileConv3x3 Round-Trip & Unified Static Verifier Tests
+  -- =========================================================================
+
+  tasks := tasks.push (fun () => checkOk "m2: compileConv3x3 round-trip matrix (H16 & H17, dense/dw, s=1/2, same/valid, bias/relu, wide3x3)" (do
+    let cases : Array (Target × Conv3x3Shape × Bool × Bool) := #[
+      -- H17 dense s=1 & s=2, same & valid, Cout=1, Cin=1, Cout=320, wide3x3=true & false
+      (.h17, { mode := .dense, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }, true, true),
+      (.h17, { mode := .dense, h := 9, w := 13, cin := 7, cout := 11, stride := 1, pad := .valid }, false, false),
+      (.h17, { mode := .dense, h := 8, w := 16, cin := 16, cout := 1, stride := 1, pad := .same }, true, false),
+      (.h17, { mode := .dense, h := 8, w := 16, cin := 16, cout := 1, stride := 2, pad := .same }, true, true),
+      (.h17, { mode := .dense, h := 16, w := 16, cin := 8, cout := 16, stride := 2, pad := .same }, true, false),
+      (.h17, { mode := .dense, h := 15, w := 17, cin := 9, cout := 13, stride := 2, pad := .same }, false, true),
+      (.h17, { mode := .dense, h := 14, w := 18, cin := 6, cout := 12, stride := 2, pad := .valid }, true, true),
+      (.h17, { mode := .dense, h := 8, w := 16, cin := 16, cout := 320, stride := 1, pad := .same }, true, true),
+      (.h17, { mode := .dense, h := 16, w := 16, cin := 64, cout := 256, stride := 1, pad := .same }, true, false),
+      -- H17 depthwise C=1 (lowered to dense), C=7, C=16, C=29, s=1 & s=2, same & valid
+      (.h17, { mode := .depthwise, h := 8, w := 8, cin := 1, cout := 1, stride := 1, pad := .same }, true, true),
+      (.h17, { mode := .depthwise, h := 8, w := 8, cin := 1, cout := 1, stride := 2, pad := .same }, true, false),
+      (.h17, { mode := .depthwise, h := 9, w := 11, cin := 7, cout := 7, stride := 1, pad := .same }, true, false),
+      (.h17, { mode := .depthwise, h := 12, w := 14, cin := 16, cout := 16, stride := 2, pad := .same }, true, true),
+      (.h17, { mode := .depthwise, h := 13, w := 15, cin := 29, cout := 29, stride := 1, pad := .valid }, false, true),
+      (.h17, { mode := .depthwise, h := 13, w := 15, cin := 29, cout := 29, stride := 2, pad := .valid }, true, false),
+      -- H16 dense & depthwise, s=1 & s=2, same & valid, C=1, Cout=1
+      (.h16, { mode := .dense, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }, true, true),
+      (.h16, { mode := .dense, h := 11, w := 13, cin := 5, cout := 9, stride := 2, pad := .same }, true, false),
+      (.h16, { mode := .dense, h := 10, w := 12, cin := 8, cout := 1, stride := 2, pad := .valid }, false, true),
+      (.h16, { mode := .depthwise, h := 8, w := 8, cin := 1, cout := 1, stride := 1, pad := .same }, true, false),
+      (.h16, { mode := .depthwise, h := 10, w := 12, cin := 24, cout := 24, stride := 1, pad := .same }, true, true),
+      (.h16, { mode := .depthwise, h := 10, w := 12, cin := 24, cout := 24, stride := 2, pad := .valid }, false, false)
+    ]
+    let mut subChecks : Array (Unit → Except String Unit) := cases.map fun (target, sh, withBias, relu) => fun () => do
+      let cinW := if sh.mode == .depthwise then 1 else sh.cin
+      let ws := mkTaggedWeights3x3 sh.cout cinW (withZeros := sh.stride == 2)
+      let bs? := if withBias then some (mkTaggedBias sh.cout) else none
+      let compiled ← compileConv3x3 target sh ws bs? relu
+      let info ← validateHwx compiled.hwx
+      validateSectionsWithInfo info compiled.sections
+      let nVerified ← verifyConvHwxTasks compiled.hwx info (requireConvTask := true)
+      if nVerified != 1 then throw "expected 1 verified 3x3 conv task"
+
+      -- Check wide3x3 flag exact semantics
+      let expWide := computeWide3x3 target sh compiled.tiling
+      if compiled.wide3x3 != expWide then
+        throw s!"wide3x3 mismatch for {target.name} {repr sh}: got {compiled.wide3x3}, expected {expWide}"
+      if target == .h16 && compiled.wide3x3 then throw "wide3x3 must be false on H16"
+      if sh.effMode == .depthwise && compiled.wide3x3 then throw "wide3x3 must be false for depthwise"
+      if sh.stride == 2 && compiled.wide3x3 then throw "wide3x3 must be false for stride 2"
+
+      -- Check H16 16 KiB surface section rounding vs H17 exact span
+      for surf in info.surfaces do
+        match target with
+        | .h16 =>
+          if surf.sect.size != surf.vmSize || surf.sect.size.toNat % 0x4000 != 0 then
+            throw s!"H16 surface '{surf.shortName}' section size {surf.sect.size} not 16 KiB rounded"
+        | .h17 =>
+          if surf.sect.size != surf.span then
+            throw s!"H17 surface '{surf.shortName}' section size {surf.sect.size} != span {surf.span}"
+
+    -- Assert H17 dense s=1 (16x16, Cin=64, Cout=256) compiles with F=4, ocg=3
+    subChecks := subChecks.push fun () => do
+      let sh256 : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 64, cout := 256, stride := 1, pad := .same }
+      let c256 ← compileConv3x3 .h17 sh256 (mkTaggedWeights3x3 256 64) none false
+      if c256.tiling.f != 4 || c256.tiling.ocg != 3 then
+        throw s!"expected H17 dense s=1 Cout=256 to compile with F=4, ocg=3, got F={c256.tiling.f}, ocg={c256.tiling.ocg}"
+
+    -- Exact 64 KiB chunk boundary (F=4): (4x8, Cin=455, Cout=128, s=1, same, bias+relu)
+    subChecks := subChecks.push fun () => do
+      let sh455 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 455, cout := 128, stride := 1, pad := .same }
+      let c455 ← compileConv3x3 .h17 sh455 (mkTaggedWeights3x3 128 455) (some (mkTaggedBias 128)) true
+      if !c455.wide3x3 then throw "expected wide3x3=true for (4x8, 455->128)"
+      if c455.tiling.f != 4 || c455.tiling.ocg != 3 then
+        throw s!"expected F=4, ocg=3 for (4x8, 455->128), got F={c455.tiling.f}, ocg={c455.tiling.ocg}"
+      if c455.kernelBytes != 16 * maxKernelChunkBytes then
+        throw s!"expected 16*65536B kernel for (4x8, 455->128), got {c455.kernelBytes}"
+
+    -- Exact 64 KiB chunk boundary (F=0): (4x8, Cin=3640, Cout=1, s=1, same, bias+relu)
+    subChecks := subChecks.push fun () => do
+      let sh3640 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 3640, cout := 1, stride := 1, pad := .same }
+      let c3640 ← compileConv3x3 .h17 sh3640 (mkTaggedWeights3x3 1 3640) (some (mkTaggedBias 1)) true
+      if !c3640.wide3x3 then throw "expected wide3x3=true for (4x8, 3640->1)"
+      if c3640.tiling.f != 0 then throw s!"expected F=0 for (4x8, 3640->1), got F={c3640.tiling.f}"
+      if c3640.kernelBytes != maxKernelChunkBytes then
+        throw s!"expected exact 65536B chunk for (4x8, 3640->1), got {c3640.kernelBytes}"
+
+    -- Staged-mode (direct=false) depthwise 3x3: (3x128, C=5500, s=1, valid, bias+relu)
+    subChecks := subChecks.push fun () => do
+      let shStgDw : Conv3x3Shape := { mode := .depthwise, h := 3, w := 128, cin := 5500, cout := 5500, stride := 1, pad := .valid }
+      let cStgDw ← compileConv3x3 .h17 shStgDw (mkTaggedWeights3x3 5500 1) (some (mkTaggedBias 5500)) true
+      if cStgDw.direct then throw "expected direct=false (staged mode) for depthwise (3x128, C=5500)"
+      if cStgDw.l2UseBytes > l2CapacityBytes then
+        throw s!"expected l2 <= 2 MiB for depthwise (3x128, C=5500), got {cStgDw.l2UseBytes}"
+      if cStgDw.wide3x3 then throw "expected wide3x3=false for depthwise (3x128, C=5500)"
+
+    -- Multi-round boundary: (16x16, Cin=227, Cout=256, s=1, same, bias+relu) => 65,408 B/chunk <= 64 KiB
+    subChecks := subChecks.push fun () => do
+      let sh227 : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 227, cout := 256, stride := 1, pad := .same }
+      let c227 ← compileConv3x3 .h17 sh227 (mkTaggedWeights3x3 256 227) (some (mkTaggedBias 256)) true
+      if !c227.wide3x3 then throw "expected wide3x3=true for (16x16, 227->256)"
+      if c227.tiling.f != 4 || c227.tiling.ocg != 3 then
+        throw s!"expected F=4, ocg=3 for (16x16, 227->256), got F={c227.tiling.f}, ocg={c227.tiling.ocg}"
+      if c227.kernelBytes != 16 * 65408 then
+        throw s!"expected 16*65408B kernel for (16x16, 227->256), got {c227.kernelBytes}"
+
+    -- Legal H17 dense 3x3 stride-1 with wide3x3=false: (4x8, Cin=2000, Cout=16, s=1, same, bias) => 36,032 B/chunk
+    subChecks := subChecks.push fun () => do
+      let sh2000 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 2000, cout := 16, stride := 1, pad := .same }
+      let c2000 ← compileConv3x3 .h17 sh2000 (mkTaggedWeights3x3 16 2000) (some (mkTaggedBias 16)) false
+      if c2000.wide3x3 then throw "expected wide3x3=false for (4x8, 2000->16) (maxBlockSlots=36000 > 32768)"
+      if c2000.kernelBytes != 16 * 36032 then
+        throw s!"expected 16*36032B kernel for (4x8, 2000->16), got {c2000.kernelBytes}"
+
+    runChecks parallel subChecks
+  ))
+
+  -- Per-chunk 64 KiB cap negative tests (3x3 and 1x1)
+  tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects (4x8, Cin=460, Cout=128, s=1, same) (> 64 KiB chunk)" (do
+    let sh460 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 460, cout := 128, stride := 1, pad := .same }
+    compileConv3x3 .h17 sh460 (mkTaggedWeights3x3 128 460) none false
+  ) "no legal")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects (16x16, Cin=256, Cout=256, s=1, same) (73,792 B > 64 KiB chunk)" (do
+    let sh256x256 : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 256, cout := 256, stride := 1, pad := .same }
+    compileConv3x3 .h17 sh256x256 (mkTaggedWeights3x3 256 256) (some (mkTaggedBias 256)) false
+  ) "no legal")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects (4x8, Cin=4900, Cout=1, s=1, same) (> 64 KiB chunk)" (do
+    let sh4900 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 4900, cout := 1, stride := 1, pad := .same }
+    compileConv3x3 .h17 sh4900 (mkTaggedWeights3x3 1 4900) none false
+  ) "no legal")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects Rule 13 (> 64 KiB dense chunk)" (do
+    let sh4900 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 4900, cout := 1, stride := 1, pad := .same }
+    let t : Tiling := { logNE := 4, f := 0, fat := 1, ocg := 0, shPref := 0, shMax := 4, tileHeight := 4 }
+    validateConv3x3Tiling .h17 sh4900 t
+  ) "64 KiB")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 1x1 validator rejects chunk > 64 KiB" (do
+    let sh1x1Big : Conv1x1Shape := { h := 4, w := 8, cin := 4096, cout := 256 }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 4, tileHeight := 4 }
+    validateTiling .h17 sh1x1Big t
+  ) "64 KiB")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg: 1x1 packer rejects bias pushing chunk > 64 KiB" (do
+    -- 2 * 2048 * 16 = 65536 (weights alone fit), + 16*2 = 32B bias -> 65568 -> padded 65600 > 65536
+    let sh1x1Bias : Conv1x1Shape := { h := 4, w := 8, cin := 2048, cout := 256 }
+    let t : Tiling := { logNE := 4, f := 4, fat := 0, ocg := 4, shPref := 0, shMax := 4, tileHeight := 4 }
+    packKernelChunks .h17 sh1x1Bias t (mkTaggedWeights 256 2048) (some (mkTaggedBias 256))
+  ) "64 KiB")
+
+  -- =========================================================================
+  -- M2 Tampered-Task Negative Verifier Tests
+  -- =========================================================================
+
+  let base3DenseS1T ← spawnFixture parallel "base3DenseS1" fun () => compileConv3x3 .h17
+    { mode := .dense, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }
+    (mkTaggedWeights3x3 16 16) (some (mkTaggedBias 16)) true
+  let base3DenseS2T ← spawnFixture parallel "base3DenseS2" fun () => compileConv3x3 .h17
+    { mode := .dense, h := 16, w := 16, cin := 8, cout := 16, stride := 2, pad := .same }
+    (mkTaggedWeights3x3 16 8 true) (some (mkTaggedBias 16)) false
+  let base3DwT ← spawnFixture parallel "base3Dw" fun () => compileConv3x3 .h17
+    { mode := .depthwise, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }
+    (mkTaggedWeights3x3 16 1) (some (mkTaggedBias 16)) false
+  let base3H16T ← spawnFixture parallel "base3H16" fun () => compileConv3x3 .h16
+    { mode := .dense, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }
+    (mkTaggedWeights3x3 16 16) none false
+  let base3Boundary455T ← spawnFixture parallel "base3Boundary455" fun () => compileConv3x3 .h17
+    { mode := .dense, h := 4, w := 8, cin := 455, cout := 128, stride := 1, pad := .same }
+    (mkTaggedWeights3x3 128 455) (some (mkTaggedBias 128)) true
+  let base3Wide0T ← spawnFixture parallel "base3Wide0" fun () => compileConv3x3 .h17
+    { mode := .dense, h := 4, w := 8, cin := 2000, cout := 16, stride := 1, pad := .same }
+    (mkTaggedWeights3x3 16 2000) (some (mkTaggedBias 16)) false
+  let base1x1BoundaryT ← spawnFixture parallel "base1x1Boundary" fun () => compileConv1x1 .h17
+    { h := 4, w := 8, cin := 2048, cout := 256 }
+    (mkTaggedWeights 256 2048) none false
+
+  let base3DenseS1 ← awaitFixture base3DenseS1T
+  let base3DenseS2 ← awaitFixture base3DenseS2T
+  let base3Dw ← awaitFixture base3DwT
+  let base3H16 ← awaitFixture base3H16T
+  let base3Boundary455 ← awaitFixture base3Boundary455T
+  let base3Wide0 ← awaitFixture base3Wide0T
+  let base1x1Boundary ← awaitFixture base1x1BoundaryT
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: 1x1 chunkSize > 65536 rejected (even within __KERN_0 bounds)" (do
+    tamperRegAndVerify base1x1Boundary (regChunkSize 0) (maxKernelChunkBytes + 64).toUInt32
+  ) "64 KiB")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: sparse mismatch (neCfg=1 vs kernelStage=0 on s=1)" (do
+    tamperReg3x3AndVerify base3DenseS1 regNeCfg 0x10000182
+  ) "sparse")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: sparse mismatch (neCfg=1 vs kernelStage=0 on s=2)" (do
+    tamperReg3x3AndVerify base3DenseS2 regKernelStage 0x000102c0
+  ) "sparse")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: wide3x3=1 on H16 rejected" (do
+    let fOff ← findRegFileOffset base3H16.hwx base3H16.info regNeCommon
+    let cur ← readU32LE base3H16.hwx fOff
+    tamperReg3x3AndVerify base3H16 regNeCommon (cur ||| ((1 : UInt32) <<< 27))
+  ) "wide3x3")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: wide3x3=1 on stride-2 rejected" (do
+    let fOff ← findRegFileOffset base3DenseS2.hwx base3DenseS2.info regNeCommon
+    let cur ← readU32LE base3DenseS2.hwx fOff
+    tamperReg3x3AndVerify base3DenseS2 regNeCommon (cur ||| ((1 : UInt32) <<< 27))
+  ) "wide3x3")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: wide3x3=1 on depthwise rejected" (do
+    let fOff ← findRegFileOffset base3Dw.hwx base3Dw.info regNeCommon
+    let cur ← readU32LE base3Dw.hwx fOff
+    tamperReg3x3AndVerify base3Dw regNeCommon (cur ||| ((1 : UInt32) <<< 27))
+  ) "wide3x3")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: wide3x3=1 exceeding maxBlockSlots rejected" (do
+    let fOff ← findRegFileOffset base3Wide0.hwx base3Wide0.info regNeCommon
+    let cur ← readU32LE base3Wide0.hwx fOff
+    tamperReg3x3AndVerify base3Wide0 regNeCommon (cur ||| ((1 : UInt32) <<< 27))
+  ) "maxBlockSlots")
+
+  tasks := tasks.push (fun () => checkOk "m2 pos verifier: wide3x3=0 accepted on H17 dense stride-1 (4x8, 2000->16)" (do
+    let fOff ← findRegFileOffset base3DenseS1.hwx base3DenseS1.info regNeCommon
+    let cur ← readU32LE base3DenseS1.hwx fOff
+    tamperReg3x3AndVerify base3DenseS1 regNeCommon (cur &&& (~~~((1 : UInt32) <<< 27)))
+  ))
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: chunkSize > 65536 rejected (even within __KERN_0 bounds)" (do
+    -- base3Boundary455 has kernelBytes = 16 * 65536, so chunk 0 at offset 0 with size 65600 fits in __KERN_0
+    -- yet violates the 64 KiB per-chunk hardware cap.
+    tamperReg3x3AndVerify base3Boundary455 (regChunkSize 0) (maxKernelChunkBytes + 64).toUInt32
+  ) "64 KiB")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: H17 dense s=1 ocg=4 rejected" (do
+    let fOff ← findRegFileOffset base3DenseS1.hwx base3DenseS1.info regNeTile
+    let cur ← readU32LE base3DenseS1.hwx fOff
+    -- Replace low 3 bits (ocg) with 4
+    tamperReg3x3AndVerify base3DenseS1 regNeTile ((cur &&& 0xfffffff8) ||| 0x4)
+  ) "ocg=4")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: dwGroups with ocg != 0 rejected" (do
+    let fOff ← findRegFileOffset base3Dw.hwx base3Dw.info regNeTile
+    let cur ← readU32LE base3Dw.hwx fOff
+    tamperReg3x3AndVerify base3Dw regNeTile (cur ||| 0x1)
+  ) "ocg=0")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: L2 overflow rejected" (do
+    tamperReg3x3AndVerify base3DenseS1 regResBase 0x001fffe0
+  ) "exceeds 2 MiB")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: L2 overlap rejected" (do
+    tamperReg3x3AndVerify base3DenseS1 regResBase 0
+  ) "overlapping L2")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: disabled chunk slot with size written rejected" (do
+    tamperReg3x3AndVerify base3DenseS1 (regChunkSlot 0) 0x00000020
+  ) "enable bit 0")
+
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: wrong srcPx narrowing rejected" (do
+    let fOff ← findRegFileOffset base3DenseS1.hwx base3DenseS1.info regSrc1ChanStride
+    let cur ← readU32LE base3DenseS1.hwx fOff
+    tamperReg3x3AndVerify base3DenseS1 regSrc1ChanStride (cur - 16)
+  ) "srcPx")
+
+
+  runTasks parallel tasks

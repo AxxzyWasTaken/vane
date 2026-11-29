@@ -30,6 +30,9 @@ def minProofTheorems : Nat := 461
 
 def proofsModule : Name := `Vane.Proofs
 
+def isProofsModule (m : Name) : Bool :=
+  m == proofsModule || proofsModule.isPrefixOf m
+
 def isVaneModule (m : Name) : Bool :=
   m == `Vane || (`Vane).isPrefixOf m
 
@@ -123,7 +126,7 @@ def audit : CoreM Report := do
     if let .thmInfo _ := ci then
       if ← isUserTheorem n then
         r := { r with vaneTheorems := r.vaneTheorems + 1 }
-        if m == proofsModule then
+        if isProofsModule m then
           r := { r with proofsTheorems := r.proofsTheorems + 1 }
   if !badAll.isEmpty && !reportedBadAxiom then
     r := { r with errors := r.errors.push s!"Vane.* constants depend on non-standard axioms {badAll.toList}" }

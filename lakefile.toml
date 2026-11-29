@@ -6,6 +6,9 @@ moreLeanArgs = ["-DwarningAsError=true"]
 [[lean_lib]]
 name = "Vane"
 
+[[lean_lib]]
+name = "Test"
+
 [[lean_exe]]
 name = "vane"
 root = "Main"
