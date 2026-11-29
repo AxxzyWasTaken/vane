@@ -2958,7 +2958,7 @@ theorem padToAlign_get_pad (bs : ByteArray) (align i : Nat)
 -- 17. Task-Stream Record Codec Round-Trip Soundness (Vane.TaskStream / Vane.Register)
 -- ============================================================================
 
-private theorem pushU32LEs_size (bs : ByteArray) (vals : List UInt32) :
+theorem pushU32LEs_size (bs : ByteArray) (vals : List UInt32) :
     (pushU32LEs bs vals).size = bs.size + 4 * vals.length := by
   induction vals generalizing bs with
   | nil => simp [pushU32LEs]
@@ -2967,7 +2967,7 @@ private theorem pushU32LEs_size (bs : ByteArray) (vals : List UInt32) :
     rw [ih (pushU32LE bs v), pushU32LE_size]
     omega
 
-private theorem readU32LE_pushU32LEs_prefix (bs : ByteArray) (vals : List UInt32) (off : Nat)
+theorem readU32LE_pushU32LEs_prefix (bs : ByteArray) (vals : List UInt32) (off : Nat)
     (h : off + 4 ≤ bs.size) :
     readU32LE (pushU32LEs bs vals) off = readU32LE bs off := by
   induction vals generalizing bs with
@@ -2977,7 +2977,7 @@ private theorem readU32LE_pushU32LEs_prefix (bs : ByteArray) (vals : List UInt32
     rw [ih (pushU32LE bs v) (by rw [pushU32LE_size]; omega)]
     exact readU32LE_pushU32LE_prefix bs v off h
 
-private theorem readU32LE_pushU32LEs_at (bs : ByteArray) (vals : List UInt32) (i : Nat)
+theorem readU32LE_pushU32LEs_at (bs : ByteArray) (vals : List UInt32) (i : Nat)
     (hi : i < vals.length) :
     readU32LE (pushU32LEs bs vals) (bs.size + 4 * i) = .ok vals[i] := by
   induction vals generalizing bs i with
