@@ -44,4 +44,5 @@ import Vane.Spec.FrozenPe
 import Vane.Proofs.Core.PeEmit
 import Vane.Proofs.Core.PeS
 import Vane.Proofs.Core.PeT
+import Vane.Proofs.Core.Pe
 import Vane.Proofs.Core.V0

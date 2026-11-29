@@ -1,5 +1,6 @@
 import Lean
 import Vane.Spec.Frozen
+import Vane.Spec.FrozenPe
 
 /-!
 # vane-audit: proof and axiom audit
@@ -34,7 +35,7 @@ def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
 /-- Lower bound on user-declared theorems in `Vane.Proofs`; guards against an
 empty or truncated audit passing silently. -/
-def minProofTheorems : Nat := 1320
+def minProofTheorems : Nat := 1460
 
 def proofsModule : Name := `Vane.Proofs
 
@@ -115,7 +116,9 @@ open Elab Term in
 the module that states its type if this file does not already). -/
 def requiredResults : List RequiredResult := [
   required% Vane.Proofs.Core.core_v0 :
-    Vane.Spec.S_v0 ∧ Vane.Spec.S_v0' ∧ Vane.Spec.T_v0 ∧ Vane.Spec.S0_v0
+    Vane.Spec.S_v0 ∧ Vane.Spec.S_v0' ∧ Vane.Spec.T_v0 ∧ Vane.Spec.S0_v0,
+  required% Vane.Proofs.Core.core_pe :
+    Vane.Spec.S_pe ∧ Vane.Spec.T_pe
 ]
 
 structure Report where
