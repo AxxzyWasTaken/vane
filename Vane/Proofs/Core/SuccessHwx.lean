@@ -19,7 +19,7 @@ take less than 1 MiB together (`fileSize_bound`), which is the slack between `ma
 256 MiB.
 
 The proof walks the unfolded `do` block once, front to back: every `if … then throw` is passed
-with `ex_if_throw_neg`, every bind with `ex_bind_ok` / `ex_bind_ex`, and the loops and encoders
+with `exOk_if_throw_neg`, every bind with `exOk_bind_ok` / `exOk_bind_ex`, and the loops and encoders
 with the success lemmas of `SuccessHwxLoops` and `SuccessHwxCmds`. The internal check that the
 load commands end at `headerEnd` holds because both sides are the same sum of command sizes.
 
@@ -41,20 +41,20 @@ open Vane.Proofs.HwxRoundTrip
     block stay at the top of the goal, where `extract_lets` can name its join points. -/
 def ExOk {α : Type} (x : Except String α) : Prop := ∃ b, x = .ok b
 
-theorem ex_bind_ok {α β : Type} {m : Except String α} {a : α} {f : α → Except String β}
+theorem exOk_bind_ok {α β : Type} {m : Except String α} {a : α} {f : α → Except String β}
     (hm : m = .ok a) (hf : ExOk (f a)) : ExOk (m >>= f) := by
   rw [hm]; exact hf
 
-theorem ex_bind_ex {α β : Type} {m : Except String α} {f : α → Except String β} {Q : α → Prop}
+theorem exOk_bind_ex {α β : Type} {m : Except String α} {f : α → Except String β} {Q : α → Prop}
     (hm : ∃ a, m = .ok a ∧ Q a) (hf : ∀ a, Q a → ExOk (f a)) : ExOk (m >>= f) := by
   obtain ⟨a, ha, hq⟩ := hm
   rw [ha]; exact hf a hq
 
-theorem ex_if_throw_neg {α : Type} {c : Prop} [Decidable c] {msg : String} {e : Except String α}
+theorem exOk_if_throw_neg {α : Type} {c : Prop} [Decidable c] {msg : String} {e : Except String α}
     (hc : ¬ c) (he : ExOk e) : ExOk (if c then (throw msg >>= fun (_ : PUnit) => e) else e) := by
   simp only [hc, ↓reduceIte]; exact he
 
-theorem ex_ite_neg {α : Type} {c : Prop} [Decidable c] {t e : Except String α}
+theorem exOk_ite_neg {α : Type} {c : Prop} [Decidable c] {t e : Except String α}
     (hc : ¬ c) (he : ExOk e) : ExOk (if c then t else e) := by
   simp only [hc, ↓reduceIte]; exact he
 
@@ -132,39 +132,39 @@ theorem emitHwx_ok (prog : HwxProgram) (enc : EncodedTaskStream)
   dsimp only at hEnc hNote hSlot hConst hKern hScr hRel hWork hCnt hOk hShort hSym hIn hOut hIdent hText hVm
   subst hNote hSlot hKern hScr hRel hWork
   unfold emitHwx
-  refine ex_if_throw_neg (by simp) ?_
-  refine ex_bind_ok (m := pure 0x70) (a := 0x70) rfl ?_
-  refine ex_if_throw_neg (by
+  refine exOk_if_throw_neg (by simp) ?_
+  refine exOk_bind_ok (m := pure 0x70) (a := 0x70) rfl ?_
+  refine exOk_if_throw_neg (by
     cases constants with
     | mk d => simp only [ByteArray.isEmpty, ByteArray.size, beq_iff_eq] at hConst ⊢; omega) ?_
-  refine ex_if_throw_neg (by simp; omega) ?_
+  refine exOk_if_throw_neg (by simp; omega) ?_
   obtain ⟨⟨ic, oc, ss, sy, plans⟩, hRes, hIc, hOc, hPl⟩ := surfVal_loop_ok surfaces hOk hShort hSym
   dsimp only at hIc hOc hPl
   subst hIc hOc hPl
-  refine ex_bind_ok hRes ?_
-  refine ex_if_throw_neg (show ¬ (_ < 1) by omega) ?_
-  refine ex_if_throw_neg (show ¬ ((_ != 1) = true) by rw [hOut]; simp) ?_
-  refine ex_bind_ok hEnc ?_
-  refine ex_if_throw_neg (by simp only [Bool.or_eq_true, decide_eq_true_eq]; omega) ?_
-  refine ex_bind_ok (m := pure none) (a := none) rfl ?_
-  refine ex_bind_ok (m := pure none) (a := none) rfl ?_
-  refine ex_if_throw_neg (show ¬ (2 + 0 + 0 + surfaces.size > 8) by omega) ?_
-  refine ex_if_throw_neg (show ¬ (2 + 0 + 0 + surfaces.size > 8) by omega) ?_
+  refine exOk_bind_ok hRes ?_
+  refine exOk_if_throw_neg (show ¬ (_ < 1) by omega) ?_
+  refine exOk_if_throw_neg (show ¬ ((_ != 1) = true) by rw [hOut]; simp) ?_
+  refine exOk_bind_ok hEnc ?_
+  refine exOk_if_throw_neg (by simp only [Bool.or_eq_true, decide_eq_true_eq]; omega) ?_
+  refine exOk_bind_ok (m := pure none) (a := none) rfl ?_
+  refine exOk_bind_ok (m := pure none) (a := none) rfl ?_
+  refine exOk_if_throw_neg (show ¬ (2 + 0 + 0 + surfaces.size > 8) by omega) ?_
+  refine exOk_if_throw_neg (show ¬ (2 + 0 + 0 + surfaces.size > 8) by omega) ?_
   have hp : pageSize = 0x4000 := rfl
   have hMS : maxSegmentVmSize = 0x10000000 := rfl
   have hMU : maxU64Nat = 0xffffffffffffffff := rfl
   have hMT : maxTotalNonGuardVmSize = 0x20000000 := rfl
   have hTV := alignUp_le_of_dvd (alignUp enc.bytes.size 64 + constants.size) hText
-  refine ex_if_throw_neg (show ¬ (alignUp (alignUp enc.bytes.size 64 + constants.size) pageSize > maxSegmentVmSize) by omega) ?_
+  refine exOk_if_throw_neg (show ¬ (alignUp (alignUp enc.bytes.size 64 + constants.size) pageSize > maxSegmentVmSize) by omega) ?_
   have hPg : pageSize.toUInt64.toNat = pageSize := rfl
   have hCR : (alignUp enc.bytes.size 64).toUInt64.toNat = alignUp enc.bytes.size 64 :=
     u64_toNat_of_le _ (by omega)
   have hTVn : (alignUp (alignUp enc.bytes.size 64 + constants.size) pageSize).toUInt64.toNat =
       alignUp (alignUp enc.bytes.size 64 + constants.size) pageSize :=
     u64_toNat_of_le _ (by omega)
-  refine ex_bind_ok (addU64_ok_of_le _ _ _ (by
+  refine exOk_bind_ok (addU64_ok_of_le _ _ _ (by
     rw [hPg, hCR]; omega)) ?_
-  refine ex_bind_ok (addU64_ok_of_le _ _ _ (by
+  refine exOk_bind_ok (addU64_ok_of_le _ _ _ (by
     rw [hPg, hTVn]; omega)) ?_
   have hSum : ((surfaces.map specPlan).toList.map (·.2.2.2.toNat)).sum =
       (surfaces.toList.map (fun s => (specAlloc s).toNat)).sum := by
@@ -177,19 +177,19 @@ theorem emitHwx_ok (prog : HwxProgram) (enc : EncodedTaskStream)
     (pageSize.toUInt64 + (alignUp (alignUp enc.bytes.size 64 + constants.size) pageSize).toUInt64) (1 + 2) (by
       rw [hVmT, hSum]; omega)
   dsimp only at hTot hAddrSz
-  refine ex_bind_ok hVmLoop ?_
+  refine exOk_bind_ok hVmLoop ?_
   have hA2 : alignUp (alignUp (alignUp enc.bytes.size 64 + constants.size) pageSize) pageSize =
       alignUp (alignUp enc.bytes.size 64 + constants.size) pageSize :=
     alignUp_id_of_dvd _ _ (alignUp_dvd_local _ _ (by decide))
-  refine ex_if_throw_neg (show ¬ (0 + alignUp (alignUp (alignUp enc.bytes.size 64 + constants.size) pageSize) pageSize +
+  refine exOk_if_throw_neg (show ¬ (0 + alignUp (alignUp (alignUp enc.bytes.size 64 + constants.size) pageSize) pageSize +
       0 + tot > maxTotalNonGuardVmSize) by rw [hA2, hTot, hSum]; omega) ?_
-  refine ex_ite_neg (by simp) ?_
-  refine ex_if_throw_neg (show ¬ ((min tot maxU32Nat).toUInt32.toNat > tot) by
+  refine exOk_ite_neg (by simp) ?_
+  refine exOk_if_throw_neg (show ¬ ((min tot maxU32Nat).toUInt32.toNat > tot) by
     rw [u32_toNat_of_le _ (Nat.min_le_right _ _)]; exact Nat.not_lt.mpr (Nat.min_le_left _ _)) ?_
   obtain ⟨pd, hPd, hPdSz, _⟩ := buildProgramDescriptor_spec pageSize.toUInt64
     (pageSize.toUInt64 + (alignUp enc.bytes.size 64).toUInt64) none addrs none 0x70 (enc.bytes.size / 4).toUInt32
     enc.taskCount.toUInt32 enc.recordCount.toUInt32 (min tot maxU32Nat).toUInt32 none (Or.inr rfl)
-  refine ex_bind_ok hPd ?_
+  refine exOk_bind_ok hPd ?_
   have hPSz : (surfaces.map specPlan).size = surfaces.size := Array.size_map ..
   have hP1 : ∀ i, i < (surfaces.map specPlan).size → (surfaces.map specPlan)[i]!.1 = surfaces[i]! := by
     intro i hi
@@ -198,7 +198,7 @@ theorem emitHwx_ok (prog : HwxProgram) (enc : EncodedTaskStream)
   obtain ⟨⟨bC0, tC0⟩, hCmd, hBsz, hTsz, hCmdSz⟩ := cmdBuild_loop_ok (surfaces.map specPlan) addrs
     (fun i hi => by rw [hP1 i hi]; exact hOk i (by omega))
   dsimp only at hBsz hTsz hCmdSz
-  refine ex_bind_ok hCmd ?_
+  refine exOk_bind_ok hCmd ?_
   extract_lets -underBinder +onlyGivenNames bC tC jpId
   have hbC : bC = bC0 := rfl
   have htC : tC = tC0 := rfl
@@ -206,43 +206,43 @@ theorem emitHwx_ok (prog : HwxProgram) (enc : EncodedTaskStream)
   subst hbC htC
   suffices hK : ∀ ic? : Option ByteArray, (∀ c, ic? = some c → c.size ≤ 4096) → ExOk (jpId ic?) by
     cases idn with
-    | none => exact ex_bind_ok (m := pure none) (a := none) rfl (hK none (fun _ h => by cases h))
+    | none => exact exOk_bind_ok (m := pure none) (a := none) rfl (hK none (fun _ h => by cases h))
     | some a =>
       obtain ⟨c, hc, hq⟩ := identCmdSpec_ex a (hIdent a rfl).1 (hIdent a rfl).2
-      exact ex_bind_ok hc (ex_bind_ok (m := pure (some c)) (a := some c) rfl
+      exact exOk_bind_ok hc (exOk_bind_ok (m := pure (some c)) (a := some c) rfl
         (hK (some c) (fun _ h => by cases h; exact hq)))
   intro ic? hIc
   dsimp -zeta -zetaHave only [jpId]
   clear jpId
-  refine ex_bind_ok (m := pure none) (a := none) rfl ?_
-  refine ex_if_throw_neg (show ¬ (2 + 0 + 0 + surfaces.size + 1 + bC.size + tC.size + 1 +
+  refine exOk_bind_ok (m := pure none) (a := none) rfl ?_
+  refine exOk_if_throw_neg (show ¬ (2 + 0 + 0 + surfaces.size + 1 + bC.size + tC.size + 1 +
       (if ic?.isSome = true then 1 else 0) + 0 > 64) by
     have : (if ic?.isSome = true then 1 else 0) ≤ 1 := by split <;> omega
     omega) ?_
   obtain ⟨⟨strtab, symEntries⟩, hSymLoop, hStrSz, hSymSz⟩ := symtab_loop_ok (surfaces.map specPlan) ords addrs
     (fun i hi => by rw [hP1 i hi]; exact (hOk i (by omega)).short_le)
   dsimp only at hStrSz hSymSz
-  refine ex_bind_ok hSymLoop ?_
+  refine exOk_bind_ok hSymLoop ?_
   have hBsum := foldl_size_le bC 32 (fun j hj => Nat.le_of_eq (hCmdSz j (by omega)).1)
   have hTsum := foldl_size_le tC 0x4000 (fun j hj => (hCmdSz j (by omega)).2)
   have hIcSz : (Option.map (fun x => x.size) ic?).getD 0 ≤ 4096 := by
     cases ic? with
     | none => exact Nat.zero_le _
     | some c => exact hIc c rfl
-  refine ex_if_throw_neg (Nat.not_lt.mpr (fileSize_bound (surfaces.map specPlan).size
+  refine exOk_if_throw_neg (Nat.not_lt.mpr (fileSize_bound (surfaces.map specPlan).size
     (Array.foldl (fun acc c => acc + c.size) 0 bC) (Array.foldl (fun acc c => acc + c.size) 0 tC) pd.size
     ((Option.map (fun x => x.size) ic?).getD 0) (alignUp enc.bytes.size 64 + constants.size) symEntries.size
     strtab.size (by omega) (by omega) (by omega) (by rw [hPdSz]; rfl) hIcSz (by omega) (by omega) (by omega))) ?_
   obtain ⟨cPZ, hPZ, hPZsz⟩ := segHeaderSpec_ex "__PAGEZERO" 0 pageSize.toUInt64 0 0 0 0 4 (by decide) (by decide)
-  refine ex_bind_ok hPZ ?_
-  refine ex_bind_ex (segHeaderSpec_ex "__TEXT" _ _ _ _ _ _ _ (by decide) (by decide)) (fun cTSeg hTSeg => ?_)
-  refine ex_bind_ex (sectHeaderSpec_ex "__text" "__TEXT" _ _ _ _ _ _ _ (by decide) (by decide) (by decide)
+  refine exOk_bind_ok hPZ ?_
+  refine exOk_bind_ex (segHeaderSpec_ex "__TEXT" _ _ _ _ _ _ _ (by decide) (by decide)) (fun cTSeg hTSeg => ?_)
+  refine exOk_bind_ex (sectHeaderSpec_ex "__text" "__TEXT" _ _ _ _ _ _ _ (by decide) (by decide) (by decide)
     (by decide)) (fun cTSecT hTSecT => ?_)
-  refine ex_bind_ex (sectHeaderSpec_ex "__const" "__TEXT" _ _ _ _ _ _ _ (by decide) (by decide) (by decide)
+  refine exOk_bind_ex (sectHeaderSpec_ex "__const" "__TEXT" _ _ _ _ _ _ _ (by decide) (by decide) (by decide)
     (by decide)) (fun cTSecC hTSecC => ?_)
-  refine ex_bind_ex (fvmlib_loop_ok (surfaces.map specPlan) addrs _) (fun outFvm hFvm => ?_)
-  refine ex_bind_ex (append_chunks_ok bC _) (fun outBuf hBuf => ?_)
-  refine ex_bind_ex (append_chunks_ok tC _) (fun outTens hTens => ?_)
+  refine exOk_bind_ex (fvmlib_loop_ok (surfaces.map specPlan) addrs _) (fun outFvm hFvm => ?_)
+  refine exOk_bind_ex (append_chunks_ok bC _) (fun outBuf hBuf => ?_)
+  refine exOk_bind_ex (append_chunks_ok tC _) (fun outTens hTens => ?_)
   simp only [ByteArray.size_append, pushU32LE_size, ByteArray.size_empty, hPZsz, hTSeg, hTSecT, hTSecC] at hFvm hBuf hTens
   extract_lets -underBinder +onlyGivenNames o1 o2 jpA
   suffices hK : ExOk (jpA () (match ic? with | some c => o2 ++ c | none => o2)) by
@@ -256,8 +256,8 @@ theorem emitHwx_ok (prog : HwxProgram) (enc : EncodedTaskStream)
   generalize (match ic? with | some c => o2 ++ c | none => o2) = o3 at hOutSz ⊢
   dsimp -zeta -zetaHave only [jpA]
   clear jpA
-  refine ex_if_throw_neg (by rw [hOutSz]; simp) ?_
-  refine ex_ite_neg (by simp) ?_
+  refine exOk_if_throw_neg (by rw [hOutSz]; simp) ?_
+  refine exOk_ite_neg (by simp) ?_
   exact ⟨_, rfl⟩
 
 /-! ## The PE program -/
