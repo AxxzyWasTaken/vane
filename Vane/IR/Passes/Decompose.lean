@@ -249,74 +249,94 @@ def decomposeLayerNormNonUniformConst
     }
     pure (outNodes, nextId)
 
-/-- Pure helper emitting non-uniform constant scale lowering for `HighOp.rmsNorm` via
-    diagonal 1×1 Conv (directly along C on 4D/2D, or via transpose `[0,3,2,1]` along W for
-    4D `C == W <= 128`, `H == 1`). -/
+/-- Pure helper emitting non-uniform constant scale lowering for `HighOp.rmsNorm`.
+    Uses diagonal 1×1 Conv on 4D/2D channel axis or 4D W-axis (`C == W <= 128`, `H == 1`,
+    `allowViewOps = true`), and falls back to `elemBinary .mul` against `scaleId` otherwise
+    so L2 constant tensor materialization handles arbitrary W-axis and 3D shapes (e.g. LLM hidden dim). -/
 def decomposeRmsNormNonUniformConst
-    (allowViewOps : Bool) (ndName ctx : String) (xTy : TensorType)
+    (allowViewOps : Bool) (ndName : String) (xTy : TensorType)
     (axNat normDim : Nat) (yOut : ValueId × TensorType)
-    (xId invRmsId : ValueId) (scVals : Array Float)
+    (xId invRmsId scaleId : ValueId) (scVals : Array Float)
     (outNodes : Array (IRNode CoreOp)) (nextId : ValueId) :
     Except String (Array (IRNode CoreOp) × ValueId) := do
   let rank := xTy.shape.size
   let fullSc := if scVals.size == 1 then Array.replicate normDim scVals[0]! else scVals
   let isChannelAxis := (rank == 4 || rank == 2) && axNat == 1
-  let isWidthAxis := rank == 4 && axNat == 3
-  if !isChannelAxis && !isWidthAxis then
-    throw s!"{ctx}: RMSNorm along axis {axNat} on shape {xTy.shape.toList} with non-uniform constant scale is not supported; use a runtime scale input or normalize along C (or along W on 4D C==W<=128, H==1)"
-  if isWidthAxis then
-    if !allowViewOps then
-      throw s!"{ctx}: RMSNorm along W with non-uniform constant scale requires --allow-view-ops=true (or runtime scale input)"
-    if xTy.shape[2]! != 1 || xTy.shape[1]! != xTy.shape[3]! || normDim > 128 then
-      throw s!"{ctx}: RMSNorm along W with non-uniform constant scale requires C==W<=128 and H==1 (got {xTy.shape.toList}); use a runtime scale input or normalize along C"
-  let diagW := buildDiagWeights normDim fullSc
-  let normId := nextId
-  let wId := nextId + 1
-  let mut outNodes := outNodes
-  let mut nextId := nextId + 2
-  outNodes := outNodes.push {
-    name := s!"{ndName}_norm"
-    op := .elemBinary .mul
-    inputs := #[xId, invRmsId]
-    outputs := #[(normId, xTy)]
-  }
-  outNodes := outNodes.push {
-    name := s!"{ndName}_w"
-    op := .const (.f32 diagW)
-    inputs := #[]
-    outputs := #[(wId, { shape := #[normDim, normDim, 1, 1], dtype := .f32 })]
-  }
+  let canWidthDiagConv :=
+    rank == 4 && axNat == 3 && allowViewOps &&
+    xTy.shape[2]! == 1 && xTy.shape[1]! == xTy.shape[3]! && normDim <= 128
   if isChannelAxis then
-    outNodes := outNodes.push {
+    let diagW := buildDiagWeights normDim fullSc
+    let normId := nextId
+    let wId := nextId + 1
+    let outNodes1 := outNodes.push {
+      name := s!"{ndName}_norm"
+      op := .elemBinary .mul
+      inputs := #[xId, invRmsId]
+      outputs := #[(normId, xTy)]
+    }
+    let outNodes2 := outNodes1.push {
+      name := s!"{ndName}_w"
+      op := .const (.f32 diagW)
+      inputs := #[]
+      outputs := #[(wId, { shape := #[normDim, normDim, 1, 1], dtype := .f32 })]
+    }
+    pure (outNodes2.push {
       name := ndName
       op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none
       inputs := #[normId, wId]
       outputs := #[yOut]
+    }, nextId + 2)
+  else if canWidthDiagConv then
+    let diagW := buildDiagWeights normDim fullSc
+    let normId := nextId
+    let wId := nextId + 1
+    let tr1Id := nextId + 2
+    let affId := nextId + 3
+    let outNodes1 := outNodes.push {
+      name := s!"{ndName}_norm"
+      op := .elemBinary .mul
+      inputs := #[xId, invRmsId]
+      outputs := #[(normId, xTy)]
     }
-    pure (outNodes, nextId)
-  else
-    let tr1Id := nextId
-    let affId := nextId + 1
-    nextId := nextId + 2
-    outNodes := outNodes.push {
+    let outNodes2 := outNodes1.push {
+      name := s!"{ndName}_w"
+      op := .const (.f32 diagW)
+      inputs := #[]
+      outputs := #[(wId, { shape := #[normDim, normDim, 1, 1], dtype := .f32 })]
+    }
+    let outNodes3 := outNodes2.push {
       name := s!"{ndName}_tr1"
       op := .transpose #[0, 3, 2, 1]
       inputs := #[normId]
       outputs := #[(tr1Id, xTy)]
     }
-    outNodes := outNodes.push {
+    let outNodes4 := outNodes3.push {
       name := s!"{ndName}_aff"
       op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none
       inputs := #[tr1Id, wId]
       outputs := #[(affId, xTy)]
     }
-    outNodes := outNodes.push {
+    pure (outNodes4.push {
       name := ndName
       op := .transpose #[0, 3, 2, 1]
       inputs := #[affId]
       outputs := #[yOut]
+    }, nextId + 4)
+  else
+    let normId := nextId
+    let outNodes1 := outNodes.push {
+      name := s!"{ndName}_norm"
+      op := .elemBinary .mul
+      inputs := #[xId, invRmsId]
+      outputs := #[(normId, xTy)]
     }
-    pure (outNodes, nextId)
+    pure (outNodes1.push {
+      name := ndName
+      op := .elemBinary .mul
+      inputs := #[normId, scaleId]
+      outputs := #[yOut]
+    }, nextId + 1)
 
 /-- Pure helper emitting the scale/bias affine tail of `HighOp.layerNorm`. -/
 def decomposeLayerNormTail
@@ -784,7 +804,7 @@ def decomposeNode
             }
         | none =>
           let (outNodes', nextId') ← decomposeRmsNormNonUniformConst
-            allowViewOps nd.name ctx xTy axNat normDim yOut xId invRmsId scVals outNodes nextId
+            allowViewOps nd.name xTy axNat normDim yOut xId invRmsId scaleId scVals outNodes nextId
           outNodes := outNodes'
           nextId := nextId'
       | none =>

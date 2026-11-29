@@ -1052,23 +1052,44 @@ def runM7bTests (parallel : Bool := true) : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "invalid epsilon")
 
-  tasks := tasks.push (fun () => checkErr "m7b neg rms: RMSNormalization W non-uniform scale with C!=W rejected" (do
+  tasks := tasks.push (fun () => checkOk "m7b rms (c4): RMSNormalization W non-uniform C!=W, allowViewOps=false, and 3D compile via L2 const materialization (while legacy GraphSpec lowerOnnx rejects)" (do
     let scale16 := Array.ofFn (n := 16) fun i => 0.75 + 0.03 * Float.ofNat i.val
-    let gb := pbGraph "rms_w_rect" #[pbVI "x" #[1, 8, 1, 16]] #[pbVI "y" #[1, 8, 1, 16]]
+    let gbWRect := pbGraph "rms_w_rect" #[pbVI "x" #[1, 8, 1, 16]] #[pbVI "y" #[1, 8, 1, 16]]
       #[pbF32Tensor "g" #[16] scale16]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
-    let m ← parseOnnx (pbWrapModel 23 gb)
-    lowerOnnx m {}
-  ) "C==W<=128")
-
-  tasks := tasks.push (fun () => checkErr "m7b neg rms: RMSNormalization W non-uniform scale with allowViewOps=false rejected" (do
-    let scale16 := Array.ofFn (n := 16) fun i => 0.75 + 0.03 * Float.ofNat i.val
-    let gb := pbGraph "rms_w_noview" #[pbVI "x" #[1, 16, 1, 16]] #[pbVI "y" #[1, 16, 1, 16]]
+    let mWRect ← parseOnnx (pbWrapModel 23 gbWRect)
+    match lowerOnnx mWRect {} with
+    | .ok _ => throw "expected legacy lowerOnnx to reject non-scalar constant mul for rms_w_rect"
+    | .error e =>
+      if (e.splitOn "non-scalar constant").length <= 1 then
+        throw s!"rms_w_rect legacy lowerOnnx unexpected error: {e}"
+    let gbWNoView := pbGraph "rms_w_noview" #[pbVI "x" #[1, 16, 1, 16]] #[pbVI "y" #[1, 16, 1, 16]]
       #[pbF32Tensor "g" #[16] scale16]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
-    let m ← parseOnnx (pbWrapModel 23 gb)
-    lowerOnnx m { allowViewOps := false }
-  ) "allow-view-ops=true")
+    let mWNoView ← parseOnnx (pbWrapModel 23 gbWNoView)
+    match lowerOnnx mWNoView { allowViewOps := false } with
+    | .ok _ => throw "expected legacy lowerOnnx to reject non-scalar constant mul for rms_w_noview"
+    | .error e =>
+      if (e.splitOn "non-scalar constant").length <= 1 then
+        throw s!"rms_w_noview legacy lowerOnnx unexpected error: {e}"
+    let gb3DNu := pbGraph "rms_3d_nu" #[pbVI "x" #[2, 8, 16]] #[pbVI "y" #[2, 8, 16]]
+      #[pbF32Tensor "g" #[16] scale16]
+      #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
+    let m3DNu ← parseOnnx (pbWrapModel 23 gb3DNu)
+    match lowerOnnx m3DNu {} with
+    | .ok _ => throw "expected legacy lowerOnnx to reject non-scalar constant mul for rms_3d_nu"
+    | .error e =>
+      if (e.splitOn "non-scalar constant").length <= 1 then
+        throw s!"rms_3d_nu legacy lowerOnnx unexpected error: {e}"
+    for tgt in #[Target.h16, Target.h17] do
+      let co1 ← compileOnnx mWRect { target := tgt }
+      let _ ← verifyCompiledOnnx co1
+      let co2 ← compileOnnx mWNoView { target := tgt, allowViewOps := false }
+      let _ ← verifyCompiledOnnx co2
+      let co3 ← compileOnnx m3DNu { target := tgt }
+      let _ ← verifyCompiledOnnx co3
+    pure ()
+  ))
 
   tasks := tasks.push (fun () => checkErr "m7b neg rms: SimplifiedLayerNormalization 3rd output rejected" (do
     let gb := pbGraph "sln_3out" #[pbVI "x" #[1, 8, 1, 8]] #[pbVI "y" #[1, 8, 1, 8]]
@@ -1077,15 +1098,6 @@ def runM7bTests (parallel : Bool := true) : IO (Array TestResult) := do
     let m ← parseOnnx (pbWrapModel 17 gb)
     lowerOnnx m {}
   ) "at most 2 outputs")
-
-  tasks := tasks.push (fun () => checkErr "m7b neg rms: 3D RMSNormalization non-uniform constant scale rejected" (do
-    let scale16 := Array.ofFn (n := 16) fun i => 0.75 + 0.03 * Float.ofNat i.val
-    let gb := pbGraph "rms_3d_nu" #[pbVI "x" #[2, 8, 16]] #[pbVI "y" #[2, 8, 16]]
-      #[pbF32Tensor "g" #[16] scale16]
-      #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
-    let m ← parseOnnx (pbWrapModel 23 gb)
-    lowerOnnx m {}
-  ) "non-uniform constant scale is not supported")
 
   tasks := tasks.push (fun () => checkErr "m7b neg rms: 2D RMSNormalization axis=0 rejected" (do
     let gb := pbGraph "rms_2d_ax0" #[pbVI "x" #[1, 16]] #[pbVI "y" #[1, 16]]

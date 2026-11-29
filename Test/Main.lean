@@ -11,6 +11,8 @@ import Test.M8a
 import Test.C1
 import Test.C2
 import Test.C3
+import Test.C4
+import Test.C5a
 import Test.Matrix
 
 private def runAllTests (parallel : Bool := true) : IO (Array TestResult) :=
@@ -54,6 +56,8 @@ def main (args : List String) : IO UInt32 := do
     timedSuite "C1Tests.runC1Tests" (fun () => C1Tests.runC1Tests parallel),
     timedSuite "C2Tests.runC2Tests" (fun () => C2Tests.runC2Tests parallel),
     timedSuite "C3Tests.runC3Tests" (fun () => C3Tests.runC3Tests parallel),
+    timedSuite "C4Tests.runC4Tests" (fun () => C4Tests.runC4Tests parallel),
+    timedSuite "C5aTests.runC5aTests" (fun () => C5aTests.runC5aTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
   let results ← runSuites parallel suites

@@ -843,7 +843,7 @@ private theorem decomposeRmsNormNonUniformConst_preserves_inv
     {nodes : Array (IRNode CoreOp)} {aliases : Array (ValueId × ValueId)} {nextId : Nat}
     (hInv : DecompStepInv g k usedOrig nodes aliases nextId)
     (hUsedLt : ∀ v ∈ usedOrig, v < g.nextValueId)
-    (allowViewOps : Bool) (ndName ctx : String) (xTy : TensorType)
+    (allowViewOps : Bool) (ndName : String) (xTy : TensorType)
     (hxPos : ∀ d ∈ xTy.shape.toList, d > 0)
     (axNat normDim : Nat) (hNormPos : normDim > 0)
     (yOut : ValueId × TensorType)
@@ -851,99 +851,60 @@ private theorem decomposeRmsNormNonUniformConst_preserves_inv
     (hyNotPrior : yOut.1 ∉ g.allDefinedIdsBefore k)
     (hyNotUsed : yOut.1 ∉ usedOrig)
     (hyPos : ∀ d ∈ yOut.2.shape.toList, d > 0)
-    (xId invRmsId : ValueId)
+    (xId invRmsId scaleId : ValueId)
     (hxDef : xId ∈ (decompGraph g nodes).allDefinedIds)
     (hInvDef : invRmsId ∈ (decompGraph g nodes).allDefinedIds)
+    (hScDef : scaleId ∈ (decompGraph g nodes).allDefinedIds)
     (scVals : Array Float)
     (outNodes' : Array (IRNode CoreOp)) (nextId' : ValueId)
-    (hOk : decomposeRmsNormNonUniformConst allowViewOps ndName ctx xTy axNat normDim
-      yOut xId invRmsId scVals nodes nextId = .ok (outNodes', nextId')) :
+    (hOk : decomposeRmsNormNonUniformConst allowViewOps ndName xTy axNat normDim
+      yOut xId invRmsId scaleId scVals nodes nextId = .ok (outNodes', nextId')) :
     DecompStepInv g k (usedOrig ++ [yOut.1]) outNodes' aliases nextId' ∧
     yOut.1 ∈ (decompGraph g outNodes').allDefinedIds ∧
     (∀ v ∈ (decompGraph g nodes).allDefinedIds, v ∈ (decompGraph g outNodes').allDefinedIds) := by
   unfold decomposeRmsNormNonUniformConst at hOk
   dsimp only [bind, Except.bind, pure, Except.pure, throw, MonadExcept.throw, throwThe, MonadExceptOf.throw] at hOk
-  cases hAxisBad : (!((xTy.shape.size == 4 || xTy.shape.size == 2) && axNat == 1) && !(xTy.shape.size == 4 && axNat == 3)) with
-  | true => rw [hAxisBad] at hOk; cases hOk
-  | false =>
-    rw [hAxisBad] at hOk; simp only [Bool.false_eq_true, ↓reduceIte] at hOk
-    have hAfterGuard :
-        (let fullSc := if scVals.size == 1 then Array.replicate normDim scVals[0]! else scVals
-         let diagW := buildDiagWeights normDim fullSc
-         let outNodes1 := nodes.push {
-           name := s!"{ndName}_norm", op := .elemBinary .mul,
-           inputs := #[xId, invRmsId], outputs := #[(nextId, xTy)]
-         }
-         let outNodes2 := outNodes1.push {
-           name := s!"{ndName}_w", op := .const (.f32 diagW),
-           inputs := #[], outputs := #[(nextId + 1, { shape := #[normDim, normDim, 1, 1], dtype := .f32 })]
-         }
-         if ((xTy.shape.size == 4 || xTy.shape.size == 2) && axNat == 1) = true then
-           Except.ok (outNodes2.push {
-             name := ndName, op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none,
-             inputs := #[nextId, nextId + 1], outputs := #[yOut]
-           }, nextId + 2)
-         else
-           let outNodes3 := outNodes2.push {
-             name := s!"{ndName}_tr1", op := .transpose #[0, 3, 2, 1],
-             inputs := #[nextId], outputs := #[(nextId + 2, xTy)]
-           }
-           let outNodes4 := outNodes3.push {
-             name := s!"{ndName}_aff", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none,
-             inputs := #[nextId + 2, nextId + 1], outputs := #[(nextId + 2 + 1, xTy)]
-           }
-           Except.ok (outNodes4.push {
-             name := ndName, op := .transpose #[0, 3, 2, 1],
-             inputs := #[nextId + 2 + 1], outputs := #[yOut]
-           }, nextId + 2 + 2) : Except String _) = .ok (outNodes', nextId') := by
-      cases hW : (xTy.shape.size == 4 && axNat == 3) with
-      | false =>
-        rw [hW] at hOk; simp only [Bool.false_eq_true, ↓reduceIte] at hOk
-        exact hOk
-      | true =>
-        rw [hW] at hOk; simp only [↓reduceIte] at hOk
-        cases allowViewOps with
-        | false => simp at hOk
-        | true =>
-          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hOk
-          cases hDimBad : (xTy.shape[2]! != 1 || xTy.shape[1]! != xTy.shape[3]! || decide (normDim > 128)) with
-          | true => rw [hDimBad] at hOk; cases hOk
-          | false =>
-            rw [hDimBad] at hOk; simp only [Bool.false_eq_true, ↓reduceIte] at hOk
-            exact hOk
-    let fullSc := if scVals.size == 1 then Array.replicate normDim scVals[0]! else scVals
-    have hPNorm := stepInv_pushFresh hInv hUsedLt s!"{ndName}_norm"
-      (.elemBinary .mul) #[xId, invRmsId] xTy
-      (fun v hv => by simp at hv; rcases hv with rfl | rfl; exact hxDef; exact hInvDef) hxPos
+  let fullSc := if scVals.size == 1 then Array.replicate normDim scVals[0]! else scVals
+  have hPNorm := stepInv_pushFresh hInv hUsedLt s!"{ndName}_norm"
+    (.elemBinary .mul) #[xId, invRmsId] xTy
+    (fun v hv => by simp at hv; rcases hv with rfl | rfl; exact hxDef; exact hInvDef) hxPos
+  have hPushY := fun {ns : Array (IRNode CoreOp)} {nid : Nat}
+      (hI : DecompStepInv g k usedOrig ns aliases nid)
+      (hL : ∀ v ∈ (decompGraph g nodes).allDefinedIds, v ∈ (decompGraph g ns).allDefinedIds)
+      (opF : CoreOp) (inpsF : Array ValueId)
+      (hInF : ∀ v ∈ inpsF.toList, v ∈ (decompGraph g ns).allDefinedIds) => by
+    have hP := stepInv_pushOrig hI ndName opF inpsF #[yOut] hInF (by simp)
+      (fun o ho => by simp at ho; subst ho; exact hyLt)
+      (fun o ho => by simp at ho; subst ho; exact hyNotPrior)
+      (fun o ho => by simp at ho; subst ho; exact hyNotUsed)
+      (fun o ho d hd => by simp at ho; subst ho; exact hyPos d hd)
+    exact And.intro hP.1 (And.intro (hP.2.1 yOut (by simp)) (fun v hv => hP.2.2 v (hL v hv)))
+  cases hCh : ((xTy.shape.size == 4 || xTy.shape.size == 2) && axNat == 1) with
+  | true =>
+    rw [hCh] at hOk; simp only [↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hOk
+    rcases hOk with ⟨rfl, rfl⟩
     have hPW := stepInv_pushFresh hPNorm.1 hUsedLt s!"{ndName}_w"
       (.const (.f32 (buildDiagWeights normDim fullSc))) #[]
       { shape := #[normDim, normDim, 1, 1], dtype := .f32 }
       (fun _ h => by simp at h)
       (fun d hd => by simp at hd; rcases hd with rfl | rfl | rfl | rfl <;> omega)
-    have hPushY := fun {ns : Array (IRNode CoreOp)} {nid : Nat}
-        (hI : DecompStepInv g k usedOrig ns aliases nid)
-        (hL : ∀ v ∈ (decompGraph g nodes).allDefinedIds, v ∈ (decompGraph g ns).allDefinedIds)
-        (opF : CoreOp) (inpsF : Array ValueId)
-        (hInF : ∀ v ∈ inpsF.toList, v ∈ (decompGraph g ns).allDefinedIds) => by
-      have hP := stepInv_pushOrig hI ndName opF inpsF #[yOut] hInF (by simp)
-        (fun o ho => by simp at ho; subst ho; exact hyLt)
-        (fun o ho => by simp at ho; subst ho; exact hyNotPrior)
-        (fun o ho => by simp at ho; subst ho; exact hyNotUsed)
-        (fun o ho d hd => by simp at ho; subst ho; exact hyPos d hd)
-      exact And.intro hP.1 (And.intro (hP.2.1 yOut (by simp)) (fun v hv => hP.2.2 v (hL v hv)))
-    dsimp only at hAfterGuard
-    cases hCh : ((xTy.shape.size == 4 || xTy.shape.size == 2) && axNat == 1) with
+    exact hPushY hPW.1 (fun v hv => hPW.2.2 _ (hPNorm.2.2 _ hv))
+      (.conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none) #[nextId, nextId + 1]
+      (fun v hv => by simp at hv; rcases hv with rfl | rfl
+                      · exact hPW.2.2 _ hPNorm.2.1
+                      · exact hPW.2.1)
+  | false =>
+    rw [hCh] at hOk; simp only [Bool.false_eq_true, ↓reduceIte] at hOk
+    cases hW : (xTy.shape.size == 4 && axNat == 3 && allowViewOps &&
+        xTy.shape[2]! == 1 && xTy.shape[1]! == xTy.shape[3]! && decide (normDim ≤ 128)) with
     | true =>
-      rw [hCh] at hAfterGuard; simp only [↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hAfterGuard
-      rcases hAfterGuard with ⟨rfl, rfl⟩
-      exact hPushY hPW.1 (fun v hv => hPW.2.2 _ (hPNorm.2.2 _ hv))
-        (.conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none) #[nextId, nextId + 1]
-        (fun v hv => by simp at hv; rcases hv with rfl | rfl
-                        · exact hPW.2.2 _ hPNorm.2.1
-                        · exact hPW.2.1)
-    | false =>
-      rw [hCh] at hAfterGuard; simp only [Bool.false_eq_true, ↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hAfterGuard
-      rcases hAfterGuard with ⟨rfl, rfl⟩
+      rw [hW] at hOk; simp only [↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hOk
+      rcases hOk with ⟨rfl, rfl⟩
+      have hPW := stepInv_pushFresh hPNorm.1 hUsedLt s!"{ndName}_w"
+        (.const (.f32 (buildDiagWeights normDim fullSc))) #[]
+        { shape := #[normDim, normDim, 1, 1], dtype := .f32 }
+        (fun _ h => by simp at h)
+        (fun d hd => by simp at hd; rcases hd with rfl | rfl | rfl | rfl <;> omega)
       have hPTr1 := stepInv_pushFresh hPW.1 hUsedLt s!"{ndName}_tr1"
         (.transpose #[0, 3, 2, 1]) #[nextId] xTy
         (fun v hv => by simp at hv; subst hv; exact hPW.2.2 _ hPNorm.2.1) hxPos
@@ -953,8 +914,15 @@ private theorem decomposeRmsNormNonUniformConst_preserves_inv
                         · exact hPTr1.2.1
                         · exact hPTr1.2.2 _ hPW.2.1) hxPos
       exact hPushY hPAff.1 (fun v hv => hPAff.2.2 _ (hPTr1.2.2 _ (hPW.2.2 _ (hPNorm.2.2 _ hv))))
-        (.transpose #[0, 3, 2, 1]) #[nextId + 2 + 1]
+        (.transpose #[0, 3, 2, 1]) #[nextId + 3]
         (fun v hv => by simp at hv; subst hv; exact hPAff.2.1)
+    | false =>
+      rw [hW] at hOk; simp only [Bool.false_eq_true, ↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hOk
+      rcases hOk with ⟨rfl, rfl⟩
+      exact hPushY hPNorm.1 hPNorm.2.2 (.elemBinary .mul) #[nextId, scaleId]
+        (fun v hv => by simp at hv; rcases hv with rfl | rfl
+                        · exact hPNorm.2.1
+                        · exact hPNorm.2.2 _ hScDef)
 
 private theorem decomposeLayerNormTail_preserves_inv
     {g : SSAGraph HighOp} {k : Nat} {usedOrig : List ValueId}
@@ -2022,19 +1990,21 @@ private theorem decomposeNode_preserves_inv
                         (fun v hv => by simp at hv; subst hv; exact hPNorm.2.1)
                 | none =>
                   rw [hU] at hStep; dsimp only at hStep
-                  cases hNU : decomposeRmsNormNonUniformConst allowViewOps nd.name _ xTy axNat xTy.shape[axNat]!
-                      nd.outputs[0]! (nd.inputs.map (lookupAlias st.aliases))[0]! invRmsId scVals
+                  cases hNU : decomposeRmsNormNonUniformConst allowViewOps nd.name xTy axNat xTy.shape[axNat]!
+                      nd.outputs[0]! (nd.inputs.map (lookupAlias st.aliases))[0]! invRmsId
+                      (nd.inputs.map (lookupAlias st.aliases))[1]! scVals
                       nodes1 nextAfterInv with
                   | error _ => rw [hNU] at hStep; cases hStep
                   | ok nuRes =>
                     rcases nuRes with ⟨outNodes', nextId'⟩
                     rw [hNU] at hStep; simp only [Except.ok.injEq] at hStep; subst hStep
                     rw [hGet0] at hNU
-                    have hT := decomposeRmsNormNonUniformConst_preserves_inv hP1.1 hUsedInvLt allowViewOps nd.name _
+                    have hT := decomposeRmsNormNonUniformConst_preserves_inv hP1.1 hUsedInvLt allowViewOps nd.name
                       xTy hxPos axNat xTy.shape[axNat]! hNormPos nd.outputs[0]
                       (hOutLt _ (Array.getElem_mem_toList h0)) (hOutNotPrior _ (Array.getElem_mem_toList h0))
                       hOut0NotUsed (hwf.nodeOutputsPositive k hk _ (Array.getElem_mem_toList h0))
-                      (nd.inputs.map (lookupAlias st.aliases))[0]! invRmsId (hP1.2.2 _ hxDef) hP1.2.1
+                      (nd.inputs.map (lookupAlias st.aliases))[0]! invRmsId
+                      (nd.inputs.map (lookupAlias st.aliases))[1]! (hP1.2.2 _ hxDef) hP1.2.1 hScDef
                       scVals outNodes' nextId' hNU
                     exact hFinishInv hT.1 hT.2.1 hT.2.2
             | none =>
