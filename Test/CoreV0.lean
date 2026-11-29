@@ -192,20 +192,10 @@ def runCoreV0Tests (parallel : Bool := true) : IO (Array TestResult) := do
     checkS .h16 .abs { c := 4, h := 8, w := 56 } (some { k := 5, tileHeight := 8 })
       (fun ch y x => ((ch.val + y.val + x.val : Nat) : Rat) - 9)))
 
-  tasks := tasks.push (fun () => isUnsupported "core-v0 neg: two-source PE program is unsupported" "two-source PE task" (do
-    let d : TensorDims := { c := 4, h := 8, w := 16 }
-    let c ← compilePe .h17 (.binary .add d d false) d
-    let z := zeroBytes (4 * 8 * 64)
-    Vane.Spec.Machine.runBytes c.hwx #[z, z]))
-
   tasks := tasks.push (fun () => isUnsupported "core-v0 neg: NE conv program is unsupported" "task is not a PE elementwise task" (do
     let sh : Conv1x1Shape := { h := 8, w := 16, cin := 16, cout := 16 }
     let c ← compileConv1x1 .h17 sh (mkTaggedWeights sh.cout sh.cin)
     Vane.Spec.Machine.runBytes c.hwx #[zeroBytes (16 * 8 * 64)]))
-
-  tasks := tasks.push (fun () => isUnsupported "core-v0 neg: PE chain program is unsupported" "PE chain op" (do
-    let c ← compilePe .h17 (PeOp.scalarAdd 0x3c00) { c := 1, h := 1, w := 8 }
-    Vane.Spec.Machine.runBytes c.hwx #[zeroBytes 64]))
 
   tasks := tasks.push (fun () => isUnsupported "core-v0 neg: multi-task program is unsupported" "2 tasks" (do
     let g ← Vane.Graph.compileGraph {

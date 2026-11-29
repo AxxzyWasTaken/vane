@@ -2,5 +2,5 @@
 # A change to a spec file must update its line here in the same change.
 # Regenerate with: sha256sum Vane/Spec/*.lean
 ea06ed32422861d03df6d0157348e43c0dff2831432e1c3a4fbc5452151bb4d4  Vane/Spec/Frozen.lean
-c3435c4ce4498437fe96b6a0d5ab0c913bd620e60e23d517dad34af3ea97f465  Vane/Spec/Machine.lean
-d419921dbc63a98fc142d0a4308e0a590ca8d65ae449abbdeba84ba9f785161e  Vane/Spec/Semantics.lean
+ea540a12057cc9ddf76ad5ec110aca7614eedf15101f05583d1b502c030791f8  Vane/Spec/Machine.lean
+59e1abb3657778e59226bdb0de4db579545a53320c12d379940eb2508a3d0fd2  Vane/Spec/Semantics.lean
