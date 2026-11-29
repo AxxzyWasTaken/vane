@@ -1,5 +1,6 @@
 import Vane.IR.Rewrite
 import Vane.IR.Passes.DCE
+import Vane.IR.Passes.ViewSimplify
 
 namespace Vane.IR
 
@@ -27,36 +28,38 @@ private def lookupConstCore (g : SSAGraph CoreOp) (v : ValueId) : Option (Tensor
     | _, _ => none
   | _ => none
 
+/-- Helper for `ruleFuseSilu`: check whether `(sigId, xId)` matches `Sigmoid(xId) = sigId`
+    with a single consumer and matching `TensorType`, and if so rewrite node `idx` to `SiLU(xId)`. -/
+def siluCheckSide (g : SSAGraph CoreOp) (idx : Nat) (outTy : TensorType)
+    (sigId xId : ValueId) : Option (SSAGraph CoreOp) :=
+  if g.consumerCount sigId == 1 then
+    match findSoleProducerBefore g.nodes.toList idx sigId with
+    | some pnd =>
+      match pnd.op, pnd.inputs.toList, pnd.outputs.toList with
+      | .lut (.lut .sigmoid), [inId], [(_, sigTy)] =>
+        if inId == xId && sigTy == outTy && g.valueType? xId == some outTy then
+          some (rewriteNodeInPlace g idx (.lut (.lut .silu)) #[xId])
+        else none
+      | _, _, _ => none
+    | none => none
+  else none
+
+/-- Declarative rule: collapse single-consumer `Mul(x, Sigmoid(x))` / `Mul(Sigmoid(x), x)`
+    (with matching `TensorType` across `x`, `Sigmoid(x)`, and `Mul`) into `lut (.lut .silu)`. -/
+def ruleFuseSilu : RewriteRule CoreOp where
+  name := "core.fuse_silu"
+  apply g :=
+    findFirstNodeMatch (fun idx nd =>
+      match nd.op, nd.inputs.toList, nd.outputs.toList with
+      | .elemBinary .mul, [a, b], [(_, outTy)] =>
+        match siluCheckSide g idx outTy b a with
+        | some g' => some g'
+        | none => siluCheckSide g idx outTy a b
+      | _, _, _ => none) 0 g.nodes.toList
+
 /-- 1. Collapse single-consumer `Mul(x, Sigmoid(x))` / `Mul(Sigmoid(x), x)` → `lut (.lut .silu)`. -/
-def fuseSiluCore (g : SSAGraph CoreOp) : SSAGraph CoreOp := Id.run do
-  let mut cur := g
-  let maxSteps := g.nodes.size + 1
-  for _ in [:maxSteps] do
-    let mut found? : Option (Nat × ValueId) := none
-    for i in [:cur.nodes.size] do
-      if found?.isNone then
-        let nd := cur.nodes[i]!
-        match nd.op, nd.inputs.toList, nd.outputs.toList with
-        | .elemBinary .mul, [a, b], [(_, _)] =>
-          let checkSide := fun (sigId xId : ValueId) =>
-            if cur.consumerCount sigId == 1 then
-              match cur.producerOf? sigId with
-              | some (_, pnd, 0) =>
-                pnd.op == .lut (.lut .sigmoid) && pnd.inputs == #[xId]
-              | _ => false
-            else false
-          if checkSide b a then
-            found? := some (i, a)
-          else if checkSide a b then
-            found? := some (i, b)
-        | _, _, _ => pure ()
-    match found? with
-    | none => break
-    | some (mulIdx, xId) =>
-      let nd := cur.nodes[mulIdx]!
-      let nodes' := cur.nodes.set! mulIdx { nd with op := .lut (.lut .silu), inputs := #[xId] }
-      cur := dce { cur with nodes := nodes' }
-  return cur
+def fuseSiluCore (g : SSAGraph CoreOp) : SSAGraph CoreOp :=
+  dce (applyRewrites (g.nodes.size + 1) [ruleFuseSilu] g)
 
 def isChannelBiasShapeCore (dims convOutShape : Array Nat) : Bool :=
   if convOutShape.size == 2 then
@@ -137,56 +140,51 @@ def fuseConvAddBiasCore (g : SSAGraph CoreOp) : SSAGraph CoreOp := Id.run do
       cur := dce (({ cur with nodes := newNodes }).replaceUses addOutId convOutId)
   return cur
 
+/-- Map a fusible standalone `NeActSpec` (`.relu` or `.lut lspec`) to its corresponding
+    `ConvActivation`; `.copy` is not fused into convolution. -/
+def neActToConvAct : NeActSpec → Option ConvActivation
+  | .relu => some .relu
+  | .lut lspec => some (.lut lspec)
+  | .copy => none
+
+/-- Check whether a convolution node's weight operand (`inputs[1]?`) is produced by `dequantize`. -/
+def isConvQuantWeightCore (g : SSAGraph CoreOp) (convNd : IRNode CoreOp) : Bool :=
+  match convNd.inputs[1]? with
+  | some wId => isDequantProducerCore g wId
+  | none => false
+
+/-- Declarative rule: fuse single-consumer `Conv(..., act = .none) -> lut (.relu | .lut lspec)`
+    (with matching output type and M8A quantized-weight legality guard) in-place at the
+    activation node, leaving the original unfused `Conv` dead for `dce`. -/
+def ruleFuseConvAct : RewriteRule CoreOp where
+  name := "core.fuse_conv_act"
+  apply g :=
+    findFirstNodeMatch (fun idx nd =>
+      match nd.op, nd.inputs.toList, nd.outputs.toList with
+      | .lut neAct, [inId], [(_, actOutTy)] =>
+        match neActToConvAct neAct with
+        | some convAct =>
+          if g.consumerCount inId == 1 then
+            match findSoleProducerBefore g.nodes.toList idx inId with
+            | some convNd =>
+              match convNd.op, convNd.outputs.toList with
+              | .conv kh kw sh sw pads groups hasBias .none, [(_, convOutTy)] =>
+                if convOutTy == actOutTy && (!isConvQuantWeightCore g convNd || convAct == .relu) then
+                  some (rewriteNodeInPlace g idx
+                    (.conv kh kw sh sw pads groups hasBias convAct)
+                    convNd.inputs (some convNd.name))
+                else none
+              | _, _ => none
+            | none => none
+          else none
+        | none => none
+      | _, _, _ => none) 0 g.nodes.toList
+
 /-- 3. Fuse single-consumer `Conv + ReLU/LUT` epilogue (respecting M8A rule: do NOT fuse `.lut`
        onto a `dequantize`-weighted conv, only `.relu`). -/
-def fuseConvActCore (g : SSAGraph CoreOp) : SSAGraph CoreOp × Nat := Id.run do
-  let mut cur := g
-  let mut fused : Nat := 0
-  let maxSteps := g.nodes.size + 1
-  for _ in [:maxSteps] do
-    let mut found? : Option (Nat × Nat × ConvActivation) := none
-    for i in [:cur.nodes.size] do
-      if found?.isNone then
-        let actNd := cur.nodes[i]!
-        match actNd.op, actNd.inputs.toList, actNd.outputs.toList with
-        | .lut neAct, [inId], [(_, _)] =>
-          let convAct? : Option ConvActivation := match neAct with
-            | .relu => some .relu
-            | .lut lspec => some (.lut lspec)
-            | .copy => none
-          if let some convAct := convAct? then
-            if cur.consumerCount inId == 1 then
-              match cur.producerOf? inId with
-              | some (convIdx, convNd, 0) =>
-                match convNd.op with
-                | .conv _ _ _ _ _ _ _ .none =>
-                  let isQuantW := convNd.inputs.size >= 2 && isDequantProducerCore cur convNd.inputs[1]!
-                  if !isQuantW || convAct == .relu then
-                    found? := some (convIdx, i, convAct)
-                | _ => pure ()
-              | _ => pure ()
-        | _, _, _ => pure ()
-    match found? with
-    | none => break
-    | some (convIdx, actIdx, convAct) =>
-      let convNd := cur.nodes[convIdx]!
-      let actNd := cur.nodes[actIdx]!
-      let convOutId := convNd.outputs[0]!.1
-      let actOutId := actNd.outputs[0]!.1
-      let newConvOp := match convNd.op with
-        | .conv kh kw sh sw pads groups hasBias _ => CoreOp.conv kh kw sh sw pads groups hasBias convAct
-        | other => other
-      let mut newNodes : Array (IRNode CoreOp) := Array.mkEmpty cur.nodes.size
-      for idx in [:cur.nodes.size] do
-        if idx == convIdx then
-          newNodes := newNodes.push { convNd with op := newConvOp }
-        else if idx == actIdx then
-          pure ()
-        else
-          newNodes := newNodes.push cur.nodes[idx]!
-      cur := dce (({ cur with nodes := newNodes }).replaceUses actOutId convOutId)
-      fused := fused + 1
-  return (cur, fused)
+def fuseConvActCore (g : SSAGraph CoreOp) : SSAGraph CoreOp × Nat :=
+  let (g', fused) := applyRewritesCounted (g.nodes.size + 1) [ruleFuseConvAct] g
+  (dce g', fused)
 
 /-- 4. Fuse single-consumer validated `Transpose` inputs and post-`MatMul` scalar `Mul`/`Div`
        into `CoreOp.matmul`. -/

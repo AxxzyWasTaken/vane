@@ -1,4 +1,5 @@
 import Lean
+import Vane.Spec.FrozenCoreFuse
 
 /-!
 # vane-audit: proof and axiom audit
@@ -33,7 +34,7 @@ def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
 /-- Lower bound on user-declared theorems in `Vane.Proofs`; guards against an
 empty or truncated audit passing silently. -/
-def minProofTheorems : Nat := 680
+def minProofTheorems : Nat := 695
 
 def proofsModule : Name := `Vane.Proofs
 
@@ -112,7 +113,22 @@ open Elab Term in
 
 /-- The results the repository claims by name. To add one, add one `required%` line (and import
 the module that states its type if this file does not already). -/
-def requiredResults : List RequiredResult := []
+def requiredResults : List RequiredResult := [
+  required% Vane.Proofs.V2.coreFuse_spike :
+    Vane.Spec.CoreFuseLawsInhabited ∧ Vane.Spec.S_fuseSiluCore ∧ Vane.Spec.S_fuseConvActCore,
+  required% Vane.Proofs.V2.s_fuseSiluCore_unfolded :
+    ∀ {α : Type} (sem : Vane.IR.OpSemantics Vane.IR.CoreOp α),
+      Vane.Spec.SiluFusionLaw sem →
+      ∀ (g : Vane.IR.SSAGraph Vane.IR.CoreOp), Vane.IR.WellFormed g → Vane.IR.SemRefines sem g (Vane.IR.fuseSiluCore g),
+  required% Vane.Proofs.V2.s_fuseConvActCore_unfolded :
+    ∀ {α : Type} (sem : Vane.IR.OpSemantics Vane.IR.CoreOp α),
+      Vane.Spec.ConvActFusionLaw sem →
+      ∀ (g : Vane.IR.SSAGraph Vane.IR.CoreOp), Vane.IR.WellFormed g → Vane.IR.SemRefines sem g (Vane.IR.fuseConvActCore g).1,
+  required% Vane.Proofs.V2.wellFormed_fuseSiluCore :
+    ∀ (g : Vane.IR.SSAGraph Vane.IR.CoreOp), Vane.IR.WellFormed g → Vane.IR.WellFormed (Vane.IR.fuseSiluCore g),
+  required% Vane.Proofs.V2.wellFormed_fuseConvActCore :
+    ∀ (g : Vane.IR.SSAGraph Vane.IR.CoreOp), Vane.IR.WellFormed g → Vane.IR.WellFormed (Vane.IR.fuseConvActCore g).1
+]
 
 structure Report where
   requiredResults : Nat := 0

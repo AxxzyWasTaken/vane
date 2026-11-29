@@ -13,7 +13,7 @@ open Vane.IR
 
 -- 23.6 Functional Equivalence of `ViewSimplify` Rules & Full `viewSimplify` Pass
 
-private theorem evalNodes_append {Op α : Type} (sem : OpSemantics Op α)
+theorem evalNodes_append {Op α : Type} (sem : OpSemantics Op α)
     (env : Env α) (l1 l2 : List (IRNode Op)) :
     evalNodes sem env (l1 ++ l2) =
     match evalNodes sem env l1 with
@@ -27,7 +27,7 @@ private theorem evalNodes_append {Op α : Type} (sem : OpSemantics Op α)
     | none => rfl
     | some env' => exact ih env'
 
-private theorem evalNodes_not_mem_preserved {Op α : Type} (sem : OpSemantics Op α)
+theorem evalNodes_not_mem_preserved {Op α : Type} (sem : OpSemantics Op α)
     (nodes : List (IRNode Op)) (env final : Env α) (v : ValueId)
     (hnot : v ∉ nodes.flatMap IRNode.outputIds)
     (hev : evalNodes sem env nodes = some final) :
@@ -61,7 +61,7 @@ private theorem evalNodes_not_mem_preserved {Op α : Type} (sem : OpSemantics Op
             exact hnot.1 (List.mem_map.mpr ⟨o, ho, heq⟩)
           · cases hnd
 
-private theorem findFirstNodeMatch_some {Op β : Type} {f : Nat → IRNode Op → Option β}
+theorem findFirstNodeMatch_some {Op β : Type} {f : Nat → IRNode Op → Option β}
     {base : Nat} {xs : List (IRNode Op)} {y : β}
     (h : findFirstNodeMatch f base xs = some y) :
     ∃ k, ∃ (hk : k < xs.length), f (base + k) xs[k] = some y := by
@@ -79,7 +79,7 @@ private theorem findFirstNodeMatch_some {Op β : Type} {f : Nat → IRNode Op �
       obtain ⟨k, hk, hfk⟩ := ih h
       exact ⟨k + 1, by simp; omega, by simpa [Nat.add_assoc, Nat.add_comm 1 k] using hfk⟩
 
-private theorem findSoleProducerBefore_some {Op : Type} {nodes : List (IRNode Op)}
+theorem findSoleProducerBefore_some {Op : Type} {nodes : List (IRNode Op)}
     {limit : Nat} {targetId : ValueId} {pnd : IRNode Op}
     (h : findSoleProducerBefore nodes limit targetId = some pnd) :
     ∃ j, ∃ (_ : j < limit), ∃ (hjLen : j < nodes.length), ∃ ty : TensorType,
