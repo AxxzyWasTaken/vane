@@ -1,4 +1,5 @@
 import Lean
+import Vane.Spec.Frozen
 
 /-!
 # vane-audit: proof and axiom audit
@@ -15,6 +16,13 @@ re-elaboration) and checks, for every constant defined in a `Vane.*` module:
 
 The audit fails closed: it requires `Vane.Proofs` to be loaded and at least
 `minProofTheorems` user-declared theorems to be checked in it.
+
+It also checks the named results in `requiredResults`: each must exist among the
+modules loaded from `Vane` and `Vane.Proofs` (the modules `leanchecker` replays),
+be a theorem, have exactly the expected type, and depend only on the standard
+axioms. This file imports the modules that state those types, so the expected
+types are elaborated when the audit is built and do not depend on what
+`Vane.lean` imports.
 -/
 
 open Lean
@@ -26,7 +34,7 @@ def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
 /-- Lower bound on user-declared theorems in `Vane.Proofs`; guards against an
 empty or truncated audit passing silently. -/
-def minProofTheorems : Nat := 461
+def minProofTheorems : Nat := 1320
 
 def proofsModule : Name := `Vane.Proofs
 
@@ -42,7 +50,76 @@ def isUserTheorem (n : Name) : CoreM Bool := do
   if (privateToUserName n).isInternal then return false
   return (← findDeclarationRanges? n).isSome
 
+/-- A theorem the repository claims by name, with the exact type it must have. -/
+structure RequiredResult where
+  name : Name
+  type : Expr
+
+/-- The term that evaluates to the universe level `l`. -/
+def quoteLevel : Level → Except String Expr
+  | .zero => pure (mkConst ``Level.zero)
+  | .succ l => do pure (mkApp (mkConst ``Level.succ) (← quoteLevel l))
+  | .max a b => do pure (mkApp2 (mkConst ``Level.max) (← quoteLevel a) (← quoteLevel b))
+  | .imax a b => do pure (mkApp2 (mkConst ``Level.imax) (← quoteLevel a) (← quoteLevel b))
+  | .param n => pure (mkApp (mkConst ``Level.param) (toExpr n))
+  | .mvar _ => throw "universe metavariable"
+
+def quoteBinderInfo : BinderInfo → Expr
+  | .default => mkConst ``BinderInfo.default
+  | .implicit => mkConst ``BinderInfo.implicit
+  | .strictImplicit => mkConst ``BinderInfo.strictImplicit
+  | .instImplicit => mkConst ``BinderInfo.instImplicit
+
+/-- The term that evaluates to the closed expression `e`, so that an expected type elaborated when
+the audit is built can be compared with a declared type when it runs. -/
+def quoteExpr : Expr → Except String Expr
+  | .bvar i => pure (mkApp (mkConst ``Expr.bvar) (toExpr i))
+  | .sort l => do pure (mkApp (mkConst ``Expr.sort) (← quoteLevel l))
+  | .const n ls => do
+    let ls ← ls.mapM quoteLevel
+    let levelType := mkConst ``Level
+    let nil := mkApp (mkConst ``List.nil [Level.zero]) levelType
+    let cons := mkApp (mkConst ``List.cons [Level.zero]) levelType
+    pure (mkApp2 (mkConst ``Expr.const) (toExpr n) (ls.foldr (mkApp2 cons) nil))
+  | .app f a => do pure (mkApp2 (mkConst ``Expr.app) (← quoteExpr f) (← quoteExpr a))
+  | .lam n t b bi => do
+    pure (mkApp4 (mkConst ``Expr.lam) (toExpr n) (← quoteExpr t) (← quoteExpr b) (quoteBinderInfo bi))
+  | .forallE n t b bi => do
+    pure (mkApp4 (mkConst ``Expr.forallE) (toExpr n) (← quoteExpr t) (← quoteExpr b) (quoteBinderInfo bi))
+  | .letE n t v b nondep => do
+    pure (mkApp5 (mkConst ``Expr.letE) (toExpr n) (← quoteExpr t) (← quoteExpr v) (← quoteExpr b)
+      (toExpr nondep))
+  | .lit l => pure (mkApp (mkConst ``Expr.lit) (toExpr l))
+  | .mdata _ e => quoteExpr e
+  | .proj s i e => do pure (mkApp3 (mkConst ``Expr.proj) (toExpr s) (toExpr i) (← quoteExpr e))
+  | .fvar _ => throw "free variable"
+  | .mvar _ => throw "metavariable"
+
+/-- `required% Full.Name : type` is the `RequiredResult` for the theorem `Full.Name`. The type is
+elaborated here, when the audit is built; the theorem itself is looked up when the audit runs, so a
+missing theorem is an audit failure rather than a build failure of the audit. -/
+syntax (name := requiredResultStx) "required% " ident " : " term : term
+
+open Elab Term in
+@[term_elab requiredResultStx] def elabRequiredResult : TermElab := fun stx _ => do
+  let ty ← elabType stx[3]
+  synthesizeSyntheticMVarsNoPostponing
+  let ty ← instantiateMVars ty
+  if ty.hasLevelParam then
+    throwErrorAt stx[3] "the expected type of a required result must not be universe polymorphic"
+  match quoteExpr ty with
+  | .ok q => return mkApp2 (mkConst ``RequiredResult.mk) (toExpr stx[1].getId) q
+  | .error what => throwErrorAt stx[3] "the expected type of a required result contains a {what}"
+
+/-- The results the repository claims by name. To add one, add one `required%` line (and import
+the module that states its type if this file does not already). -/
+def requiredResults : List RequiredResult := [
+  required% Vane.Proofs.Core.core_v0 :
+    Vane.Spec.S_v0 ∧ Vane.Spec.S_v0' ∧ Vane.Spec.T_v0 ∧ Vane.Spec.S0_v0
+]
+
 structure Report where
+  requiredResults : Nat := 0
   proofsTheorems : Nat := 0
   vaneTheorems : Nat := 0
   constants : Nat := 0
@@ -89,6 +166,29 @@ def collectAllAxioms (env : Environment) (roots : Array Name) : NameSet :=
       | none => pure ()
     return axioms
 
+/-- The problem with a required result, if any: it must be a theorem of a loaded `Vane.*`
+module, with exactly the expected type (compared as expressions, with no unfolding) and only
+standard axioms beneath it. -/
+def checkRequiredResult (res : RequiredResult) : CoreM (Option String) := do
+  let env ← getEnv
+  let some ci := env.find? res.name
+    | return some s!"required result {res.name} was not found in the modules loaded from Vane and {proofsModule}: it was deleted or renamed, or its module is no longer imported from Vane.lean"
+  let some idx := env.getModuleIdxFor? res.name
+    | return some s!"required result {res.name} is not declared in an imported module"
+  let m := env.header.moduleNames[idx.toNat]?.getD .anonymous
+  unless isVaneModule m do
+    return some s!"required result {res.name} is declared in {m}, which is not a Vane module"
+  let .thmInfo _ := ci
+    | return some s!"required result {res.name} ({m}) is not a theorem"
+  unless ci.levelParams.isEmpty && ci.type == res.type do
+    let got ← (Meta.ppExpr ci.type).run'
+    let want ← (Meta.ppExpr res.type).run'
+    return some s!"required result {res.name} ({m}) does not have the expected type\n  declared: {got}\n  expected: {want}"
+  let bad := (← collectAxioms res.name).filter fun a => !standardAxioms.contains a
+  unless bad.isEmpty do
+    return some s!"required result {res.name} ({m}) depends on non-standard axioms {bad.toList}"
+  return none
+
 def audit : CoreM Report := do
   let env ← getEnv
   let modules := env.header.moduleNames
@@ -133,6 +233,10 @@ def audit : CoreM Report := do
   if r.proofsTheorems < minProofTheorems then
     let msg := s!"only {r.proofsTheorems} theorems found in {proofsModule}; expected at least {minProofTheorems}"
     r := { r with errors := r.errors.push msg }
+  for res in requiredResults do
+    r := { r with requiredResults := r.requiredResults + 1 }
+    if let some msg ← checkRequiredResult res then
+      r := { r with errors := r.errors.push msg }
   return r
 
 end Vane.Audit
@@ -146,6 +250,7 @@ def main : IO UInt32 := do
     IO.eprintln s!"[FAIL] proof-audit: {e}"
   if r.errors.isEmpty then
     IO.println s!"[PASS] proof-audit: {r.proofsTheorems} theorems in Vane.Proofs ({r.vaneTheorems} total across Vane.*) verified kernel-clean"
+    IO.println s!"       {r.requiredResults} required result(s) present with the expected type: {Vane.Audit.requiredResults.map (·.name)}"
     IO.println s!"       {r.constants} Vane.* constants checked (no custom axioms, unsafe, implemented_by, or extern); allowed axioms: {Vane.Audit.standardAxioms}"
     return 0
   else
