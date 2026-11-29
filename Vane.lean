@@ -40,3 +40,4 @@ import Vane.Proofs
 import Vane.Spec.Machine
 import Vane.Spec.Semantics
 import Vane.Spec.Frozen
+import Vane.Proofs.Core.PeEmit
