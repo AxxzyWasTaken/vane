@@ -1,6 +1,7 @@
 import Vane.Proofs.Core.Decode
 import Vane.Proofs.Core.EmitSingle
 import Vane.Proofs.Core.PeWrites
+import Vane.Proofs.Core.VerifyPriv
 
 /-!
 # What `compilePe` emits, for every `PeOp`
@@ -203,6 +204,71 @@ theorem peSurface_of_roundTrip (target : Target) (d : TensorDims) (name sym : St
     simp only [fp16Surface, UInt32.toNat_one, Nat.one_mul]
     exact hBatch
 
+/-- What a successful `resolveBarTarget` says about the program descriptor: the slot is in range
+    and its base address reads back; the zero config slot has base `0`, and a surface slot has a
+    non-zero base that the surface lookup resolves to that surface. -/
+theorem resolveBarTarget_elim (info : HwxInfo) (slot : UInt8) (tgt : BarTarget)
+    (h : resolveBarTarget info slot = .ok tgt) :
+    slot.toNat ≤ 63 ∧ ∃ vm, readU64LE info.programDescBytes (16 * (slot.toNat + 1)) = .ok vm ∧
+      (tgt = .configZero → vm = 0) ∧
+      (∀ s, tgt = .surface s → vm ≠ 0 ∧ info.surfaces.find? (fun x => x.sect.addr == vm) = some s) := by
+  unfold resolveBarTarget at h
+  obtain ⟨vm, hvm, h⟩ := except_bind_ok_elim h
+  rw [vResolveBarSlotVmBase_def] at hvm
+  by_cases h63 : slot.toNat > 63
+  · simp [h63, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hvm
+  simp only [h63, ↓reduceIte] at hvm
+  refine ⟨by omega, vm, hvm, ?_⟩
+  by_cases hz : vm = 0
+  · subst hz
+    obtain rfl : BarTarget.configZero = tgt := by simpa [pure, Except.pure] using h
+    exact ⟨fun _ => rfl, fun s hs => by cases hs⟩
+  · have hz' : (vm == 0) = false := by simpa using hz
+    simp only [hz', Bool.false_eq_true, ↓reduceIte] at h
+    cases hf : Array.find? (fun s => s.sect.addr == vm) info.surfaces with
+    | some surf =>
+      rw [hf] at h
+      obtain rfl : BarTarget.surface surf = tgt := by simpa [pure, Except.pure] using h
+      exact ⟨fun hc => (by cases hc), fun s hs => by cases hs; exact ⟨hz, rfl⟩⟩
+    | none =>
+      rw [hf] at h
+      have hNot : tgt ≠ .configZero ∧ ∀ s, tgt ≠ .surface s := by
+        rcases hK : info.kernelSection with _ | k <;> rcases hS : info.scratchSection with _ | sc <;>
+          simp only [hK, hS] at h <;> repeat' split at h
+        all_goals (cases h; first | done | exact ⟨fun hc => (by cases hc), fun s hs => by cases hs⟩)
+      exact ⟨fun hc => absurd hc hNot.1, fun s hs => absurd hs (hNot.2 s)⟩
+
+/-- Surfaces that are each resolved by a BAR slot and have distinct names lie at distinct
+    addresses: `resolveBarTarget` finds a surface by its address. -/
+theorem surfaces_addr_inj (info : HwxInfo) (n : Nat)
+    (hBar : ∀ i, i < n → ∃ slot, resolveBarTarget info slot = .ok (.surface info.surfaces[i]!))
+    (hNames : ∀ i j, i < n → j < n → info.surfaces[i]!.shortName = info.surfaces[j]!.shortName → i = j)
+    (i j : Nat) (hi : i < n) (hj : j < n) (h : info.surfaces[i]!.sect.addr = info.surfaces[j]!.sect.addr) :
+    i = j := by
+  obtain ⟨si, hsi⟩ := hBar i hi
+  obtain ⟨sj, hsj⟩ := hBar j hj
+  obtain ⟨_, vi, _, _, hFi⟩ := resolveBarTarget_elim info si _ hsi
+  obtain ⟨_, vj, _, _, hFj⟩ := resolveBarTarget_elim info sj _ hsj
+  obtain ⟨_, hFi⟩ := hFi _ rfl
+  obtain ⟨_, hFj⟩ := hFj _ rfl
+  have hAi : info.surfaces[i]!.sect.addr = vi := by simpa using Array.find?_some hFi
+  have hAj : info.surfaces[j]!.sect.addr = vj := by simpa using Array.find?_some hFj
+  obtain rfl : vi = vj := hAi.symm.trans (h.trans hAj)
+  exact hNames i j hi hj (congrArg ValidatedSurface.shortName (Option.some.inj (hFi.symm.trans hFj)))
+
+/-- The surfaces of a program have distinct names. -/
+theorem peSurfSpecs_short_inj (op : PeOp) (d : TensorDims) (i j : Nat) (hi : i < (peSurfSpecs op d).length)
+    (hj : j < (peSurfSpecs op d).length) (h : (peSurfSpecs op d)[i].short = (peSurfSpecs op d)[j].short) : i = j := by
+  have hN : ((peSurfSpecs op d).map (·.short)).Nodup := by
+    cases op <;> simp [peSurfSpecs]
+  have hi' : i < ((peSurfSpecs op d).map (·.short)).length := by simpa using hi
+  have hj' : j < ((peSurfSpecs op d).map (·.short)).length := by simpa using hj
+  rw [List.Nodup, List.pairwise_iff_getElem] at hN
+  rcases Nat.lt_trichotomy i j with hlt | heq | hgt
+  · exact absurd (by simpa using h) (hN i j hi' hj' hlt)
+  · exact heq
+  · exact absurd (by simpa using h.symm) (hN j i hj' hi' hgt)
+
 /-- What `emitProgram` did for a PE task: packed its writes into records, encoded the
     `peTaskHeader` for their word count, and emitted and re-validated the container. -/
 theorem emitProgram_pe_elim (target : Target) (op : PeOp) (g : PeGeom) (t : PeTiling)
@@ -323,6 +389,8 @@ structure PeTwoSrcSurfaces (xd zd : TensorDims) (info : HwxInfo) (sX sZ sOut : V
   bar_x : resolveBarTarget info 6 = .ok (.surface sX)
   bar_z : resolveBarTarget info 7 = .ok (.surface sZ)
   bar_output : resolveBarTarget info 8 = .ok (.surface sOut)
+  /-- The two inputs are told apart by their section address. -/
+  addr_ne : sX.sect.addr ≠ sZ.sect.addr
 
 theorem array_eq_pair {α : Type} [Inhabited α] (a : Array α) (h : a.size = 2) : a = #[a[0]!, a[1]!] := by
   apply Array.ext
@@ -356,6 +424,15 @@ theorem addr_nodup (h : PeProgramEmitted target op d t hwx info text task nWords
   rw [← h.writes, List.map_map] at hN
   simpa [Function.comp_def, writeKey] using hN
 
+/-- Distinct surfaces lie at distinct addresses, so a surface is identified by its section
+    address (as `Machine.inputFor` and the verifier look it up). -/
+theorem surf_addr_inj (h : PeProgramEmitted target op d t hwx info text task nWords) (i j : Nat)
+    (hi : i < (peSurfSpecs op d).length) (hj : j < (peSurfSpecs op d).length)
+    (hA : info.surfaces[i]!.sect.addr = info.surfaces[j]!.sect.addr) : i = j :=
+  surfaces_addr_inj info _ (fun i hi => ⟨_, h.surf_bar i hi⟩)
+    (fun i j hi hj hN => peSurfSpecs_short_inj op d i j hi hj
+      (((h.surf_layout i hi).shortName.symm.trans hN).trans (h.surf_layout j hj).shortName)) i j hi hj hA
+
 /-- The two surfaces of a one-source program (`abs`, `square`, chain). -/
 theorem oneSrc (h : PeProgramEmitted target op d t hwx info text task nWords) (hop : op.isTwoSource = false) :
     PeOneSrcSurfaces d info info.surfaces[0]! info.surfaces[1]! := by
@@ -376,7 +453,8 @@ theorem PeProgramEmitted.twoSrc {target : Target} {b : PeBinOp} {xd zd d : Tenso
     PeTwoSrcSurfaces xd zd info info.surfaces[0]! info.surfaces[1]! info.surfaces[2]! :=
   ⟨array_eq_triple _ h.surf_count, h.surf_layout 0 (by simp [peSurfSpecs]), h.surf_layout 1 (by simp [peSurfSpecs]),
     h.surf_layout 2 (by simp [peSurfSpecs]), h.surf_bar 0 (by simp [peSurfSpecs]), h.surf_bar 1 (by simp [peSurfSpecs]),
-    h.surf_bar 2 (by simp [peSurfSpecs])⟩
+    h.surf_bar 2 (by simp [peSurfSpecs]),
+    fun hA => absurd (h.surf_addr_inj 0 1 (by simp [peSurfSpecs]) (by simp [peSurfSpecs]) hA) (by decide)⟩
 
 /-- **What `emitProgram` emits** for the PE task of `op` on `d`: the container round trip and the
     single-task stream round trip applied to `peTaskDesc`. -/

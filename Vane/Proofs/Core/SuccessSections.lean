@@ -26,40 +26,6 @@ open Vane.Pe
 open Vane.Verify
 open Vane.Proofs.HwxRoundTrip
 
-/-- What a successful `resolveBarTarget` says about the program descriptor: the slot is in range
-    and its base address reads back; the zero config slot has base `0`, and a surface slot has a
-    non-zero base that the surface lookup resolves to that surface. -/
-theorem resolveBarTarget_elim (info : HwxInfo) (slot : UInt8) (tgt : BarTarget)
-    (h : resolveBarTarget info slot = .ok tgt) :
-    slot.toNat ≤ 63 ∧ ∃ vm, readU64LE info.programDescBytes (16 * (slot.toNat + 1)) = .ok vm ∧
-      (tgt = .configZero → vm = 0) ∧
-      (∀ s, tgt = .surface s → vm ≠ 0 ∧ info.surfaces.find? (fun x => x.sect.addr == vm) = some s) := by
-  unfold resolveBarTarget at h
-  obtain ⟨vm, hvm, h⟩ := except_bind_ok_elim h
-  rw [vResolveBarSlotVmBase_def] at hvm
-  by_cases h63 : slot.toNat > 63
-  · simp [h63, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hvm
-  simp only [h63, ↓reduceIte] at hvm
-  refine ⟨by omega, vm, hvm, ?_⟩
-  by_cases hz : vm = 0
-  · subst hz
-    obtain rfl : BarTarget.configZero = tgt := by simpa [pure, Except.pure] using h
-    exact ⟨fun _ => rfl, fun s hs => by cases hs⟩
-  · have hz' : (vm == 0) = false := by simpa using hz
-    simp only [hz', Bool.false_eq_true, ↓reduceIte] at h
-    cases hf : Array.find? (fun s => s.sect.addr == vm) info.surfaces with
-    | some surf =>
-      rw [hf] at h
-      obtain rfl : BarTarget.surface surf = tgt := by simpa [pure, Except.pure] using h
-      exact ⟨fun hc => (by cases hc), fun s hs => by cases hs; exact ⟨hz, rfl⟩⟩
-    | none =>
-      rw [hf] at h
-      have hNot : tgt ≠ .configZero ∧ ∀ s, tgt ≠ .surface s := by
-        rcases hK : info.kernelSection with _ | k <;> rcases hS : info.scratchSection with _ | sc <;>
-          simp only [hK, hS] at h <;> repeat' split at h
-        all_goals (cases h; first | done | exact ⟨fun hc => (by cases hc), fun s hs => by cases hs⟩)
-      exact ⟨fun hc => absurd hc hNot.1, fun s hs => absurd hs (hNot.2 s)⟩
-
 /-- Records without BAR slots that encode leave the BAR slot list unchanged. -/
 theorem foldl_recSlotStep_plain (l : List RegRecord) (B : Array UInt8)
     (hNone : ∀ r ∈ l, ∀ k ∈ recKeys r, k.2.2 = none) (hEnc : ∀ r ∈ l, ∃ e, encodeRegRecord r = .ok e) :
