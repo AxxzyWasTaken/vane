@@ -2001,10 +2001,12 @@ private def chooseAutoStripHeightExact
         if worseStreak >= 4 then break
   return best?.map fun (h, _, _) => h
 
-/-- Finalize `compileAneProgram` by running the single-task PE translation validator. -/
-def finalizeAneCompile (aneOut : AneProgram) (cm : CompiledMachineProgram) :
+/-- Finalize `compileAneProgram` by running the single-task PE translation validator against
+    the caller's input program `aneIn` whenever the compiled artifact is a single-task HWX. -/
+def finalizeAneCompile (aneIn aneOut : AneProgram) (cm : CompiledMachineProgram) :
     Except String (AneProgram × CompiledMachineProgram) := do
-  Vane.Backend.ValidatePe.validateSinglePeHwx aneOut cm.hwx cm.info
+  if cm.verifySummary.total == 1 then
+    Vane.Backend.ValidatePe.validateSinglePeHwx aneIn cm.hwx cm.info
   pure (aneOut, cm)
 
 /-- Run the complete L2 → L3 → L4 backend pipeline:
@@ -2021,7 +2023,7 @@ def compileAneProgram
   | .off =>
     let mp ← Vane.Backend.MemoryPlan.planMemory aneSplit
     let cm ← syncAndEmit mp
-    finalizeAneCompile aneSplit cm
+    finalizeAneCompile aneIn aneSplit cm
 
   | .fixed hOut =>
     let aneCasc ← Vane.Backend.Cascade.cascadePass aneSplit {
@@ -2030,7 +2032,7 @@ def compileAneProgram
     }
     let mp ← Vane.Backend.MemoryPlan.planMemory aneCasc
     let cm ← syncAndEmit mp
-    finalizeAneCompile aneCasc cm
+    finalizeAneCompile aneIn aneCasc cm
 
   | .auto =>
     -- 1. If unstripped already fits 100% in L2 (0 B DRAM scratch), keep it unstripped.
@@ -2038,7 +2040,7 @@ def compileAneProgram
     if let .ok mp := unstrippedMpRes then
       if mp.scratchBytes == 0 then
         let cm ← syncAndEmit mp
-        return ← finalizeAneCompile aneSplit cm
+        return ← finalizeAneCompile aneIn aneSplit cm
 
     -- 2. Try automatic spatial H-strip rolling L2 cascade if eligible.
     match Vane.Backend.Cascade.checkHStripEligible aneSplit with
@@ -2067,7 +2069,7 @@ def compileAneProgram
               else
                 throw msg
           if let some res := result? then
-            return ← finalizeAneCompile res.1 res.2
+            return ← finalizeAneCompile aneIn res.1 res.2
     | .error _ =>
       -- 3. Try W/sequence stripping for `H = 1, W = seq_len` blocks when enabled.
       if allowSequenceWStrip then
@@ -2077,11 +2079,11 @@ def compileAneProgram
           if wCasc.stripCount > 1 then
             if let .ok mp := Vane.Backend.MemoryPlan.planMemory wCasc then
               if let .ok cm := syncAndEmit mp then
-                return ← finalizeAneCompile wCasc cm
+                return ← finalizeAneCompile aneIn wCasc cm
 
     -- 4. Fallback: emit unstripped with selective L2 <-> DRAM BAR 3 spilling!
     let mp ← unstrippedMpRes
     let cm ← syncAndEmit mp
-    finalizeAneCompile aneSplit cm
+    finalizeAneCompile aneIn aneSplit cm
 
 end Vane.Backend.SyncAndEmit

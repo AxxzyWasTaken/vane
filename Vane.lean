@@ -46,6 +46,7 @@ import Vane.Frontend.SafeTensors
 import Vane.Frontend.Onnx
 import Vane.Frontend.Lower
 import Vane.Spec.Machine
+import Vane.Spec.PeAneDesc
 import Vane.Spec.FrozenCoreFuse
 import Vane.Spec.FrozenBackendPe
 import Vane.Proofs

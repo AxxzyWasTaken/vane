@@ -3,7 +3,7 @@
 //	lean-guard forbidden [ROOT]   reject proof and trust shortcuts in Lean sources
 //	lean-guard tcb [ROOT]         keep Vane/Verify.lean's import closure inside the TCB
 //	lean-guard evidence [ROOT]    keep Vane/Spec/EVIDENCE.md rows pinned to Vane/Spec/Machine.lean
-//	lean-guard pins [ROOT]        keep every file under Vane/Spec/ at the SHA-256 in spec-pins.sha256
+//	lean-guard pins [ROOT]        keep Vane/Spec/* and pinned IR semantic vocabulary files at spec-pins.sha256
 //	lean-guard selftest           run built-in lexer and scanner self-tests
 //
 // The forbidden and tcb checks inspect code only: comments (-- ..., nested /- ... -/) and the
@@ -33,7 +33,7 @@ const usageText = `Source-level guards for the Lean code, run by ` + "`nix flake
   lean-guard forbidden [ROOT]   reject proof and trust shortcuts in Lean sources
   lean-guard tcb [ROOT]         keep Vane/Verify.lean's import closure inside the TCB
   lean-guard evidence [ROOT]    keep Vane/Spec/EVIDENCE.md rows pinned to Vane/Spec/Machine.lean
-  lean-guard pins [ROOT]        keep every file under Vane/Spec/ at the SHA-256 in spec-pins.sha256
+  lean-guard pins [ROOT]        keep Vane/Spec/* and pinned IR semantic vocabulary files at spec-pins.sha256
   lean-guard selftest           run built-in lexer and scanner self-tests
 
 The forbidden and tcb commands look at code only: comments (` + "`-- ...`" + `, nested ` + "`/- ... -/`" + `) and the
@@ -613,6 +613,30 @@ const (
 	specDir      = "Vane/Spec"
 )
 
+// pinnedVocabFiles lists the IR semantic vocabulary files referenced by frozen IR theorems that
+// must be SHA-256 pinned in spec-pins.sha256 alongside every file under Vane/Spec/.
+var pinnedVocabFiles = []string{
+	"Vane/IR/Graph.lean",
+	"Vane/IR/Semantics.lean",
+	"Vane/IR/Validate.lean",
+}
+
+func isPinnedVocabPath(path string) bool {
+	for _, p := range pinnedVocabFiles {
+		if path == p {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedPinPath(path string) bool {
+	if path != filepath.ToSlash(filepath.Clean(filepath.FromSlash(path))) {
+		return false
+	}
+	return strings.HasPrefix(path, specDir+"/") || isPinnedVocabPath(path)
+}
+
 // pinLineRe matches one `sha256sum` output line: hash, two spaces, path.
 var pinLineRe = regexp.MustCompile(`^([0-9a-f]{64})  (\S+)$`)
 
@@ -627,7 +651,7 @@ func pinTableExists(root string) (bool, error) {
 	return false, err
 }
 
-// parsePins reads the pin table: one `<sha256>  <path>` line per spec file, in the format
+// parsePins reads the pin table: one `<sha256>  <path>` line per pinned file, in the format
 // `sha256sum` writes and `sha256sum -c` reads. Blank lines and lines starting with `#` are
 // ignored. It returns the pinned hash of each path.
 func parsePins(src string) (map[string]string, error) {
@@ -642,8 +666,8 @@ func parsePins(src string) (map[string]string, error) {
 			return nil, fmt.Errorf("%s:%d: expected `<64 lowercase hex digits>  <path>`", pinTablePath, i+1)
 		}
 		sum, path := m[1], m[2]
-		if !strings.HasPrefix(path, specDir+"/") || path != filepath.ToSlash(filepath.Clean(filepath.FromSlash(path))) {
-			return nil, fmt.Errorf("%s:%d: %s is not a file under %s/", pinTablePath, i+1, path, specDir)
+		if !isAllowedPinPath(path) {
+			return nil, fmt.Errorf("%s:%d: %s is not under %s/ or in the pinned semantic vocabulary", pinTablePath, i+1, path, specDir)
 		}
 		if _, dup := pins[path]; dup {
 			return nil, fmt.Errorf("%s:%d: %s is pinned more than once", pinTablePath, i+1, path)
@@ -698,6 +722,15 @@ func cmdPins(root string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "[FAIL] spec-pins: no files found under %s/; refusing to pass an empty check\n", specDir)
 		return 1
 	}
+	for _, rel := range pinnedVocabFiles {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if !isRegularFile(full) {
+			fmt.Fprintf(stderr, "[FAIL] spec-pins: required semantic vocabulary file %s is missing\n", rel)
+			return 1
+		}
+		files = append(files, rel)
+	}
+	sort.Strings(files)
 
 	var errs []string
 	onDisk := make(map[string]bool, len(files))
@@ -715,7 +748,7 @@ func cmdPins(root string, stdout, stderr io.Writer) int {
 		}
 		sum := sha256.Sum256(data)
 		if got := hex.EncodeToString(sum[:]); got != want {
-			errs = append(errs, fmt.Sprintf("%s has SHA-256 %s, but %s pins %s; a spec change must update its pin in the same change", rel, got, pinTablePath, want))
+			errs = append(errs, fmt.Sprintf("%s has SHA-256 %s, but %s pins %s; a spec or semantic vocabulary change must update its pin in the same change", rel, got, pinTablePath, want))
 		}
 	}
 	for rel := range pins {
@@ -730,7 +763,7 @@ func cmdPins(root string, stdout, stderr io.Writer) int {
 	if len(errs) > 0 {
 		return 1
 	}
-	fmt.Fprintf(stdout, "[PASS] spec-pins: %d file(s) under %s/ match %s\n", len(files), specDir, pinTablePath)
+	fmt.Fprintf(stdout, "[PASS] spec-pins: %d file(s) (%s/ + semantic vocabulary) match %s\n", len(files), specDir, pinTablePath)
 	return 0
 }
 
@@ -738,16 +771,22 @@ func cmdPins(root string, stdout, stderr io.Writer) int {
 // failure they must report.
 func selftestGuards() error {
 	const (
-		header = "| Spec file SHA-256 | Suite |\n| --- | --- |\n"
-		model  = "def model := 1\n"
-		other  = "def other := 2\n"
+		header   = "| Spec file SHA-256 | Suite |\n| --- | --- |\n"
+		model    = "def model := 1\n"
+		other    = "def other := 2\n"
+		graphSrc = "def graph := 1\n"
+		valSrc   = "def valid := 1\n"
+		semSrc   = "def sem := 1\n"
 	)
 	sumOf := func(s string) string {
 		sum := sha256.Sum256([]byte(s))
 		return hex.EncodeToString(sum[:])
 	}
 	pin := func(content, rel string) string { return sumOf(content) + "  " + rel + "\n" }
-	goodPins := pin(model, "Vane/Spec/Machine.lean") + pin(other, "Vane/Spec/Other.lean")
+	vocabPins := pin(graphSrc, "Vane/IR/Graph.lean") +
+		pin(semSrc, "Vane/IR/Semantics.lean") +
+		pin(valSrc, "Vane/IR/Validate.lean")
+	goodPins := pin(model, "Vane/Spec/Machine.lean") + pin(other, "Vane/Spec/Other.lean") + vocabPins
 	goodRows := header + "| `" + sumOf(model) + "` | core |\n"
 	twoRows := goodRows + "| `" + sumOf(model) + "` | chain |\n"
 	cases := []struct {
@@ -757,19 +796,23 @@ func selftestGuards() error {
 		wantCode int
 		want     string
 	}{
-		{"pins match", cmdPins, map[string]string{pinTablePath: goodPins}, 0, "[PASS] spec-pins: 2 file(s)"},
+		{"pins match", cmdPins, map[string]string{pinTablePath: goodPins}, 0, "[PASS] spec-pins: 5 file(s)"},
 		{"changed spec file", cmdPins, map[string]string{pinTablePath: goodPins, "Vane/Spec/Other.lean": other + "-- edited\n"}, 1,
 			"Vane/Spec/Other.lean has SHA-256 " + sumOf(other+"-- edited\n")},
-		{"unpinned spec file", cmdPins, map[string]string{pinTablePath: pin(model, "Vane/Spec/Machine.lean")}, 1,
+		{"changed semantic vocabulary file", cmdPins, map[string]string{pinTablePath: goodPins, "Vane/IR/Semantics.lean": semSrc + "-- edited\n"}, 1,
+			"Vane/IR/Semantics.lean has SHA-256 " + sumOf(semSrc+"-- edited\n")},
+		{"unpinned spec file", cmdPins, map[string]string{pinTablePath: pin(model, "Vane/Spec/Machine.lean") + vocabPins}, 1,
 			"Vane/Spec/Other.lean is not pinned in " + pinTablePath},
+		{"unpinned semantic vocabulary file", cmdPins, map[string]string{pinTablePath: pin(model, "Vane/Spec/Machine.lean") + pin(other, "Vane/Spec/Other.lean")}, 1,
+			"Vane/IR/Graph.lean is not pinned in " + pinTablePath},
 		{"pin without file", cmdPins, map[string]string{pinTablePath: goodPins + pin(other, "Vane/Spec/Gone.lean")}, 1,
 			pinTablePath + " pins Vane/Spec/Gone.lean, which does not exist"},
-		{"malformed pin line", cmdPins, map[string]string{pinTablePath: goodPins + "not a pin\n"}, 1, pinTablePath + ":3: expected"},
-		{"pin outside the spec", cmdPins, map[string]string{pinTablePath: goodPins + pin(other, "Vane/Verify.lean")}, 1, "is not a file under Vane/Spec/"},
+		{"malformed pin line", cmdPins, map[string]string{pinTablePath: goodPins + "not a pin\n"}, 1, pinTablePath + ":6: expected"},
+		{"pin outside the spec", cmdPins, map[string]string{pinTablePath: goodPins + pin(other, "Vane/Verify.lean")}, 1, "is not under Vane/Spec/ or in the pinned semantic vocabulary"},
 		{"duplicate pin", cmdPins, map[string]string{pinTablePath: goodPins + pin(other, "Vane/Spec/Other.lean")}, 1, "pinned more than once"},
 		{"empty pin table", cmdPins, map[string]string{pinTablePath: ""}, 1, "is not pinned in " + pinTablePath},
 		{"pinned evidence ledger", cmdPins, map[string]string{pinTablePath: goodPins + pin(twoRows, evidencePath), evidencePath: twoRows}, 0,
-			"[PASS] spec-pins: 3 file(s)"},
+			"[PASS] spec-pins: 6 file(s)"},
 		{"unpinned evidence ledger", cmdPins, map[string]string{pinTablePath: goodPins, evidencePath: twoRows}, 1,
 			evidencePath + " is not pinned in " + pinTablePath},
 		{"evidence row removed", cmdPins, map[string]string{pinTablePath: goodPins + pin(twoRows, evidencePath), evidencePath: goodRows}, 1,
@@ -786,7 +829,13 @@ func selftestGuards() error {
 		if err != nil {
 			return err
 		}
-		files := map[string]string{"Vane/Spec/Machine.lean": model, "Vane/Spec/Other.lean": other}
+		files := map[string]string{
+			"Vane/Spec/Machine.lean": model,
+			"Vane/Spec/Other.lean":   other,
+			"Vane/IR/Graph.lean":     graphSrc,
+			"Vane/IR/Validate.lean":  valSrc,
+			"Vane/IR/Semantics.lean": semSrc,
+		}
 		for rel, content := range tc.files {
 			files[rel] = content
 		}

@@ -52,7 +52,8 @@
       };
 
       # lean-guard tcb inspects Vane/Verify.lean and its allowlisted imports
-      # under Vane/; evidence and pins read Vane/Spec/ and the spec pin table.
+      # under Vane/; evidence and pins read Vane/Spec/, the pinned IR semantic
+      # vocabulary files under Vane/IR/, and the spec pin table.
       tcbSrc = fs.toSource {
         root = ./.;
         fileset = fs.unions [

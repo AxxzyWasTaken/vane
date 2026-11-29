@@ -29,7 +29,8 @@ private def lookupConstCore (g : SSAGraph CoreOp) (v : ValueId) : Option (Tensor
   | _ => none
 
 /-- Helper for `ruleFuseSilu`: check whether `(sigId, xId)` matches `Sigmoid(xId) = sigId`
-    with a single consumer and matching `TensorType`, and if so rewrite node `idx` to `SiLU(xId)`. -/
+    with a single consumer and matching `TensorType` (`sigTy == outTy`), and if so rewrite node
+    `idx` to `SiLU(xId)`. -/
 def siluCheckSide (g : SSAGraph CoreOp) (idx : Nat) (outTy : TensorType)
     (sigId xId : ValueId) : Option (SSAGraph CoreOp) :=
   if g.consumerCount sigId == 1 then
@@ -37,7 +38,7 @@ def siluCheckSide (g : SSAGraph CoreOp) (idx : Nat) (outTy : TensorType)
     | some pnd =>
       match pnd.op, pnd.inputs.toList, pnd.outputs.toList with
       | .lut (.lut .sigmoid), [inId], [(_, sigTy)] =>
-        if inId == xId && sigTy == outTy && g.valueType? xId == some outTy then
+        if inId == xId && sigTy == outTy then
           some (rewriteNodeInPlace g idx (.lut (.lut .silu)) #[xId])
         else none
       | _, _, _ => none
@@ -45,7 +46,7 @@ def siluCheckSide (g : SSAGraph CoreOp) (idx : Nat) (outTy : TensorType)
   else none
 
 /-- Declarative rule: collapse single-consumer `Mul(x, Sigmoid(x))` / `Mul(Sigmoid(x), x)`
-    (with matching `TensorType` across `x`, `Sigmoid(x)`, and `Mul`) into `lut (.lut .silu)`. -/
+    (with matching `TensorType` between `Sigmoid(x)` and `Mul`) into `lut (.lut .silu)`. -/
 def ruleFuseSilu : RewriteRule CoreOp where
   name := "core.fuse_silu"
   apply g :=

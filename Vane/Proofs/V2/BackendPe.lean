@@ -169,74 +169,6 @@ private theorem requireNone_ok {α : Type} {o : Option α} {msg : α → String}
     (h : requireNone o msg = .ok ()) : o = none := by
   unfold requireNone at h; cases o with | some _ => cases h | none => rfl
 
-private def descToKind : SinglePeAneDesc → SinglePeKind
-  | .abs d => .abs d
-  | .square d => .square d
-  | .chain d ins b sc => .chain d ins b sc
-  | .binary op rev dx dz => .binary op rev dx dz (bcastDims dx dz)
-
-private theorem parseDims4D?_eq (sh : Array Nat) : parseDims4D? sh = parseSinglePeShape? sh := rfl
-private theorem bcastCompatible_eq (dx dz dout : TensorDims) :
-    bcastCompatible dx dz dout = checkBcastDims dx dz dout := rfl
-
-private theorem extractSinglePe_of_spec {aneOut : AneProgram} {desc : SinglePeAneDesc}
-    (h : extractSinglePeAne? aneOut = some desc) :
-    extractSinglePe? aneOut = some (descToKind desc) := by
-  unfold extractSinglePeAne? at h
-  unfold extractSinglePe?
-  split at h
-  · cases h
-  · rename_i hdon; simp only [hdon]
-    split at h
-    · rename_i nd outId hnd hout; simp only [hnd, hout]
-      split at h
-      · rename_i outId' outTy hndo; simp only [hndo]
-        split at h
-        · cases h
-        · rename_i hid; simp only [hid]
-          split at h
-          · cases h
-          · rename_i outDims hsh; simp only [parseDims4D?_eq, hsh]
-            split at h
-            · rename_i op _ hop; simp only [hop]
-              split at h
-              · rename_i inId _ inTy inId' hins hni; simp only [hins, hni]
-                split at h
-                · cases h
-                · rename_i hi; simp only [hi]
-                  split at h
-                  · rename_i inDims hinSh; simp only [hinSh]
-                    split at h
-                    · cases h
-                    · rename_i hd; simp only [hd]
-                      cases op <;> cases h <;> rfl
-                  · cases h
-              · cases h
-            · rename_i op rev _ hop; simp only [hop]
-              split at h
-              · rename_i xId _ xTy zId _ zTy xId' zId' hins hni; simp only [hins, hni]
-                split at h
-                · cases h
-                · rename_i hchk; simp only [hchk]
-                  split at h
-                  · rename_i xDims zDims hxSh hzSh; simp only [hxSh, hzSh]
-                    split at h
-                    · rename_i hbc; simp only [bcastCompatible_eq, hbc, ↓reduceIte]
-                      cases h
-                      have houtEq : outDims = bcastDims xDims zDims := by
-                        unfold checkBcastDims at hbc
-                        simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hbc
-                        rcases hbc with ⟨⟨⟨⟨⟨⟨⟨⟨hoc, hoh⟩, how⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
-                        cases outDims; simp only [bcastDims, TensorDims.mk.injEq] at hoc hoh how ⊢
-                        exact ⟨hoc, hoh, how⟩
-                      rw [houtEq]; rfl
-                    · cases h
-                  · cases h
-              · cases h
-            · cases h
-      · cases h
-    · cases h
-
 private theorem checkChainReg_sound {α : Type} [PeScalar α]
     {ws : Array DecodedWrite} {addr : Nat} {expected : Option UInt16} {name : String}
     (h : checkChainReg ws addr expected name = .ok ()) :
@@ -319,7 +251,7 @@ private theorem checkExpectedPort_elim {s : ValidatedSurface} {p : Machine.Port}
   have hplane := beq_iff_eq.mp (guardOk_ok hplane)
   have hspan := beq_iff_eq.mp (guardOk_ok hspan)
   refine ⟨hcp, ?_, hspan⟩
-  cases p; simp only at hbase hrow hplane; rw [hbase, hrow, hplane]; rfl
+  cases p; simp only at hbase hrow hplane; rw [hbase, hrow, hplane]
 
 -- ============================================================================
 -- 3. Soundness of `validateOneSrc`, `validateTwoSrc`, and `validateSinglePeHwx`
@@ -484,8 +416,7 @@ private theorem validateTwoSrc_sound {α : Type} [PeScalar α]
     have hzip : (#[in0, in1]).zip #[surfaceOf dx x, surfaceOf dz z] =
         #[(in0, surfaceOf dx x), (in1, surfaceOf dz z)] := by simp [Array.zip]
     rw [hzip]
-    simp [surfaceOf_size, hSpan0, hSpan1, peSurfSpan, surfSpan, surfPlane, surfRow,
-      pePlaneStride, peRowStride]
+    simp [surfaceOf_size, hSpan0, hSpan1]
   have hInp1 : Machine.inputFor (info.surfaces.filter (·.direction == .input))
       #[surfaceOf dx x, surfaceOf dz z] s1 =
       .ok (if rev then surfaceOf dz z else surfaceOf dx x) := by
@@ -557,17 +488,17 @@ private theorem validateTwoSrc_sound {α : Type} [PeScalar α]
     cases rev <;> rfl
 
 private theorem validateSinglePeHwx_sound_desc
-    (aneOut : AneProgram) (hwx : ByteArray) (info : HwxInfo)
+    (aneIn : AneProgram) (hwx : ByteArray) (info : HwxInfo)
     (desc : SinglePeAneDesc) (hValid : desc.Valid)
-    (hKind : extractSinglePe? aneOut = some (descToKind desc))
-    (hVal : validateSinglePeHwx aneOut hwx info = .ok ()) :
+    (hDesc : extractSinglePeAne? aneIn = some desc)
+    (hVal : validateSinglePeHwx aneIn hwx info = .ok ()) :
     ∀ {α : Type} [PeScalar α] (xs : desc.Inputs α),
       ∃ y, Machine.run hwx info (desc.inputSurfaces xs) = .ok #[y] ∧
         ∀ (ch : Fin desc.outDims.c) (r : Fin desc.outDims.h) (col : Fin desc.outDims.w),
           elem desc.outDims y ch r col = desc.sem hValid xs ch r col := by
   intro α inst xs
   unfold validateSinglePeHwx at hVal
-  rw [hKind] at hVal
+  rw [hDesc] at hVal
   obtain ⟨text, hSlice, hVal⟩ := except_bind_ok hVal
   obtain ⟨tasks, hDecode, hVal⟩ := except_bind_ok hVal
   obtain ⟨task, hT0, hVal⟩ := except_bind_ok hVal; have hT0 := requireSome_ok hT0
@@ -580,7 +511,6 @@ private theorem validateSinglePeHwx_sound_desc
   obtain ⟨mode, hModeDec, hVal⟩ := except_bind_ok hVal
   cases desc with
   | abs d =>
-    simp only [descToKind] at hVal
     obtain ⟨_, hMode, hVal⟩ := except_bind_ok hVal; have hMode := beq_iff_eq.mp (guardOk_ok hMode)
     obtain ⟨wOp, hOp, hVal⟩ := except_bind_ok hVal; have hOp := requireSome_ok hOp
     obtain ⟨_, hOpV, hVal⟩ := except_bind_ok hVal; have hOpV := beq_iff_eq.mp (guardOk_ok hOpV)
@@ -594,7 +524,6 @@ private theorem validateSinglePeHwx_sound_desc
       beq_self_eq_true, bind, Except.bind, SinglePeAneDesc.inputSurfaces]
     exact hyRun
   | square d =>
-    simp only [descToKind] at hVal
     obtain ⟨_, hMode, hVal⟩ := except_bind_ok hVal; have hMode := beq_iff_eq.mp (guardOk_ok hMode)
     obtain ⟨wOp, hOp, hVal⟩ := except_bind_ok hVal; have hOp := requireSome_ok hOp
     obtain ⟨_, hOpV, hVal⟩ := except_bind_ok hVal; have hOpV := beq_iff_eq.mp (guardOk_ok hOpV)
@@ -609,7 +538,6 @@ private theorem validateSinglePeHwx_sound_desc
       beq_self_eq_true, bind, Except.bind, SinglePeAneDesc.inputSurfaces]
     exact hyRun
   | chain d inScale bias scale =>
-    simp only [descToKind] at hVal
     obtain ⟨_, hMode, hVal⟩ := except_bind_ok hVal; have hMode := beq_iff_eq.mp (guardOk_ok hMode)
     obtain ⟨_, hNoOpB, hVal⟩ := except_bind_ok hVal; have hNoOpB := requireNone_ok hNoOpB
     obtain ⟨_, hAnyConst, hVal⟩ := except_bind_ok hVal; have hAnyConst := guardOk_ok hAnyConst
@@ -640,7 +568,6 @@ private theorem validateSinglePeHwx_sound_desc
       bind, Except.bind, SinglePeAneDesc.inputSurfaces]
     exact hyRun
   | binary binOp rev dx dz =>
-    simp only [descToKind] at hVal
     obtain ⟨_, hMode, hVal⟩ := except_bind_ok hVal; have hMode := beq_iff_eq.mp (guardOk_ok hMode)
     obtain ⟨y, hyRun, hyElem⟩ := validateTwoSrc_sound info task.writes binOp rev dx dz
       hValid.1 hValid.2 hVal xs.1 xs.2
@@ -652,78 +579,88 @@ private theorem validateSinglePeHwx_sound_desc
     exact hyRun
 
 /-- Reusable Translation Validator soundness theorem: whenever `validateSinglePeHwx` accepts
-    `(aneOut, hwx, info)` and `aneOut` is a `SinglePeAneProgram`, `Machine.run` succeeds and
+    `(aneIn, hwx, info)` and `aneIn` is a `SinglePeAneProgram`, `Machine.run` succeeds and
     computes `peAneSem` at every coordinate. -/
 theorem validateSinglePeHwx_sound
-    (aneOut : AneProgram) (hwx : ByteArray) (info : HwxInfo)
-    (hVal : validateSinglePeHwx aneOut hwx info = .ok ())
-    (h : SinglePeAneProgram aneOut) :
-    ∀ {α : Type} [PeScalar α] (xs : PeAneInputs α aneOut h),
-      ∃ y, Machine.run hwx info (peAneInputSurfaces aneOut h xs) = .ok #[y] ∧
-        ∀ (ch : Fin (peAneOutDims aneOut h).c) (r : Fin (peAneOutDims aneOut h).h)
-          (col : Fin (peAneOutDims aneOut h).w),
-          elem (peAneOutDims aneOut h) y ch r col = peAneSem aneOut h xs ch r col :=
-  validateSinglePeHwx_sound_desc aneOut hwx info
-    (singlePeAneDesc aneOut h) (singlePeAneDesc_valid aneOut h)
-    (extractSinglePe_of_spec (Option.some_get h).symm) hVal
+    (aneIn : AneProgram) (hwx : ByteArray) (info : HwxInfo)
+    (hVal : validateSinglePeHwx aneIn hwx info = .ok ())
+    (h : SinglePeAneProgram aneIn) :
+    ∀ {α : Type} [PeScalar α] (xs : PeAneInputs α aneIn h),
+      ∃ y, Machine.run hwx info (peAneInputSurfaces aneIn h xs) = .ok #[y] ∧
+        ∀ (ch : Fin (peAneOutDims aneIn h).c) (r : Fin (peAneOutDims aneIn h).h)
+          (col : Fin (peAneOutDims aneIn h).w),
+          elem (peAneOutDims aneIn h) y ch r col = peAneSem aneIn h xs ch r col :=
+  validateSinglePeHwx_sound_desc aneIn hwx info
+    (singlePeAneDesc aneIn h) (singlePeAneDesc_valid aneIn h)
+    (Option.some_get h).symm hVal
 
 -- ============================================================================
 -- 4. `compileAneProgram` Validation Gate & End-to-End `S_c2_pe`
 -- ============================================================================
 
 private theorem finalizeAneCompile_sound
-    {a aneOut : AneProgram} {c cm : CompiledMachineProgram}
-    (h : finalizeAneCompile a c = .ok (aneOut, cm)) :
-    validateSinglePeHwx aneOut cm.hwx cm.info = .ok () := by
+    {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
+    (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm))
+    (htot : cm.verifySummary.total = 1) :
+    validateSinglePeHwx aneIn cm.hwx cm.info = .ok () := by
   unfold finalizeAneCompile at h
-  obtain ⟨_, hVal, hPure⟩ := except_bind_ok h
-  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPure
-  rcases hPure with ⟨rfl, rfl⟩
-  exact hVal
+  split at h
+  · obtain ⟨_, hVal, hPure⟩ := except_bind_ok h
+    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPure
+    rcases hPure with ⟨rfl, rfl⟩
+    exact hVal
+  · next hne =>
+    dsimp only at h
+    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+    rcases h with ⟨rfl, rfl⟩
+    simp [htot] at hne
 
-/-- Every `.ok (aneOut, cm)` returned by `compileAneProgram` has passed `validateSinglePeHwx`. -/
+/-- Every single-task `.ok (aneOut, cm)` returned by `compileAneProgram aneIn` has passed
+    `validateSinglePeHwx` against the caller's input program `aneIn`. -/
 theorem compileAneProgram_validated
     (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
     (aneOut : AneProgram) (cm : CompiledMachineProgram)
-    (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm)) :
-    validateSinglePeHwx aneOut cm.hwx cm.info = .ok () := by
+    (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm))
+    (htot : cm.verifySummary.total = 1) :
+    validateSinglePeHwx aneIn cm.hwx cm.info = .ok () := by
   unfold compileAneProgram at h
   obtain ⟨aneSplit, _, h⟩ := except_bind_ok h
   cases stripMode with
   | off =>
     obtain ⟨_, _, h⟩ := except_bind_ok h
     obtain ⟨_, _, h⟩ := except_bind_ok h
-    exact finalizeAneCompile_sound h
+    exact finalizeAneCompile_sound h htot
   | fixed hOut =>
     obtain ⟨_, _, h⟩ := except_bind_ok h
     obtain ⟨_, _, h⟩ := except_bind_ok h
     obtain ⟨_, _, h⟩ := except_bind_ok h
-    exact finalizeAneCompile_sound h
+    exact finalizeAneCompile_sound h htot
   | auto =>
     dsimp only at h
     repeat
       first
-        | exact finalizeAneCompile_sound h
+        | exact finalizeAneCompile_sound h htot
         | (obtain ⟨_, _, h⟩ := except_bind_ok h)
         | split at h
 
 /-- End-to-end soundness of C2's `compileAneProgram` for single-task PE elementwise programs. -/
 theorem backend_pe_sound : Vane.Spec.S_c2_pe := by
-  intro aneIn stripMode allowW aneOut cm hComp hSingle α _ xs
-  exact validateSinglePeHwx_sound aneOut cm.hwx cm.info
-    (compileAneProgram_validated aneIn stripMode allowW aneOut cm hComp) hSingle xs
+  intro aneIn stripMode allowW aneOut cm hComp htot hSingle α _ xs
+  exact validateSinglePeHwx_sound aneIn cm.hwx cm.info
+    (compileAneProgram_validated aneIn stripMode allowW aneOut cm hComp htot) hSingle xs
 
 /-- Unfolded form of `backend_pe_sound` (registered in `Test/Audit.lean`). -/
 theorem s_c2_pe_unfolded :
     ∀ (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
       (aneOut : AneProgram) (cm : CompiledMachineProgram),
       compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm) →
-      (h : SinglePeAneProgram aneOut) →
-      ∀ {α : Type} [PeScalar α] (xs : PeAneInputs α aneOut h),
-        ∃ y, Machine.run cm.hwx cm.info (peAneInputSurfaces aneOut h xs) = .ok #[y] ∧
-          ∀ (ch : Fin (peAneOutDims aneOut h).c) (r : Fin (peAneOutDims aneOut h).h)
-            (col : Fin (peAneOutDims aneOut h).w),
-            elem (peAneOutDims aneOut h) y ch r col = peAneSem aneOut h xs ch r col :=
+      cm.verifySummary.total = 1 →
+      (h : SinglePeAneProgram aneIn) →
+      ∀ {α : Type} [PeScalar α] (xs : PeAneInputs α aneIn h),
+        ∃ y, Machine.run cm.hwx cm.info (peAneInputSurfaces aneIn h xs) = .ok #[y] ∧
+          ∀ (ch : Fin (peAneOutDims aneIn h).c) (r : Fin (peAneOutDims aneIn h).h)
+            (col : Fin (peAneOutDims aneIn h).w),
+            elem (peAneOutDims aneIn h) y ch r col = peAneSem aneIn h xs ch r col :=
   backend_pe_sound
 
 end Vane.Proofs.V2

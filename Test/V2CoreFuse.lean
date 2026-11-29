@@ -90,8 +90,8 @@ def runV2CoreFuseTests (parallel : Bool := true) : IO (Array TestResult) := do
       throw s!"expected mul preserved, got {g'.nodes[1]!.op.pretty}"
   ))
 
-  -- 4. SiLU negative: type/shape mismatch guard (mul outTy != x type or sig type)
-  tasks := tasks.push (fun () => checkOk "v2 corefuse: SiLU rejects mismatched mul/x/sig types" (do
+  -- 4. SiLU negative: type/shape mismatch guard (sigTy != outTy)
+  tasks := tasks.push (fun () => checkOk "v2 corefuse: SiLU rejects mismatched sig/mul types" (do
     let gShape : SSAGraph CoreOp := {
       target := .h17
       inputs := #[(0, "x", ty4d)]
@@ -109,9 +109,9 @@ def runV2CoreFuseTests (parallel : Bool := true) : IO (Array TestResult) := do
 
     let gDtype : SSAGraph CoreOp := {
       target := .h17
-      inputs := #[(0, "x", ty4dF32)]
+      inputs := #[(0, "x", ty4d)]
       nodes := #[
-        { name := "sig", op := .lut (.lut .sigmoid), inputs := #[0], outputs := #[(1, ty4d)] },
+        { name := "sig", op := .lut (.lut .sigmoid), inputs := #[0], outputs := #[(1, ty4dF32)] },
         { name := "mul", op := .elemBinary .mul, inputs := #[0, 1], outputs := #[(2, ty4d)] }
       ]
       outputs := #[2]

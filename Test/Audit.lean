@@ -18,12 +18,15 @@ re-elaboration) and checks, for every constant defined in a `Vane.*` module:
 The audit fails closed: it requires `Vane.Proofs` to be loaded and at least
 `minProofTheorems` user-declared theorems to be checked in it.
 
-It also checks the named results in `requiredResults`: each must exist among the
-modules loaded from `Vane` and `Vane.Proofs` (the modules `leanchecker` replays),
-be a theorem, have exactly the expected type, and depend only on the standard
-axioms. This file imports the modules that state those types, so the expected
-types are elaborated when the audit is built and do not depend on what
-`Vane.lean` imports.
+It also checks:
+1. the named results in `requiredResults`: each must exist among the modules
+   loaded from `Vane` and `Vane.Proofs` (the modules `leanchecker` replays),
+   be a theorem, have exactly the expected type, and depend only on the standard
+   axioms;
+2. the structural FNV-1a body/constructor hashes in `requiredDefHashes`: each
+   listed spec and semantic-vocabulary constant must exist in a loaded `Vane.*`
+   module and match its pinned elaborated `Expr` hash, so gutting a spec or
+   vocabulary definition fails the audit even if `spec-pins.sha256` is regenerated.
 -/
 
 open Lean
@@ -35,7 +38,7 @@ def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
 /-- Lower bound on user-declared theorems in `Vane.Proofs`; guards against an
 empty or truncated audit passing silently. -/
-def minProofTheorems : Nat := 736
+def minProofTheorems : Nat := 733
 
 def proofsModule : Name := `Vane.Proofs
 
@@ -96,6 +99,98 @@ def quoteExpr : Expr → Except String Expr
   | .fvar _ => throw "free variable"
   | .mvar _ => throw "metavariable"
 
+/-- Deterministic 64-bit FNV-1a structural hash over elaborated Lean `Expr`s. -/
+def fnvOffset : UInt64 := 0xcbf29ce484222325
+def fnvPrime : UInt64 := 0x100000001b3
+
+def fnvByte (h : UInt64) (b : UInt8) : UInt64 :=
+  (h ^^^ b.toUInt64) * fnvPrime
+
+def fnvNatAux (h : UInt64) (k : Nat) : UInt64 :=
+  if _ : k < 256 then fnvByte h k.toUInt8
+  else fnvNatAux (fnvByte h (k % 256).toUInt8) (k / 256)
+termination_by k
+
+def fnvNat (h : UInt64) (n : Nat) : UInt64 :=
+  fnvByte (fnvNatAux (fnvByte h 0xfe) n) 0xff
+
+def fnvString (h : UInt64) (s : String) : UInt64 :=
+  let bytes := s.toUTF8
+  bytes.foldl fnvByte (fnvNat h bytes.size)
+
+def fnvName (h : UInt64) : Name → UInt64
+  | .anonymous => fnvByte h 0x00
+  | .str p s => fnvString (fnvName (fnvByte h 0x01) p) s
+  | .num p n => fnvNat (fnvName (fnvByte h 0x02) p) n
+
+def fnvLevel (h : UInt64) : Level → UInt64
+  | .zero => fnvByte h 0x10
+  | .succ l => fnvLevel (fnvByte h 0x11) l
+  | .max a b => fnvLevel (fnvLevel (fnvByte h 0x12) a) b
+  | .imax a b => fnvLevel (fnvLevel (fnvByte h 0x13) a) b
+  | .param n => fnvName (fnvByte h 0x14) n
+  | .mvar id => fnvName (fnvByte h 0x15) id.name
+
+def fnvBinderInfo (h : UInt64) : BinderInfo → UInt64
+  | .default => fnvByte h 0x20
+  | .implicit => fnvByte h 0x21
+  | .strictImplicit => fnvByte h 0x22
+  | .instImplicit => fnvByte h 0x23
+
+def fnvLiteral (h : UInt64) : Literal → UInt64
+  | .natVal n => fnvNat (fnvByte h 0x30) n
+  | .strVal s => fnvString (fnvByte h 0x31) s
+
+def fnvExpr (h : UInt64) : Expr → UInt64
+  | .bvar i => fnvNat (fnvByte h 0x40) i
+  | .fvar id => fnvName (fnvByte h 0x41) id.name
+  | .mvar id => fnvName (fnvByte h 0x42) id.name
+  | .sort l => fnvLevel (fnvByte h 0x43) l
+  | .const n ls => ls.foldl fnvLevel (fnvNat (fnvName (fnvByte h 0x44) n) ls.length)
+  | .app f a => fnvExpr (fnvExpr (fnvByte h 0x45) f) a
+  | .lam n t b bi => fnvBinderInfo (fnvExpr (fnvExpr (fnvName (fnvByte h 0x46) n) t) b) bi
+  | .forallE n t b bi => fnvBinderInfo (fnvExpr (fnvExpr (fnvName (fnvByte h 0x47) n) t) b) bi
+  | .letE n t v b nondep =>
+    fnvByte (fnvExpr (fnvExpr (fnvExpr (fnvName (fnvByte h 0x48) n) t) v) b) (if nondep then 1 else 0)
+  | .lit l => fnvLiteral (fnvByte h 0x49) l
+  | .mdata _ e => fnvExpr h e
+  | .proj s i e => fnvExpr (fnvNat (fnvName (fnvByte h 0x4a) s) i) e
+
+def hashExpr (e : Expr) : UInt64 :=
+  fnvExpr fnvOffset e
+
+/-- Hash a definition's elaborated type + body, or an inductive/structure's type + constructor types. -/
+def hashConst (env : Environment) (ci : ConstantInfo) : Except String UInt64 :=
+  match ci with
+  | .defnInfo v =>
+    let h := fnvByte fnvOffset 0x81
+    let h := v.levelParams.foldl fnvName (fnvNat h v.levelParams.length)
+    let h := fnvExpr h v.type
+    let h := fnvExpr h v.value
+    .ok h
+  | .inductInfo v => do
+    let mut h := fnvByte fnvOffset 0x82
+    h := v.levelParams.foldl fnvName (fnvNat h v.levelParams.length)
+    h := fnvExpr h v.type
+    h := fnvNat h v.ctors.length
+    for ctor in v.ctors do
+      h := fnvName h ctor
+      match env.find? ctor with
+      | some (.ctorInfo c) => h := fnvExpr h c.type
+      | _ => throw s!"constructor {ctor} missing from environment"
+    pure h
+  | _ => .error "expected a definition or inductive declaration"
+
+def hexU64 (v : UInt64) : String :=
+  let digits := "0123456789abcdef".toList.toArray
+  Id.run do
+    let mut s := "0x"
+    for i in [:16] do
+      let shift := (15 - i) * 4
+      let nib := ((v >>> shift.toUInt64) &&& 0xf).toNat
+      s := s.push (digits.getD nib '0')
+    return s
+
 /-- `required% Full.Name : type` is the `RequiredResult` for the theorem `Full.Name`. The type is
 elaborated here, when the audit is built; the theorem itself is looked up when the audit runs, so a
 missing theorem is an audit failure rather than a build failure of the audit. -/
@@ -116,7 +211,8 @@ open Elab Term in
 the module that states its type if this file does not already). -/
 def requiredResults : List RequiredResult := [
   required% Vane.Proofs.V2.coreFuse_spike :
-    Vane.Spec.CoreFuseLawsInhabited ∧ Vane.Spec.S_fuseSiluCore ∧ Vane.Spec.S_fuseConvActCore,
+    Vane.Spec.CoreFuseLawsInhabited ∧ Vane.Spec.S_fuseSiluCore ∧ Vane.Spec.S_fuseConvActCore ∧
+      Vane.Spec.WF_fuseSiluCore ∧ Vane.Spec.WF_fuseConvActCore,
   required% Vane.Proofs.V2.s_fuseSiluCore_unfolded :
     ∀ {α : Type} (sem : Vane.IR.OpSemantics Vane.IR.CoreOp α),
       Vane.Spec.SiluFusionLaw sem →
@@ -134,18 +230,47 @@ def requiredResults : List RequiredResult := [
     ∀ (aneIn : Vane.Ane.AneProgram) (stripMode : Vane.Ane.StripMode) (allowW : Bool)
       (aneOut : Vane.Ane.AneProgram) (cm : Vane.Backend.SyncAndEmit.CompiledMachineProgram),
       Vane.Backend.SyncAndEmit.compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm) →
-      (h : Vane.Spec.SinglePeAneProgram aneOut) →
-      ∀ {α : Type} [Vane.Spec.Machine.PeScalar α] (xs : Vane.Spec.PeAneInputs α aneOut h),
-        ∃ y, Vane.Spec.Machine.run cm.hwx cm.info (Vane.Spec.peAneInputSurfaces aneOut h xs) = .ok #[y] ∧
-          ∀ (ch : Fin (Vane.Spec.peAneOutDims aneOut h).c)
-            (r : Fin (Vane.Spec.peAneOutDims aneOut h).h)
-            (col : Fin (Vane.Spec.peAneOutDims aneOut h).w),
-            Vane.Spec.elem (Vane.Spec.peAneOutDims aneOut h) y ch r col =
-              Vane.Spec.peAneSem aneOut h xs ch r col
+      cm.verifySummary.total = 1 →
+      (h : Vane.Spec.SinglePeAneProgram aneIn) →
+      ∀ {α : Type} [Vane.Spec.Machine.PeScalar α] (xs : Vane.Spec.PeAneInputs α aneIn h),
+        ∃ y, Vane.Spec.Machine.run cm.hwx cm.info (Vane.Spec.peAneInputSurfaces aneIn h xs) = .ok #[y] ∧
+          ∀ (ch : Fin (Vane.Spec.peAneOutDims aneIn h).c)
+            (r : Fin (Vane.Spec.peAneOutDims aneIn h).h)
+            (col : Fin (Vane.Spec.peAneOutDims aneIn h).w),
+            Vane.Spec.elem (Vane.Spec.peAneOutDims aneIn h) y ch r col =
+              Vane.Spec.peAneSem aneIn h xs ch r col
+]
+
+/-- Pinned structural FNV-1a hashes of spec and semantic-vocabulary definitions/structures
+reachable from `requiredResults`. -/
+def requiredDefHashes : List (Name × UInt64) := [
+  (`Vane.Spec.SiluFusionLaw,         0x6225eac0996e6e83),
+  (`Vane.Spec.ConvActFusionLaw,      0xc837049ce4ff80be),
+  (`Vane.Spec.CoreFuseLawsInhabited, 0xab2813c7a3686ab2),
+  (`Vane.Spec.S_fuseSiluCore,        0xf8238630575ed02d),
+  (`Vane.Spec.S_fuseConvActCore,     0x72071988c9114d63),
+  (`Vane.Spec.WF_fuseSiluCore,       0x7a9f5cf05b6a5ba3),
+  (`Vane.Spec.WF_fuseConvActCore,    0xbe9d8887851e8a35),
+  (`Vane.Spec.SinglePeAneProgram,    0x5005389774f3b255),
+  (`Vane.Spec.extractSinglePeAne?,   0x1ca461ada0f2dd67),
+  (`Vane.Spec.peAneSem,              0x5b4f590ee3e6f14e),
+  (`Vane.Spec.SinglePeAneDesc.sem,   0xcb8a1446e9f11439),
+  (`Vane.Spec.peChainSem,            0x57046794b0bcae22),
+  (`Vane.Spec.peBinarySem,           0x6b874424f2cf25e7),
+  (`Vane.Spec.elem,                  0x071dae55db162a4c),
+  (`Vane.Spec.surfaceOf,             0xa43364356f2e35d8),
+  (`Vane.Spec.S_c2_pe,               0x7894b01b81fcf4cc),
+  (`Vane.IR.SemRefines,              0x355acc36ef80e3fb),
+  (`Vane.IR.WellFormed,              0xe79df6d1197df6b0),
+  (`Vane.IR.evalGraphOutputs,        0xbbd7b72ce8e5516e),
+  (`Vane.IR.evalGraph,               0x4511ab479d0776d0),
+  (`Vane.IR.evalNodes,               0x88e01bb2ed537f47),
+  (`Vane.IR.evalNode,                0x192ed916e93b72f2)
 ]
 
 structure Report where
   requiredResults : Nat := 0
+  requiredDefs : Nat := 0
   proofsTheorems : Nat := 0
   vaneTheorems : Nat := 0
   constants : Nat := 0
@@ -215,6 +340,24 @@ def checkRequiredResult (res : RequiredResult) : CoreM (Option String) := do
     return some s!"required result {res.name} ({m}) depends on non-standard axioms {bad.toList}"
   return none
 
+/-- Verify that a required spec/vocabulary constant exists in a loaded `Vane.*` module and its
+elaborated definition body (or structure constructors) matches the pinned structural FNV-1a hash. -/
+def checkRequiredDefHash (name : Name) (want : UInt64) : CoreM (Option String) := do
+  let env ← getEnv
+  let some ci := env.find? name
+    | return some s!"required def {name} was not found in the modules loaded from Vane and {proofsModule}"
+  let some idx := env.getModuleIdxFor? name
+    | return some s!"required def {name} is not declared in an imported module"
+  let m := env.header.moduleNames[idx.toNat]?.getD .anonymous
+  unless isVaneModule m do
+    return some s!"required def {name} is declared in {m}, which is not a Vane module"
+  match hashConst env ci with
+  | .error e => return some s!"required def {name} ({m}): {e}"
+  | .ok got =>
+    if got != want then
+      return some s!"required def {name} ({m}) structural hash mismatch: got {hexU64 got}, expected {hexU64 want}"
+    return none
+
 def audit : CoreM Report := do
   let env ← getEnv
   let modules := env.header.moduleNames
@@ -263,6 +406,10 @@ def audit : CoreM Report := do
     r := { r with requiredResults := r.requiredResults + 1 }
     if let some msg ← checkRequiredResult res then
       r := { r with errors := r.errors.push msg }
+  for (name, wantHash) in requiredDefHashes do
+    r := { r with requiredDefs := r.requiredDefs + 1 }
+    if let some msg ← checkRequiredDefHash name wantHash then
+      r := { r with errors := r.errors.push msg }
   return r
 
 end Vane.Audit
@@ -277,6 +424,7 @@ def main : IO UInt32 := do
   if r.errors.isEmpty then
     IO.println s!"[PASS] proof-audit: {r.proofsTheorems} theorems in Vane.Proofs ({r.vaneTheorems} total across Vane.*) verified kernel-clean"
     IO.println s!"       {r.requiredResults} required result(s) present with the expected type: {Vane.Audit.requiredResults.map (·.name)}"
+    IO.println s!"       {r.requiredDefs} required spec/vocabulary definition hash(es) verified"
     IO.println s!"       {r.constants} Vane.* constants checked (no custom axioms, unsafe, implemented_by, or extern); allowed axioms: {Vane.Audit.standardAxioms}"
     return 0
   else

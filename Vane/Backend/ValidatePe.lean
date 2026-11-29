@@ -7,6 +7,7 @@ import Vane.Verify
 import Vane.Pe
 import Vane.Ane.Types
 import Vane.Spec.Machine
+import Vane.Spec.PeAneDesc
 
 /-!
 # Translation validator for single-task Planar Engine programs
@@ -15,7 +16,9 @@ Checks that an HWX binary emitted by the C2 backend for a single-node Planar Eng
 (unary `abs`/`square`/`chain`, or two-source `add`/`sub`/`mul`/`max`/`min` with `rev` and
 per-axis broadcast) decodes to the exact PE task expected by `Vane.Spec.Machine.run`.
 
-Outside the 5-module verifier TCB (`Vane/Verify.lean` does not import this module).
+Shares `Vane.Spec.extractSinglePeAne?` and `Vane.Spec.SinglePeAneDesc` directly from
+`Vane/Spec/PeAneDesc.lean`. Outside the 5-module verifier TCB (`Vane/Verify.lean` does not import
+this module).
 -/
 
 namespace Vane.Backend.ValidatePe
@@ -29,18 +32,6 @@ open Vane.Verify
 open Vane.Pe
 open Vane.Ane
 open Vane.Spec
-
-/-- Surface row stride in bytes for fp16 layout (`alignUp (2 * W) 64`). -/
-def peRowStride (d : TensorDims) : Nat :=
-  alignUp (2 * d.w) 64
-
-/-- Surface plane stride in bytes for fp16 layout (`H * peRowStride d`). -/
-def pePlaneStride (d : TensorDims) : Nat :=
-  d.h * peRowStride d
-
-/-- Total surface byte span for fp16 layout (`C * pePlaneStride d`). -/
-def peSurfSpan (d : TensorDims) : Nat :=
-  d.c * pePlaneStride d
 
 /-- Require `cond = true`, failing with `msg` otherwise. -/
 def guardOk (cond : Bool) (msg : String) : Except String Unit :=
@@ -58,86 +49,18 @@ def requireNone {α : Type} (o : Option α) (msg : α → String) : Except Strin
   | none => .ok ()
   | some a => .error (msg a)
 
-/-- Extracted single-node PE specification from an `AneProgram`. -/
-inductive SinglePeKind where
-  | abs (dims : TensorDims)
-  | square (dims : TensorDims)
-  | chain (dims : TensorDims) (inScale bias scale : Option UInt16)
-  | binary (op : PeBinOp) (rev : Bool) (xDims zDims outDims : TensorDims)
-  deriving Repr, BEq, DecidableEq
-
-/-- Parse a positive 4D batch-1 shape `#[1, C, H, W]` into `TensorDims`. -/
-def parseDims4D? (shape : Array Nat) : Option TensorDims :=
-  match shape.toList with
-  | [1, c, h, w] =>
-    if c > 0 && h > 0 && w > 0 then some { c := c, h := h, w := w } else none
-  | _ => none
-
-/-- Check per-axis broadcast compatibility of `xDims` and `zDims` into `outDims`. -/
-def bcastCompatible (xDims zDims outDims : TensorDims) : Bool :=
-  outDims.c == max xDims.c zDims.c &&
-  outDims.h == max xDims.h zDims.h &&
-  outDims.w == max xDims.w zDims.w &&
-  (xDims.c == 1 || xDims.c == outDims.c) &&
-  (xDims.h == 1 || xDims.h == outDims.h) &&
-  (xDims.w == 1 || xDims.w == outDims.w) &&
-  (zDims.c == 1 || zDims.c == outDims.c) &&
-  (zDims.h == 1 || zDims.h == outDims.h) &&
-  (zDims.w == 1 || zDims.w == outDims.w)
-
-/-- Extract a single-node PE specification if `prog` is in the validated single-PE-task fragment. -/
-def extractSinglePe? (prog : AneProgram) : Option SinglePeKind :=
-  if !prog.donations.isEmpty then none
-  else match prog.graph.nodes.toList, prog.graph.outputs.toList with
-  | [nd], [outId] =>
-    match nd.outputs.toList with
-    | [(outId', outTy)] =>
-      if outId' != outId then none
-      else match parseDims4D? outTy.shape with
-      | none => none
-      | some outDims =>
-        match nd.op with
-        | .pe (.unary op) _ =>
-          match prog.graph.inputs.toList, nd.inputs.toList with
-          | [(inId, _, inTy)], [inId'] =>
-            if inId' != inId then none
-            else match parseDims4D? inTy.shape with
-            | some inDims =>
-              if inDims != outDims then none
-              else match op with
-                | .abs => some (.abs outDims)
-                | .square => some (.square outDims)
-                | .chain inScale bias scale => some (.chain outDims inScale bias scale)
-                | .binary .. => none
-            | none => none
-          | _, _ => none
-        | .pe (.binary op rev) _ =>
-          match prog.graph.inputs.toList, nd.inputs.toList with
-          | [(xId, _, xTy), (zId, _, zTy)], [xId', zId'] =>
-            if xId == zId || xId' != xId || zId' != zId then none
-            else match parseDims4D? xTy.shape, parseDims4D? zTy.shape with
-            | some xDims, some zDims =>
-              if bcastCompatible xDims zDims outDims then
-                some (.binary op rev xDims zDims outDims)
-              else none
-            | _, _ => none
-          | _, _ => none
-        | _ => none
-    | _ => none
-  | _, _ => none
-
 /-- Check that a decoded DMA port has `base = 0`, exact fp16 surface strides, exact span, and passes
     `Machine.checkPort`. -/
 def checkExpectedPort (s : ValidatedSurface) (p : Machine.Port) (d : TensorDims) (name : String) :
     Except String Unit := do
   Machine.checkPort s p d.c d.h d.w name
   guardOk (p.base == 0) s!"PE validator ({name}): expected base 0, got {p.base}"
-  guardOk (p.row == peRowStride d)
-    s!"PE validator ({name}): expected row stride {peRowStride d}, got {p.row}"
-  guardOk (p.plane == pePlaneStride d)
-    s!"PE validator ({name}): expected plane stride {pePlaneStride d}, got {p.plane}"
-  guardOk (s.span.toNat == peSurfSpan d)
-    s!"PE validator ({name}): expected surface span {peSurfSpan d}, got {s.span.toNat}"
+  guardOk (p.row == surfRow d)
+    s!"PE validator ({name}): expected row stride {surfRow d}, got {p.row}"
+  guardOk (p.plane == surfPlane d)
+    s!"PE validator ({name}): expected plane stride {surfPlane d}, got {p.plane}"
+  guardOk (s.span.toNat == surfSpan d)
+    s!"PE validator ({name}): expected surface span {surfSpan d}, got {s.span.toNat}"
 
 /-- Check that a chain constant register is absent or holds the exact widened fp16 word. -/
 def checkChainReg (ws : Array DecodedWrite) (addr : Nat) (expected : Option UInt16) (name : String) :
@@ -224,10 +147,10 @@ def validateTwoSrc (info : HwxInfo) (ws : Array DecodedWrite)
   let out0 ← requireSome outs[0]? "PE validator: missing output surface 0"
   guardOk (in0.sect.addr != in1.sect.addr)
     "PE validator: input surfaces share the same VM address"
-  guardOk (in0.span.toNat == peSurfSpan xDims)
-    s!"PE validator: input surface 0 span {in0.span.toNat} != expected {peSurfSpan xDims}"
-  guardOk (in1.span.toNat == peSurfSpan zDims)
-    s!"PE validator: input surface 1 span {in1.span.toNat} != expected {peSurfSpan zDims}"
+  guardOk (in0.span.toNat == surfSpan xDims)
+    s!"PE validator: input surface 0 span {in0.span.toNat} != expected {surfSpan xDims}"
+  guardOk (in1.span.toNat == surfSpan zDims)
+    s!"PE validator: input surface 1 span {in1.span.toNat} != expected {surfSpan zDims}"
   let (s1, p1) ← Machine.decodePort info ws regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride
     regSrc1DmaPlaneStride .input "source 1 port"
   let (s2, p2) ← Machine.decodePort info ws regSrc2BaseLo regSrc2BaseHi regSrc2DmaRowStride
@@ -250,9 +173,9 @@ def validateTwoSrc (info : HwxInfo) (ws : Array DecodedWrite)
     Returns `.ok ()` without checking when `prog` is outside the single-PE-task fragment. -/
 def validateSinglePeHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo) :
     Except String Unit :=
-  match extractSinglePe? prog with
+  match extractSinglePeAne? prog with
   | none => .ok ()
-  | some kind => do
+  | some desc => do
     let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
     let tasks ← decodeTaskStream info.target text
     let task ← requireSome tasks[0]? "PE validator: program has no task"
@@ -262,7 +185,7 @@ def validateSinglePeHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo) :
     guardOk (classifyTask task == .peOp) "PE validator: decoded task is not a PE elementwise task"
     let peCommonWord ← Machine.reg ws regPeCommon "peCommon"
     let mode ← decodeFieldChecked peCommonLayout peCommonWord "mode"
-    match kind with
+    match desc with
     | .abs dims =>
       guardOk (mode == peCommonOneSrcValue)
         s!"PE validator: expected one-source PE mode, got {toHex mode.toNat}"
@@ -290,9 +213,9 @@ def validateSinglePeHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo) :
       checkChainReg ws regPeBias bias "peBias"
       checkChainReg ws regPeScale scale "peScale"
       validateOneSrc info ws Machine.chainRegs dims
-    | .binary binOp rev xDims zDims outDims =>
+    | .binary binOp rev xDims zDims =>
       guardOk (mode == peCommonTwoSrcValue)
         s!"PE validator: expected two-source PE mode, got {toHex mode.toNat}"
-      validateTwoSrc info ws binOp rev xDims zDims outDims
+      validateTwoSrc info ws binOp rev xDims zDims (bcastDims xDims zDims)
 
 end Vane.Backend.ValidatePe

@@ -12,10 +12,11 @@ open Vane.Lut
 -- ============================================================================
 
 /-- Algebraic law for SiLU fusion under any `CoreOp` semantics `sem`:
-    whenever `sigmoid(x) = s` and either `mul(x, s) = y` or `mul(s, x) = y`,
-    then `silu(x) = y` at the same output type `outTy`. -/
+    whenever `sigmoid(x) = s` at `sigTy = outTy` and either `mul(x, s) = y` or `mul(s, x) = y`
+    at `outTy`, then `silu(x) = y` at the same output type `outTy`. -/
 def SiluFusionLaw {α : Type} (sem : OpSemantics CoreOp α) : Prop :=
   ∀ (x s y : TensorVal α) (sigTy outTy : TensorType),
+    sigTy = outTy →
     sem.evalOp (.lut (.lut .sigmoid)) [x] [sigTy] = some [s] →
     (sem.evalOp (.elemBinary .mul) [x, s] [outTy] = some [y] ∨
      sem.evalOp (.elemBinary .mul) [s, x] [outTy] = some [y]) →
@@ -36,9 +37,26 @@ def ConvActFusionLaw {α : Type} (sem : OpSemantics CoreOp α) : Prop :=
     sem.evalOp (.conv kh kw sh sw pads groups hasBias convAct) convIns [outTy] = some [y]
 
 /-- Non-vacuity witness: there exists a concrete `OpSemantics CoreOp Rat` simultaneously
-    satisfying both `SiluFusionLaw` and `ConvActFusionLaw`. -/
+    satisfying `SiluFusionLaw` and `ConvActFusionLaw` on non-trivial inputs:
+    1. `SiluFusionLaw` hypotheses fire on concrete tensors (`sigmoid` then `mul`);
+    2. `ConvActFusionLaw` hypotheses fire on concrete tensors (`conv(..., .none)` then `relu`);
+    3. `conv(..., .none)` genuinely depends on its inputs (two input lists yield distinct outputs). -/
 def CoreFuseLawsInhabited : Prop :=
-  ∃ (sem : OpSemantics CoreOp Rat), SiluFusionLaw sem ∧ ConvActFusionLaw sem
+  ∃ (sem : OpSemantics CoreOp Rat),
+    SiluFusionLaw sem ∧
+    ConvActFusionLaw sem ∧
+    (∃ (x s y : TensorVal Rat) (ty : TensorType),
+      sem.evalOp (.lut (.lut .sigmoid)) [x] [ty] = some [s] ∧
+      sem.evalOp (.elemBinary .mul) [x, s] [ty] = some [y]) ∧
+    (∃ (kh kw sh sw : Nat) (pads : Array Nat) (groups : Nat) (hasBias : Bool)
+       (convIns : List (TensorVal Rat)) (c y : TensorVal Rat) (cty : TensorType),
+      sem.evalOp (.conv kh kw sh sw pads groups hasBias .none) convIns [cty] = some [c] ∧
+      sem.evalOp (.lut .relu) [c] [cty] = some [y]) ∧
+    (∃ (kh kw sh sw : Nat) (pads : Array Nat) (groups : Nat) (hasBias : Bool)
+       (ins1 ins2 : List (TensorVal Rat)) (c1 c2 : TensorVal Rat) (cty : TensorType),
+      sem.evalOp (.conv kh kw sh sw pads groups hasBias .none) ins1 [cty] = some [c1] ∧
+      sem.evalOp (.conv kh kw sh sw pads groups hasBias .none) ins2 [cty] = some [c2] ∧
+      c1 ≠ c2)
 
 /-- Whole-graph semantic soundness of production `Vane.IR.fuseSiluCore` over all `WellFormed` graphs. -/
 def S_fuseSiluCore : Prop :=
