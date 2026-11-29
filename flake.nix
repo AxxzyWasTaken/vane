@@ -37,23 +37,27 @@
         fileset = goFileset;
       };
 
-      # cmd/lean-guard's TestRepoRootChecks runs `forbidden`, `tcb` and `evidence`
-      # against the repository root, so go-tests needs the Lean sources and the
-      # evidence ledger alongside Go.
+      # cmd/lean-guard's TestRepoRootChecks runs `forbidden`, `tcb`, `evidence` and
+      # `pins` against the repository root, so go-tests needs the Lean sources, the
+      # evidence ledger and the spec pin table alongside Go.
       goTestSrc = fs.toSource {
         root = ./.;
         fileset = fs.unions [
           goFileset
           (fs.fileFilter (f: f.hasExt "lean") ./.)
           ./Vane/Spec/EVIDENCE.md
+          ./spec-pins.sha256
         ];
       };
 
       # lean-guard tcb inspects Vane/Verify.lean and its allowlisted imports
-      # under Vane/.
+      # under Vane/; evidence and pins read Vane/Spec/ and the spec pin table.
       tcbSrc = fs.toSource {
         root = ./.;
-        fileset = ./Vane;
+        fileset = fs.unions [
+          ./Vane
+          ./spec-pins.sha256
+        ];
       };
     in
     {
@@ -206,11 +210,13 @@
             touch $out
           '';
 
-          # The verifier's import closure must stay inside the TCB allowlist, and recorded
-          # device evidence must match the current core machine model.
+          # The verifier's import closure must stay inside the TCB allowlist, recorded
+          # device evidence must match the current core machine model, and every spec
+          # file must match its pinned SHA-256.
           tcb-check = pkgs.runCommand "vane-tcb-check" { } ''
             ${leanGuard}/bin/lean-guard tcb ${tcbSrc}
             ${leanGuard}/bin/lean-guard evidence ${tcbSrc}
+            ${leanGuard}/bin/lean-guard pins ${tcbSrc}
             touch $out
           '';
 
