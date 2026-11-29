@@ -241,36 +241,42 @@ func RNA16PE(x float64) uint16 {
 	return RNA16(round11(x))
 }
 
-// RNA16Step models PE 1-source chain intermediate rounding: each step's result is
-// rounded to an 11-bit significand at its own exponent, ties away from zero, and carried
-// to the next step at that precision. Intermediates are not put on the fp16 grid: below
-// 2^-14 they keep 11 bits with an unbounded exponent (device probe of 2026-11-29, H16 and
-// H17). At the top, the extended exponent-31 binade [65520, 131072) is preserved with
-// 11-bit ties-away rounding (step 64) before saturating to +-inf at >= 131040 (halfway
-// to 131072). The final writeback of a chain goes through RNA16PE.
+// PEChainTop stands for the largest magnitude a PE 1-source chain holds. The device bound
+// itself is not observable: probes only show that it is at least 2^64. 2^128 is a stand-in
+// for that unobservable bound, comfortably above anything finite constants can reach.
+const PEChainTop = 0x1p128
+
+// ValConstPE decodes the fp16 word of a PE 1-source chain constant (in-scale, bias or
+// scale). Finite words have their binary16 value. A word with exponent 31, an infinity or
+// any NaN pattern, acts as +PEChainTop or -PEChainTop by its sign bit alone (device probes
+// of 2026-11-29, H16 and H17). This is for constants only: an input word with exponent 31
+// is read by ValInH17.
+func ValConstPE(h uint16) float64 {
+	if IsFinite(h) {
+		return ToFloat64(h)
+	}
+	if (h & 0x8000) != 0 {
+		return -PEChainTop
+	}
+	return PEChainTop
+}
+
+// RNA16Step models the rounding of every PE 1-source chain step:
+//
+//	step(x) = clamp(round11(x), -PEChainTop, PEChainTop)
+//
+// The result is rounded to an 11-bit significand at its own exponent, ties away from
+// zero, and carried to the next step at that precision. There is no exponent bound at
+// either end: below 2^-14 and above the fp16 range intermediates keep 11 bits, so a later
+// step can scale a huge intermediate back into range. There is no infinity or NaN inside
+// a chain either; only a non-finite constant (ValConstPE) can bring a step to the clamp.
+// Device probes of 2026-11-29, H16 and H17. Only the final writeback of a chain
+// (RNA16PE) overflows to infinity, at 65520 and above.
 func RNA16Step(x float64) float64 {
-	if math.IsNaN(x) || x == 0 {
+	if x == 0 || math.IsNaN(x) {
 		return 0.0
 	}
-	if math.IsInf(x, 0) {
-		return x
-	}
-	mag := math.Abs(x)
-	if mag < 65520.0 {
-		return round11(x)
-	}
-	sign := 1.0
-	if x < 0 {
-		sign = -1.0
-	}
-	if mag < 65536.0 {
-		return sign * 65536.0
-	}
-	q := math.Floor(mag/64.0 + 0.5)
-	if q >= 2048.0 {
-		return math.Inf(int(sign))
-	}
-	return sign * q * 64.0
+	return math.Max(-PEChainTop, math.Min(PEChainTop, round11(x)))
 }
 
 // PrevF16 returns the next smaller IEEE-754 binary16 bit pattern strictly below b,

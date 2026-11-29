@@ -36,8 +36,9 @@ func PeUnary(op string, x Tensor) (Tensor, error) {
 }
 
 // PeChain evaluates a 1-source PE affine/scalar chain:
-// optional inScale -> optional bias -> optional scale, using RNA16Step intermediates
-// and final RNA16PE writeback.
+// optional inScale -> optional bias -> optional scale. Inputs are read with ValInH17 and
+// constants with ValConstPE; every step is rounded and clamped by RNA16Step, so no
+// intermediate is infinite or NaN, and only the final RNA16PE writeback can overflow.
 func PeChain(x Tensor, inScale, bias, scale *uint16) (Tensor, error) {
 	if err := x.Validate(); err != nil {
 		return Tensor{}, err
@@ -49,13 +50,13 @@ func PeChain(x Tensor, inScale, bias, scale *uint16) (Tensor, error) {
 	for i, h := range x.Data {
 		t := fp16.ValInH17(h)
 		if inScale != nil {
-			t = fp16.RNA16Step(t * fp16.ValInH17(*inScale))
+			t = fp16.RNA16Step(t * fp16.ValConstPE(*inScale))
 		}
 		if bias != nil {
-			t = fp16.RNA16Step(t + fp16.ValInH17(*bias))
+			t = fp16.RNA16Step(t + fp16.ValConstPE(*bias))
 		}
 		if scale != nil {
-			t = fp16.RNA16Step(t * fp16.ValInH17(*scale))
+			t = fp16.RNA16Step(t * fp16.ValConstPE(*scale))
 		}
 		out.Data[i] = fp16.RNA16PE(t)
 	}

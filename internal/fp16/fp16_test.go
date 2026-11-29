@@ -167,7 +167,7 @@ func TestValInH17AndRNA16(t *testing.T) {
 		t.Fatalf("RNA16(65519) = 0x%04x, want 0x7bff", got)
 	}
 
-	// RNA16Step preserves extended [65520, 131040) binade
+	// RNA16Step keeps 11 bits at the value's own exponent with no upper exponent bound.
 	if got := RNA16Step(65520.0); got != 65536.0 {
 		t.Fatalf("RNA16Step(65520) = %g, want 65536", got)
 	}
@@ -177,8 +177,42 @@ func TestValInH17AndRNA16(t *testing.T) {
 	if got := RNA16Step(98336.0); got != 98368.0 { // halfway 98304 + 32 -> ties away to 98368
 		t.Fatalf("RNA16Step(98336) = %g, want 98368", got)
 	}
-	if got := RNA16Step(131040.0); !math.IsInf(got, 1) {
-		t.Fatalf("RNA16Step(131040) = %g, want +Inf", got)
+	if got := RNA16Step(131040.0); got != 131072.0 { // halfway 131008 + 32 -> ties away
+		t.Fatalf("RNA16Step(131040) = %g, want 131072", got)
+	}
+	if got := RNA16Step(-180000.0); got != -179968.0 { // grid of 128 in [2^17, 2^18)
+		t.Fatalf("RNA16Step(-180000) = %g, want -179968", got)
+	}
+	// The only bound is the clamp at +-PEChainTop; there is no infinity or NaN.
+	for _, c := range []struct{ in, want float64 }{
+		{PEChainTop, PEChainTop},
+		{-PEChainTop, -PEChainTop},
+		{PEChainTop * 3, PEChainTop},
+		{-PEChainTop * 3, -PEChainTop},
+		{math.Inf(1), PEChainTop},
+		{math.Inf(-1), -PEChainTop},
+		{PEChainTop * 0.75, PEChainTop * 0.75},
+		{PEChainTop * 0, 0},
+		{PEChainTop + -PEChainTop, 0},
+		{math.NaN(), 0},
+	} {
+		if got := RNA16Step(c.in); got != c.want {
+			t.Fatalf("RNA16Step(%g) = %g, want %g", c.in, got, c.want)
+		}
+	}
+
+	// ValConstPE: finite words are binary16; exponent 31 is +-PEChainTop by sign bit.
+	for _, c := range []struct {
+		h    uint16
+		want float64
+	}{
+		{0x3c00, 1}, {0xc000, -2}, {0x7bff, 65504}, {0x0001, 0x1p-24},
+		{0x7c00, PEChainTop}, {0x7c01, PEChainTop}, {0x7e00, PEChainTop}, {0x7fff, PEChainTop},
+		{0xfc00, -PEChainTop}, {0xfe00, -PEChainTop}, {0xffff, -PEChainTop},
+	} {
+		if got := ValConstPE(c.h); got != c.want {
+			t.Fatalf("ValConstPE(0x%04x) = %g, want %g", c.h, got, c.want)
+		}
 	}
 
 	// PrevF16
