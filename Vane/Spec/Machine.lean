@@ -398,19 +398,27 @@ def F16Exact.le (a b : F16Exact) : Bool :=
   let e := min a.exp b.exp
   decide (a.sigAt e ≤ b.sigAt e)
 
+/-- The largest magnitude the PE datapath holds inside a chain, `2^128`. It stands for a bound
+    that is not observable: with fp16 inputs and widened fp16 constants every bound from `2^64`
+    up gives the same outputs (device probe of 2026-11-29, H16 and H17). -/
+def F16Exact.top : F16Exact := ⟨false, 1, 128⟩
+
 /-- PE chain intermediate rounding: 11-bit significand at the value's own exponent, ties away
-    from zero, with no exponent bound at either end (device probe of 2026-11-29, H16 and H17). -/
+    from zero, with no lower exponent bound, then clamped to `[-top, top]`. With finite constants
+    no step reaches `top` (device probe of 2026-11-29, H16 and H17). -/
 def F16Exact.round11 (v : F16Exact) : F16Exact :=
   if v.mag == 0 then v else
     let l := Nat.log2 v.mag
-    ⟨v.neg, scaleRna v.mag (10 - (l : Int)), v.exp + l - 10⟩
+    let r : F16Exact := ⟨v.neg, scaleRna v.mag (10 - (l : Int)), v.exp + l - 10⟩
+    if F16Exact.top.le { r with neg := false } then { F16Exact.top with neg := v.neg } else r
 
-/-- Value of a chain constant whose register word is non-finite (the widening of an fp16
-    infinity or NaN pattern `h`). **Pending device measurement**: until the hardware side has
-    probed it, this is the value the PE datapath gives the word `h` as an input element. -/
-def F16Exact.nonFiniteConst (h : UInt16) : F16Exact := F16Exact.ofBits h
+/-- Value of a chain constant whose register word is non-finite (the widening of the fp16
+    infinity or NaN pattern `h`): `+top` or `-top` by the sign bit; every NaN pattern behaves as
+    the infinity of its sign (device probe of 2026-11-29, H16 and H17). -/
+def F16Exact.nonFiniteConst (h : UInt16) : F16Exact := { F16Exact.top with neg := h >>> 15 == 1 }
 
-/-- Value of a chain constant register word: the exact value of the fp16 word it widens. -/
+/-- Value of a chain constant register word: the exact value of the fp16 word it widens, or
+    `±top` for a non-finite word. -/
 def F16Exact.ofReg (w : UInt32) : F16Exact :=
   let h := f32ToF16 w
   if (h &&& 0x7c00) == 0x7c00 then F16Exact.nonFiniteConst h else F16Exact.ofBits h

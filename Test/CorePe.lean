@@ -27,11 +27,16 @@ private def refVal (w : UInt16) : Float :=
     if (w &&& 0x8000) != 0 then -mag else mag
   else f16ToFloat w
 
-/-- 11-bit significand at the value's own exponent, ties away, no exponent bound. -/
+/-- `2^128`, the bound every chain step clamps to. -/
+private def refTop : Float := Vane.Float16.ldexp 1.0 128
+
+/-- 11-bit significand at the value's own exponent, ties away, no lower exponent bound, clamped
+    to `[-2^128, 2^128]`. -/
 private def refRound11 (y : Float) : Float :=
   if y == 0.0 then 0.0 else
     let (m, e) := frexpPos (Float.abs y)
     let q := Vane.Float16.ldexp (Float.floor (m * 2048.0 + 0.5)) (e - 11)
+    let q := if q > refTop then refTop else q
     if y < 0.0 then -q else q
 
 /-- Writeback: 11 bits, then the fp16 grid (ties away), overflow to infinity, `-0` to `+0`. -/
@@ -39,10 +44,9 @@ private def refOut (y : Float) : UInt16 :=
   let h := floatToF16Rounded (refRound11 y) true
   if h == 0x8000 then 0 else h
 
-/-- Value of a chain constant: of the fp16 word for finite words; for non-finite ones (pending
-    device measurement) of the word the register still determines, the NaN quiet bit set. -/
+/-- Value of a chain constant: of the fp16 word when finite, else `±2^128` by the sign bit. -/
 private def refConst (c : UInt16) : Float :=
-  refVal (if (c &&& 0x7c00) == 0x7c00 && (c &&& 0x3ff) != 0 then c ||| 0x0200 else c)
+  if (c &&& 0x7c00) == 0x7c00 then (if (c &&& 0x8000) != 0 then -refTop else refTop) else refVal c
 
 private def refChain (inScale bias scale : Option UInt16) (w : UInt16) : UInt16 :=
   let t := refVal w
@@ -253,6 +257,30 @@ def runCorePeTests (parallel : Bool := true) : IO (Array TestResult) := do
           let w := j.toUInt16
           if simChain ins bias scale w != refChain ins bias scale w then
             throw s!"chain {repr ins} {repr bias} {repr scale} on {toHex j}: sim {toHex (simChain ins bias scale w).toNat} != ref {toHex (refChain ins bias scale w).toNat}"))
+
+  tasks := tasks.push (fun () => checkOk "core-pe: fp16 chain with non-finite constants matches the device (probe of 2026-11-29, H16 and H17)" (do
+    let n : Option UInt16 := none
+    let golden : List (Option UInt16 × Option UInt16 × Option UInt16 × List (UInt16 × UInt16)) := [
+      (some 0x7c00, n, n, [(0x0000, 0x0000), (0x8000, 0x0000), (0x0001, 0x7c00), (0x8001, 0xfc00), (0x3c00, 0x7c00), (0xbc00, 0xfc00)]),
+      (some 0x7e00, n, n, [(0x0000, 0x0000), (0x8000, 0x0000), (0x0001, 0x7c00), (0x8001, 0xfc00), (0x3c00, 0x7c00), (0xbc00, 0xfc00)]),
+      (some 0x7c01, n, n, [(0x0000, 0x0000), (0x8000, 0x0000), (0x0001, 0x7c00), (0x8001, 0xfc00), (0x3c00, 0x7c00), (0xbc00, 0xfc00)]),
+      (some 0x7fff, n, n, [(0x0000, 0x0000), (0x8000, 0x0000), (0x0001, 0x7c00), (0x8001, 0xfc00), (0x3c00, 0x7c00), (0xbc00, 0xfc00)]),
+      (some 0xfc00, n, n, [(0x0001, 0xfc00), (0x8001, 0x7c00)]),
+      (some 0xfe00, n, n, [(0x0001, 0xfc00), (0x8001, 0x7c00)]),
+      (some 0x7c00, some 0xfc00, n, [(0x0000, 0xfc00), (0x0001, 0xfc00), (0x3800, 0xfc00), (0x3c00, 0x0000), (0xbc00, 0xfc00),
+        (0x4000, 0x0000), (0xc000, 0xfc00)]),
+      (some 0x7c00, some 0x7c00, some 0x0149, [(0x0001, 0x7c00), (0xb800, 0x7c00), (0x3c00, 0x7c00), (0xbc00, 0x0000), (0xc000, 0x0000)]),
+      (some 0x7c00, n, some 0x0001, [(0x0001, 0x7c00), (0x0000, 0x0000)])]
+    for (ins, bias, scale, cases) in golden do
+      for (w, want) in cases do
+        if simChain ins bias scale w != want then
+          throw s!"chain {repr ins} {repr bias} {repr scale} on {toHex w.toNat}: {toHex (simChain ins bias scale w).toNat} != device {toHex want.toNat}"
+    for j in [:65536] do
+      let w := j.toUInt16
+      if simChain (some 0x7c00) none (some 0x0000) w != 0 then throw s!"7c00 / - / 0000 on {toHex j} is not 0"
+      if simChain none (some 0x7c00) (some 0x0000) w != 0 then throw s!"- / 7c00 / 0000 on {toHex j} is not 0"
+      if simChain (some 0x7e00) none none w != simChain (some 0x7c00) none none w then throw s!"7e00 differs from 7c00 on {toHex j}"
+      if simChain (some 0xfe00) none none w != simChain (some 0xfc00) none none w then throw s!"fe00 differs from fc00 on {toHex j}"))
 
   tasks := tasks.push (fun () => checkOk "core-pe: fp16 chain constants that share a register word mean the same (0x7c01 and 0x7e01)" (do
     for j in [:65536] do
