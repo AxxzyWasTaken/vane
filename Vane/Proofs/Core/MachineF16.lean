@@ -21,6 +21,11 @@ For a finite word the round trip is exact, `f32ToF16 (f16ToF32Bits c) = c`
 (`f32ToF16_f16ToF32Bits`), so a finite chain constant has the value of its fp16 word
 (`ofReg_f16ToF32Bits`). That part is a structural argument on the bit fields (`narrowN_widenN`)
 and does not use the enumeration.
+
+This module imports `Init.Internal.Order.While` and `forIn_widenNorm` matches the exact term the
+`while` loop of `f16ToF32Bits` desugars to (`forIn Lean.Loop.mk` with that body, unfolded by
+`Lean.Loop.forIn_eq_of_monadTail`). Both are internals of the toolchain, so this is the first
+place to check on a toolchain update.
 -/
 
 namespace Vane.Proofs.Core
@@ -114,7 +119,6 @@ theorem allBelow_spec (p : Nat → Bool) (n : Nat) (h : allBelow p n = true) (i 
 
 -- 65536 evaluations of `f16Check` on literals, each a few dozen `Nat` operations, in eight runs of
 -- the kernel so that no run holds the reductions of the others.
-set_option maxRecDepth 100000 in
 theorem f16Check_blocks (k : Nat) (hk : k < 8) : allBelow (fun i => f16Check (8192 * k + i)) 8192 = true := by
   rcases (by omega : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7) with
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide +kernel

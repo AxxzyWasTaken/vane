@@ -33,7 +33,9 @@ def ratOfExact (v : F16Exact) : Rat :=
   if v.exp ≥ 0 then m * ((2 ^ v.exp.toNat : Nat) : Rat) else m / ((2 ^ (-v.exp).toNat : Nat) : Rat)
 
 /-- Exact rational arithmetic: `roundOut` and `step` are the identity; a chain constant has the
-    value the fp16 instance gives its register word. -/
+    value the fp16 instance gives its register word. A non-finite chain constant is therefore the
+    rational `±2^128` here and is not clamped, so this instance does not mirror the device on
+    non-finite constants. -/
 instance : PeScalar Rat where
   abs x := if x < 0 then -x else x
   mul x y := x * y

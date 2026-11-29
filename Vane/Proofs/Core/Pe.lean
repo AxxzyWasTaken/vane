@@ -1,5 +1,6 @@
 import Vane.Proofs.Core.PeS
 import Vane.Proofs.Core.PeT
+import Vane.Proofs.Core.PeRegion
 
 /-!
 # Core v0.1: the frozen statements for every `PeOp`, proved

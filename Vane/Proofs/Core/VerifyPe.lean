@@ -439,8 +439,7 @@ local macro "pe_mem" "[" hs:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
 -- The unfolded verifier is one term of about 1,500 lines with deeply nested join points; `simp`
 -- needs more than the default recursion depth to traverse it. It is evaluated six times in this
 -- one proof (one-source with a `peOp` word, one-source chain, two-source; each direct and staged);
--- two evaluations fit the default 200000 heartbeats.
-set_option maxHeartbeats 400000 in
+-- all six fit the default 200000 heartbeats.
 set_option maxRecDepth 8192 in
 /-- **The PE task verifier accepts a task of geometry `g`** whose decoded writes are
     `peTaskWrites target op g t`, for every op that fits `g` and every legal tiling. The verifier
