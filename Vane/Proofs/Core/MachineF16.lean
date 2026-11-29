@@ -16,6 +16,11 @@ of `Lean.Loop.forIn`. With the loop gone, both functions are arithmetic on bit f
 `UInt` definitions operation by operation, including each truncation). The round trip is then a
 closed statement about the 65536 fp16 words, checked by the kernel on the `Nat` functions
 (`f16Check_blocks`).
+
+For a finite word the round trip is exact, `f32ToF16 (f16ToF32Bits c) = c`
+(`f32ToF16_f16ToF32Bits`), so a finite chain constant has the value of its fp16 word
+(`ofReg_f16ToF32Bits`). That part is a structural argument on the bit fields (`narrowN_widenN`)
+and does not use the enumeration.
 -/
 
 namespace Vane.Proofs.Core
@@ -169,5 +174,166 @@ theorem isWidenedF16_f16ToF32Bits (c : UInt16) : isWidenedF16 (f16ToF32Bits c) =
   · rw [UInt16.toNat_inj.mp (hN.trans hEq)]
   · rw [← hN] at hOk' hEq
     exact UInt32.toNat_inj.mp ((widen_toNat _ hOk').trans (hEq.trans (widen_toNat c hOk).symm))
+
+/-! ## Finite words round-trip exactly
+
+For a finite fp16 word `c` the register word `f16ToF32Bits c` narrows back to `c` itself, so the
+value the machine model gives a finite chain constant (`F16Exact.ofReg`) is the value of `c`
+(`F16Exact.ofBits`). This is proved from the bit fields, with no enumeration. -/
+
+/-- A word whose low `i` bits are clear joined with a word below `2^i` is their sum. -/
+theorem or_eq_add {a b : Nat} (i : Nat) (ha : a % 2 ^ i = 0) (hb : b < 2 ^ i) : a ||| b = a + b := by
+  have h : a = 2 ^ i * (a / 2 ^ i) := by have := Nat.div_add_mod a (2 ^ i); omega
+  rw [h, Nat.two_pow_add_eq_or_of_lt hb]
+
+/-- Below `2^11`, bit 10 is clear exactly below `2^10`. -/
+theorem and_1024 (f : Nat) (h : f < 2048) : (f &&& 1024 = 0) ↔ f < 1024 := by
+  have h1 : (f &&& 2 ^ 10) / 2 ^ 10 = f / 2 ^ 10 % 2 := by
+    rw [Nat.and_div_two_pow, Nat.div_self (by decide)]
+    exact Nat.and_two_pow_sub_one_eq_mod _ 1
+  have h2 : (f &&& 2 ^ 10) % 2 ^ 10 = 0 := by
+    rw [Nat.and_mod_two_pow, Nat.mod_self, Nat.and_zero]
+  simp only [Nat.reducePow] at h1 h2
+  omega
+
+/-- The normalisation loop shifts a non-zero fraction below `2^11` left by some `j ≤ n` places,
+    to where bit 10 is its top bit, whenever `n` places are enough. -/
+theorem widenNorm_spec (n : Nat) (f : Nat) (e : Int) (hf : 0 < f) (hlt : f < 2048) (hn : 1024 ≤ f * 2 ^ n) :
+    ∃ j, j ≤ n ∧ widenNorm n ⟨f, e⟩ = ⟨f * 2 ^ j, e - j⟩ ∧ 1024 ≤ f * 2 ^ j ∧ f * 2 ^ j < 2048 := by
+  induction n generalizing f e with
+  | zero => exact ⟨0, by simp [widenNorm]; omega⟩
+  | succ n ih =>
+    by_cases hb : f < 1024
+    · have e2 : ∀ j, f * 2 ^ (j + 1) = f * 2 * 2 ^ j := fun j => by
+        rw [Nat.pow_succ, Nat.mul_assoc, Nat.mul_comm 2]
+      obtain ⟨j, hj, hw, h1, h2⟩ := ih (f * 2) (e - 1) (by omega) (by omega) (by rw [← e2]; exact hn)
+      refine ⟨j + 1, by omega, ?_, by rw [e2]; exact h1, by rw [e2]; exact h2⟩
+      have : (f &&& 1024 == 0) = true := by simpa using (and_1024 f hlt).2 hb
+      simp only [widenNorm, this, ↓reduceIte, Nat.shiftLeft_eq, Nat.pow_one, hw, e2]
+      congr 1; omega
+    · refine ⟨0, by omega, ?_, by omega, by omega⟩
+      have : ¬ (f &&& 1024 == 0) = true := by simpa using mt (and_1024 f hlt).1 hb
+      simp [widenNorm, this]
+
+/-- `narrowN` as arithmetic on the fields of a binary32 word. -/
+theorem narrowN_eq (w : Nat) : narrowN w =
+    (let sign := if w / 2147483648 = 1 then 32768 else 0
+     let e := w / 8388608 % 256
+     let f := w % 8388608
+     if e = 255 then sign ||| (31744 + f / 8192) % 65536
+     else if e > 142 then sign ||| 31744
+     else if e ≥ 113 then sign ||| ((e - 112) * 1024 + f / 8192) % 65536
+     else sign ||| ((8388608 + f) / 2 ^ (126 - e)) % 65536) := by
+  have he : (w >>> 23) &&& 0xff = w / 8388608 % 256 := by
+    rw [Nat.shiftRight_eq_div_pow, show (0xff : Nat) = 2 ^ 8 - 1 by rfl, Nat.and_two_pow_sub_one_eq_mod]
+  have hf : w &&& 0x7fffff = w % 8388608 := by
+    rw [show (0x7fffff : Nat) = 2 ^ 23 - 1 by rfl, Nat.and_two_pow_sub_one_eq_mod]
+  unfold narrowN
+  simp only [he, hf]
+  simp only [Nat.shiftRight_eq_div_pow, beq_iff_eq, Nat.reducePow]
+
+/-- On a finite fp16 word, narrowing undoes widening. Field by field: a normal word has its
+    exponent rebiased by 112 and back; a subnormal one is shifted left `j` places by the loop and
+    right `13 + j` places by the narrowing. -/
+theorem narrowN_widenN (n : Nat) (hn : n < 65536) (hfin : (n >>> 10) &&& 0x1f ≠ 0x1f) :
+    narrowN (widenN n) = n := by
+  have he : (n >>> 10) &&& 0x1f = n / 1024 % 32 := by
+    rw [Nat.shiftRight_eq_div_pow, show (0x1f:Nat) = 2^5 - 1 by rfl, Nat.and_two_pow_sub_one_eq_mod]
+  have hfr : n &&& 0x03ff = n % 1024 := by
+    rw [show (0x3ff:Nat) = 2^10 - 1 by rfl, Nat.and_two_pow_sub_one_eq_mod]
+  have hs : (n >>> 15) &&& 1 = n / 32768 := by
+    rw [Nat.shiftRight_eq_div_pow, show (1:Nat) = 2^1 - 1 by rfl, Nat.and_two_pow_sub_one_eq_mod]; omega
+  unfold widenN
+  simp only [he, hfr, hs, Nat.shiftLeft_eq, Nat.reducePow, beq_iff_eq] at hfin ⊢
+  by_cases h0 : n / 1024 % 32 = 0
+  · simp only [h0, ↓reduceIte]
+    by_cases hf0 : n % 1024 = 0
+    · simp only [hf0, ↓reduceIte]
+      rw [narrowN_eq]
+      have e1 : n / 32768 * 2147483648 % 4294967296 / 8388608 % 256 = 0 := by omega
+      have e2 : n / 32768 * 2147483648 % 4294967296 % 8388608 = 0 := by omega
+      have e3 : n / 32768 * 2147483648 % 4294967296 / 2147483648 = n / 32768 := by omega
+      simp only [e1, e2, e3]
+      simp
+      split <;> omega
+    · simp only [hf0, ↓reduceIte]
+      obtain ⟨j, hj, hw, h1, h2⟩ := widenNorm_spec 10 (n % 1024) (-14) (by omega) (by omega) (by omega)
+      rw [hw]
+      have hj' : j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 ∨ j = 8 ∨ j = 9 ∨ j = 10 := by
+        have : j ≠ 0 := by rintro rfl; omega
+        omega
+      have hm : n % 1024 * 2 ^ j % 4294967296 &&& 1023 = n % 1024 * 2 ^ j - 1024 := by
+        rw [show (1023 : Nat) = 2 ^ 10 - 1 by rfl, Nat.and_two_pow_sub_one_eq_mod]; omega
+      have hE : (-14 - (j : Int) + 127).toNat % 4294967296 = 113 - j := by omega
+      simp only [hm, hE]
+      generalize hg : n % 1024 * 2 ^ j = g at *
+      have hw : (n / 32768 * 2147483648 % 4294967296 ||| (113 - j) * 8388608 % 4294967296 |||
+          (g - 1024) * 8192 % 4294967296) = n / 32768 * 2147483648 + (113 - j) * 8388608 + (g - 1024) * 8192 := by
+        rw [or_eq_add (a := n / 32768 * 2147483648 % 4294967296) 31 (by omega) (by omega),
+          or_eq_add 23 (by omega) (by omega)]
+        omega
+      rw [hw, narrowN_eq]
+      have e1 : (n / 32768 * 2147483648 + (113 - j) * 8388608 + (g - 1024) * 8192) / 8388608 % 256 = 113 - j := by omega
+      have e2 : (n / 32768 * 2147483648 + (113 - j) * 8388608 + (g - 1024) * 8192) % 8388608 = (g - 1024) * 8192 := by omega
+      have e3 : (n / 32768 * 2147483648 + (113 - j) * 8388608 + (g - 1024) * 8192) / 2147483648 = n / 32768 := by omega
+      simp only [e1, e2, e3]
+      have c1 : ¬ 113 - j = 255 := by omega
+      have c2 : ¬ 113 - j > 142 := by omega
+      have c3 : ¬ 113 - j ≥ 113 := by omega
+      simp only [c1, c2, c3, ↓reduceIte]
+      rcases hj' with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+        simp only [Nat.reducePow, Nat.reduceSub] at hg ⊢ <;>
+        rw [or_eq_add 15 (by split <;> omega) (by omega)] <;> split <;> omega
+  · simp only [h0, hfin, ↓reduceIte]
+    have hw : (n / 32768 * 2147483648 % 4294967296 ||| (n / 1024 % 32 + (127 - 15)) % 4294967296 * 8388608 % 4294967296 |||
+            n % 1024 % 4294967296 * 8192 % 4294967296) = n / 32768 * 2147483648 + (n / 1024 % 32 + 112) * 8388608 + n % 1024 * 8192 := by
+      rw [or_eq_add (a := n / 32768 * 2147483648 % 4294967296) 31 (by omega) (by omega),
+        or_eq_add 23 (by omega) (by omega)]
+      omega
+    rw [hw, narrowN_eq]
+    have e1 : (n / 32768 * 2147483648 + (n / 1024 % 32 + 112) * 8388608 + n % 1024 * 8192) / 8388608 % 256 = n / 1024 % 32 + 112 := by omega
+    have e2 : (n / 32768 * 2147483648 + (n / 1024 % 32 + 112) * 8388608 + n % 1024 * 8192) % 8388608 = n % 1024 * 8192 := by omega
+    have e3 : (n / 32768 * 2147483648 + (n / 1024 % 32 + 112) * 8388608 + n % 1024 * 8192) / 2147483648 = n / 32768 := by omega
+    simp only [e1, e2, e3]
+    have c1 : ¬ n / 1024 % 32 + 112 = 255 := by omega
+    have c2 : ¬ n / 1024 % 32 + 112 > 142 := by omega
+    have c3 : n / 1024 % 32 + 112 ≥ 113 := by omega
+    simp only [c1, c2, c3, ↓reduceIte]
+    rw [or_eq_add 15 (by split <;> omega) (by omega)]
+    split <;> omega
+/-- The normalisation loop of `f16ToF32Bits` reaches bit 10 within 10 steps on every word. -/
+theorem normOkN_all (n : Nat) : normOkN n = true := by
+  have hfr : n &&& 0x03ff = n % 1024 := by
+    rw [show (0x3ff : Nat) = 2 ^ 10 - 1 by rfl, Nat.and_two_pow_sub_one_eq_mod]
+  unfold normOkN
+  simp only [hfr, Bool.or_eq_true, bne_iff_ne, beq_iff_eq]
+  by_cases hf0 : n % 1024 = 0
+  · exact Or.inl (Or.inr hf0)
+  · obtain ⟨j, _, hw, h1, h2⟩ := widenNorm_spec 10 (n % 1024) (-14) (by omega) (by omega) (by omega)
+    refine Or.inr ?_
+    rw [hw]
+    exact fun h => absurd ((and_1024 _ h2).1 h) (by omega)
+
+/-- **Narrowing the widening of a finite fp16 word gives the word back.** -/
+theorem f32ToF16_f16ToF32Bits (c : UInt16) (hc : (c &&& 0x7c00) ≠ 0x7c00) :
+    f32ToF16 (f16ToF32Bits c) = c := by
+  have hlt := c.toNat_lt
+  have hfin : (c.toNat >>> 10) &&& 0x1f ≠ 0x1f := by
+    have hc' : c.toNat &&& 0x7c00 ≠ 0x7c00 := fun h => hc (UInt16.toNat_inj.mp (by simpa using h))
+    have h1 : (c.toNat &&& 0x7c00) / 2 ^ 10 = c.toNat >>> 10 &&& 0x1f := by
+      rw [Nat.and_div_two_pow, Nat.shiftRight_eq_div_pow]
+    have h2 : (c.toNat &&& 0x7c00) % 2 ^ 10 = 0 := by
+      rw [Nat.and_mod_two_pow]; exact Nat.and_zero _
+    simp only [Nat.reducePow] at h1 h2
+    omega
+  apply UInt16.toNat_inj.mp
+  rw [narrow_toNat, widen_toNat c (normOkN_all _)]
+  exact narrowN_widenN _ hlt hfin
+
+/-- **A finite chain constant means its fp16 value**: the model's reading of the register word
+    `f16ToF32Bits c` is the reading of `c` as an fp16 word. -/
+theorem ofReg_f16ToF32Bits (c : UInt16) (hc : (c &&& 0x7c00) ≠ 0x7c00) :
+    F16Exact.ofReg (f16ToF32Bits c) = F16Exact.ofBits c := by
+  simp [F16Exact.ofReg, f32ToF16_f16ToF32Bits c hc, hc]
 
 end Vane.Proofs.Core
