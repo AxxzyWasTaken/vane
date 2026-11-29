@@ -224,28 +224,31 @@ theorem encodeTaskStream_single_ok (target : Target) (header : Array UInt32) (re
 /-! ## The unary PE task -/
 
 /-- A unary PE task writes between 1 and 45 registers. -/
-theorem peUnaryWrites_length (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling) :
-    1 ≤ (peUnaryWrites target op d t).length ∧ (peUnaryWrites target op d t).length ≤ 45 := by
-  cases hd : (computePeL2Layout target d d none t).direct <;>
-    simp only [peUnaryWrites, peUnarySorted, peUnaryBarKeys, peCommonBlock, peL2Block, peStagedPart,
-      peStagedBlock, peDmaBlock, hd, Bool.false_eq_true, ↓reduceIte, List.map_append, List.map_cons,
-      List.map_nil, List.length_append, List.length_cons, List.length_nil] <;>
+theorem peUnaryWrites_length (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling)
+    (hop : op = .abs ∨ op = .square) :
+    1 ≤ (peTaskWrites target op (.oneSrc d) t).length ∧ (peTaskWrites target op (.oneSrc d) t).length ≤ 45 := by
+  have hLen := congrArg List.length (peTaskWrites_addrs target op (.oneSrc d) t)
+  rw [List.length_map] at hLen
+  rw [hLen]
+  rcases hop with rfl | rfl <;> cases (PeGeom.oneSrc d).l2 target t |>.direct <;>
+    simp only [pe_blocks, peOpBlock, Bool.false_eq_true, ↓reduceIte, List.length_cons, List.length_nil] <;>
     omega
 
 /-- The unary PE task packs, its word count fits the header, and its single-task stream
     encodes, with the record counts `emitHwx` requires and the stream size. -/
-theorem peUnary_stream_ok (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling) :
+theorem peUnary_stream_ok (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling)
+    (hop : op = .abs ∨ op = .square) :
     ∃ (pr br : Array RegRecord) (enc : EncodedTaskStream),
-      packTaskRecordsSplit (peUnaryPlain target op d t) (peUnaryBar target d t) = .ok (pr, br) ∧
+      packTaskRecordsSplit (pePlain target op (.oneSrc d) t) (peBar target (.oneSrc d) t) = .ok (pr, br) ∧
       9 + recordWordsCount (pr ++ br) ≤ 0x7ff ∧
       encodeTaskStream target (singleTaskStream target
         (peTaskHeader target (9 + recordWordsCount (pr ++ br))) (pr ++ br)) = .ok enc ∧
       1 ≤ enc.recordCount ∧ enc.recordCount ≤ enc.recordLimit ∧
       enc.bytes.size = 16 + 4 * (9 + recordWordsCount (pr ++ br)) := by
-  obtain ⟨pr, br, hPack, hEnc⟩ := packTaskRecordsSplit_peUnary_ok target op d t
-  have hKeys := packTaskRecordsSplit_peUnary_keys target op d t pr br hPack
+  obtain ⟨pr, br, hPack, hEnc⟩ := packTaskRecordsSplit_peUnary_ok target op d t hop
+  have hKeys := packTaskRecordsSplit_pe_keys target op (.oneSrc d) t pr br hPack
   have hB := recordWordsCount_bounds (pr ++ br) hEnc
-  obtain ⟨hLen1, hLen⟩ := peUnaryWrites_length target op d t
+  obtain ⟨hLen1, hLen⟩ := peUnaryWrites_length target op d t hop
   have hW : 9 + recordWordsCount (pr ++ br) ≤ 0x7ff := by rw [hKeys] at hB; omega
   have hNe : 1 ≤ (pr ++ br).size := by
     rcases Nat.eq_zero_or_pos (pr ++ br).size with h0 | h

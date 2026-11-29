@@ -1,3 +1,4 @@
+import Vane.Proofs.Core.PeAttr
 import Vane.Proofs.Core.Records
 
 /-!
@@ -77,9 +78,33 @@ theorem encodeWord_peTile (k m w : UInt32) :
       k.toNat < 16 ∧ m.toNat < 16 ∧ k ||| m <<< 4 = w := by
   encode_word_iff peTileLayout
 
+/-- `peCommon` mode of a one-source or two-source elementwise task. -/
+def peCommonWord (twoSrc : Bool) : UInt32 := if twoSrc then peCommonTwoSrcValue else peCommonOneSrcValue
+
+@[simp, pe_blocks] theorem peCommonWord_false : peCommonWord false = peCommonOneSrcValue := rfl
+@[simp, pe_blocks] theorem peCommonWord_true : peCommonWord true = peCommonTwoSrcValue := rfl
+
 theorem encodeWord_peCommon_oneSrc :
-    encodeWord peCommonLayout #[("mode", peCommonOneSrcValue)] = .ok peCommonOneSrcValue := by
+    encodeWord peCommonLayout #[("mode", peCommonOneSrcValue)] = .ok (peCommonWord false) := by
   encode_word_iff peCommonLayout
+
+theorem encodeWord_peCommon_twoSrc :
+    encodeWord peCommonLayout #[("mode", peCommonTwoSrcValue)] = .ok (peCommonWord true) := by
+  encode_word_iff peCommonLayout
+
+/-- A broadcast flag of `peBcast`: set when the source size differs from the output size. -/
+def peBcastFlag (src out : Nat) : UInt32 := if src != out then 1 else 0
+
+theorem encodeWord_peBcast (a b c d e f w : UInt32) :
+    encodeWord peBcastLayout
+        #[("src1W", a), ("src1H", b), ("src1C", c), ("src2W", d), ("src2H", e), ("src2C", f)] = .ok w ↔
+      a.toNat < 2 ∧ b.toNat < 2 ∧ c.toNat < 2 ∧ d.toNat < 2 ∧ e.toNat < 2 ∧ f.toNat < 2 ∧
+      a ||| b <<< 1 ||| c <<< 3 ||| d <<< 4 ||| e <<< 5 ||| f <<< 7 = w := by
+  encode_word_iff peBcastLayout
+
+theorem peBcastFlag_lt (src out : Nat) : (peBcastFlag src out).toNat < 2 := by
+  unfold peBcastFlag
+  split <;> decide
 
 /-- `src1Cfg` of a DMA-fed `P = 1` source port. -/
 def peSrc1CfgWord : UInt32 := 0x00500172

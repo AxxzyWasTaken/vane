@@ -83,18 +83,18 @@ theorem foldl_recSlotStep_plain (l : List RegRecord) (B : Array UInt8)
     exact ih B (fun r hr => hNone r (List.mem_cons_of_mem _ hr)) (fun r hr => hEnc r (List.mem_cons_of_mem _ hr))
 
 /-- **The load-section stage succeeds for the unary PE program**: on the container `emitHwx`
-    produced for the task `peUnaryTaskDesc` and `validateHwx` accepted, `buildSectionsFromInfo`
+    produced for the unary task `peTaskDesc` and `validateHwx` accepted, `buildSectionsFromInfo`
     returns sections that `validateSectionsWithInfo` accepts. -/
 theorem sections_pe_ok (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling) (sX sY : SurfaceSpec)
-    (pr br : Array RegRecord) (hwx : ByteArray) (info : HwxInfo)
+    (pr br : Array RegRecord) (hwx : ByteArray) (info : HwxInfo) (hop : op = .abs ∨ op = .square)
     (hsX : makeFp16Surface target "x" "input_x" .input d.c d.h d.w = .ok sX)
     (hsY : makeFp16Surface target "y" "output_y" .output d.c d.h d.w = .ok sY)
-    (hPack : packTaskRecordsSplit (peUnaryPlain target op d t) (peUnaryBar target d t) = .ok (pr, br))
-    (hHwx : emitHwx (programOfSpec (peProgramSpec target (peUnaryTaskDesc target op d t) sX sY)
+    (hPack : packTaskRecordsSplit (pePlain target op (.oneSrc d) t) (peBar target (.oneSrc d) t) = .ok (pr, br))
+    (hHwx : emitHwx (programOfSpec (peProgramSpec target (peTaskDesc target op (.oneSrc d) t) #[sX, sY])
       (singleTaskStream target (peTaskHeader target (9 + recordWordsCount (pr ++ br))) (pr ++ br))) = .ok hwx)
     (hInfo : validateHwx hwx = .ok info) :
     ∃ secs, buildSectionsFromInfo info = .ok secs ∧ validateSectionsWithInfo info secs = .ok () := by
-  obtain ⟨pr', br', hPack', hEncAll⟩ := packTaskRecordsSplit_peUnary_ok target op d t
+  obtain ⟨pr', br', hPack', hEncAll⟩ := packTaskRecordsSplit_peUnary_ok target op d t hop
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Except.ok.inj (hPack.symm.trans hPack'))
   obtain ⟨hPlain, hBr⟩ := packTaskRecordsSplit_ok_elim _ _ _ _ hPack
   obtain ⟨sorted, _, _, hKeys⟩ := packPlainWrites_keys _ _ hPlain
@@ -111,7 +111,7 @@ theorem sections_pe_ok (target : Target) (op : PeOp) (d : TensorDims) (t : PeTil
           obtain ⟨w, _, rfl⟩ := List.mem_map.1 hm
           rfl)
         (fun r hr => hEncAll r (Array.mem_append.2 (Or.inl (Array.mem_def.2 hr)))), hBr]
-    simp [peUnaryBar, barRecord, recSlotStep]
+    simp [peBar, barRecord, recSlotStep]
   have hsXe := ((makeFp16Surface_ok_iff target "x" "input_x" .input d.c d.h d.w sX).mp hsX).2.2.2.2.2.2.2
   have hsYe := ((makeFp16Surface_ok_iff target "y" "output_y" .output d.c d.h d.w sY).mp hsY).2.2.2.2.2.2.2
   have h0 : (0 : Nat) < 2 := by decide

@@ -439,16 +439,18 @@ theorem isAllowedRegWord_eq (w : Nat) : isAllowedRegWord w = regWordAllowed w :=
 /-- The unary PE task packs, for every tiling, and `encodeRegRecord` accepts its records. The
     conditions of `packTaskRecordsSplit_ok` only concern the register addresses, which are fixed
     lists for a direct and for a staged tiling. -/
-theorem packTaskRecordsSplit_peUnary_ok (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling) :
-    ∃ pr br, packTaskRecordsSplit (peUnaryPlain target op d t) (peUnaryBar target d t) = .ok (pr, br) ∧
+theorem packTaskRecordsSplit_peUnary_ok (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling)
+    (hop : op = .abs ∨ op = .square) :
+    ∃ pr br, packTaskRecordsSplit (pePlain target op (.oneSrc d) t) (peBar target (.oneSrc d) t) = .ok (pr, br) ∧
       ∀ r ∈ pr ++ br, ∃ e, encodeRegRecord r = .ok e := by
-  cases hd : (computePeL2Layout target d d none t).direct <;>
+  rcases hop with rfl | rfl <;> cases hd : (computePeL2Layout target d d none t).direct <;>
     refine packTaskRecordsSplit_ok _ _ ?_ ?_ ?_ ?_ ?_ <;>
-    simp only [peUnaryPlain, peUnaryBar, peCommonBlock, peL2Block, peStagedPart, peStagedBlock, peDmaBlock,
-      hd, Bool.false_eq_true, ↓reduceIte, List.map_append, List.map_cons, List.map_nil, List.flatMap_cons,
-      List.flatMap_nil, barAddrs, BarEntryOk, List.size_toArray, List.length_cons, List.length_nil,
-      List.forall_mem_cons, List.not_mem_nil, false_imp_iff, implies_true, and_true,
-      isAllowedRegWord_eq] <;>
-    decide
+    simp only [pe_blocks, peOpBlock, hd, Bool.false_eq_true, ↓reduceIte, barAddrs, List.size_toArray, List.length_cons,
+      List.length_nil, isAllowedRegWord_eq] <;>
+    first
+      | decide
+      | (simp only [BarEntryOk, List.size_toArray, List.length_cons, List.length_nil, List.forall_mem_cons,
+          List.not_mem_nil, false_imp_iff, implies_true, and_true, isAllowedRegWord_eq]
+         decide)
 
 end Vane.Proofs.Core

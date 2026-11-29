@@ -91,39 +91,59 @@ def peUnaryAddrs (direct : Bool) : List Nat :=
     regResDmaPlaneStride, regResFmt, regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5,
     regSrc1BaseLo, regSrc1BaseHi, regResBaseLo, regResBaseHi, regSrc1Dep, regResDep]
 
-theorem peUnaryWrites_addrs (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling) :
-    (peUnaryWrites target op d t).map (·.1) = peUnaryAddrs (computePeL2Layout target d d none t).direct := by
-  cases hd : (computePeL2Layout target d d none t).direct <;>
-    simp only [peUnaryWrites, peUnarySorted, peUnaryBarKeys, peCommonBlock, peL2Block, peStagedPart,
-      peStagedBlock, peDmaBlock, plainKey, hd, Bool.false_eq_true, ↓reduceIte, List.map_append,
-      List.map_cons, List.map_nil, peUnaryAddrs] <;> rfl
+/-- The value of `peOp` (`0x4500`) for a unary op. -/
+def peUnaryOpWord : PeOp → UInt32
+  | .square => peOpSquareValue
+  | _ => peOpAbsValue
 
-theorem peUnary_regs {target : Target} {op : PeOp} {d : TensorDims} {t : PeTiling} {hwx : ByteArray} {info : HwxInfo}
-    {sIn sOut : ValidatedSurface} {text : ByteArray} {task : DecodedTask} {nWords : Nat}
-    (h : PeProgramEmitted target op d t hwx info sIn sOut text task nWords) :
-    ∀ k ∈ peUnaryWrites target op d t, vFindWrite task.writes k.1 = some (regAt task.writes k.1) ∧
+theorem peOpBlock_unaryWord (op : PeOp) (hop : op = .abs ∨ op = .square) :
+    peOpBlock op = [{ byteAddr := regPeOp, value := peUnaryOpWord op }] := by
+  rcases hop with rfl | rfl <;> rfl
+
+theorem peUnaryWrites_addrs (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling)
+    (hop : op = .abs ∨ op = .square) :
+    (peTaskWrites target op (.oneSrc d) t).map (·.1) = peUnaryAddrs (computePeL2Layout target d d none t).direct := by
+  rw [peTaskWrites_addrs, peOpAddrs, peOpBlock_unaryWord op hop, PeGeom.oneSrc_l2]
+  cases (computePeL2Layout target d d none t).direct <;> rfl
+
+/-- The DMA, kernel-stage and output-stage writes of a one-source task, in address order. -/
+def peUnaryDmaBlock (d : TensorDims) : List RegWrite :=
+  peDmaCfg regSrc1DmaCfg ++ peDmaStrides regSrc1DmaRowStride regSrc1DmaPlaneStride d ++ peDmaFmt regSrc1Fmt ++
+    peResDmaBlock d
+
+section
+variable {target : Target} {op : PeOp} {d : TensorDims} {t : PeTiling} {hwx : ByteArray} {info : HwxInfo}
+  {text : ByteArray} {task : DecodedTask} {nWords : Nat}
+
+theorem peUnary_writes (h : PeProgramEmitted target op d t hwx info text task nWords) (hop : op = .abs ∨ op = .square) :
+    task.writes.toList.map writeKey = peTaskWrites target op (.oneSrc d) t := by
+  rw [h.writes, peWrites_oneSrc]
+  rcases hop with rfl | rfl <;> rfl
+
+theorem peUnary_regs (h : PeProgramEmitted target op d t hwx info text task nWords) (hop : op = .abs ∨ op = .square) :
+    ∀ k ∈ peTaskWrites target op (.oneSrc d) t, vFindWrite task.writes k.1 = some (regAt task.writes k.1) ∧
       (regAt task.writes k.1).value = k.2.1 ∧ (regAt task.writes k.1).barSlot = k.2.2 :=
-  regs_of_keys h.writes (peUnaryWrites_nodup target op d t)
-
-
+  regs_of_keys (peUnary_writes h hop) (peTaskWrites_nodup target op (.oneSrc d) t)
 
 /-- The lookups of the BAR-tagged records. -/
-theorem peUnary_barRegs {target : Target} {op : PeOp} {d : TensorDims} {t : PeTiling} {hwx : ByteArray}
-    {info : HwxInfo} {sIn sOut : ValidatedSurface} {text : ByteArray} {task : DecodedTask} {nWords : Nat}
-    (h : PeProgramEmitted target op d t hwx info sIn sOut text task nWords) :
-    ∀ k ∈ peUnaryBarKeys target (computePeL2Layout target d d none t).direct,
+theorem peUnary_barRegs (h : PeProgramEmitted target op d t hwx info text task nWords)
+    (hop : op = .abs ∨ op = .square) :
+    ∀ k ∈ peBarKeys target (.oneSrc d) (computePeL2Layout target d d none t).direct,
       vFindWrite task.writes k.1 = some (regAt task.writes k.1) ∧
       (regAt task.writes k.1).value = k.2.1 ∧ (regAt task.writes k.1).barSlot = k.2.2 :=
-  fun k hk => peUnary_regs h k (List.mem_append_right _ hk)
+  fun k hk => peUnary_regs h hop k (List.mem_append_right _ hk)
 
 /-- The lookups of the DMA, kernel-stage and output-stage block. -/
-theorem peUnary_dmaRegs {target : Target} {op : PeOp} {d : TensorDims} {t : PeTiling} {hwx : ByteArray}
-    {info : HwxInfo} {sIn sOut : ValidatedSurface} {text : ByteArray} {task : DecodedTask} {nWords : Nat}
-    (h : PeProgramEmitted target op d t hwx info sIn sOut text task nWords) :
-    ∀ w ∈ peDmaBlock d, vFindWrite task.writes w.byteAddr = some (regAt task.writes w.byteAddr) ∧
+theorem peUnary_dmaRegs (h : PeProgramEmitted target op d t hwx info text task nWords)
+    (hop : op = .abs ∨ op = .square) :
+    ∀ w ∈ peUnaryDmaBlock d, vFindWrite task.writes w.byteAddr = some (regAt task.writes w.byteAddr) ∧
       (regAt task.writes w.byteAddr).value = w.value ∧ (regAt task.writes w.byteAddr).barSlot = none :=
-  fun w hw => peUnary_regs h (plainKey w) (List.mem_append_left _ (List.mem_map_of_mem
-    (List.mem_append_right _ (List.mem_append_right _ hw))))
+  fun w hw => peUnary_regs h hop (plainKey w) ((mem_peTaskWrites ..).mpr (by
+    simp only [peUnaryDmaBlock, List.mem_append] at hw
+    simp only [PeGeom.oneSrc_out, PeGeom.oneSrc_src1]
+    rcases hw with ((hw | hw) | hw) | hw <;> simp [List.mem_map_of_mem (f := plainKey) hw]))
+
+end
 
 /-! ## Words and endpoints of the task -/
 
@@ -184,30 +204,34 @@ theorem vVerifyDma_peSurface (ws : Array DecodedWrite) (d : TensorDims) (rowAddr
 set_option maxRecDepth 8192 in
 /-- **The PE task verifier accepts the emitted task**, for every legal tiling. -/
 theorem verifyPeTaskMulti_peUnary {target : Target} {op : PeOp} {d : TensorDims} {t : PeTiling} {hwx : ByteArray}
-    {info : HwxInfo} {sIn sOut : ValidatedSurface} {text : ByteArray} {task : DecodedTask} {nWords : Nat}
-    (h : PeProgramEmitted target op d t hwx info sIn sOut text task nWords)
+    {info : HwxInfo} {text : ByteArray} {task : DecodedTask} {nWords : Nat}
+    (h : PeProgramEmitted target op d t hwx info text task nWords) (hop : op = .abs ∨ op = .square)
     (hv : validatePeTiling target d d none t = .ok ())
     (hplane : d.h * alignUp (2 * d.w) dmaLineBytes ≤ maxU32Nat) :
     ∃ fp, verifyPeTaskMulti 1 false false info task = .ok fp := by
   obtain ⟨⟨hc1, hc, hh1, hh, hw1, hw⟩, hk4, hk9, hth1, hthh, -⟩ := (validatePeTiling_oneSrc_ok_iff target d t).mp hv
-  obtain ⟨-, -, -, hth, -, hM5, hRow1, hU1, hRb, hDrow, hDu, hAl⟩ := peOneSrc_ranges target d t hv
+  obtain ⟨-, -, -, hth, -, hM5, hRow1, hU1, hRb, hDrow, hDu, -⟩ := peTask_ranges target d d none t hv
+  replace hM5 : peTileM false t.k t.tileHeight ≤ 5 := hM5
+  have hS := h.oneSrc (by rcases hop with rfl | rfl <;> rfl)
+  generalize info.surfaces[0]! = sIn at hS
+  generalize info.surfaces[1]! = sOut at hS
   obtain ⟨eRow, eDrow, eU, eDu, eSz, -, eDir, eRes, -⟩ := peL2_fields target d t
   obtain ⟨bSz0, bSz, bRbAl, bRes0, bUse, bDisj⟩ := peL2_bounds target d t hv
-  have hAll := peUnary_regs h
-  have hBar := peUnary_barRegs h
-  have hDmaRegs := peUnary_dmaRegs h
-  have hA := congrArg (List.map (·.1)) h.writes
-  rw [List.map_map, peUnaryWrites_addrs] at hA
+  have hAll := peUnary_regs h hop
+  have hBar := peUnary_barRegs h hop
+  have hDmaRegs := peUnary_dmaRegs h hop
+  have hA := congrArg (List.map (·.1)) (peUnary_writes h hop)
+  rw [List.map_map, peUnaryWrites_addrs target op d t hop] at hA
   generalize hL : computePeL2Layout target d d none t = L at *
   generalize hb : L.direct = b at *
-  simp only [peUnaryBarKeys, peDmaBlock, List.forall_mem_cons, List.not_mem_nil, false_imp_iff, implies_true,
-    and_true] at hBar hDmaRegs
+  simp only [pe_blocks, peUnaryDmaBlock, Bool.false_eq_true, ↓reduceIte, List.forall_mem_cons, List.not_mem_nil,
+    false_imp_iff, implies_true, and_true] at hBar hDmaRegs
   obtain ⟨lo1, hi1, lo2, hi2, dep1, dep2⟩ := hBar
   obtain ⟨cfg1, r1, p1, f1, r2, p2, f2, ks, o0, o1, o2, o3, o4, o5⟩ := hDmaRegs
   have hCapIn : surfSpan d ≤ min sIn.span.toNat sIn.sect.size.toNat := by
-    have := h.input.span; have := UInt64.le_iff_toNat_le.mp h.input.span_le_sect; omega
+    have := hS.input.span; have := UInt64.le_iff_toNat_le.mp hS.input.span_le_sect; omega
   have hCapOut : surfSpan d ≤ min sOut.span.toNat sOut.sect.size.toNat := by
-    have := h.output.span; have := UInt64.le_iff_toNat_le.mp h.output.span_le_sect; omega
+    have := hS.output.span; have := UInt64.le_iff_toNat_le.mp hS.output.span_le_sect; omega
   have hHdr := fun msg => vVerifyTaskHeader9_pe target task nWords msg h.task_index h.header h.words_ge h.words_le
   have hDup := fun msg => vCheckNoDuplicateWrites_ok task.writes msg (by simpa [List.map_map] using h.addr_nodup)
   have hNone := fun a (ha : a ∉ peUnaryAddrs b) => find_none_of_keys hA ha
@@ -224,8 +248,8 @@ theorem verifyPeTaskMulti_peUnary {target : Target} {op : PeOp} {d : TensorDims}
   have U : ∀ n : Nat, n ≤ maxU32Nat → n.toUInt32.toNat = n := u32_toNat_of_le
   have hSrcCfg := fun msg pn pp => vDecodeSrcPortCfg_first "src1Cfg" msg pn pp (Or.inl rfl)
   have hResCfg := fun msg => vDecodeResPortCfg_single b msg
-  have hBP1 := vResolveBasePair_zero info task.writes _ _ lo1 hi1 h.bar_input
-  have hBP2 := vResolveBasePair_zero info task.writes _ _ lo2 hi2 h.bar_output
+  have hBP1 := vResolveBasePair_zero info task.writes _ _ lo1 hi1 hS.bar_input
+  have hBP2 := vResolveBasePair_zero info task.writes _ _ lo2 hi2 hS.bar_output
   have hSD := fun cn msg => vDecodeSrcDep_first info task.writes _ _ "src1Dep" cn msg (Or.inl rfl) h.bar_config
     dep1.1 dep1.2.2 dep1.2.1 cfg1.1 cfg1.2.1
   have hDma1 := fun isSurf rn pn dl tl msg => vVerifyDma_peSurface task.writes d _ _ _ r1 p1 hc1 hh1 hw1 hplane hCapIn
@@ -246,13 +270,11 @@ theorem verifyPeTaskMulti_peUnary {target : Target} {op : PeOp} {d : TensorDims}
   have hDL : b = true → (decide (d.w > 1 <<< t.k) && ((1 <<< t.k) % 32 != 0)) = false := fun hb' =>
     vPeIsDirect_dl target d.w t.k (eDir ▸ hb')
   obtain ⟨hRDc, hRDt, hRDd⟩ := decode_peResDep target b
-  unfold l2CapacityBytes at hRb
+  unfold l2CapacityBytes at hRow1 hU1 hRb
   cases b <;>
   · have hUnm := fun msg => vCheckNoUnmodelledDmaRegs_ok task.writes msg hA (by decide)
-    simp only [peUnaryWrites, peUnarySorted, peCommonBlock, peL2Block, peStagedPart, peStagedBlock, peDmaBlock,
-      peUnaryBarKeys, plainKey, hL, hb, List.map_cons, List.map_nil, List.cons_append, List.nil_append,
-      List.forall_mem_cons, List.not_mem_nil, Bool.false_eq_true, ↓reduceIte,
-      false_imp_iff, implies_true, and_true] at hAll
+    simp only [pe_blocks, peOpBlock_unaryWord op hop, plainKey, hL, hb, List.forall_mem_cons, List.not_mem_nil,
+      Bool.false_eq_true, ↓reduceIte, false_imp_iff, implies_true, and_true] at hAll
     unfold verifyPeTaskMulti
     simp (decide := true) (disch := decide) only [↓exceptBindHead, ↓reduceIte, h.info_target,
       h.task_index, hHdr, hDup, hUnm, hOm, hNone,
@@ -265,8 +287,8 @@ theorem verifyPeTaskMulti_peUnary {target : Target} {op : PeOp} {d : TensorDims}
       Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.false_eq_true, or_self, false_and,
       show d.w ≠ 0 by omega, show d.h ≠ 0 by omega, show d.c ≠ 0 by omega, Nat.not_lt.2 hc, Nat.not_lt.2 hk4,
       Nat.not_lt.2 hk9, show t.tileHeight ≠ 0 by omega, Nat.not_lt.2 hthh, hSrcCfg, hResCfg,
-      hBP1, hBP2, h.input.direction, h.input.n, h.input.channels, h.input.height, h.input.width,
-      h.output.direction, h.output.n, h.output.channels, h.output.height, h.output.width, Nat.le_refl, decide_true,
+      hBP1, hBP2, hS.input.direction, hS.input.n, hS.input.channels, hS.input.height, hS.input.width,
+      hS.output.direction, hS.output.n, hS.output.channels, hS.output.height, hS.output.width, Nat.le_refl, decide_true,
       peUnaryOpWord_legal, eRow.symm, eDrow, eU.symm, eDu, eSz.symm, eDir.symm, hResD, hResS, hDL, hL2,
       hSD, hDma1, hDma2, hKs, hOut, hAllowed, hRDc, hRDt, hRDd, h.bar_config, Bool.true_and, Bool.false_and,
       Nat.lt_irrefl, Nat.sub_self, Nat.zero_mod, List.push_toArray, List.cons_append, List.nil_append,
@@ -286,16 +308,16 @@ theorem classifyTask_peOneSrc (task : DecodedTask) {wT wC : DecodedWrite}
 /-- **The verifier accepts the emitted program**: one PE task, no hazard pass (a single task),
     one verified task. -/
 theorem verifyHwxTasks_peUnary {target : Target} {op : PeOp} {d : TensorDims} {t : PeTiling} {hwx : ByteArray}
-    {info : HwxInfo} {sIn sOut : ValidatedSurface} {text : ByteArray} {task : DecodedTask} {nWords : Nat}
-    (h : PeProgramEmitted target op d t hwx info sIn sOut text task nWords)
+    {info : HwxInfo} {text : ByteArray} {task : DecodedTask} {nWords : Nat}
+    (h : PeProgramEmitted target op d t hwx info text task nWords) (hop : op = .abs ∨ op = .square)
     (hv : validatePeTiling target d d none t = .ok ())
     (hplane : d.h * alignUp (2 * d.w) dmaLineBytes ≤ maxU32Nat) :
     verifyHwxTasks hwx info (requireKnownTask := true) = .ok 1 := by
-  obtain ⟨fp, hfp⟩ := verifyPeTaskMulti_peUnary h hv hplane
-  have hT := peUnary_regs h (regPeTile, t.k.toUInt32 ||| (peTileM false t.k t.tileHeight).toUInt32 <<< 4, none)
-    (by simp [peUnaryWrites, peUnarySorted, peCommonBlock])
-  have hC := peUnary_regs h (regPeCommon, peCommonOneSrcValue, none)
-    (by simp [peUnaryWrites, peUnarySorted, peCommonBlock])
+  obtain ⟨fp, hfp⟩ := verifyPeTaskMulti_peUnary h hop hv hplane
+  have hT := peUnary_regs h hop (regPeTile, t.k.toUInt32 ||| (peTileM false t.k t.tileHeight).toUInt32 <<< 4, none)
+    (by simp [mem_peTaskWrites, peDimsBlock])
+  have hC := peUnary_regs h hop (regPeCommon, peCommonOneSrcValue, none)
+    (by simp [mem_peTaskWrites, peDimsBlock])
   have hCls := classifyTask_peOneSrc task hT.1 hC.1 hC.2.1
   unfold verifyHwxTasks verifyHwxTasksSummary
   simp (decide := true) only [↓exceptBindHead, ↓reduceIte, h.text_slice, h.decoded, h.no_kernel, hCls, hfp, pure,

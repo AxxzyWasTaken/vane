@@ -351,7 +351,7 @@ theorem emitHwx_pe_ok (target : Target) (td : TaskDesc) (d : TensorDims)
     (hEnc : encodeTaskStream target stream = .ok enc)
     (hRec : 1 ≤ enc.recordCount ∧ enc.recordCount ≤ enc.recordLimit) (hSz : enc.bytes.size ≤ 0x4000)
     (hA : 2 * alignUp (d.c * d.h * alignUp (2 * d.w) 64) 0x4000 + 0x8000 ≤ 0x20000000) :
-    ∃ bs, emitHwx (programOfSpec (peProgramSpec target td sX sY) stream) = .ok bs := by
+    ∃ bs, emitHwx (programOfSpec (peProgramSpec target td #[sX, sY]) stream) = .ok bs := by
   obtain ⟨h1, h2, h3, hc, hh, hw, _, rfl⟩ := (makeFp16Surface_ok_iff target "x" "input_x" .input d.c d.h d.w sX).mp hsX
   obtain ⟨_, _, _, _, _, _, _, rfl⟩ := (makeFp16Surface_ok_iff target "y" "output_y" .output d.c d.h d.w sY).mp hsY
   rw [Nat.mul_assoc] at hA
