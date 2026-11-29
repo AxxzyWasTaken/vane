@@ -2,5 +2,6 @@
 # `lean-guard pins`. A change to a spec file must update its line here in the same change.
 # Regenerate with: sha256sum Vane/Spec/*
 9a43b36c4553506b926b5f39004d73424680e1bcd0e3be12772e0da59bf61a62  Vane/Spec/EVIDENCE.md
+e6340bf28a81a399be42e9dacc4b4f2dc4d7dce369158eda5e88f7176ba4fbb9  Vane/Spec/FrozenBackendPe.lean
 9f7b4717fda4f6d6946986501de0df3d4fc3cae97b4658029a56622989f4e967  Vane/Spec/FrozenCoreFuse.lean
 228bdefaced6c52577af36ec818e743d189ffff0a2341cf9c11ac9ff5dbd83f8  Vane/Spec/Machine.lean

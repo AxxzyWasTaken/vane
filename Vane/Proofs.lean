@@ -17,3 +17,4 @@ import Vane.Proofs.C3Emit
 import Vane.Proofs.C3Composition
 import Vane.Proofs.C4Conv
 import Vane.Proofs.V2.CoreFuse
+import Vane.Proofs.V2.BackendPe

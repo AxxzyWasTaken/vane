@@ -1,5 +1,6 @@
 import Lean
 import Vane.Spec.FrozenCoreFuse
+import Vane.Spec.FrozenBackendPe
 
 /-!
 # vane-audit: proof and axiom audit
@@ -34,7 +35,7 @@ def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
 /-- Lower bound on user-declared theorems in `Vane.Proofs`; guards against an
 empty or truncated audit passing silently. -/
-def minProofTheorems : Nat := 695
+def minProofTheorems : Nat := 736
 
 def proofsModule : Name := `Vane.Proofs
 
@@ -127,7 +128,20 @@ def requiredResults : List RequiredResult := [
   required% Vane.Proofs.V2.wellFormed_fuseSiluCore :
     ∀ (g : Vane.IR.SSAGraph Vane.IR.CoreOp), Vane.IR.WellFormed g → Vane.IR.WellFormed (Vane.IR.fuseSiluCore g),
   required% Vane.Proofs.V2.wellFormed_fuseConvActCore :
-    ∀ (g : Vane.IR.SSAGraph Vane.IR.CoreOp), Vane.IR.WellFormed g → Vane.IR.WellFormed (Vane.IR.fuseConvActCore g).1
+    ∀ (g : Vane.IR.SSAGraph Vane.IR.CoreOp), Vane.IR.WellFormed g → Vane.IR.WellFormed (Vane.IR.fuseConvActCore g).1,
+  required% Vane.Proofs.V2.backend_pe_sound : Vane.Spec.S_c2_pe,
+  required% Vane.Proofs.V2.s_c2_pe_unfolded :
+    ∀ (aneIn : Vane.Ane.AneProgram) (stripMode : Vane.Ane.StripMode) (allowW : Bool)
+      (aneOut : Vane.Ane.AneProgram) (cm : Vane.Backend.SyncAndEmit.CompiledMachineProgram),
+      Vane.Backend.SyncAndEmit.compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm) →
+      (h : Vane.Spec.SinglePeAneProgram aneOut) →
+      ∀ {α : Type} [Vane.Spec.Machine.PeScalar α] (xs : Vane.Spec.PeAneInputs α aneOut h),
+        ∃ y, Vane.Spec.Machine.run cm.hwx cm.info (Vane.Spec.peAneInputSurfaces aneOut h xs) = .ok #[y] ∧
+          ∀ (ch : Fin (Vane.Spec.peAneOutDims aneOut h).c)
+            (r : Fin (Vane.Spec.peAneOutDims aneOut h).h)
+            (col : Fin (Vane.Spec.peAneOutDims aneOut h).w),
+            Vane.Spec.elem (Vane.Spec.peAneOutDims aneOut h) y ch r col =
+              Vane.Spec.peAneSem aneOut h xs ch r col
 ]
 
 structure Report where
