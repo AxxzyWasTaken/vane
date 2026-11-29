@@ -63,7 +63,7 @@ private def usage : String :=
   "                    [--quantize <int8|int4|pal4|pal2>] [--dump-ir[=high|core]]\n" ++
   "                    [--emit-graph-dir <dir>] --out-dir <dir>\n" ++
   "  vane inspect-safetensors --file <path> [--export-dir <dir>] [--strict] [--json]\n" ++
-  "  vane sim-hwx --hwx <program.hwx> --input <input.bin> --out <out.bin>\n"
+  "  vane sim-hwx --hwx <program.hwx> --input <input.bin> [--input <input2.bin>] --out <out.bin>\n"
 
 private def requireArgValue (flag : String) (rest : List String) : Except String (String × List String) :=
   match rest with
@@ -3437,6 +3437,7 @@ private def cmdInspectSafeTensors (args : List String) : IO UInt32 := do
   return 0
 
 /-- Run a compiled program in the core machine model (`Vane.Spec.Machine`, fp16 instance).
+    Takes one `--input` per input surface, in surface order (`x`, then `z` for a binary op).
     Input and output files use the raw surface format of `vane-runner run --input` / `--output-out`. -/
 private def cmdSimHwx (args : List String) : IO UInt32 := do
   let mut hwxPath : Option String := none
