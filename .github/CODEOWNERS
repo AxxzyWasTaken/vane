@@ -5,13 +5,14 @@
 # Workflows and repository configuration need an Owner's review.
 /.github/ @niteria @RyanTheTide @DjDeveloperr
 
-# Core v0 spec files are frozen once reviewed; changes need an Owner's review.
+# Core spec files (v0 and v0.1) are frozen once reviewed; changes need an Owner's review.
 /Vane/Spec/ @niteria @RyanTheTide @DjDeveloperr
 
-# The checks that keep the core v0 result from passing vacuously: the spec pin table, the
-# root import list, the audit and its named results, the source guards, and the core theorem.
+# The checks that keep the core results (v0 and v0.1) from passing vacuously: the spec pin table,
+# the root import list, the audit and its named results, the source guards, and the core theorems.
 /spec-pins.sha256 @niteria @RyanTheTide @DjDeveloperr
 /Vane.lean @niteria @RyanTheTide @DjDeveloperr
 /Test/Audit.lean @niteria @RyanTheTide @DjDeveloperr
 /cmd/lean-guard/ @niteria @RyanTheTide @DjDeveloperr
 /Vane/Proofs/Core/V0*.lean @niteria @RyanTheTide @DjDeveloperr
+/Vane/Proofs/Core/Pe*.lean @niteria @RyanTheTide @DjDeveloperr

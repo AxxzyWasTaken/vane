@@ -118,7 +118,21 @@ def requiredResults : List RequiredResult := [
   required% Vane.Proofs.Core.core_v0 :
     Vane.Spec.S_v0 ∧ Vane.Spec.S_v0' ∧ Vane.Spec.T_v0 ∧ Vane.Spec.S0_v0,
   required% Vane.Proofs.Core.core_pe :
-    Vane.Spec.S_pe ∧ Vane.Spec.T_pe
+    Vane.Spec.S_pe ∧ Vane.Spec.T_pe,
+  -- The bodies of `S_pe` and `T_pe`, written out here and not taken from `Vane/Spec/FrozenPe.lean`:
+  -- a change to either statement fails the audit unless this file changes with it.
+  required% Vane.Proofs.Core.s_pe_unfolded :
+    ∀ (tgt : Vane.TaskStream.Target) (op : Vane.Pe.PeOp) (d : Vane.Pe.TensorDims)
+      (ov : Option Vane.Pe.PeTiling) (c : Vane.Pe.CompiledPe),
+      Vane.Pe.compilePe tgt op d ov = .ok c →
+      ∀ {α : Type} [Vane.Spec.Machine.PeScalar α] (xs : Vane.Spec.PeInputs α op d),
+        ∃ y, Vane.Spec.Machine.run c.hwx c.info (Vane.Spec.peInputSurfaces op d xs) = .ok #[y] ∧
+          ∀ (ch : Fin (Vane.Spec.peOutDims op d).c) (r : Fin (Vane.Spec.peOutDims op d).h)
+            (col : Fin (Vane.Spec.peOutDims op d).w),
+            Vane.Spec.elem (Vane.Spec.peOutDims op d) y ch r col = Vane.Spec.peSem op d xs ch r col,
+  required% Vane.Proofs.Core.t_pe_unfolded :
+    ∀ (tgt : Vane.TaskStream.Target) (op : Vane.Pe.PeOp) (d : Vane.Pe.TensorDims),
+      Vane.Spec.PeSupported tgt op d → ∃ c, Vane.Pe.compilePe tgt op d = .ok c
 ]
 
 structure Report where

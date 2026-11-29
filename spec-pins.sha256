@@ -1,6 +1,7 @@
-# SHA-256 of every Lean file under Vane/Spec/, checked by `lean-guard pins`.
-# A change to a spec file must update its line here in the same change.
-# Regenerate with: sha256sum Vane/Spec/*.lean
+# SHA-256 of every file under Vane/Spec/ (the Lean files and the evidence ledger), checked by
+# `lean-guard pins`. A change to a spec file must update its line here in the same change.
+# Regenerate with: sha256sum Vane/Spec/*
+9a43b36c4553506b926b5f39004d73424680e1bcd0e3be12772e0da59bf61a62  Vane/Spec/EVIDENCE.md
 ea06ed32422861d03df6d0157348e43c0dff2831432e1c3a4fbc5452151bb4d4  Vane/Spec/Frozen.lean
 076a821f33a4cc290bf72b0fed8008f1fbb1b39f73c992ed760b5241a397599c  Vane/Spec/FrozenPe.lean
 228bdefaced6c52577af36ec818e743d189ffff0a2341cf9c11ac9ff5dbd83f8  Vane/Spec/Machine.lean

@@ -3,7 +3,7 @@
 //	lean-guard forbidden [ROOT]   reject proof and trust shortcuts in Lean sources
 //	lean-guard tcb [ROOT]         keep Vane/Verify.lean's import closure inside the TCB
 //	lean-guard evidence [ROOT]    keep Vane/Spec/EVIDENCE.md rows pinned to Vane/Spec/Machine.lean
-//	lean-guard pins [ROOT]        keep every Vane/Spec/*.lean file at the SHA-256 in spec-pins.sha256
+//	lean-guard pins [ROOT]        keep every file under Vane/Spec/ at the SHA-256 in spec-pins.sha256
 //	lean-guard selftest           run built-in lexer and scanner self-tests
 //
 // The forbidden and tcb checks inspect code only: comments (-- ..., nested /- ... -/) and the
@@ -33,7 +33,7 @@ const usageText = `Source-level guards for the Lean code, run by ` + "`nix flake
   lean-guard forbidden [ROOT]   reject proof and trust shortcuts in Lean sources
   lean-guard tcb [ROOT]         keep Vane/Verify.lean's import closure inside the TCB
   lean-guard evidence [ROOT]    keep Vane/Spec/EVIDENCE.md rows pinned to Vane/Spec/Machine.lean
-  lean-guard pins [ROOT]        keep every Vane/Spec/*.lean file at the SHA-256 in spec-pins.sha256
+  lean-guard pins [ROOT]        keep every file under Vane/Spec/ at the SHA-256 in spec-pins.sha256
   lean-guard selftest           run built-in lexer and scanner self-tests
 
 The forbidden and tcb commands look at code only: comments (` + "`-- ...`" + `, nested ` + "`/- ... -/`" + `) and the
@@ -642,8 +642,8 @@ func parsePins(src string) (map[string]string, error) {
 			return nil, fmt.Errorf("%s:%d: expected `<64 lowercase hex digits>  <path>`", pinTablePath, i+1)
 		}
 		sum, path := m[1], m[2]
-		if !strings.HasPrefix(path, specDir+"/") || !strings.HasSuffix(path, ".lean") || path != filepath.ToSlash(filepath.Clean(filepath.FromSlash(path))) {
-			return nil, fmt.Errorf("%s:%d: %s is not a Lean file under %s/", pinTablePath, i+1, path, specDir)
+		if !strings.HasPrefix(path, specDir+"/") || path != filepath.ToSlash(filepath.Clean(filepath.FromSlash(path))) {
+			return nil, fmt.Errorf("%s:%d: %s is not a file under %s/", pinTablePath, i+1, path, specDir)
 		}
 		if _, dup := pins[path]; dup {
 			return nil, fmt.Errorf("%s:%d: %s is pinned more than once", pinTablePath, i+1, path)
@@ -653,7 +653,8 @@ func parsePins(src string) (map[string]string, error) {
 	return pins, nil
 }
 
-// specFiles lists every Lean file under Vane/Spec, as sorted slash-separated paths relative to root.
+// specFiles lists every file under Vane/Spec, Lean or not (the evidence ledger is one of them), as
+// sorted slash-separated paths relative to root.
 func specFiles(root string) ([]string, error) {
 	var files []string
 	dir := filepath.Join(root, filepath.FromSlash(specDir))
@@ -661,7 +662,7 @@ func specFiles(root string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		if !d.IsDir() && strings.HasSuffix(d.Name(), ".lean") {
+		if !d.IsDir() {
 			rel, err := filepath.Rel(root, path)
 			if err != nil {
 				return err
@@ -694,7 +695,7 @@ func cmdPins(root string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if len(files) == 0 {
-		fmt.Fprintf(stderr, "[FAIL] spec-pins: no Lean files found under %s/; refusing to pass an empty check\n", specDir)
+		fmt.Fprintf(stderr, "[FAIL] spec-pins: no files found under %s/; refusing to pass an empty check\n", specDir)
 		return 1
 	}
 
@@ -748,6 +749,7 @@ func selftestGuards() error {
 	pin := func(content, rel string) string { return sumOf(content) + "  " + rel + "\n" }
 	goodPins := pin(model, "Vane/Spec/Machine.lean") + pin(other, "Vane/Spec/Other.lean")
 	goodRows := header + "| `" + sumOf(model) + "` | core |\n"
+	twoRows := goodRows + "| `" + sumOf(model) + "` | chain |\n"
 	cases := []struct {
 		name     string
 		cmd      func(string, io.Writer, io.Writer) int
@@ -763,11 +765,20 @@ func selftestGuards() error {
 		{"pin without file", cmdPins, map[string]string{pinTablePath: goodPins + pin(other, "Vane/Spec/Gone.lean")}, 1,
 			pinTablePath + " pins Vane/Spec/Gone.lean, which does not exist"},
 		{"malformed pin line", cmdPins, map[string]string{pinTablePath: goodPins + "not a pin\n"}, 1, pinTablePath + ":3: expected"},
-		{"pin outside the spec", cmdPins, map[string]string{pinTablePath: goodPins + pin(other, "Vane/Verify.lean")}, 1, "is not a Lean file under Vane/Spec/"},
+		{"pin outside the spec", cmdPins, map[string]string{pinTablePath: goodPins + pin(other, "Vane/Verify.lean")}, 1, "is not a file under Vane/Spec/"},
 		{"duplicate pin", cmdPins, map[string]string{pinTablePath: goodPins + pin(other, "Vane/Spec/Other.lean")}, 1, "pinned more than once"},
 		{"empty pin table", cmdPins, map[string]string{pinTablePath: ""}, 1, "is not pinned in " + pinTablePath},
-		{"evidence rows with pins", cmdEvidence, map[string]string{pinTablePath: goodPins, evidencePath: goodRows}, 0, "[PASS] evidence-check: 1 row(s)"},
-		{"no evidence rows with pins", cmdEvidence, map[string]string{pinTablePath: goodPins, evidencePath: header}, 1,
+		{"pinned evidence ledger", cmdPins, map[string]string{pinTablePath: goodPins + pin(twoRows, evidencePath), evidencePath: twoRows}, 0,
+			"[PASS] spec-pins: 3 file(s)"},
+		{"unpinned evidence ledger", cmdPins, map[string]string{pinTablePath: goodPins, evidencePath: twoRows}, 1,
+			evidencePath + " is not pinned in " + pinTablePath},
+		{"evidence row removed", cmdPins, map[string]string{pinTablePath: goodPins + pin(twoRows, evidencePath), evidencePath: goodRows}, 1,
+			evidencePath + " has SHA-256 " + sumOf(goodRows)},
+		{"evidence rows with pins", cmdEvidence, map[string]string{pinTablePath: goodPins + pin(goodRows, evidencePath), evidencePath: goodRows}, 0,
+			"[PASS] evidence-check: 1 row(s)"},
+		{"evidence row removed, hash kept", cmdEvidence, map[string]string{pinTablePath: goodPins + pin(twoRows, evidencePath), evidencePath: goodRows}, 0,
+			"[PASS] evidence-check: 1 row(s)"},
+		{"no evidence rows with pins", cmdEvidence, map[string]string{pinTablePath: goodPins + pin(header, evidencePath), evidencePath: header}, 1,
 			evidencePath + " has no evidence rows"},
 	}
 	for _, tc := range cases {

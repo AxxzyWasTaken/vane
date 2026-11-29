@@ -488,7 +488,18 @@ func TestCmdPins(t *testing.T) {
 	frozenSum := hex.EncodeToString(sumBytes[:])
 	editedBytes := sha256.Sum256([]byte(frozen + "-- note\n"))
 	editedSum := hex.EncodeToString(editedBytes[:])
-	good := "# pins\n\n" + machineSum + "  Vane/Spec/Machine.lean\n" + frozenSum + "  Vane/Spec/Frozen.lean\n"
+	const (
+		ledger = "# Evidence\n\n| Spec file SHA-256 | Suite |\n| --- | --- |\n"
+		rowA   = "| `" + machineSum + "` | core |\n"
+		rowB   = "| `" + machineSum + "` | chain |\n"
+	)
+	sumOf := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:])
+	}
+	evidenceSum := sumOf(ledger + rowA + rowB)
+	lean := "# pins\n\n" + machineSum + "  Vane/Spec/Machine.lean\n" + frozenSum + "  Vane/Spec/Frozen.lean\n"
+	good := lean + evidenceSum + "  Vane/Spec/EVIDENCE.md\n"
 	cases := []struct {
 		name   string
 		pins   *string
@@ -496,7 +507,7 @@ func TestCmdPins(t *testing.T) {
 		code   int
 		needle string
 	}{
-		{"all pinned", &good, nil, 0, "[PASS] spec-pins: 2 file(s) under Vane/Spec/ match spec-pins.sha256"},
+		{"all pinned", &good, nil, 0, "[PASS] spec-pins: 3 file(s) under Vane/Spec/ match spec-pins.sha256"},
 		{"changed file", &good, map[string]string{"Vane/Spec/Frozen.lean": frozen + "-- note\n"}, 1,
 			"[FAIL] spec-pins: Vane/Spec/Frozen.lean has SHA-256 " + editedSum + ", but spec-pins.sha256 pins " + frozenSum + "; a spec change must update its pin in the same change"},
 		{"unpinned file", &good, map[string]string{"Vane/Spec/New.lean": "def z := 3\n"}, 1,
@@ -507,19 +518,26 @@ func TestCmdPins(t *testing.T) {
 			"[FAIL] spec-pins: spec-pins.sha256 pins Vane/Spec/Gone.lean, which does not exist"},
 		{"empty table", ptr(""), nil, 1, "Vane/Spec/Machine.lean is not pinned in spec-pins.sha256"},
 		{"missing table", nil, nil, 1, "spec-pins.sha256"},
-		{"malformed line", ptr(good + "deadbeef  Vane/Spec/Frozen.lean\n"), nil, 1, "spec-pins.sha256:5: expected"},
+		{"malformed line", ptr(good + "deadbeef  Vane/Spec/Frozen.lean\n"), nil, 1, "spec-pins.sha256:6: expected"},
 		{"uppercase hash", ptr(strings.ToUpper(machineSum) + "  Vane/Spec/Machine.lean\n"), nil, 1, "spec-pins.sha256:1: expected"},
 		{"single space", ptr(machineSum + " Vane/Spec/Machine.lean\n"), nil, 1, "spec-pins.sha256:1: expected"},
 		{"duplicate pin", ptr(good + frozenSum + "  Vane/Spec/Frozen.lean\n"), nil, 1, "Vane/Spec/Frozen.lean is pinned more than once"},
-		{"pin outside the spec", ptr(good + frozenSum + "  Vane/Verify.lean\n"), nil, 1, "Vane/Verify.lean is not a Lean file under Vane/Spec/"},
-		{"pin escaping the spec", ptr(good + frozenSum + "  Vane/Spec/../Verify.lean\n"), nil, 1, "is not a Lean file under Vane/Spec/"},
-		{"non-Lean pin", ptr(good + frozenSum + "  Vane/Spec/EVIDENCE.md\n"), nil, 1, "is not a Lean file under Vane/Spec/"},
+		{"pin outside the spec", ptr(good + frozenSum + "  Vane/Verify.lean\n"), nil, 1, "Vane/Verify.lean is not a file under Vane/Spec/"},
+		{"pin escaping the spec", ptr(good + frozenSum + "  Vane/Spec/../Verify.lean\n"), nil, 1, "is not a file under Vane/Spec/"},
+		{"unpinned evidence ledger", &lean, nil, 1,
+			"[FAIL] spec-pins: Vane/Spec/EVIDENCE.md is not pinned in spec-pins.sha256"},
+		{"evidence row removed", &good, map[string]string{"Vane/Spec/EVIDENCE.md": ledger + rowA}, 1,
+			"[FAIL] spec-pins: Vane/Spec/EVIDENCE.md has SHA-256 " + sumOf(ledger+rowA) + ", but spec-pins.sha256 pins " + evidenceSum},
+		{"evidence row rewritten", &good, map[string]string{"Vane/Spec/EVIDENCE.md": ledger + rowA + strings.Replace(rowB, "chain", "every op", 1)}, 1,
+			"[FAIL] spec-pins: Vane/Spec/EVIDENCE.md has SHA-256 "},
+		{"unpinned non-Lean file", &good, map[string]string{"Vane/Spec/notes.txt": "x\n"}, 1,
+			"[FAIL] spec-pins: Vane/Spec/notes.txt is not pinned in spec-pins.sha256"},
 	}
 	for _, tc := range cases {
 		root := t.TempDir()
 		writeTempFile(t, root, "Vane/Spec/Machine.lean", machine)
 		writeTempFile(t, root, "Vane/Spec/Frozen.lean", frozen)
-		writeTempFile(t, root, "Vane/Spec/EVIDENCE.md", "# Evidence\n")
+		writeTempFile(t, root, "Vane/Spec/EVIDENCE.md", ledger+rowA+rowB)
 		for rel, content := range tc.files {
 			writeTempFile(t, root, rel, content)
 		}
@@ -538,10 +556,12 @@ func TestCmdPins(t *testing.T) {
 
 	// No spec files at all must not pass.
 	root := t.TempDir()
-	writeTempFile(t, root, "Vane/Spec/EVIDENCE.md", "# Evidence\n")
+	if err := os.MkdirAll(filepath.Join(root, "Vane", "Spec", "Sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	writeTempFile(t, root, "spec-pins.sha256", "")
 	var stdout, stderr bytes.Buffer
-	if code := runCLI([]string{"pins", root}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "no Lean files found under Vane/Spec/") {
+	if code := runCLI([]string{"pins", root}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "no files found under Vane/Spec/") {
 		t.Errorf("empty spec directory: exit %d, stderr=%q", code, stderr.String())
 	}
 }

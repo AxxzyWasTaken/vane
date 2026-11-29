@@ -220,6 +220,111 @@ private def agreeAtBoundary (tgt : Target) (op : PeBinOp) (p : Nat) (rev : Bool)
   for n in [1, nMax, nMax + 1, 65535] do
     if n ≤ 65535 then agree tgt (opOf n) ⟨1, 1, 1⟩
 
+/-- `PeSupported tgt op d` must be `want`, and `compilePe` must succeed exactly when it is. -/
+private def expectDomain (what : String) (tgt : Target) (op : PeOp) (d : TensorDims) (want : Bool) :
+    Except String Unit := do
+  let spec := supported tgt op d
+  let ok := (compilePe tgt op d).isOk
+  if spec != want then
+    throw s!"{what}: {tgt.name} {repr op} {repr d}: PeSupported={spec}, expected {want}"
+  if ok != want then
+    throw s!"{what}: {tgt.name} {repr op} {repr d}: compilePe ok={ok}, expected {want}"
+
+private def bothTargets : List Target := [.h16, .h17]
+
+/-- Boundary points of `PeOneSrcSupported`: for each conjunct a shape where it holds with equality
+    (supported) and the next shape, which fails that conjunct and no other. Sizes in bytes:
+    a surface row is `alignUp (2 * W) 64`, a surface `C * H * row` rounded up to 16 KiB.
+
+    - (A): `21844 × 192 × 32` is 16383 pages per surface, and `2 * 16383 * 0x4000 + 0x8000` is
+      exactly `0x20000000`; `16384 × 256 × 32` is 16384 pages, `0x8000` bytes over.
+    - (B), no staged result: `32736 * 64 + 2048 = 0x200000`.
+    - (B), H16 with a last strip of 24 (`W = 88`, `56`): `128 * 16384 = 0x200000`, and
+      `alignUp (18706 * 112) 64 + 2048 = 0x200000`. The same shapes are supported on H17, and on
+      H16 at `W = 64` (last strip 32), where the other branch applies. -/
+private def oneSrcBoundary : List (String × List Target × TensorDims × Bool) := [
+  ("1 ≤ C", bothTargets, ⟨1, 2, 2⟩, true), ("1 ≤ C", bothTargets, ⟨0, 2, 2⟩, false),
+  ("C ≤ 65535", bothTargets, ⟨65535, 1, 1⟩, true), ("C ≤ 65535", bothTargets, ⟨65536, 1, 1⟩, false),
+  ("1 ≤ H", bothTargets, ⟨2, 1, 2⟩, true), ("1 ≤ H", bothTargets, ⟨2, 0, 2⟩, false),
+  ("H ≤ 65535", bothTargets, ⟨1, 65535, 1⟩, true), ("H ≤ 65535", bothTargets, ⟨1, 65536, 1⟩, false),
+  ("1 ≤ W", bothTargets, ⟨2, 2, 1⟩, true), ("1 ≤ W", bothTargets, ⟨2, 2, 0⟩, false),
+  ("W ≤ 65535", bothTargets, ⟨1, 1, 65535⟩, true), ("W ≤ 65535", bothTargets, ⟨1, 1, 65536⟩, false),
+  ("(A) 512 MiB address space", bothTargets, ⟨21844, 192, 32⟩, true),
+  ("(A) 512 MiB address space", bothTargets, ⟨16384, 256, 32⟩, false),
+  ("(B) 2 MiB L2, direct", bothTargets, ⟨32736, 1, 32⟩, true),
+  ("(B) 2 MiB L2, direct", bothTargets, ⟨32737, 1, 32⟩, false),
+  ("(B) 2 MiB L2, H16 last strip 24, 128 * C", [.h16], ⟨16384, 1, 88⟩, true),
+  ("(B) 2 MiB L2, H16 last strip 24, 128 * C", [.h16], ⟨16385, 1, 88⟩, false),
+  ("(B) 2 MiB L2, H16 last strip 24, k = 6", [.h16], ⟨18706, 1, 56⟩, true),
+  ("(B) 2 MiB L2, H16 last strip 24, k = 6", [.h16], ⟨18707, 1, 56⟩, false),
+  ("(B) the last-strip rule is H16 only", [.h17], ⟨16385, 1, 88⟩, true),
+  ("(B) the last-strip rule is H16 only", [.h17], ⟨18707, 1, 56⟩, true),
+  ("(B) the last-strip rule needs a last strip of 24", [.h16], ⟨16385, 1, 64⟩, true)]
+
+/-- Boundary points of `PeTwoSrcSupported` as `(x shape, z shape)`: for each conjunct a pair where
+    it holds with equality (supported) and the next pair, which fails that conjunct and no other.
+
+    - (A1): the output of `4096 × 1 × 1` and `1 × 1024 × 32` is exactly `0x10000000` bytes; that of
+      `1985 × 1 × 1` and `1 × 2113 × 32` is 64 bytes more, one page over after rounding.
+    - (A2): `256 × 10922 × 32` twice is three surfaces of 10922 pages, with `__TEXT` exactly
+      `0x20000000`; `8191 × 512 × 32` with `1 × 512 × 32` is `16382 + 2 + 16382` pages, the same
+      total; `16383 × 256 × 32` with `1 × 256 × 32` is one page more.
+    - (B): the L2 footprint is exactly `0x200000` at strip exponent 5 with the full height
+      (`16368 × 1 × 64` twice), at exponent 5 with tile height 1 (`16368 × 2 × 56` twice on H17;
+      the full height does not fit), and at exponent 6 where H16 stages the result at exponent 5
+      (`18705 × H × 56` with `1 × 1 × 56`, `H = 1` and `2`). With a staged result at exponent 5
+      (`C × 1 × 56` twice on H16) the footprint is `192 * C`, which passes `0x200000` between
+      10922 and 10923 without meeting it. Exponents 7 and 8 never fit where 6 does not. -/
+private def twoSrcBoundary : List (String × List Target × TensorDims × TensorDims × Bool) := [
+  ("1 ≤ C of x", bothTargets, ⟨1, 2, 2⟩, ⟨1, 2, 2⟩, true), ("1 ≤ C of x", bothTargets, ⟨0, 2, 2⟩, ⟨1, 2, 2⟩, false),
+  ("1 ≤ H of x", bothTargets, ⟨2, 1, 2⟩, ⟨2, 1, 2⟩, true), ("1 ≤ H of x", bothTargets, ⟨2, 0, 2⟩, ⟨2, 1, 2⟩, false),
+  ("1 ≤ W of x", bothTargets, ⟨2, 2, 1⟩, ⟨2, 2, 1⟩, true), ("1 ≤ W of x", bothTargets, ⟨2, 2, 0⟩, ⟨2, 2, 1⟩, false),
+  ("C of x ≤ 65535", bothTargets, ⟨65535, 1, 1⟩, ⟨1, 1, 1⟩, true),
+  ("C of x ≤ 65535", bothTargets, ⟨65536, 1, 1⟩, ⟨1, 1, 1⟩, false),
+  ("H of x ≤ 65535", bothTargets, ⟨1, 65535, 1⟩, ⟨1, 1, 1⟩, true),
+  ("H of x ≤ 65535", bothTargets, ⟨1, 65536, 1⟩, ⟨1, 1, 1⟩, false),
+  ("W of x ≤ 65535", bothTargets, ⟨1, 1, 65535⟩, ⟨1, 1, 1⟩, true),
+  ("W of x ≤ 65535", bothTargets, ⟨1, 1, 65536⟩, ⟨1, 1, 1⟩, false),
+  ("1 ≤ C of z", bothTargets, ⟨1, 2, 2⟩, ⟨0, 2, 2⟩, false),
+  ("1 ≤ H of z", bothTargets, ⟨2, 1, 2⟩, ⟨2, 0, 2⟩, false),
+  ("1 ≤ W of z", bothTargets, ⟨2, 2, 1⟩, ⟨2, 2, 0⟩, false),
+  ("C of z ≤ 65535", bothTargets, ⟨1, 1, 1⟩, ⟨65535, 1, 1⟩, true),
+  ("C of z ≤ 65535", bothTargets, ⟨1, 1, 1⟩, ⟨65536, 1, 1⟩, false),
+  ("H of z ≤ 65535", bothTargets, ⟨1, 1, 1⟩, ⟨1, 65535, 1⟩, true),
+  ("H of z ≤ 65535", bothTargets, ⟨1, 1, 1⟩, ⟨1, 65536, 1⟩, false),
+  ("W of z ≤ 65535", bothTargets, ⟨1, 1, 1⟩, ⟨1, 1, 65535⟩, true),
+  ("W of z ≤ 65535", bothTargets, ⟨1, 1, 1⟩, ⟨1, 1, 65536⟩, false),
+  ("C broadcast: equal", bothTargets, ⟨3, 2, 2⟩, ⟨3, 2, 2⟩, true),
+  ("C broadcast: x is 1", bothTargets, ⟨1, 2, 2⟩, ⟨3, 2, 2⟩, true),
+  ("C broadcast: z is 1", bothTargets, ⟨3, 2, 2⟩, ⟨1, 2, 2⟩, true),
+  ("C broadcast", bothTargets, ⟨2, 2, 2⟩, ⟨3, 2, 2⟩, false), ("C broadcast", bothTargets, ⟨3, 2, 2⟩, ⟨2, 2, 2⟩, false),
+  ("H broadcast: equal", bothTargets, ⟨2, 3, 2⟩, ⟨2, 3, 2⟩, true),
+  ("H broadcast: x is 1", bothTargets, ⟨2, 1, 2⟩, ⟨2, 3, 2⟩, true),
+  ("H broadcast: z is 1", bothTargets, ⟨2, 3, 2⟩, ⟨2, 1, 2⟩, true),
+  ("H broadcast", bothTargets, ⟨2, 2, 2⟩, ⟨2, 3, 2⟩, false), ("H broadcast", bothTargets, ⟨2, 3, 2⟩, ⟨2, 2, 2⟩, false),
+  ("W broadcast: equal", bothTargets, ⟨2, 2, 3⟩, ⟨2, 2, 3⟩, true),
+  ("W broadcast: x is 1", bothTargets, ⟨2, 2, 1⟩, ⟨2, 2, 3⟩, true),
+  ("W broadcast: z is 1", bothTargets, ⟨2, 2, 3⟩, ⟨2, 2, 1⟩, true),
+  ("W broadcast", bothTargets, ⟨2, 2, 2⟩, ⟨2, 2, 3⟩, false), ("W broadcast", bothTargets, ⟨2, 2, 3⟩, ⟨2, 2, 2⟩, false),
+  ("(A1) 256 MiB output", bothTargets, ⟨4096, 1, 1⟩, ⟨1, 1024, 32⟩, true),
+  ("(A1) 256 MiB output", bothTargets, ⟨1985, 1, 1⟩, ⟨1, 2113, 32⟩, false),
+  ("(A2) 512 MiB address space", bothTargets, ⟨256, 10922, 32⟩, ⟨256, 10922, 32⟩, true),
+  ("(A2) 512 MiB address space", bothTargets, ⟨256, 10923, 32⟩, ⟨256, 10923, 32⟩, false),
+  ("(A2) 512 MiB address space, broadcast", bothTargets, ⟨8191, 512, 32⟩, ⟨1, 512, 32⟩, true),
+  ("(A2) 512 MiB address space, broadcast", bothTargets, ⟨16383, 256, 32⟩, ⟨1, 256, 32⟩, false),
+  ("(B) 2 MiB L2, k = 5, full height", bothTargets, ⟨16368, 1, 64⟩, ⟨16368, 1, 64⟩, true),
+  ("(B) 2 MiB L2, k = 5, full height", bothTargets, ⟨16369, 1, 64⟩, ⟨16369, 1, 64⟩, false),
+  ("(B) 2 MiB L2, k = 5, tile height 1", [.h17], ⟨16368, 2, 56⟩, ⟨16368, 2, 56⟩, true),
+  ("(B) 2 MiB L2, k = 5, tile height 1", [.h17], ⟨16369, 2, 56⟩, ⟨16369, 2, 56⟩, false),
+  ("(B) 2 MiB L2, k = 6, full height", [.h16], ⟨18705, 1, 56⟩, ⟨1, 1, 56⟩, true),
+  ("(B) 2 MiB L2, k = 6, full height", [.h16], ⟨18706, 1, 56⟩, ⟨1, 1, 56⟩, false),
+  ("(B) 2 MiB L2, k = 6, tile height 1", [.h16], ⟨18705, 2, 56⟩, ⟨1, 1, 56⟩, true),
+  ("(B) 2 MiB L2, k = 6, tile height 1", [.h16], ⟨18706, 2, 56⟩, ⟨1, 1, 56⟩, false),
+  ("(B) 2 MiB L2, k = 5, staged result", [.h16], ⟨10922, 1, 56⟩, ⟨10922, 1, 56⟩, true),
+  ("(B) 2 MiB L2, k = 5, staged result", [.h16], ⟨10923, 1, 56⟩, ⟨10923, 1, 56⟩, false),
+  ("(B) the staged result is H16 only", [.h17], ⟨10923, 1, 56⟩, ⟨10923, 1, 56⟩, true),
+  ("(B) the staged result is H16 only", [.h17], ⟨18706, 1, 56⟩, ⟨1, 1, 56⟩, true)]
+
 private def lcg (s : Nat) : Nat := (s * 6364136223846793005 + 1442695040888963407) % 2 ^ 64
 
 private def pickDim (s : Nat) : Nat :=
@@ -441,6 +546,31 @@ def runCorePeTests (parallel : Bool := true) : IO (Array TestResult) := do
       -- A 272 MiB output from two small inputs (the per-surface limit), and its neighbour.
       agree tgt (.binary .add ⟨65535, 1, 1⟩ ⟨1, 65, 32⟩ false) ⟨1, 1, 1⟩
       agree tgt (.binary .add ⟨65535, 1, 1⟩ ⟨1, 64, 32⟩ false) ⟨1, 1, 1⟩))
+
+  -- The domain at exact boundary points. Unlike the `agree` scans above, these fix on which side of
+  -- each bound a shape lies, so they fail when a bound of `PeSupported` moves by one step even if
+  -- `compilePe` is unchanged.
+  tasks := tasks.push (fun () => checkOk s!"core-pe: PeSupported and compilePe at the exact boundary of every conjunct of the one-source domain ({oneSrcBoundary.length} points)" (
+    oneSrcBoundary.forM fun (what, tgts, d, want) =>
+      tgts.forM fun tgt =>
+        [PeOp.abs, .square, .chain none (some 0x3c00) none, .chain (some 0x7c01) (some 0xffff) (some 0x0001)].forM fun op =>
+          expectDomain what tgt op d want))
+
+  tasks := tasks.push (fun () => checkOk "core-pe: a chain needs at least one constant" (
+    Target.all.forM fun tgt => do
+      expectDomain "a chain with one constant" tgt (.chain none none (some 0x3c00)) ⟨4, 8, 56⟩ true
+      expectDomain "a chain with one constant" tgt (.chain none (some 0x3c00) none) ⟨4, 8, 56⟩ true
+      expectDomain "a chain with one constant" tgt (.chain (some 0x3c00) none none) ⟨4, 8, 56⟩ true
+      expectDomain "a chain with no constant" tgt (.chain none none none) ⟨4, 8, 56⟩ false))
+
+  tasks := tasks.push (fun () => checkOk s!"core-pe: PeSupported and compilePe at the exact boundary of every conjunct of the two-source domain ({twoSrcBoundary.length} points, both operand orders)" (do
+    let mut i := 0
+    for (what, tgts, xd, zd, want) in twoSrcBoundary do
+      for tgt in tgts do
+        for rev in [false, true] do
+          -- the primary dims are not used by a binary op: an unsupported shape there changes nothing
+          expectDomain what tgt (.binary allBinOps[i % 5]! xd zd rev) ⟨0, 65536, 3⟩ want
+          i := i + 1))
 
   for part in [:4] do
     tasks := tasks.push (fun () => checkOk s!"core-pe: PeSupported agrees with compilePe on a spread of binary shapes (part {part + 1}/4: 1000 random shapes, both targets, every op, rev)" (do
