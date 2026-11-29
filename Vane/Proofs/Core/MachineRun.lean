@@ -83,7 +83,8 @@ theorem run_unaryTask {α : Type} [PeScalar α] (hwx : ByteArray) (info : HwxInf
       decodeFieldChecked_dim _ _ hT.w_le, decodeFieldChecked_dim _ _ hT.h_le, hw, hh, hc, hw0, hh0, hc0,
       hBF, hBV, hT.src1Cfg.reg, decodeFieldChecked_src1Cfg_mode, decodeFieldChecked_src1Cfg_P, hT.resCfg.reg,
       decodeFieldChecked_resCfg_mode, decodeFieldChecked_resCfg_P, hS2F, hS2V, hT.src1Fmt.reg, hT.resFmt.reg,
-      hIns, hOuts, hSrc, hDst, hcSrc, hcDst, hSize, hR, unaryOut, bind, Except.bind, pure, Except.pure]
+      hIns, hOuts, hSrc, hDst, hcSrc, hcDst, hSize, hR, unaryOut, runOneSrc, decodeDims, checkIo, bind, Except.bind,
+      pure, Except.pure]
     rfl)
 
 end Vane.Proofs.Core
