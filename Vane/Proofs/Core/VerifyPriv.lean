@@ -35,6 +35,7 @@ notation "vDecodeSrcPortCfg" => vPriv(vDecodeSrcPortCfg)
 notation "vDecodeResPortCfg" => vPriv(vDecodeResPortCfg)
 notation "vDecodeSrcDep" => vPriv(vDecodeSrcDep)
 notation "vResolveBasePair" => vPriv(resolveBasePair)
+notation "vResolveBarSlotVmBase" => vPriv(resolveBarSlotVmBase)
 notation "vFindSurfaceIndex" => vPriv(findSurfaceIndex)
 notation "vVerifyDmaStridesAndBounds" => vPriv(vVerifyDmaStridesAndBounds)
 notation "vVerifyKernelStageMulti" => vPriv(vVerifyKernelStageMulti)
@@ -59,6 +60,8 @@ theorem vVerifyTaskHeader9_def : type_of% @vPriv(vVerifyTaskHeader9.eq_1) := @vP
 theorem vDecodeSrcPortCfg_def : type_of% @vPriv(vDecodeSrcPortCfg.eq_1) := @vPriv(vDecodeSrcPortCfg.eq_1)
 theorem vDecodeResPortCfg_def : type_of% @vPriv(vDecodeResPortCfg.eq_1) := @vPriv(vDecodeResPortCfg.eq_1)
 theorem vDecodeSrcDep_def : type_of% @vPriv(vDecodeSrcDep.eq_1) := @vPriv(vDecodeSrcDep.eq_1)
+theorem vResolveBarSlotVmBase_def :
+    type_of% @vPriv(resolveBarSlotVmBase.eq_1) := @vPriv(resolveBarSlotVmBase.eq_1)
 theorem vResolveBasePair_def : type_of% @vPriv(resolveBasePair.eq_1) := @vPriv(resolveBasePair.eq_1)
 theorem vVerifyDmaStridesAndBounds_def :
     type_of% @vPriv(vVerifyDmaStridesAndBounds.eq_1) := @vPriv(vVerifyDmaStridesAndBounds.eq_1)
