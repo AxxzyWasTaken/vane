@@ -44,4 +44,5 @@ import Vane.IR.ToGraph
 import Vane.Frontend.SafeTensors
 import Vane.Frontend.Onnx
 import Vane.Frontend.Lower
+import Vane.Spec.Machine
 import Vane.Proofs

@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +42,8 @@ func TestCLIUsage(t *testing.T) {
 		{"selftest", "."},
 		{"forbidden", ".", "extra"},
 		{"tcb", ".", "extra"},
+		{"evidence", ".", "extra"},
+		{"pins", ".", "extra"},
 	}
 	for _, args := range cases {
 		var stdout, stderr bytes.Buffer
@@ -413,4 +417,153 @@ func TestRepoRootChecks(t *testing.T) {
 	if !strings.Contains(stdout.String(), "[PASS] tcb-check:") {
 		t.Fatalf("unexpected tcb stdout: %q", stdout.String())
 	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"evidence", root}, &stdout, &stderr); code != 0 {
+		t.Fatalf("evidence on repo root exited %d; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"pins", root}, &stdout, &stderr); code != 0 {
+		t.Fatalf("pins on repo root exited %d; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "[PASS] spec-pins:") {
+		t.Fatalf("unexpected pins stdout: %q", stdout.String())
+	}
 }
+
+func TestCmdEvidence(t *testing.T) {
+	const model = "def x := 1\n"
+	// sha256 of model
+	const sum = "530463222d5acc7f9c66822bf5c146ad431785d402afb85986cdd2f057642adc"
+	header := "# Evidence\n\n| Spec file SHA-256 | Suite | Device | Kernel | Result |\n| --- | --- | --- | --- | --- |\n"
+	cases := []struct {
+		name     string
+		evidence string
+		model    bool
+		pinned   bool
+		code     int
+		needle   string
+	}{
+		{"no rows", header, true, false, 0, "[PASS] evidence-check: 0 row(s)"},
+		{"no rows, pinned", header, true, true, 1, "Vane/Spec/EVIDENCE.md has no evidence rows; Vane/Spec/Machine.lean must be backed by at least one recorded device run"},
+		{"matching row", header + "| `" + sum + "` | core-v0 | M4 Air | 7.3.0 | 96/96 |\n", true, false, 0, "[PASS] evidence-check: 1 row(s)"},
+		{"matching row, pinned", header + "| `" + sum + "` | core-v0 | M4 Air | 7.3.0 | 96/96 |\n", true, true, 0, "[PASS] evidence-check: 1 row(s)"},
+		{"stale row", header + "| " + strings.Repeat("0", 64) + " | core-v0 | M4 Air | 7.3.0 | 96/96 |\n", true, false, 1, "records"},
+		{"malformed sha", header + "| abc | core-v0 | M4 Air | 7.3.0 | ok |\n", true, false, 1, "not a lowercase hex SHA-256"},
+		{"no table", "# Evidence\n", true, false, 1, "no evidence table"},
+		{"missing separator", "| a | b |\n| c | d |\n", true, false, 1, "separator row"},
+		{"missing model", header, false, false, 1, "Machine.lean"},
+	}
+	for _, tc := range cases {
+		root := t.TempDir()
+		writeTempFile(t, root, "Vane/Spec/EVIDENCE.md", tc.evidence)
+		if tc.pinned {
+			writeTempFile(t, root, "spec-pins.sha256", sum+"  Vane/Spec/Machine.lean\n")
+		}
+		if tc.model {
+			writeTempFile(t, root, "Vane/Spec/Machine.lean", model)
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{"evidence", root}, &stdout, &stderr)
+		if code != tc.code {
+			t.Errorf("%s: exit %d, want %d (stdout=%q stderr=%q)", tc.name, code, tc.code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String()+stderr.String(), tc.needle) {
+			t.Errorf("%s: output missing %q (stdout=%q stderr=%q)", tc.name, tc.needle, stdout.String(), stderr.String())
+		}
+	}
+}
+
+func TestCmdPins(t *testing.T) {
+	const (
+		machine = "def x := 1\n"
+		frozen  = "def y := 2\n"
+		// sha256 of machine and frozen
+		machineSum = "530463222d5acc7f9c66822bf5c146ad431785d402afb85986cdd2f057642adc"
+	)
+	sumBytes := sha256.Sum256([]byte(frozen))
+	frozenSum := hex.EncodeToString(sumBytes[:])
+	editedBytes := sha256.Sum256([]byte(frozen + "-- note\n"))
+	editedSum := hex.EncodeToString(editedBytes[:])
+	const (
+		ledger = "# Evidence\n\n| Spec file SHA-256 | Suite |\n| --- | --- |\n"
+		rowA   = "| `" + machineSum + "` | core |\n"
+		rowB   = "| `" + machineSum + "` | chain |\n"
+	)
+	sumOf := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:])
+	}
+	evidenceSum := sumOf(ledger + rowA + rowB)
+	lean := "# pins\n\n" + machineSum + "  Vane/Spec/Machine.lean\n" + frozenSum + "  Vane/Spec/Frozen.lean\n"
+	good := lean + evidenceSum + "  Vane/Spec/EVIDENCE.md\n"
+	cases := []struct {
+		name   string
+		pins   *string
+		files  map[string]string
+		code   int
+		needle string
+	}{
+		{"all pinned", &good, nil, 0, "[PASS] spec-pins: 3 file(s) under Vane/Spec/ match spec-pins.sha256"},
+		{"changed file", &good, map[string]string{"Vane/Spec/Frozen.lean": frozen + "-- note\n"}, 1,
+			"[FAIL] spec-pins: Vane/Spec/Frozen.lean has SHA-256 " + editedSum + ", but spec-pins.sha256 pins " + frozenSum + "; a spec change must update its pin in the same change"},
+		{"unpinned file", &good, map[string]string{"Vane/Spec/New.lean": "def z := 3\n"}, 1,
+			"[FAIL] spec-pins: Vane/Spec/New.lean is not pinned in spec-pins.sha256"},
+		{"unpinned nested file", &good, map[string]string{"Vane/Spec/Sub/New.lean": "def z := 3\n"}, 1,
+			"[FAIL] spec-pins: Vane/Spec/Sub/New.lean is not pinned in spec-pins.sha256"},
+		{"pin without file", ptr(good + frozenSum + "  Vane/Spec/Gone.lean\n"), nil, 1,
+			"[FAIL] spec-pins: spec-pins.sha256 pins Vane/Spec/Gone.lean, which does not exist"},
+		{"empty table", ptr(""), nil, 1, "Vane/Spec/Machine.lean is not pinned in spec-pins.sha256"},
+		{"missing table", nil, nil, 1, "spec-pins.sha256"},
+		{"malformed line", ptr(good + "deadbeef  Vane/Spec/Frozen.lean\n"), nil, 1, "spec-pins.sha256:6: expected"},
+		{"uppercase hash", ptr(strings.ToUpper(machineSum) + "  Vane/Spec/Machine.lean\n"), nil, 1, "spec-pins.sha256:1: expected"},
+		{"single space", ptr(machineSum + " Vane/Spec/Machine.lean\n"), nil, 1, "spec-pins.sha256:1: expected"},
+		{"duplicate pin", ptr(good + frozenSum + "  Vane/Spec/Frozen.lean\n"), nil, 1, "Vane/Spec/Frozen.lean is pinned more than once"},
+		{"pin outside the spec", ptr(good + frozenSum + "  Vane/Verify.lean\n"), nil, 1, "Vane/Verify.lean is not a file under Vane/Spec/"},
+		{"pin escaping the spec", ptr(good + frozenSum + "  Vane/Spec/../Verify.lean\n"), nil, 1, "is not a file under Vane/Spec/"},
+		{"unpinned evidence ledger", &lean, nil, 1,
+			"[FAIL] spec-pins: Vane/Spec/EVIDENCE.md is not pinned in spec-pins.sha256"},
+		{"evidence row removed", &good, map[string]string{"Vane/Spec/EVIDENCE.md": ledger + rowA}, 1,
+			"[FAIL] spec-pins: Vane/Spec/EVIDENCE.md has SHA-256 " + sumOf(ledger+rowA) + ", but spec-pins.sha256 pins " + evidenceSum},
+		{"evidence row rewritten", &good, map[string]string{"Vane/Spec/EVIDENCE.md": ledger + rowA + strings.Replace(rowB, "chain", "every op", 1)}, 1,
+			"[FAIL] spec-pins: Vane/Spec/EVIDENCE.md has SHA-256 "},
+		{"unpinned non-Lean file", &good, map[string]string{"Vane/Spec/notes.txt": "x\n"}, 1,
+			"[FAIL] spec-pins: Vane/Spec/notes.txt is not pinned in spec-pins.sha256"},
+	}
+	for _, tc := range cases {
+		root := t.TempDir()
+		writeTempFile(t, root, "Vane/Spec/Machine.lean", machine)
+		writeTempFile(t, root, "Vane/Spec/Frozen.lean", frozen)
+		writeTempFile(t, root, "Vane/Spec/EVIDENCE.md", ledger+rowA+rowB)
+		for rel, content := range tc.files {
+			writeTempFile(t, root, rel, content)
+		}
+		if tc.pins != nil {
+			writeTempFile(t, root, "spec-pins.sha256", *tc.pins)
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{"pins", root}, &stdout, &stderr)
+		if code != tc.code {
+			t.Errorf("%s: exit %d, want %d (stdout=%q stderr=%q)", tc.name, code, tc.code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String()+stderr.String(), tc.needle) {
+			t.Errorf("%s: output missing %q (stdout=%q stderr=%q)", tc.name, tc.needle, stdout.String(), stderr.String())
+		}
+	}
+
+	// No spec files at all must not pass.
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "Vane", "Spec", "Sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTempFile(t, root, "spec-pins.sha256", "")
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"pins", root}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "no files found under Vane/Spec/") {
+		t.Errorf("empty spec directory: exit %d, stderr=%q", code, stderr.String())
+	}
+}
+
+func ptr(s string) *string { return &s }
