@@ -48,6 +48,25 @@ def RoundTripProps (prog : HwxProgram) (info : HwxInfo) : Prop :=
   (∀ sSec, info.scratchSection = some sSec →
     Vane.Verify.resolveBarTarget info 3 = .ok (.scratch sSec))
 
+/-- What the round trip establishes beyond `RoundTripProps`: the `__TEXT,__text` section of the
+    container is the encoded task stream, and every surface's span is `n * batchStride` and fits
+    its section. -/
+def RoundTripExt (prog : HwxProgram) (bs : ByteArray) (info : HwxInfo) : Prop :=
+  (∃ enc, encodeTaskStream prog.target prog.taskStream = .ok enc ∧
+    readSlice bs info.textSection.offset.toNat info.textSection.size.toNat = .ok enc.bytes) ∧
+  (∀ i, i < prog.surfaces.size →
+    info.surfaces[i]!.span.toNat = prog.surfaces[i]!.n.toNat * prog.surfaces[i]!.batchStride.toNat ∧
+    info.surfaces[i]!.span ≤ info.surfaces[i]!.sect.size)
+
+theorem mulU64_ok_toNat {a b r : UInt64} {lbl : String} (h : mulU64 a b lbl = .ok r) :
+    r.toNat = a.toNat * b.toNat := by
+  unfold mulU64 at h
+  by_cases hp : a.toNat * b.toNat > maxU64Nat
+  · simp [hp, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at h
+  · simp only [hp, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at h
+    rw [← h]
+    exact u64_toNat_of_le _ (by omega)
+
 section Main
 variable {BR TD SS : Type} (iBR : Inhabited BR) (iSS : Inhabited SS)
   (mkBR : UInt64 → String → BR) (brAddr : BR → UInt64) (brShort : BR → String)
@@ -67,7 +86,7 @@ theorem validateHwxG_ok (prog : HwxProgram) (bs : ByteArray) (L : HwxLayout prog
       tdRS t = rS ∧ tdSym t = sy ∧ tdShort t = sh)
     (hm9 : ∀ (motive : Option TD → Type) (t : TD) a c, m9 motive (some t) a c = a t) :
     ∃ info, validateHwxG iBR iSS mkBR brAddr brShort mkTD tdDir tdN tdC tdH tdW tdBS tdPS tdRS tdSym tdShort
-      mkSS ssProt ssVm ssSect m9 bs = .ok info ∧ RoundTripProps prog info := by
+      mkSS ssProt ssVm ssSect m9 bs = .ok info ∧ RoundTripProps prog info ∧ RoundTripExt prog bs info := by
   have hB := hwxLayout_basic_bounds prog bs L
   have hH := L.hHeader
   have hOff := L.hOffsets
@@ -79,7 +98,7 @@ theorem validateHwxG_ok (prog : HwxProgram) (bs : ByteArray) (L : HwxLayout prog
   obtain ⟨l1, l2, l3, l4, _, _, _⟩ := final_late mkBR mkTD mkSS prog bs L sF hE
   obtain ⟨_, _, _, hkS⟩ := kernSecOpt_facts prog bs L
   obtain ⟨hsS, _, _, _⟩ := scratchSecOf_facts prog bs L
-  obtain ⟨info, hTail, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13⟩ :=
+  obtain ⟨info, hTail, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14⟩ :=
     final_tail_ok mkBR mkTD mkSS prog bs L sF hE
   have hSegSz : sF.surfaceSegs.size = prog.surfaces.size := by rw [e2]; simp [ssArr, pushN_size]
   obtain ⟨ic, oc, hProt, hic, hoc⟩ := protLoop_ok (mkSS := mkSS) (ssProt := ssProt) (prog := prog) (bs := bs) (L := L)
@@ -121,7 +140,7 @@ theorem validateHwxG_ok (prog : HwxProgram) (bs : ByteArray) (L : HwxLayout prog
     hD1 hD2 (by rw [hSymU, hStrU, hStrSzU, hNsU, hCE]; exact hD3)
     (by rw [l3, hSegSz]; simp [brArr, pushN_size]) (by rw [l4, hSegSz]; simp [tdArr, pushN_size])
     (by rw [hSegSz, l3, e2]; exact hBuf) (by rw [l4]; exact hTd) (by rw [hSegSz, l3, e2, l4]; exact hVal) hTail
-  refine ⟨info, ?_, t5, t6, t7, t8, fun i hi => ?_, t4, t9, ?_, ?_, t10, t11, t12, t13⟩
+  refine ⟨info, ?_, ⟨t5, t6, t7, t8, fun i hi => ?_, t4, t9, ?_, ?_, t10, t11, t12, t13⟩, ⟨L.encText, L.hEnc, ?_⟩, fun i hi => ?_⟩
   · unfold validateHwxG
     refine hwx_if_neg_ok (by simp only [Bool.or_eq_true, decide_eq_true_eq, not_or]; omega) ?_
     refine except_bind_ok_intro hH.1 ?_
@@ -149,8 +168,26 @@ theorem validateHwxG_ok (prog : HwxProgram) (bs : ByteArray) (L : HwxLayout prog
     exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   · rw [t2]; exact hkS
   · rw [t3]; exact hsS
+  · rw [t14]; exact hwxLayout_text_slice prog bs L _ rfl rfl
+  · rw [t1, pushN_get0 _ _ i hi]
+    obtain ⟨_, _, _, _, _, _, _, hSpan, _, hLe, _⟩ := L.hSurfValid i hi
+    exact ⟨mulU64_ok_toNat (hSpan ""), hLe⟩
 
 end Main
+
+/-- Container round trip with the text-section and surface-span facts: `validateHwx` accepts every
+    container `emitHwx prog` produces, with `RoundTripProps` and `RoundTripExt`. -/
+theorem emitHwx_validateHwx_roundTrip_ext (prog : HwxProgram) (bs : ByteArray)
+    (h : emitHwx prog = .ok bs) :
+    ∃ info : HwxInfo, validateHwx bs = .ok info ∧ RoundTripProps prog info ∧ RoundTripExt prog bs info := by
+  obtain ⟨L⟩ := emitHwx_produces_layout prog bs h
+  refine (validateHwxG_ok _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ prog bs L ?_ ?_ ?_ ?_ :
+    ∃ info, validateHwx bs = .ok info ∧ RoundTripProps prog info ∧ RoundTripExt prog bs info)
+  · intro a s; exact ⟨rfl, rfl⟩
+  · intro p v s; exact ⟨rfl, rfl, rfl⟩
+  · intro o c d n ch hh w bS pS rS sy sh
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · intro motive t a c; rfl
 
 /-- **Container round trip**: the real TCB parser `Vane.Hwx.validateHwx` accepts
     every container produced by `Vane.Hwx.emitHwx prog`, and the decoded `HwxInfo` agrees with `prog`
@@ -187,13 +224,7 @@ theorem emitHwx_validateHwx_roundTrip (prog : HwxProgram) (bs : ByteArray)
         Vane.Verify.resolveBarTarget info (prog.barTableSlot + prog.surfaces.size.toUInt8) = .ok (.kernel kSec)) ∧
       (∀ sSec, info.scratchSection = some sSec →
         Vane.Verify.resolveBarTarget info 3 = .ok (.scratch sSec)) := by
-  obtain ⟨L⟩ := emitHwx_produces_layout prog bs h
-  refine (validateHwxG_ok _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ prog bs L ?_ ?_ ?_ ?_ :
-    ∃ info, validateHwx bs = .ok info ∧ RoundTripProps prog info)
-  · intro a s; exact ⟨rfl, rfl⟩
-  · intro p v s; exact ⟨rfl, rfl, rfl⟩
-  · intro o c d n ch hh w bS pS rS sy sh
-    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  · intro motive t a c; rfl
+  obtain ⟨info, hOk, hProps, _⟩ := emitHwx_validateHwx_roundTrip_ext prog bs h
+  exact ⟨info, hOk, hProps⟩
 
 end Vane.Proofs.HwxRoundTrip

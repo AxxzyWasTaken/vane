@@ -148,7 +148,8 @@ theorem final_tail_ok (sF : CS BR TD SS) (hE : sF.erase = asFinal mkBR mkTD mkSS
       (∀ kSec, info.kernelSection = some kSec →
         Vane.Verify.resolveBarTarget info (prog.barTableSlot + prog.surfaces.size.toUInt8) = .ok (.kernel kSec)) ∧
       (∀ sSec, info.scratchSection = some sSec →
-        Vane.Verify.resolveBarTarget info 3 = .ok (.scratch sSec)) := by
+        Vane.Verify.resolveBarTarget info 3 = .ok (.scratch sSec)) ∧
+      info.textSection = textSecOf prog bs L (if prog.scratch.isSome then 1 else 0) := by
   intro VS
   obtain ⟨e1, _, _, _, _, _, _, _, e9, e10, e11⟩ := final_early mkBR mkTD mkSS prog bs L sF hE
   obtain ⟨_, _, _, _, l5, l6, l7⟩ := final_late mkBR mkTD mkSS prog bs L sF hE
@@ -163,7 +164,7 @@ theorem final_tail_ok (sF : CS BR TD SS) (hE : sF.erase = asFinal mkBR mkTD mkSS
     rw [(L.hSurfVmBase i hi).2]
     unfold nSec0
     cases prog.scratch.isSome <;> cases prog.kernel.isSome <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> omega
-  obtain ⟨info, hT, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13⟩ :=
+  obtain ⟨info, hT, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14⟩ :=
     tailG_ok prog bs L sF.allSections (textSecOf prog bs L (if prog.scratch.isSome then 1 else 0))
       (constSecOf prog bs L (if prog.scratch.isSome then 1 else 0)) (kernSecOpt prog bs L) (scratchSecOf prog bs L)
       L.scratchVmSize? VS prog.ident prog.noteVersion rfl rfl ⟨rfl, rfl, rfl, rfl, rfl⟩ rfl hk1 hk2 hk3 hs1 hs2 hs3 hs4
@@ -184,7 +185,7 @@ theorem final_tail_ok (sF : CS BR TD SS) (hE : sF.erase = asFinal mkBR mkTD mkSS
             ← getElem!_pos L.surfVmAddrs i (by rw [L.hArrSz.2.2.2.1]; exact hi)]
           rfl)
       (by rw [L.hTotalSurfVm]; exact pushN_foldl_vm _ _)
-  refine ⟨info, ?_, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13⟩
+  refine ⟨info, ?_, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14⟩
   rw [e9, e10, e11, l5, l6, l7]
   exact hT
 

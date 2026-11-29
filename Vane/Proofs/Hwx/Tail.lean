@@ -16,6 +16,19 @@ open Vane.Verify
 
 private local instance : Inhabited RelocationSpec := ⟨{ patchOffset := 0 }⟩
 
+/-- The `__TEXT,__text` section of an emitted container holds exactly the encoded task stream. -/
+theorem hwxLayout_text_slice (prog : HwxProgram) (bs : ByteArray) (L : HwxLayout prog bs)
+    (textSec : SectionInfo) (hSize : textSec.size = L.encText.bytes.size.toUInt64)
+    (hOff : textSec.offset = L.textFileOff.toUInt32) :
+    readSlice bs textSec.offset.toNat textSec.size.toNat = .ok L.encText.bytes := by
+  have hB := hwxLayout_basic_bounds prog bs L
+  have hTFOU32 : L.textFileOff.toUInt32.toNat = L.textFileOff :=
+    u32_toNat_of_le _ (by unfold maxFileSize maxU32Nat at *; omega)
+  have hEncU64 : L.encText.bytes.size.toUInt64.toNat = L.encText.bytes.size :=
+    u64_toNat_of_le _ (by unfold maxTextSize maxU64Nat at *; omega)
+  rw [hOff, hSize, hTFOU32, hEncU64]
+  exact chunkAt_readSlice_full L.hPayloads.1
+
 /-- Complete tail of `validateHwx` (generic-copy form `tailG`) (lines 1248–1398: §6 symtab, §8 task stream, §4 program descriptor,
     §9 relocations, `HwxInfo` assembly, and `Vane.Verify.resolveBarTarget` preservation). -/
 theorem tailG_ok (prog : HwxProgram) (bs : ByteArray) (L : HwxLayout prog bs)
@@ -76,7 +89,8 @@ theorem tailG_ok (prog : HwxProgram) (bs : ByteArray) (L : HwxLayout prog bs)
       (∀ kSec, info.kernelSection = some kSec →
         Vane.Verify.resolveBarTarget info (prog.barTableSlot + prog.surfaces.size.toUInt8) = .ok (.kernel kSec)) ∧
       (∀ sSec, info.scratchSection = some sSec →
-        Vane.Verify.resolveBarTarget info 3 = .ok (.scratch sSec)) := by
+        Vane.Verify.resolveBarTarget info 3 = .ok (.scratch sSec)) ∧
+      info.textSection = textSec := by
   have hB := hwxLayout_basic_bounds prog bs L
   obtain ⟨tsInfo, hTsVal, _, hTsCnt, _, hTsLim, hTsPayEq, hTsSorted⟩ :=
     encodeTaskStream_validateTaskStream_roundTrip prog.target prog.taskStream L.encText L.hEnc
@@ -93,13 +107,9 @@ theorem tailG_ok (prog : HwxProgram) (bs : ByteArray) (L : HwxLayout prog bs)
     exact isPayloadSite_of_mem_sorted tsInfo idx hTsSorted hIdxSz
   have hSym := validateHwx_symtab_ok prog bs L allSections validatedSurfaces hAllSecSz hAllSecSurf hValSurfSz
     (fun i hi => hValSurfAt i hi)
-  have hTFOU32 : L.textFileOff.toUInt32.toNat = L.textFileOff :=
-    u32_toNat_of_le _ (by unfold maxFileSize maxU32Nat at *; omega)
   have hEncU64 : L.encText.bytes.size.toUInt64.toNat = L.encText.bytes.size :=
     u64_toNat_of_le _ (by unfold maxTextSize maxU64Nat at *; omega)
-  have hTextSlice : readSlice bs textSec.offset.toNat textSec.size.toNat = .ok L.encText.bytes := by
-    rw [hText.2.2.1, hText.2.1, hTFOU32, hEncU64]
-    exact chunkAt_readSlice_full L.hPayloads.1
+  have hTextSlice := hwxLayout_text_slice prog bs L textSec hText.2.1 hText.2.2.1
   have hPd := validateHwx_progDesc_ok prog bs L textSec constSec kernSection? scratchSection?
     validatedSurfaces tsInfo ⟨hText.1, hText.2.1⟩ hConst hKern hScIsSome hScAddr hScSize hSurfAddrs hSurfVmSum
     ⟨hTsCnt, hTsLim⟩
@@ -216,7 +226,7 @@ theorem tailG_ok (prog : HwxProgram) (bs : ByteArray) (L : HwxLayout prog bs)
   }
   have hBar := resolveBarTarget_of_hwxLayout prog bs L infoOut rfl hValSurfSz
     (fun i hi => (hValSurfAt i hi).2.2) hKernAddr hScAddrEach
-  refine ⟨infoOut, ?_, rfl, rfl, rfl, rfl, rfl, hIdent, hNote, hValSurfSz, rfl, hBar.1, hBar.2.1, hBar.2.2.1, hBar.2.2.2⟩
+  refine ⟨infoOut, ?_, rfl, rfl, rfl, rfl, rfl, hIdent, hNote, hValSurfSz, rfl, hBar.1, hBar.2.1, hBar.2.2.1, hBar.2.2.2, rfl⟩
   -- Step §6 directly using `hSym` + `hwx_bind_bind_ok` (zero continuation rewriting!)
   have hStrOffU32 : L.stroff.toUInt32.toNat = L.stroff :=
     u32_toNat_of_le _ (by unfold maxFileSize maxU32Nat at *; omega)
