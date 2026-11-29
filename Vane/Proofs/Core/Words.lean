@@ -49,6 +49,16 @@ theorem natToU32Checked_of_gt {n : Nat} (h : n > maxU32Nat) (label : String) :
       .error s!"{label}: value {n} overflows UInt32 (max {maxU32Nat})" := by
   simp [natToU32Checked, h]
 
+theorem natToU32Checked_bind_ok_iff {β : Type} (n : Nat) (label : String) (f : UInt32 → Except String β)
+    (b : β) : (natToU32Checked n label >>= f) = .ok b ↔ n ≤ maxU32Nat ∧ f n.toUInt32 = .ok b := by
+  unfold natToU32Checked
+  by_cases h : n > maxU32Nat <;> simp [h, bind, Except.bind] <;> omega
+
+theorem natToU64Checked_bind_ok_iff {β : Type} (n : Nat) (label : String) (f : UInt64 → Except String β)
+    (b : β) : (natToU64Checked n label >>= f) = .ok b ↔ n ≤ maxU64Nat ∧ f n.toUInt64 = .ok b := by
+  unfold natToU64Checked
+  by_cases h : n > maxU64Nat <;> simp [h, bind, Except.bind] <;> omega
+
 /-! ## PE register words -/
 
 /-- Evaluates `encodeWord` on a concrete layout to its range checks and its result word. -/
@@ -130,5 +140,32 @@ theorem encodeWord_taskHeader8_single_pe :
     encodeWord taskHeader8MultiLayout #[("active", 1), ("isLast", 1), ("ene", (0 : Nat).toUInt32)] =
       .ok peHeader8Word := by
   encode_word_iff taskHeader8MultiLayout
+
+/-- The 9-word header of a single PE task (`taskId = 0`, first and last, `ene = 0`) whose
+    word-count field is `nWords`. -/
+def peTaskHeader (target : Target) (nWords : Nat) : Array UInt32 :=
+  #[nWords.toUInt32 <<< 16, 0, taskHeaderWord2Const, 0, taskHeaderWord4Multi target true true, 0, 0, 0,
+    peHeader8Word]
+
+/-- `encodeTaskHeaderMulti` for a single PE task succeeds exactly for `9..0x7ff` words and
+    returns `peTaskHeader`. -/
+theorem encodeTaskHeaderMulti_single_pe (target : Target) (n : Nat) (hdr : Array UInt32) :
+    encodeTaskHeaderMulti target 0 n 0 true true 0 none none = .ok hdr ↔
+      9 ≤ n ∧ n ≤ 0x7ff ∧ hdr = peTaskHeader target n := by
+  unfold encodeTaskHeaderMulti
+  simp only [except_if_throw_ok_iff, natToU32Checked_bind_ok_iff]
+  by_cases hn : 9 ≤ n ∧ n ≤ 0x7ff
+  · have h0 := (encodeWord_taskHeader0_task0 n.toUInt32 _).mpr
+      ⟨by rw [u32_toNat_of_le n (by unfold maxU32Nat; omega)]; omega, rfl⟩
+    simp only [h0, encodeWord_taskHeader2_single, encodeWord_taskHeader8_single_pe, hwx_ok_bind, ↓reduceIte,
+      Option.getD_none, pure, Except.pure, Except.ok.injEq, peTaskHeader]
+    refine ⟨fun h => ⟨hn.1, hn.2, h.2.2.2.2.2.2.symm⟩, fun h => ⟨by omega, by omega, ?_,
+      by unfold maxU32Nat; omega, by unfold maxU32Nat; omega, by unfold maxU32Nat; omega, h.2.2.symm⟩⟩
+    simp
+    omega
+  · refine ⟨fun h => absurd ?_ hn, fun h => absurd ⟨h.1, h.2.1⟩ hn⟩
+    have hr := h.2.2.1
+    simp at hr
+    omega
 
 end Vane.Proofs.Core
