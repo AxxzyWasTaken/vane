@@ -80,6 +80,9 @@ theorem vDecodeSrcPortCfg_first (name msg : String) (pn pp : Bool) (hName : name
     vDecodeSrcPortCfg name peSrc1CfgWord true pn pp msg = .ok (VSrcPortCfg.mk false false false false false) := by
   rcases hName with rfl | rfl <;> rfl
 
+/-- The enabled `src2Cfg` word of a two-source task is the DMA-fed first-task word of `src1Cfg`. -/
+theorem src2CfgEnabledValue_eq : src2CfgEnabledValue = peSrc1CfgWord := by decide
+
 /-- `resCfg` of a single task: DMA-drained, with the word's direct flag. -/
 theorem vDecodeResPortCfg_single (direct : Bool) (msg : String) :
     vDecodeResPortCfg (peResCfgWord direct) true true msg = .ok (false, direct) := by
@@ -160,15 +163,24 @@ theorem vVerifyOutputStageMulti_last (ws : Array DecodedWrite) (msg : String) {w
 
 /-! ## Intra-task L2 accesses -/
 
-/-- Two L2 accesses, each non-empty, inside the 2 MiB L2 and 64-byte aligned, the first ending
-    where or before the second begins, pass the intra-task check. -/
-theorem vCheckTaskL2Accesses_pair (a b : VerifiedL2Access) (msg : String)
-    (ha : a.lo < a.hi ∧ a.hi ≤ 0x200000 ∧ a.lo % 64 = 0)
-    (hb : b.lo < b.hi ∧ b.hi ≤ 0x200000 ∧ b.lo % 64 = 0) (hab : a.hi ≤ b.lo) :
-    vCheckTaskL2Accesses #[a, b] msg = .ok () := by
-  rw [vCheckTaskL2Accesses_def]
-  simp [Std.Legacy.Range.forIn_eq_forIn_range', Std.Legacy.Range.size, List.range', vDmaLineBytes_def,
-    vL2CapacityBytes_def, Nat.not_le.2 ha.1, Nat.not_lt.2 ha.2.1, ha.2.2, Nat.not_le.2 hb.1, Nat.not_lt.2 hb.2.1,
-    hb.2.2, Nat.not_lt.2 hab, pure, Except.pure, bind, Except.bind]
+/-- L2 accesses that are each non-empty, inside the 2 MiB L2 and 64-byte aligned, and laid out
+    one after the other, pass the intra-task check. -/
+theorem vCheckTaskL2Accesses_ok (accs : Array VerifiedL2Access) (msg : String)
+    (hEach : ∀ a ∈ accs.toList, a.lo < a.hi ∧ a.hi ≤ 0x200000 ∧ a.lo % 64 = 0)
+    (hOrd : accs.toList.Pairwise (fun a b => a.hi ≤ b.lo)) :
+    vCheckTaskL2Accesses accs msg = .ok () := by
+  rw [vCheckTaskL2Accesses_def, except_forIn_array_unit_ok, Std.Legacy.Range.forIn_eq_forIn_range', range_size_zero]
+  · refine (congrArg (· >>= fun _ => pure ()) (except_forIn_range_unit_ok 0 accs.size _ fun i _ hi => ?_)).trans rfl
+    simp only [Std.Legacy.Range.forIn_eq_forIn_range', range_size_sub]
+    refine (congrArg (· >>= fun _ => pure (ForInStep.yield ()))
+      (except_forIn_range_unit_ok (i + 1) (accs.size - (i + 1)) _ fun j hj1 hj2 => ?_)).trans rfl
+    have hi' : i < accs.toList.length := by simpa using hi
+    have hj' : j < accs.toList.length := by rw [Array.length_toList]; omega
+    have := List.pairwise_iff_getElem.mp hOrd i j hi' hj' (by omega)
+    rw [Array.getElem_toList, Array.getElem_toList] at this
+    simp [getElem!_pos accs i (by omega), getElem!_pos accs j (by omega), Nat.not_lt.2 this, pure, Except.pure]
+  · intro a ha
+    obtain ⟨h1, h2, h3⟩ := hEach a (Array.mem_def.1 ha)
+    simp [vDmaLineBytes_def, vL2CapacityBytes_def, Nat.not_le.2 h1, Nat.not_lt.2 h2, h3, pure, Except.pure]
 
 end Vane.Proofs.Core

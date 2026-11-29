@@ -11,7 +11,7 @@ conditions under which the encoder succeeds, and the two record counts `emitHwx`
   and `2` words per register write;
 * `encodeTaskStream_single_ok`: a 9-word header, encodable records and at most `0x7ff` words
   are enough for `encodeTaskStream` on `singleTaskStream`;
-* `peUnary_stream_ok`: packing, header size and stream encoding of the unary PE task succeed.
+* `pe_stream_ok`: packing, header size and stream encoding of every PE task succeed.
 -/
 
 namespace Vane.Proofs.Core
@@ -221,34 +221,37 @@ theorem encodeTaskStream_single_ok (target : Target) (header : Array UInt32) (re
   · show recs.size ≤ 0 + (ByteArray.size _ - ByteArray.size _) / 8
     rw [hSize, hHdrSz, hHdr]; omega
 
-/-! ## The unary PE task -/
+/-! ## The PE task -/
 
-/-- A unary PE task writes between 1 and 45 registers. -/
-theorem peUnaryWrites_length (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling)
-    (hop : op = .abs ∨ op = .square) :
-    1 ≤ (peTaskWrites target op (.oneSrc d) t).length ∧ (peTaskWrites target op (.oneSrc d) t).length ≤ 45 := by
-  have hLen := congrArg List.length (peTaskWrites_addrs target op (.oneSrc d) t)
+/-- A PE task writes between 1 and 64 registers. -/
+theorem peTaskWrites_length (target : Target) (op : PeOp) (g : PeGeom) (t : PeTiling) :
+    1 ≤ (peTaskWrites target op g t).length ∧ (peTaskWrites target op g t).length ≤ 64 := by
+  have hLen := congrArg List.length (peTaskWrites_addrs target op g t)
   rw [List.length_map] at hLen
+  have hFix : ∀ two direct, 1 ≤ (peLowAddrs two direct).length ∧
+      (peLowAddrs two direct).length + (peHighAddrs two).length + (peBarAddrs two).length ≤ 60 := by decide
+  have hOp : (peOpAddrs op).length ≤ 4 := by
+    rcases op with _ | _ | ⟨_ | _, _ | _, _ | _⟩ | _ <;> simp [peOpAddrs, peOpBlock]
+  have := hFix g.twoSrc (g.l2 target t).direct
   rw [hLen]
-  rcases hop with rfl | rfl <;> cases (PeGeom.oneSrc d).l2 target t |>.direct <;>
-    simp only [pe_blocks, peOpBlock, Bool.false_eq_true, ↓reduceIte, List.length_cons, List.length_nil] <;>
-    omega
+  simp only [List.length_append]
+  omega
 
-/-- The unary PE task packs, its word count fits the header, and its single-task stream
-    encodes, with the record counts `emitHwx` requires and the stream size. -/
-theorem peUnary_stream_ok (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling)
-    (hop : op = .abs ∨ op = .square) :
+/-- Every PE task packs, its word count fits the header, and its single-task stream encodes,
+    with the record counts `emitHwx` requires and the stream size. -/
+theorem pe_stream_ok (target : Target) (op : PeOp) (g : PeGeom) (t : PeTiling) (hg : g.BarsOk) :
     ∃ (pr br : Array RegRecord) (enc : EncodedTaskStream),
-      packTaskRecordsSplit (pePlain target op (.oneSrc d) t) (peBar target (.oneSrc d) t) = .ok (pr, br) ∧
+      packTaskRecordsSplit (pePlain target op g t) (peBar target g t) = .ok (pr, br) ∧
+      (∀ r ∈ pr ++ br, ∃ e, encodeRegRecord r = .ok e) ∧
       9 + recordWordsCount (pr ++ br) ≤ 0x7ff ∧
       encodeTaskStream target (singleTaskStream target
         (peTaskHeader target (9 + recordWordsCount (pr ++ br))) (pr ++ br)) = .ok enc ∧
       1 ≤ enc.recordCount ∧ enc.recordCount ≤ enc.recordLimit ∧
       enc.bytes.size = 16 + 4 * (9 + recordWordsCount (pr ++ br)) := by
-  obtain ⟨pr, br, hPack, hEnc⟩ := packTaskRecordsSplit_peUnary_ok target op d t hop
-  have hKeys := packTaskRecordsSplit_pe_keys target op (.oneSrc d) t pr br hPack
+  obtain ⟨pr, br, hPack, hEnc⟩ := packTaskRecordsSplit_pe_ok target op g t hg
+  have hKeys := packTaskRecordsSplit_pe_keys target op g t pr br hPack
   have hB := recordWordsCount_bounds (pr ++ br) hEnc
-  obtain ⟨hLen1, hLen⟩ := peUnaryWrites_length target op d t hop
+  obtain ⟨hLen1, hLen⟩ := peTaskWrites_length target op g t
   have hW : 9 + recordWordsCount (pr ++ br) ≤ 0x7ff := by rw [hKeys] at hB; omega
   have hNe : 1 ≤ (pr ++ br).size := by
     rcases Nat.eq_zero_or_pos (pr ++ br).size with h0 | h
@@ -260,6 +263,6 @@ theorem peUnary_stream_ok (target : Target) (op : PeOp) (d : TensorDims) (t : Pe
   obtain ⟨enc, hOk, hCnt, hLim, hSz⟩ := encodeTaskStream_single_ok target
     (peTaskHeader target (9 + recordWordsCount (pr ++ br))) (pr ++ br) rfl
     (show (peHeader8Word &&& 3) ≠ 3 by decide) hEnc hW
-  exact ⟨pr, br, enc, hPack, hW, hOk, by omega, by omega, hSz⟩
+  exact ⟨pr, br, enc, hPack, hEnc, hW, hOk, by omega, by omega, hSz⟩
 
 end Vane.Proofs.Core

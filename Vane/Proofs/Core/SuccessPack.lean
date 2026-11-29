@@ -10,7 +10,7 @@ direction: the conditions under which the packers succeed.
 * `packPlainWrites_ok`: plain writes at aligned, allowed, pairwise distinct addresses pack;
 * `packTaskRecordsSplit_ok`: with BAR entries that are well formed, pairwise disjoint and
   disjoint from the plain writes, the split packer succeeds;
-* `packTaskRecordsSplit_peUnary_ok`: the unary PE task packs, for every tiling.
+* `packTaskRecordsSplit_pe_ok`: every PE task packs, for every op, geometry and tiling.
 
 Each statement also records that every returned record is accepted by `encodeRegRecord`, which
 is what `encodeTaskStream` needs next.
@@ -427,7 +427,7 @@ theorem packTaskRecordsSplit_ok (plain : Array RegWrite) (bars : Array BarRegWri
     · obtain ⟨b, hb, rfl⟩ : ∃ b ∈ bars.toList, barRecord b = r := by simpa using h
       exact barRecord_encodes b (hBar b hb)
 
-/-! ## The unary PE task -/
+/-! ## The PE task -/
 
 /-- `isAllowedRegWord` as a test on the nine blocks that kernel evaluation can decide. -/
 def regWordAllowed (w : Nat) : Bool :=
@@ -436,21 +436,60 @@ def regWordAllowed (w : Nat) : Bool :=
 theorem isAllowedRegWord_eq (w : Nat) : isAllowedRegWord w = regWordAllowed w := by
   simp only [isAllowedRegWord, regWordAllowed, Array.any_toList]
 
-/-- The unary PE task packs, for every tiling, and `encodeRegRecord` accepts its records. The
-    conditions of `packTaskRecordsSplit_ok` only concern the register addresses, which are fixed
-    lists for a direct and for a staged tiling. -/
-theorem packTaskRecordsSplit_peUnary_ok (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling)
-    (hop : op = .abs ∨ op = .square) :
-    ∃ pr br, packTaskRecordsSplit (pePlain target op (.oneSrc d) t) (peBar target (.oneSrc d) t) = .ok (pr, br) ∧
+/-- The BAR slots of a task geometry fit the 6-bit slot field of a record header. -/
+def PeGeom.BarsOk (g : PeGeom) : Prop := g.bar1.toNat ≤ 63 ∧ ∀ p, g.src2 = some p → p.2.toNat ≤ 63
+
+theorem peGeom_barsOk (op : PeOp) (d : TensorDims) : (peGeom op d).BarsOk := by
+  rcases op with _ | _ | _ | ⟨b, xd, zd, _ | _⟩ <;> refine ⟨by simp [peGeom, PeGeom.oneSrc], ?_⟩ <;> rintro p ⟨⟩ <;> simp
+
+/-- The arithmetic block writes only its four registers. -/
+theorem peOpAddrs_subset (op : PeOp) : ∀ a ∈ peOpAddrs op, a ∈ [regPeOp, regPeBias, regPeScale, regPeInScale] := by
+  rcases op with _ | _ | ⟨_ | _, _ | _, _ | _⟩ | _ <;> simp [peOpAddrs, peOpBlock]
+
+/-- The addresses of the BAR-tagged records. -/
+theorem peBar_addrs (target : Target) (g : PeGeom) (t : PeTiling) :
+    (peBar target g t).toList.flatMap barAddrs = peBarAddrs g.twoSrc := by
+  rcases g with ⟨o, s1, b1, _ | ⟨s2, b2⟩⟩ <;> rfl
+
+/-- A BAR entry at a fixed base with a slot in range is well formed when its addresses are. -/
+theorem barEntryOk_intro (base : Nat) (slot : UInt8) (vals : Array UInt32) (hs : slot.toNat ≤ 63)
+    (h : base % 4 = 0 ∧ 1 ≤ vals.size ∧ vals.size ≤ 64 ∧ base / 4 ≤ 0x7fff ∧
+      ∀ i, i < vals.size → regWordAllowed (base / 4 + i) = true) :
+    BarEntryOk { baseByteAddr := base, barSlot := slot, values := vals } :=
+  ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, hs, fun i hi => by rw [isAllowedRegWord_eq]; exact h.2.2.2.2 i hi⟩
+
+/-- **Every PE task packs**, for every op, geometry and tiling, and `encodeRegRecord` accepts its
+    records. The conditions of `packTaskRecordsSplit_ok` only concern the register addresses:
+    the plain ones are a permutation of the ascending list `peSorted_addrs` gives, and all of
+    them are pairwise distinct by `peTaskWrites_nodup`. -/
+theorem packTaskRecordsSplit_pe_ok (target : Target) (op : PeOp) (g : PeGeom) (t : PeTiling) (hg : g.BarsOk) :
+    ∃ pr br, packTaskRecordsSplit (pePlain target op g t) (peBar target g t) = .ok (pr, br) ∧
       ∀ r ∈ pr ++ br, ∃ e, encodeRegRecord r = .ok e := by
-  rcases hop with rfl | rfl <;> cases hd : (computePeL2Layout target d d none t).direct <;>
-    refine packTaskRecordsSplit_ok _ _ ?_ ?_ ?_ ?_ ?_ <;>
-    simp only [pe_blocks, peOpBlock, hd, Bool.false_eq_true, ↓reduceIte, barAddrs, List.size_toArray, List.length_cons,
-      List.length_nil, isAllowedRegWord_eq] <;>
-    first
-      | decide
-      | (simp only [BarEntryOk, List.size_toArray, List.length_cons, List.length_nil, List.forall_mem_cons,
-          List.not_mem_nil, false_imp_iff, implies_true, and_true, isAllowedRegWord_eq]
-         decide)
+  have hNd := peTaskWrites_nodup target op g t
+  rw [peTaskWrites_addrs, ← peSorted_addrs] at hNd
+  obtain ⟨hNdP, hNdB, hDisj⟩ := List.nodup_append.mp hNd
+  have hPerm : ((pePlain target op g t).toList.map (·.byteAddr)).Perm ((peSorted target op g t).map (·.byteAddr)) :=
+    (pePlain_perm_sorted target op g t).symm.map _
+  have hAddr : ∀ two direct, ∀ a ∈ peLowAddrs two direct ++ [regPeOp, regPeBias, regPeScale, regPeInScale] ++
+      peHighAddrs two, a % 4 = 0 ∧ a / 4 ≤ 0x7fff ∧ regWordAllowed (a / 4) = true := by decide
+  refine packTaskRecordsSplit_ok _ _ (fun a ha => ?_) (hPerm.nodup_iff.mpr hNdP) ?_
+    (by rw [peBar_addrs]; exact hNdB) (fun a ha hb => hDisj a (hPerm.mem_iff.mp ha) a (peBar_addrs target g t ▸ hb) rfl)
+  · have hm := hPerm.mem_iff.mp ha
+    rw [peSorted_addrs] at hm
+    rw [isAllowedRegWord_eq]
+    refine hAddr g.twoSrc (g.l2 target t).direct a ?_
+    simp only [List.mem_append] at hm ⊢
+    exact hm.imp_left (Or.imp_right (peOpAddrs_subset op a))
+  · obtain ⟨h1, h2⟩ := hg
+    rcases g with ⟨o, s1, b1, _ | ⟨s2, b2⟩⟩ <;>
+      simp only [pe_blocks, Bool.false_eq_true, ↓reduceIte, List.toList_toArray, List.forall_mem_cons,
+        List.not_mem_nil, false_imp_iff, implies_true, and_true] <;>
+      with_reducible (repeat' apply And.intro)
+    all_goals
+      refine barEntryOk_intro _ _ _ ?_ ?_ <;> first
+        | exact h1
+        | exact h2 _ rfl
+        | decide
+        | (simp only [List.size_toArray, List.length_cons, List.length_nil]; decide)
 
 end Vane.Proofs.Core

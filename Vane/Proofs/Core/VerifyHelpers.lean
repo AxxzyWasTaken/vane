@@ -9,7 +9,8 @@ register lookup (`findDecodedWrite`, `requireDecodedWrite`) and four passes over
 over a list of addresses (`vCheckNoDuplicateWrites`, `vCheckNoUnmodelledDmaRegs`,
 `vCheckOmitted`, `vCheckAllowedRegs`). This module says when each of them accepts, in terms of
 the list of write keys (address, value, BAR slot) of the task, so that a task verifier can be
-evaluated from that list alone.
+evaluated from that list alone. The passes only need a list that contains the task's addresses
+(`AddrsIn`), so a task whose op-specific writes vary is handled with one list.
 -/
 
 namespace Vane.Proofs.Core
@@ -66,12 +67,15 @@ theorem find?_key_of_mem {L : List WriteKey} (hNd : (L.map (·.1)).Nodup) {k : W
       rw [List.find?_cons_of_neg (by simpa using hne)]
       exact ih hNd.2 hk'
 
+/-- Register `a` is written with value `v` and BAR slot `slot`, and the verifier's lookup finds
+    that write as `regAt ws a`. -/
+def RegIs (ws : Array DecodedWrite) (a : Nat) (v : UInt32) (slot : Option UInt8) : Prop :=
+  vFindWrite ws a = some (regAt ws a) ∧ (regAt ws a).value = v ∧ (regAt ws a).barSlot = slot
+
 /-- Every key of a task with distinct addresses is found by the verifier's lookup, as `regAt`,
     with the key's value and BAR slot. -/
 theorem regs_of_keys {ws : Array DecodedWrite} {L : List WriteKey} (hK : ws.toList.map writeKey = L)
-    (hNd : (L.map (·.1)).Nodup) :
-    ∀ k ∈ L, vFindWrite ws k.1 = some (regAt ws k.1) ∧ (regAt ws k.1).value = k.2.1 ∧
-      (regAt ws k.1).barSlot = k.2.2 := by
+    (hNd : (L.map (·.1)).Nodup) : ∀ k ∈ L, RegIs ws k.1 k.2.1 k.2.2 := by
   intro k hk
   have hF := find?_writeKey ws (fun x => x.1 == k.1)
   rw [hK, find?_key_of_mem hNd hk] at hF
@@ -82,15 +86,19 @@ theorem regs_of_keys {ws : Array DecodedWrite} {L : List WriteKey} (hK : ws.toLi
     rw [hw] at hF'
     have hk' : writeKey w = k := Option.some.inj hF'
     have hR : regAt ws k.1 = w := by simp [regAt, hw]
-    rw [hR, ← hk']
+    unfold RegIs
+    rw [hw, hR, ← hk']
     exact ⟨rfl, rfl, rfl⟩
 
-/-- An address that is not among the task's keys is not found. -/
-theorem find_none_of_keys {ws : Array DecodedWrite} {A : List Nat} (hA : ws.toList.map (·.byteAddr) = A)
+/-- The addresses of a task's writes all lie in `A`. -/
+def AddrsIn (ws : Array DecodedWrite) (A : List Nat) : Prop := ∀ w ∈ ws.toList, w.byteAddr ∈ A
+
+/-- An address outside every list that contains the task's addresses is not found. -/
+theorem find_none_of_keys {ws : Array DecodedWrite} {A : List Nat} (hA : AddrsIn ws A)
     {a : Nat} (ha : a ∉ A) : vFindWrite ws a = none := by
   rw [vFindWrite_def, Array.find?_eq_none]
   intro w hw
-  have : w.byteAddr ∈ A := hA ▸ List.mem_map_of_mem (Array.mem_def.1 hw)
+  have : w.byteAddr ∈ A := hA w (Array.mem_def.1 hw)
   simpa using fun h : w.byteAddr = a => ha (h ▸ this)
 
 /-- A found register is returned by `requireDecodedWrite`. -/
@@ -124,13 +132,13 @@ theorem vCheckNoDuplicateWrites_ok (ws : Array DecodedWrite) (msg : String)
 
 /-- No unmodelled DMA register: accepted when none of the three addresses is written. -/
 theorem vCheckNoUnmodelledDmaRegs_ok (ws : Array DecodedWrite) (msg : String) {A : List Nat}
-    (hA : ws.toList.map (·.byteAddr) = A)
+    (hA : AddrsIn ws A)
     (h : regSrc1DmaCrop ∉ A ∧ regResDmaViewOff ∉ A ∧ regResDmaWarWait ∉ A) :
     vCheckNoUnmodelledDmaRegs ws msg = .ok () := by
   rw [vCheckNoUnmodelledDmaRegs_def, except_forIn_array_unit_ok]
   · rfl
   · intro w hw
-    have hm : w.byteAddr ∈ A := hA ▸ List.mem_map_of_mem (Array.mem_def.1 hw)
+    have hm : w.byteAddr ∈ A := hA w (Array.mem_def.1 hw)
     have h1 : w.byteAddr ≠ regSrc1DmaCrop := fun e => h.1 (e ▸ hm)
     have h2 : w.byteAddr ≠ regResDmaViewOff := fun e => h.2.1 (e ▸ hm)
     have h3 : w.byteAddr ≠ regResDmaWarWait := fun e => h.2.2 (e ▸ hm)
@@ -138,7 +146,7 @@ theorem vCheckNoUnmodelledDmaRegs_ok (ws : Array DecodedWrite) (msg : String) {A
 
 /-- Registers that must be omitted: accepted when none of them is written. -/
 theorem vCheckOmitted_ok (ws : Array DecodedWrite) (addrs : Array (Nat × String)) (reason msg : String)
-    {A : List Nat} (hA : ws.toList.map (·.byteAddr) = A) (h : ∀ p ∈ addrs.toList, p.1 ∉ A) :
+    {A : List Nat} (hA : AddrsIn ws A) (h : ∀ p ∈ addrs.toList, p.1 ∉ A) :
     vCheckOmitted ws addrs reason msg = .ok () := by
   rw [vCheckOmitted_def, except_forIn_array_unit_ok]
   · rfl
@@ -147,12 +155,12 @@ theorem vCheckOmitted_ok (ws : Array DecodedWrite) (addrs : Array (Nat × String
 
 /-- Register allowlist: accepted when every written address is in the list. -/
 theorem vCheckAllowedRegs_ok (ws : Array DecodedWrite) (allowed : Array Nat) (msg : String)
-    {A : List Nat} (hA : ws.toList.map (·.byteAddr) = A) (h : ∀ a ∈ A, a ∈ allowed.toList) :
+    {A : List Nat} (hA : AddrsIn ws A) (h : ∀ a ∈ A, a ∈ allowed.toList) :
     vCheckAllowedRegs ws allowed msg = .ok () := by
   rw [vCheckAllowedRegs_def, except_forIn_array_unit_ok]
   · rfl
   · intro w hw
-    have hm : w.byteAddr ∈ A := hA ▸ List.mem_map_of_mem (Array.mem_def.1 hw)
+    have hm : w.byteAddr ∈ A := hA w (Array.mem_def.1 hw)
     simp [Array.mem_def.2 (h _ hm), pure, Except.pure]
 
 end Vane.Proofs.Core

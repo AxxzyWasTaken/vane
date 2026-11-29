@@ -23,7 +23,8 @@ with `exOk_if_throw_neg`, every bind with `exOk_bind_ok` / `exOk_bind_ex`, and t
 with the success lemmas of `SuccessHwxLoops` and `SuccessHwxCmds`. The internal check that the
 load commands end at `headerEnd` holds because both sides are the same sum of command sizes.
 
-`emitHwx_pe_ok` is the instance for the single-task PE program of `compilePe`.
+`emitHwx_pe_ok` is the instance for the single-task PE program of `compilePe`, for every op
+(two or three surfaces).
 -/
 
 namespace Vane.Proofs.Core
@@ -341,61 +342,78 @@ theorem surfaceOk_fp16 (target : Target) (shortName symbolName : String) (dir : 
     rfl rfl rfl rfl hShort hShort1 hShort7 hSym hSym1 hSym255 h1 h2 h3 hc hh hw
     (Vane.Proofs.alignUp_ge _ _) hAl
 
-/-- **`emitHwx` succeeds on the PE program** `compilePe` builds: two fp16 surfaces `x`, `y` of
-    shape `d`, a 16 KiB constant section and a task stream of at most 16 KiB, under conjunct (A)
-    of `Vane.Spec.PeCoreSupported`. -/
-theorem emitHwx_pe_ok (target : Target) (td : TaskDesc) (d : TensorDims)
-    (sX sY : SurfaceSpec) (stream : TaskStream) (enc : EncodedTaskStream)
-    (hsX : makeFp16Surface target "x" "input_x" .input d.c d.h d.w = .ok sX)
-    (hsY : makeFp16Surface target "y" "output_y" .output d.c d.h d.w = .ok sY)
+/-- The surfaces of a PE program: two to four, with distinct ASCII names of legal length, at
+    least one input and exactly one output. -/
+theorem peSurfSpecs_wf (op : PeOp) (d : TensorDims) :
+    2 ≤ (peSurfSpecs op d).length ∧ (peSurfSpecs op d).length ≤ 4 ∧
+    (∀ p ∈ peSurfSpecs op d, AsciiName p.short ∧ 1 ≤ p.short.toUTF8.size ∧ p.short.toUTF8.size ≤ 7 ∧
+      AsciiName p.symbol ∧ 1 ≤ p.symbol.toUTF8.size ∧ p.symbol.toUTF8.size ≤ 255) ∧
+    ((peSurfSpecs op d).map (·.short)).Nodup ∧ ((peSurfSpecs op d).map (·.symbol)).Nodup ∧
+    1 ≤ (peSurfSpecs op d).countP (fun p => p.dir == .input) ∧
+    (peSurfSpecs op d).countP (fun p => p.dir == .output) = 1 := by
+  have hX : AsciiName "x" ∧ 1 ≤ "x".toUTF8.size ∧ "x".toUTF8.size ≤ 7 ∧ AsciiName "input_x" ∧
+      1 ≤ "input_x".toUTF8.size ∧ "input_x".toUTF8.size ≤ 255 := by decide
+  have hZ : AsciiName "z" ∧ 1 ≤ "z".toUTF8.size ∧ "z".toUTF8.size ≤ 7 ∧ AsciiName "input_z" ∧
+      1 ≤ "input_z".toUTF8.size ∧ "input_z".toUTF8.size ≤ 255 := by decide
+  have hY : AsciiName "y" ∧ 1 ≤ "y".toUTF8.size ∧ "y".toUTF8.size ≤ 7 ∧ AsciiName "output_y" ∧
+      1 ≤ "output_y".toUTF8.size ∧ "output_y".toUTF8.size ≤ 255 := by decide
+  cases op <;> simp (decide := true) [peSurfSpecs, hX, hY, hZ]
+
+/-- **`emitHwx` succeeds on the PE program** `compilePe` builds for any op: the fp16 surfaces of
+    `peSurfSpecs op d` (two or three), a 16 KiB constant section and a task stream of at most
+    16 KiB, when every surface fits a 256 MiB segment and the surfaces plus `__TEXT` fit the
+    512 MiB non-guard address space. -/
+theorem emitHwx_pe_ok (target : Target) (td : TaskDesc) (op : PeOp) (d : TensorDims)
+    (stream : TaskStream) (enc : EncodedTaskStream)
+    (hOk : ∀ p ∈ peSurfSpecs op d, p.Ok)
     (hEnc : encodeTaskStream target stream = .ok enc)
     (hRec : 1 ≤ enc.recordCount ∧ enc.recordCount ≤ enc.recordLimit) (hSz : enc.bytes.size ≤ 0x4000)
-    (hA : 2 * alignUp (d.c * d.h * alignUp (2 * d.w) 64) 0x4000 + 0x8000 ≤ 0x20000000) :
-    ∃ bs, emitHwx (programOfSpec (peProgramSpec target td #[sX, sY]) stream) = .ok bs := by
-  obtain ⟨h1, h2, h3, hc, hh, hw, _, rfl⟩ := (makeFp16Surface_ok_iff target "x" "input_x" .input d.c d.h d.w sX).mp hsX
-  obtain ⟨_, _, _, _, _, _, _, rfl⟩ := (makeFp16Surface_ok_iff target "y" "output_y" .output d.c d.h d.w sY).mp hsY
-  rw [Nat.mul_assoc] at hA
-  have hAl : alignUp (d.c * (d.h * alignUp (2 * d.w) dmaLineBytes)) pageSize ≤ maxSegmentVmSize := by
-    show alignUp (d.c * (d.h * alignUp (2 * d.w) 64)) 0x4000 ≤ 0x10000000
-    omega
-  have hX := surfaceOk_fp16 target "x" "input_x" .input d.c d.h d.w (by decide) (by decide) (by decide) (by decide)
-    (by decide) (by decide) h1 h2 h3 hc hh hw hAl
-  have hY := surfaceOk_fp16 target "y" "output_y" .output d.c d.h d.w (by decide) (by decide) (by decide) (by decide)
-    (by decide) (by decide) h1 h2 h3 hc hh hw hAl
+    (hSeg : ∀ p ∈ peSurfSpecs op d, Vane.Spec.surfAlloc p.dims ≤ 0x10000000)
+    (hVm : ((peSurfSpecs op d).map fun p => Vane.Spec.surfAlloc p.dims).sum + 0x8000 ≤ 0x20000000) :
+    ∃ bs, emitHwx (programOfSpec (peProgramSpec target td
+      ((peSurfSpecs op d).map (PeSurfSpec.surface target)).toArray) stream) = .ok bs := by
+  obtain ⟨hLen2, hLen4, hNames, hShort, hSym, hIn, hOut⟩ := peSurfSpecs_wf op d
+  generalize peSurfSpecs op d = L at *
+  have hSegEq : ∀ p : PeSurfSpec, Vane.Spec.surfAlloc p.dims =
+      alignUp (p.dims.c * (p.dims.h * alignUp (2 * p.dims.w) dmaLineBytes)) pageSize := fun p => by
+    rw [← Nat.mul_assoc]; rfl
+  have hAllocEq : ∀ p ∈ L, (specAlloc (p.surface target)).toNat = Vane.Spec.surfAlloc p.dims := fun p hp => by
+    have := hSeg p hp
+    rw [hSegEq] at this ⊢
+    exact u64_toNat_of_le _ (by unfold maxU64Nat; omega)
+  have hSurfOk : ∀ p ∈ L, SurfaceOk (p.surface target) := fun p hp => by
+    obtain ⟨h1, h2, h3, hc, hh, hw, _⟩ := hOk p hp
+    obtain ⟨a1, a2, a3, a4, a5, a6⟩ := hNames p hp
+    exact surfaceOk_fp16 target _ _ _ _ _ _ a1 a2 a3 a4 a5 a6 h1 h2 h3 hc hh hw (hSegEq p ▸ hSeg p hp)
   have hConstSz : (zeroBytes textConstBytes).size = 0x4000 := ba_size_zeroBytes _
-  have hE1 := Vane.Proofs.alignUp_ge enc.bytes.size 64
   have hE2 := alignUp_lt_add enc.bytes.size 64 (by decide)
-  have hE3 := alignUp_dvd_local enc.bytes.size 64 (by decide)
   have hT1 := alignUp_lt_add (alignUp enc.bytes.size 64 + 0x4000) 0x4000 (by decide)
   have hT2 := alignUp_dvd_local (alignUp enc.bytes.size 64 + 0x4000) 0x4000 (by decide)
-  have hA' : alignUp (d.c * (d.h * alignUp (2 * d.w) 64)) 0x4000 ≤ maxU64Nat := by
-    have hMU : maxU64Nat = 0xffffffffffffffff := rfl
-    omega
-  have hAllocEq : ∀ (nm sym : String) (dir : SurfaceDirection),
-      (specAlloc (fp16Surface target nm sym dir d.c d.h d.w)).toNat =
-        alignUp (d.c * (d.h * alignUp (2 * d.w) 64)) 0x4000 := fun _ _ _ => u64_toNat_of_le _ hA'
+  have hE3 := alignUp_dvd_local enc.bytes.size 64 (by decide)
+  have hSize : (L.map (PeSurfSpec.surface target)).toArray.size = L.length := by simp
   refine emitHwx_ok _ enc hEnc hRec rfl rfl
     (by show 0 < (zeroBytes textConstBytes).size; rw [hConstSz]; decide) rfl rfl rfl rfl
-    ⟨Nat.le_refl 2, by show (2 : Nat) ≤ 4; decide⟩ ?_ (by show ["x", "y"].Nodup; decide)
-    (by show ["input_x", "output_y"].Nodup; decide) (by simp [programOfSpec, peProgramSpec, fp16Surface] <;> decide)
-    (by simp [programOfSpec, peProgramSpec, fp16Surface, List.countP_cons] <;> rfl) ?_ ?_ ?_
+    ⟨hSize ▸ hLen2, hSize ▸ hLen4⟩ ?_ (by simpa [programOfSpec, peProgramSpec, Function.comp_def, PeSurfSpec.surface, fp16Surface] using hShort)
+    (by simpa [programOfSpec, peProgramSpec, Function.comp_def, PeSurfSpec.surface, fp16Surface] using hSym)
+    (by simpa [programOfSpec, peProgramSpec, List.countP_map, Function.comp_def, PeSurfSpec.surface, fp16Surface]
+      using hIn)
+    (by simpa [programOfSpec, peProgramSpec, List.countP_map, Function.comp_def, PeSurfSpec.surface, fp16Surface]
+      using hOut) ?_ ?_ ?_
   · intro i hi
-    have hi2 : i = 0 ∨ i = 1 := by
-      have : i < 2 := hi
-      omega
-    rcases hi2 with rfl | rfl
-    · exact hX
-    · exact hY
+    have hi' : i < L.length := hSize ▸ hi
+    have hEl : (L.map (PeSurfSpec.surface target)).toArray[i]! = L[i].surface target := by simp [hi']
+    exact hEl ▸ hSurfOk _ (List.getElem_mem hi')
   · intro s hs
     obtain rfl : "vane" = s := Option.some.inj hs
     exact ⟨by decide, by decide⟩
   · show alignUp enc.bytes.size 64 + (zeroBytes textConstBytes).size ≤ 0x10000000
     rw [hConstSz]
     omega
-  · show alignUp (alignUp enc.bytes.size 64 + (zeroBytes textConstBytes).size) 0x4000 + ([_, _].map _).sum ≤
-      0x20000000
-    rw [hConstSz]
-    simp only [List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, hAllocEq]
+  · show alignUp (alignUp enc.bytes.size 64 + (zeroBytes textConstBytes).size) 0x4000 +
+      ((L.map (PeSurfSpec.surface target)).toArray.toList.map fun s => (specAlloc s).toNat).sum ≤ 0x20000000
+    have hSum : L.map ((fun s => (specAlloc s).toNat) ∘ PeSurfSpec.surface target) =
+        L.map fun p => Vane.Spec.surfAlloc p.dims := List.map_congr_left fun p hp => hAllocEq p hp
+    rw [hConstSz, List.toList_toArray, List.map_map, hSum]
     omega
 
 end Vane.Proofs.Core

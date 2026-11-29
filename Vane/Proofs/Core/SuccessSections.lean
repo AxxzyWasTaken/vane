@@ -2,16 +2,17 @@ import Vane.Proofs.Core.SuccessSectionsValidate
 import Vane.Proofs.Core.SuccessSectionsInfo
 import Vane.Proofs.Core.SuccessSectionsSlots
 import Vane.Proofs.Core.SuccessPack
+import Vane.Proofs.Core.SuccessHwx
 import Vane.Proofs.Core.PeEmit
 
 /-!
-# The load-section stage of `emitProgram` succeeds for the unary PE program
+# The load-section stage of `emitProgram` succeeds for every PE program
 
 `sections_pe_ok` discharges the hypotheses of the general stage theorem `sections_ok`
-(`SectionsReady`) for the container emitted for a unary PE task: two surfaces (input `x`,
-output `y`) at distinct addresses, no kernel or scratch, and BAR slots `[6, 7, 4]` (the two
-surface slots and the zero config slot), as `validateTaskStream` collects them from the task's
-four BAR-tagged records.
+(`SectionsReady`) for the container emitted for a PE task of any op: its two or three surfaces
+at distinct addresses with one output, no kernel or scratch, and the BAR slots
+`validateTaskStream` collects from the task's BAR-tagged records (`peBar_slots`): the surface
+slots `6, 7, ..` and the zero config slot `4`.
 -/
 
 namespace Vane.Proofs.Core
@@ -48,27 +49,39 @@ theorem foldl_recSlotStep_plain (l : List RegRecord) (B : Array UInt8)
     rw [List.foldl_cons, hStep]
     exact ih B (fun r hr => hNone r (List.mem_cons_of_mem _ hr)) (fun r hr => hEnc r (List.mem_cons_of_mem _ hr))
 
-/-- **The load-section stage succeeds for the unary PE program**: on the container `emitHwx`
-    produced for the unary task `peTaskDesc` and `validateHwx` accepted, `buildSectionsFromInfo`
-    returns sections that `validateSectionsWithInfo` accepts. -/
-theorem sections_pe_ok (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling) (sX sY : SurfaceSpec)
-    (pr br : Array RegRecord) (hwx : ByteArray) (info : HwxInfo) (hop : op = .abs ∨ op = .square)
-    (hsX : makeFp16Surface target "x" "input_x" .input d.c d.h d.w = .ok sX)
-    (hsY : makeFp16Surface target "y" "output_y" .output d.c d.h d.w = .ok sY)
-    (hPack : packTaskRecordsSplit (pePlain target op (.oneSrc d) t) (peBar target (.oneSrc d) t) = .ok (pr, br))
-    (hHwx : emitHwx (programOfSpec (peProgramSpec target (peTaskDesc target op (.oneSrc d) t) #[sX, sY])
+/-- The BAR slots `validateTaskStream` collects from the BAR-tagged records of a PE task: no
+    repetition, slot 6 among them, and each either the zero config slot 4 or the slot `6 + i` of
+    surface `i`. (`[6, 7, 4]` for a one-source task; `[6, 7, 8, 4]` or, with `rev`,
+    `[7, 6, 8, 4]` for a two-source task.) -/
+theorem peBar_slots (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling) :
+    let S := ((peBar target (peGeom op d) t).toList.map barRecord).foldl recSlotStep #[]
+    S.toList.Nodup ∧ S.size ≤ 64 ∧ 6 ∈ S.toList ∧
+      ∀ s ∈ S.toList, s = 4 ∨ ∃ i, i < (peSurfSpecs op d).length ∧ s = 6 + i.toUInt8 := by
+  rcases op with _ | _ | _ | ⟨b, xd, zd, _ | _⟩ <;>
+    simp [peGeom, PeGeom.oneSrc, peBar, PeGeom.resBar, PeGeom.twoSrc, barRecord, recSlotStep, peSurfSpecs] <;>
+    decide
+
+/-- **The load-section stage succeeds for every PE program**: on the container `emitHwx` produced
+    for the task `peTaskDesc` of `op` and `validateHwx` accepted, `buildSectionsFromInfo` returns
+    sections that `validateSectionsWithInfo` accepts. The surfaces (two or three) lie at distinct
+    addresses, each BAR slot the task uses resolves to one of them or to zero. -/
+theorem sections_pe_ok (target : Target) (op : PeOp) (d : TensorDims) (t : PeTiling)
+    (pr br : Array RegRecord) (hwx : ByteArray) (info : HwxInfo)
+    (hPack : packTaskRecordsSplit (pePlain target op (peGeom op d) t) (peBar target (peGeom op d) t) = .ok (pr, br))
+    (hEncAll : ∀ r ∈ pr ++ br, ∃ e, encodeRegRecord r = .ok e)
+    (hHwx : emitHwx (programOfSpec (peProgramSpec target (peTaskDesc target op (peGeom op d) t)
+        ((peSurfSpecs op d).map (PeSurfSpec.surface target)).toArray)
       (singleTaskStream target (peTaskHeader target (9 + recordWordsCount (pr ++ br))) (pr ++ br))) = .ok hwx)
     (hInfo : validateHwx hwx = .ok info) :
     ∃ secs, buildSectionsFromInfo info = .ok secs ∧ validateSectionsWithInfo info secs = .ok () := by
-  obtain ⟨pr', br', hPack', hEncAll⟩ := packTaskRecordsSplit_peUnary_ok target op d t hop
-  obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Except.ok.inj (hPack.symm.trans hPack'))
   obtain ⟨hPlain, hBr⟩ := packTaskRecordsSplit_ok_elim _ _ _ _ hPack
   obtain ⟨sorted, _, _, hKeys⟩ := packPlainWrites_keys _ _ hPlain
   obtain ⟨info', hInfo', hProps, _⟩ := emitHwx_validateHwx_roundTrip_ext _ _ hHwx
   obtain rfl : info = info' := Except.ok.inj (hInfo.symm.trans hInfo')
   obtain ⟨_, _, _, hSz, hSurf, _, _, hKern, hScr, hBar4, hBarSurf, _, _⟩ := hProps
   obtain ⟨hSpan, enc, ts, hEnc, hTs, hTsEq⟩ := emitHwx_validateHwx_sections _ _ info hHwx hInfo
-  have hSlots : info.taskStream.barSlots = #[6, 7, 4] := by
+  have hSlots : info.taskStream.barSlots =
+      ((peBar target (peGeom op d) t).toList.map barRecord).foldl recSlotStep #[] := by
     rw [hTsEq, validateTaskStream_single_barSlots target _ _ _ enc ts rfl hEnc hTs, Array.toList_append,
       List.foldl_append, foldl_recSlotStep_plain pr.toList #[]
         (fun r hr k hk => by
@@ -76,55 +89,65 @@ theorem sections_pe_ok (target : Target) (op : PeOp) (d : TensorDims) (t : PeTil
           rw [hKeys] at hm
           obtain ⟨w, _, rfl⟩ := List.mem_map.1 hm
           rfl)
-        (fun r hr => hEncAll r (Array.mem_append.2 (Or.inl (Array.mem_def.2 hr)))), hBr]
-    simp [peBar, barRecord, recSlotStep]
-  have hsXe := ((makeFp16Surface_ok_iff target "x" "input_x" .input d.c d.h d.w sX).mp hsX).2.2.2.2.2.2.2
-  have hsYe := ((makeFp16Surface_ok_iff target "y" "output_y" .output d.c d.h d.w sY).mp hsY).2.2.2.2.2.2.2
-  have h0 : (0 : Nat) < 2 := by decide
-  have h1 : (1 : Nat) < 2 := by decide
-  have hSz2 : info.surfaces.size = 2 := hSz
-  obtain ⟨_, vm6, hR6, _, hS6⟩ := resolveBarTarget_elim info 6 _ (hBarSurf 0 h0)
-  obtain ⟨_, vm7, hR7, _, hS7⟩ := resolveBarTarget_elim info 7 _ (hBarSurf 1 h1)
-  obtain ⟨_, vm4, hR4, hZ4, _⟩ := resolveBarTarget_elim info 4 _ hBar4
-  obtain ⟨hv6, hF6⟩ := hS6 _ rfl
-  obtain ⟨hv7, hF7⟩ := hS7 _ rfl
-  obtain rfl := hZ4 rfl
-  have hA0 : info.surfaces[0]!.sect.addr = vm6 := by simpa using Array.find?_some hF6
-  have hA1 : info.surfaces[1]!.sect.addr = vm7 := by simpa using Array.find?_some hF7
-  have hName0 : info.surfaces[0]!.shortName = "x" := by rw [(hSurf 0 h0).1]; subst hsXe; rfl
-  have hName1 : info.surfaces[1]!.shortName = "y" := by rw [(hSurf 1 h1).1]; subst hsYe; rfl
-  have hDir0 : info.surfaces[0]!.direction = .input := by rw [(hSurf 0 h0).2.2.1]; subst hsXe; rfl
-  have hDir1 : info.surfaces[1]!.direction = .output := by rw [(hSurf 1 h1).2.2.1]; subst hsYe; rfl
-  have hPair := array_eq_pair info.surfaces hSz2
-  have hNe : vm6 ≠ vm7 := by
-    intro he
-    rw [hPair] at hF7
-    simp [hA0, he] at hF7
-    rw [hF7] at hName0
-    rw [hName1] at hName0
-    exact absurd hName0 (by decide)
-  refine sections_ok info (fun s => if s = 6 then vm6 else if s = 7 then vm7 else 0)
+        (fun r hr => hEncAll r (Array.mem_append.2 (Or.inl (Array.mem_def.2 hr)))), hBr, Array.toList_map]
+  obtain ⟨sNd, sCnt, s6, sAll⟩ := peBar_slots target op d t
+  rw [← hSlots] at sNd sCnt s6 sAll
+  obtain ⟨hLen2, hLen4, -, -, -, -, hOut⟩ := peSurfSpecs_wf op d
+  have hLen : ((peSurfSpecs op d).map (PeSurfSpec.surface target)).toArray.size = (peSurfSpecs op d).length := by
+    simp
+  replace hSz : info.surfaces.size = (peSurfSpecs op d).length := hSz.trans hLen
+  have hProgSurf : ∀ i (h : i < (peSurfSpecs op d).length),
+      ((peSurfSpecs op d).map (PeSurfSpec.surface target)).toArray[i]! =
+        (peSurfSpecs op d)[i].surface target := fun i h => by simp [h]
+  have hName : ∀ i (h : i < (peSurfSpecs op d).length),
+      info.surfaces[i]!.shortName = (peSurfSpecs op d)[i].short := fun i h =>
+    (hSurf i (hLen ▸ h)).1.trans (congrArg SurfaceSpec.shortName (hProgSurf i h))
+  have hDir : ∀ i (h : i < (peSurfSpecs op d).length),
+      info.surfaces[i]!.direction = (peSurfSpecs op d)[i].dir := fun i h =>
+    (hSurf i (hLen ▸ h)).2.2.1.trans (congrArg SurfaceSpec.direction (hProgSurf i h))
+  have hBarS : ∀ i, i < (peSurfSpecs op d).length →
+      resolveBarTarget info (6 + i.toUInt8) = .ok (.surface info.surfaces[i]!) := fun i h => hBarSurf i (hLen ▸ h)
+  have hDirs : info.surfaces.toList.map (·.direction) = (peSurfSpecs op d).map (·.dir) := by
+    refine List.ext_getElem (by simp [hSz]) fun i h1 h2 => ?_
+    have hi : i < (peSurfSpecs op d).length := by simpa using h2
+    have := hDir i hi
+    rw [getElem!_pos _ i (by omega)] at this
+    simpa using this
+  -- The VM base the program descriptor holds for a BAR slot.
+  obtain ⟨vmOf, hVmOf⟩ : ∃ vmOf : UInt8 → UInt64, ∀ s vm,
+      readU64LE info.programDescBytes (16 * (s.toNat + 1)) = .ok vm → vmOf s = vm :=
+    ⟨fun s => (readU64LE info.programDescBytes (16 * (s.toNat + 1))).toOption.getD 0,
+      fun s vm h => by simp [h, Except.toOption]⟩
+  have hSlot4 : (4 : UInt8).toNat ≤ 63 ∧ readU64LE info.programDescBytes (16 * ((4 : UInt8).toNat + 1)) =
+      .ok (vmOf 4) ∧ vmOf 4 = 0 := by
+    obtain ⟨h63, vm, hR, hZ, _⟩ := resolveBarTarget_elim info 4 _ hBar4
+    obtain rfl := hVmOf 4 vm hR
+    exact ⟨h63, hR, hZ rfl⟩
+  have hSlotS : ∀ i, i < (peSurfSpecs op d).length → (6 + i.toUInt8).toNat ≤ 63 ∧
+      readU64LE info.programDescBytes (16 * ((6 + i.toUInt8).toNat + 1)) = .ok (vmOf (6 + i.toUInt8)) ∧
+      vmOf (6 + i.toUInt8) ≠ 0 ∧ info.surfaces[i]!.sect.addr = vmOf (6 + i.toUInt8) := by
+    intro i hi
+    obtain ⟨h63, vm, hR, _, hS⟩ := resolveBarTarget_elim info _ _ (hBarS i hi)
+    obtain rfl := hVmOf _ vm hR
+    obtain ⟨hv, hF⟩ := hS _ rfl
+    exact ⟨h63, hR, hv, by simpa using Array.find?_some hF⟩
+  refine sections_ok info vmOf
     { noScratch := by simpa [programOfSpec, peProgramSpec] using hScr
       noKernel := by simpa [programOfSpec, peProgramSpec] using hKern
       count := by omega
-      oneOutput := by rw [hPair]; simp [hDir0, hDir1, List.countP_cons, dir_input_beq, dir_output_beq]
-      addrInj := fun i j hi hj he => by
-        have hi' : i = 0 ∨ i = 1 := by omega
-        have hj' : j = 0 ∨ j = 1 := by omega
-        rcases hi' with rfl | rfl <;> rcases hj' with rfl | rfl
-        · rfl
-        · exact absurd (hA0.symm.trans (he.trans hA1)) hNe
-        · exact absurd (hA0.symm.trans (he.symm.trans hA1)) hNe
-        · rfl
-      spanLe := fun i hi => hSpan i (by rw [hSz2] at hi; exact hi)
-      slotsNodup := by rw [hSlots]; decide
-      slotCount := by rw [hSlots]; decide
+      oneOutput := by rw [hDirs, List.countP_map]; exact Nat.le_of_eq hOut
+      addrInj := fun i j hi hj he =>
+        surfaces_addr_inj info _ (fun i hi => ⟨_, hBarS i hi⟩)
+          (fun i j hi hj hN => peSurfSpecs_short_inj op d i j hi hj
+            (((hName i hi).symm.trans hN).trans (hName j hj))) i j (hSz ▸ hi) (hSz ▸ hj) he
+      spanLe := fun i hi => hSpan i (show i < (List.map _ _).toArray.size by rw [hLen]; omega)
+      slotsNodup := sNd
+      slotCount := sCnt
       slotOk := fun s hs => by
-        rw [hSlots] at hs
-        have hs' : s = 6 ∨ s = 7 ∨ s = 4 := by simpa using hs
-        rcases hs' with rfl | rfl | rfl
-        · exact ⟨by decide, hR6, Or.inr ⟨0, by omega, hA0⟩⟩
-        · exact ⟨by decide, hR7, Or.inr ⟨1, by omega, hA1⟩⟩
-        · exact ⟨by decide, hR4, Or.inl rfl⟩
-      someBound := ⟨6, by rw [hSlots]; simp, hv6⟩ }
+        rcases sAll s hs with rfl | ⟨i, hi, rfl⟩
+        · exact ⟨hSlot4.1, hSlot4.2.1, Or.inl hSlot4.2.2⟩
+        · obtain ⟨h1, h2, _, h4⟩ := hSlotS i hi
+          exact ⟨h1, h2, Or.inr ⟨i, by omega, h4⟩⟩
+      someBound := ⟨6, s6, (hSlotS 0 (by omega)).2.2.1⟩ }
+
 end Vane.Proofs.Core
