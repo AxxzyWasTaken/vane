@@ -25,13 +25,14 @@ It also checks:
    be a theorem, have exactly the expected type, and depend only on the standard
    axioms;
 3. the fail-closed full-`Vane.*` transitive closure SHA-256 hashes in
-   `requiredClosureHashes`: for every entry in `requiredResults`, walks from its
-   expected type through every reachable constant declared in ANY `Vane.*`
-   module — including compiler-generated auxiliaries (recursive helpers,
-   pattern-match auxiliaries), typeclass instances, verifier decoders, inductive
-   types, constructors, and recursors — stopping recursion ONLY at the explicit
-   3-entry `closureStopList` of production functions under proof, and checks the
-   canonical framed SHA-256 closure digest against the pinned value.
+   `requiredClosureHashes`: for every entry in `requiredResults`, serializes the
+   result's name and elaborated expected type together with every reachable
+   constant declared in ANY `Vane.*` module — including compiler-generated
+   auxiliaries (recursive helpers, pattern-match auxiliaries), typeclass
+   instances, verifier decoders, inductive types, constructors, and recursors —
+   stopping recursion ONLY at the explicit 3-entry `closureStopList` of
+   production functions under proof, and checks the canonical framed SHA-256
+   digest against the pinned value.
 -/
 
 open Lean
@@ -325,10 +326,10 @@ def putExpr (buf : ByteArray) : Expr → ByteArray
   | .sort l => putLevel (putByte buf 0x43) l
   | .const n ls => putList putLevel (putName (putByte buf 0x44) n) ls
   | .app f a => putExpr (putExpr (putByte buf 0x45) f) a
-  | .lam n t b bi => putBinderInfo (putExpr (putExpr (putName (putByte buf 0x46) n) t) b) bi
-  | .forallE n t b bi => putBinderInfo (putExpr (putExpr (putName (putByte buf 0x47) n) t) b) bi
-  | .letE n t v b nondep =>
-    putBool (putExpr (putExpr (putExpr (putName (putByte buf 0x48) n) t) v) b) nondep
+  | .lam _ t b bi => putBinderInfo (putExpr (putExpr (putByte buf 0x46) t) b) bi
+  | .forallE _ t b bi => putBinderInfo (putExpr (putExpr (putByte buf 0x47) t) b) bi
+  | .letE _ t v b nondep =>
+    putBool (putExpr (putExpr (putExpr (putByte buf 0x48) t) v) b) nondep
   | .lit l => putLiteral (putByte buf 0x49) l
   | .mdata _ e => putExpr buf e
   | .proj s i e => putExpr (putNat (putName (putByte buf 0x4a) s) i) e
@@ -502,15 +503,20 @@ def serializeConst (env : Environment) (c : Name) : Except String ByteArray :=
     .ok (putConstantInfo buf ci)
   | none => .error s!"constant {c} missing from environment"
 
-/-- Compute the canonical framed FIPS 180-4 SHA-256 hex digest of a sorted `Vane.*` closure. -/
-def hashClosure (env : Environment) (closure : Array Name)
-    (cache : Std.HashMap Name ByteArray) :
+/-- Compute the canonical framed FIPS 180-4 SHA-256 hex digest of a required result's name,
+elaborated expected type, and sorted `Vane.*` transitive closure. -/
+def hashClosure (env : Environment) (resultName : Name) (expectedType : Expr)
+    (closure : Array Name) (cache : Std.HashMap Name ByteArray) :
     Except String (String × Std.HashMap Name ByteArray) := do
   if closure.isEmpty then
     throw "Vane.* transitive closure is empty"
   let mut cache := cache
   let mut buf := putByte ByteArray.empty 0x90
-  buf := putString buf "vane-audit-closure-v2"
+  buf := putString buf "vane-audit-closure-v3"
+  buf := putByte buf 0x92
+  buf := putName buf resultName
+  buf := putByte buf 0x93
+  buf := putExpr buf expectedType
   buf := putUInt64BE buf closure.size.toUInt64
   for c in closure do
     let entry ←
@@ -573,18 +579,19 @@ def requiredResults : List RequiredResult := [
               Vane.Spec.peAneSem aneIn h xs ch r col
 ]
 
-/-- Pinned fail-closed full-`Vane.*` transitive closure SHA-256 digests, one per entry in
-`requiredResults`, covering every reachable constant in any `Vane.*` module (including
-compiler-generated auxiliaries, typeclass instances, verifier decoders, inductives,
-constructors, and recursors), stopping only at `closureStopList`. -/
+/-- Pinned fail-closed full-`Vane.*` statement + transitive closure SHA-256 digests, one per entry
+in `requiredResults`, covering each result's name and elaborated expected type together with every
+reachable constant in any `Vane.*` module (including compiler-generated auxiliaries, typeclass
+instances, verifier decoders, inductives, constructors, and recursors), stopping only at
+`closureStopList`. -/
 def requiredClosureHashes : List (Name × String) := [
-  (`Vane.Proofs.V2.coreFuse_spike,             "39561bd8686e0e0fbbcbea31b7704c07014625460373df5f8a45be15b32a2a66"),
-  (`Vane.Proofs.V2.s_fuseSiluCore_unfolded,    "db9c12ebce386c9e29621b235c2b4405e9d99acce67667dd5bd3698928af199f"),
-  (`Vane.Proofs.V2.s_fuseConvActCore_unfolded, "ac2ecea482f46ec1b9eb59c664be473e908732626be997d7c08366c290e7778a"),
-  (`Vane.Proofs.V2.wellFormed_fuseSiluCore,    "07b70ae34096bb096da63e8e5bfe67e8f564d79074daa0b57e514105181fb2e4"),
-  (`Vane.Proofs.V2.wellFormed_fuseConvActCore, "07b70ae34096bb096da63e8e5bfe67e8f564d79074daa0b57e514105181fb2e4"),
-  (`Vane.Proofs.V2.backend_pe_sound,           "4a60d9c8b38855747ed95405ef04decf2ae3c462b6446b91c53d3bfcde8f5de9"),
-  (`Vane.Proofs.V2.s_c2_pe_unfolded,           "d1028a545e84c986c103b14a9a11fa3f76cf4324f51dcdd0dc82ec9be8b402d7")
+  (`Vane.Proofs.V2.coreFuse_spike,             "d1a009bf4ba5e527245c62a98d63e62e0eda0ddfeed91cd74e537562f7e9b163"),
+  (`Vane.Proofs.V2.s_fuseSiluCore_unfolded,    "2fd6eecf5e9dc9e21c8b8b19aeaebbc5b55a3a2495acea03fd20a12f1daa58dd"),
+  (`Vane.Proofs.V2.s_fuseConvActCore_unfolded, "f76150729344344c551ea48abeda609834592549edbad664148f9828c47dab34"),
+  (`Vane.Proofs.V2.wellFormed_fuseSiluCore,    "f761e70a9fcd48640451db5d16e3a72692549870193cd9cc9e0305ddfd631d3b"),
+  (`Vane.Proofs.V2.wellFormed_fuseConvActCore, "e0661beea4f28f7adeeb3082d66d51b47bdff54b74d4ece4adca6d159f088c65"),
+  (`Vane.Proofs.V2.backend_pe_sound,           "6f5bc78c97239ef589b9acc1b6ec2dba6a37aeedaa8c42514af4094f3f953056"),
+  (`Vane.Proofs.V2.s_c2_pe_unfolded,           "8ba7c983b21ae272fede3d84d5f455fc1de909b1db5b20fc768dc2ee9dd35a48")
 ]
 
 structure Report where
@@ -674,7 +681,7 @@ def checkRequiredClosureHash (res : RequiredResult) (want : String)
   | .ok closure =>
     if closure.isEmpty then
       return (closure, cache, some s!"required result {res.name} has an empty Vane.* transitive closure")
-    match hashClosure env closure cache with
+    match hashClosure env res.name res.type closure cache with
     | .error e =>
       return (closure, cache, some s!"required result {res.name} closure hashing failed: {e}")
     | .ok (got, cache') =>
