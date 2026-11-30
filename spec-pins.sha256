@@ -1,0 +1,12 @@
+# SHA-256 of every file under Vane/Spec/ (the Lean files and the evidence ledger)
+# plus the pinned IR semantic vocabulary files (Vane/IR/{Graph,Semantics,Validate}.lean),
+# checked by `lean-guard pins`. Any change must update its line here in the same change.
+# Regenerate with: sha256sum Vane/Spec/* Vane/IR/Graph.lean Vane/IR/Semantics.lean Vane/IR/Validate.lean
+1a37ca1a02769a596e5d71f5008eb73a9b37dcbdd281db08e88a4af520842b27  Vane/IR/Graph.lean
+1ccf621646d9f663455a7936f0858083a2d7b40e8b416153d31ac532a3e40857  Vane/IR/Semantics.lean
+f0cda2e864fd0a48a34a2aa07f865206369aa4239e9238a6548dcff48761a536  Vane/IR/Validate.lean
+bffc3f5cec0ea1e85efec2d3d873e2c9f3c5062508cfbe4341f710c3fa84f0dd  Vane/Spec/EVIDENCE.md
+ef4a710f5421662a71f5393c4021d443ad5c09780cfe3bc1ea580382887b9a77  Vane/Spec/FrozenBackendPe.lean
+c57c01f91a6ba827877e83fff3cc925650360e8d771d838a0c799e217e519bce  Vane/Spec/FrozenCoreFuse.lean
+228bdefaced6c52577af36ec818e743d189ffff0a2341cf9c11ac9ff5dbd83f8  Vane/Spec/Machine.lean
+4514b8447290465f15f44c0658e8c062434a5e198e4da226cb0bb34053568b60  Vane/Spec/PeAneDesc.lean

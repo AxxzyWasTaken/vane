@@ -62,7 +62,8 @@ private def usage : String :=
   "                    [--placement auto|l2|dram] [--strip-height <off|auto|N>] [--no-fuse]\n" ++
   "                    [--allow-view-ops=true|false] [--quantize <int8|int4|pal4|pal2>]\n" ++
   "                    [--dump-ir[=high|core|ane|machine|all]] [--emit-graph-dir <dir>] --out-dir <dir>\n" ++
-  "  vane inspect-safetensors --file <path> [--export-dir <dir>] [--strict] [--json]\n"
+  "  vane inspect-safetensors --file <path> [--export-dir <dir>] [--strict] [--json]\n" ++
+  "  vane sim-hwx --hwx <program.hwx> --input <input.bin> [--input <input2.bin>] --out <out.bin>\n"
 
 private def requireArgValue (flag : String) (rest : List String) : Except String (String × List String) :=
   match rest with
@@ -3507,6 +3508,70 @@ private def cmdInspectSafeTensors (args : List String) : IO UInt32 := do
     IO.println s!"exported {exported.size} fp16 tensor files to {exportDir.getD ""}"
   return 0
 
+/-- Run a compiled program in the core machine model (`Vane.Spec.Machine`, fp16 instance).
+    Takes one `--input` per input surface, in surface order (`x`, then `z` for a binary op).
+    Input and output files use the raw surface format of `vane-runner run --input` / `--output-out`. -/
+private def cmdSimHwx (args : List String) : IO UInt32 := do
+  let mut hwxPath : Option String := none
+  let mut inputPaths : Array String := #[]
+  let mut outPath : Option String := none
+  let mut rest := args
+  while !rest.isEmpty do
+    match rest with
+    | "--hwx" :: tl =>
+      match requireArgValue "--hwx" tl with
+      | .ok (v, tl') => hwxPath := some v; rest := tl'
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    | "--input" :: tl =>
+      match requireArgValue "--input" tl with
+      | .ok (v, tl') => inputPaths := inputPaths.push v; rest := tl'
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    | "--out" :: tl | "--output-out" :: tl =>
+      match requireArgValue "--out" tl with
+      | .ok (v, tl') => outPath := some v; rest := tl'
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    | flag :: _ =>
+      IO.eprintln s!"error: unknown argument '{flag}' for sim-hwx"
+      IO.eprintln usage
+      return 1
+    | [] => break
+
+  let some hPath := hwxPath
+    | do IO.eprintln "error: --hwx <program.hwx> is required"; return 1
+  let some oPath := outPath
+    | do IO.eprintln "error: --out <out.bin> is required"; return 1
+  if inputPaths.isEmpty then
+    IO.eprintln "error: at least one --input <in.bin> is required"
+    return 1
+
+  let hwxBytes ← try IO.FS.readBinFile hPath catch e =>
+    IO.eprintln s!"error: failed to read '{hPath}': {e}"; return 1
+  let mut inputs : Array ByteArray := Array.mkEmpty inputPaths.size
+  for p in inputPaths do
+    let bs ← try IO.FS.readBinFile p catch e =>
+      IO.eprintln s!"error: failed to read input '{p}': {e}"; return 1
+    inputs := inputs.push bs
+
+  let outs ← match Vane.Spec.Machine.runBytes hwxBytes inputs with
+    | .ok o => pure o
+    | .error e =>
+      IO.eprintln s!"error: core machine model: {e}"
+      return 1
+  let some out := outs[0]?
+    | do IO.eprintln "error: core machine model returned no output surface"; return 1
+
+  let path := System.FilePath.mk oPath
+  try
+    if let some parent := path.parent then
+      if parent.toString != "" then
+        IO.FS.createDirAll parent
+    IO.FS.writeBinFile path out
+  catch e =>
+    IO.eprintln s!"error: failed to write output '{oPath}': {e}"
+    return 1
+  IO.println s!"sim-hwx: out={out.size}B"
+  return 0
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | "validate" :: rest => cmdValidate rest
@@ -3524,6 +3589,7 @@ def main (args : List String) : IO UInt32 := do
   | "compile-graph" :: rest => cmdCompileGraph rest
   | "compile-onnx" :: rest => cmdCompileOnnx rest
   | "inspect-safetensors" :: rest => cmdInspectSafeTensors rest
+  | "sim-hwx" :: rest => cmdSimHwx rest
   | "--help" :: _ | "-h" :: _ | [] =>
     IO.println usage
     return 0

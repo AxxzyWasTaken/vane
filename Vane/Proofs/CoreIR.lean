@@ -1001,6 +1001,18 @@ theorem evalGraph_applyRewrites {Op α : Type} (sem : OpSemantics Op α)
         have hout' := (hrules r hmem).2 g g' hwf happ env outs hout
         exact ih.2 g' hwf' env outs hout'
 
+/-- The graph component of `applyRewritesCounted` is identical to `applyRewrites`. -/
+theorem applyRewritesCounted_fst {Op : Type} (fuel : Nat) (rules : List (RewriteRule Op))
+    (g : SSAGraph Op) :
+    (applyRewritesCounted fuel rules g).1 = applyRewrites fuel rules g := by
+  induction fuel generalizing g with
+  | zero => rfl
+  | succ f ih =>
+    unfold applyRewritesCounted applyRewrites
+    cases applyFirstRule rules g with
+    | none => rfl
+    | some g' => exact ih g'
+
 /-- `runPasses` compositionality for `WellFormed` preservation. -/
 theorem runPasses_preservesWF {Op : Type} (passes : List (SSAGraph Op → SSAGraph Op))
     (hpasses : ∀ p ∈ passes, PreservesWF p) :
@@ -1030,7 +1042,7 @@ theorem runPasses_preservesSem {Op α : Type} (sem : OpSemantics Op α)
 
 -- 23.5 Functional Equivalence of `DCE` (`wellFormed_dce`, `evalGraph_dce`)
 
-private theorem lookupAll_congr {α : Type} {env1 env2 : Env α} {ids : List ValueId}
+theorem lookupAll_congr {α : Type} {env1 env2 : Env α} {ids : List ValueId}
     (h : ∀ v ∈ ids, env2 v = env1 v) :
     lookupAll env2 ids = lookupAll env1 ids := by
   induction ids with
