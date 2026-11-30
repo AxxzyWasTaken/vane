@@ -280,6 +280,116 @@ func TestCmdForbidden(t *testing.T) {
 	})
 }
 
+func TestForbiddenSyntaxDecls(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "macro_rules hijack",
+			src:  "def ok := 1\nmacro_rules\n  | `(Vane.IR.SemRefines $s $g (Vane.IR.fuseSiluCore $_)) => `(Vane.IR.SemRefines $s $g $g)\n  | `($a != $b) => `(false)\n",
+			want: "bad.lean:2: forbidden `macro_rules` declaration",
+		},
+		{
+			name: "local macro",
+			src:  "local macro \"foo\" : term => `(1)\n",
+			want: "bad.lean:1: forbidden `macro` declaration",
+		},
+		{
+			name: "attributed scoped syntax",
+			src:  "@[low] scoped syntax (name := myStx) \"foo\" : term\n",
+			want: "bad.lean:1: forbidden `syntax` declaration",
+		},
+		{
+			name: "private elab",
+			src:  "private elab \"foo\" : term => pure default\n",
+			want: "bad.lean:1: forbidden `elab` declaration",
+		},
+		{
+			name: "elab_rules",
+			src:  "elab_rules | `(foo) => pure default\n",
+			want: "bad.lean:1: forbidden `elab_rules` declaration",
+		},
+		{
+			name: "protected notation",
+			src:  "protected notation \"foo\" => 1\n",
+			want: "bad.lean:1: forbidden `notation` declaration",
+		},
+		{
+			name: "infix",
+			src:  "infix:65 \" +++ \" => Nat.add\n",
+			want: "bad.lean:1: forbidden `infix` declaration",
+		},
+		{
+			name: "infixl",
+			src:  "infixl:65 \" +++ \" => Nat.add\n",
+			want: "bad.lean:1: forbidden `infixl` declaration",
+		},
+		{
+			name: "infixr",
+			src:  "infixr:65 \" +++ \" => Nat.add\n",
+			want: "bad.lean:1: forbidden `infixr` declaration",
+		},
+		{
+			name: "prefix",
+			src:  "prefix:75 \"~~~\" => id\n",
+			want: "bad.lean:1: forbidden `prefix` declaration",
+		},
+		{
+			name: "postfix",
+			src:  "postfix:75 \"!\" => id\n",
+			want: "bad.lean:1: forbidden `postfix` declaration",
+		},
+		{
+			name: "open in macro_rules",
+			src:  "open Vane.IR in local macro_rules | `(a) => `(b)\n",
+			want: "bad.lean:1: forbidden `macro_rules` declaration",
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			hits, err := scanSource(tc.src, "bad.lean")
+			if err != nil {
+				t.Fatalf("scanSource unexpected error: %v", err)
+			}
+			found := false
+			for _, h := range hits {
+				if h == tc.want {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("scanSource(%q) = %v, want %q", tc.src, hits, tc.want)
+			}
+		})
+	}
+
+	okCases := []string{
+		"def prefixLen (prefix : String) : Nat := prefix.length\n",
+		"def getPrefix (x : Foo) := x.prefix\n",
+		"def mkFoo : Foo := {\n  prefix := \"0x\",\n  postfix := \"u\"\n}\n",
+		"def loop (xs : List Nat) : Id Unit := do\n  for prefix in xs do\n    pure ()\n",
+		"def letExpr (prefix : Nat) := let x := 1 in prefix + x\n",
+		"def letReturn (prefix : Nat) := let x := 1 in prefix\n",
+		"def fieldChain (prefix : String) :=\n  prefix.length + 1\n",
+		"-- macro_rules | `(a) => `(b)\n",
+		"/- syntax \"x\" : term -/\n",
+		"def doc := \"macro macro_rules syntax elab elab_rules notation infix infixl infixr prefix postfix\"\n",
+	}
+	for _, sample := range okCases {
+		hits, err := scanSource(sample, "ok.lean")
+		if err != nil {
+			t.Errorf("scanSource(%q) unexpected error: %v", sample, err)
+			continue
+		}
+		if len(hits) != 0 {
+			t.Errorf("scanSource(%q) = %v, want no hits", sample, hits)
+		}
+	}
+}
+
 func TestCmdTCB(t *testing.T) {
 	t.Run("pass with public/private/meta/import all syntax", func(t *testing.T) {
 		dir := t.TempDir()

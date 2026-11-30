@@ -53,6 +53,30 @@ var forbiddenTokens = []string{
 	"extern",
 }
 
+var forbiddenSyntaxDeclSet = map[string]bool{
+	"macro":       true,
+	"macro_rules": true,
+	"syntax":      true,
+	"elab":        true,
+	"elab_rules":  true,
+	"notation":    true,
+	"infix":       true,
+	"infixl":      true,
+	"infixr":      true,
+	"prefix":      true,
+	"postfix":     true,
+}
+
+var declModifierSet = map[string]bool{
+	"local":         true,
+	"scoped":        true,
+	"private":       true,
+	"protected":     true,
+	"public":        true,
+	"meta":          true,
+	"noncomputable": true,
+}
+
 const tcbRoot = "Vane.Verify"
 
 var tcbAllowlist = map[string]bool{
@@ -322,6 +346,155 @@ func containsWord(line, word string) bool {
 	}
 }
 
+type lineTokKind int
+
+const (
+	tokWord lineTokKind = iota
+	tokAttr
+	tokOp
+	tokPunct
+)
+
+type lineTok struct {
+	kind lineTokKind
+	text string
+}
+
+func tokenizeLine(line string) []lineTok {
+	runes := []rune(line)
+	n := len(runes)
+	var toks []lineTok
+	i := 0
+	for i < n {
+		r := runes[i]
+		if unicode.IsSpace(r) {
+			i++
+			continue
+		}
+		if r == '@' && i+1 < n && runes[i+1] == '[' {
+			start := i
+			i += 2
+			depth := 1
+			for i < n && depth > 0 {
+				if runes[i] == '[' {
+					depth++
+				} else if runes[i] == ']' {
+					depth--
+				}
+				i++
+			}
+			toks = append(toks, lineTok{kind: tokAttr, text: string(runes[start:i])})
+			continue
+		}
+		if isWordChar(r) {
+			start := i
+			i++
+			for i < n && isWordIdentChar(runes[i]) {
+				i++
+			}
+			toks = append(toks, lineTok{kind: tokWord, text: string(runes[start:i])})
+			continue
+		}
+		if i+1 < n && ((r == ':' && runes[i+1] == '=') || (r == '=' && runes[i+1] == '>')) {
+			toks = append(toks, lineTok{kind: tokOp, text: string(runes[i : i+2])})
+			i += 2
+			continue
+		}
+		toks = append(toks, lineTok{kind: tokPunct, text: string(r)})
+		i++
+	}
+	return toks
+}
+
+// scanSyntaxDeclsOnLine detects Lean syntax/macro/elab/notation declarations on a single
+// comment- and string-stripped line while avoiding false positives on identifiers (e.g.
+// prefixLen), field projections (prefix.length / foo.prefix), struct field assignments
+// (prefix := ...), and expression-level `for ... in` / `let ... in`.
+func scanSyntaxDeclsOnLine(line string) []string {
+	toks := tokenizeLine(line)
+	var hits []string
+	atCmdStart := true
+	afterIn := false
+	delimDepth := 0
+	seenAssign := false
+	lineHead := ""
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+		if t.kind == tokPunct {
+			switch t.text {
+			case "(", "{", "[":
+				delimDepth++
+				atCmdStart = false
+				afterIn = false
+			case ")", "}", "]":
+				if delimDepth > 0 {
+					delimDepth--
+				}
+				atCmdStart = false
+				afterIn = false
+			case ";":
+				if delimDepth == 0 {
+					atCmdStart = true
+					afterIn = false
+					seenAssign = false
+				}
+			default:
+				atCmdStart = false
+				afterIn = false
+			}
+			continue
+		}
+		if t.kind == tokAttr {
+			continue
+		}
+		if t.kind == tokOp {
+			if delimDepth == 0 && t.text == ":=" {
+				seenAssign = true
+			}
+			atCmdStart = false
+			afterIn = false
+			continue
+		}
+		if lineHead == "" {
+			lineHead = t.text
+		}
+		if atCmdStart && delimDepth == 0 {
+			if declModifierSet[t.text] {
+				continue
+			}
+			if forbiddenSyntaxDeclSet[t.text] {
+				hasNext := i+1 < len(toks)
+				if hasNext && toks[i+1].kind == tokOp && toks[i+1].text == ":=" {
+					atCmdStart = false
+					afterIn = false
+					continue
+				}
+				if hasNext && toks[i+1].kind == tokPunct && toks[i+1].text == "." {
+					atCmdStart = false
+					afterIn = false
+					continue
+				}
+				if afterIn && !hasNext && t.text != "macro_rules" && t.text != "elab_rules" {
+					atCmdStart = false
+					afterIn = false
+					continue
+				}
+				hits = append(hits, t.text)
+				atCmdStart = false
+				afterIn = false
+				continue
+			}
+			atCmdStart = false
+			afterIn = false
+		}
+		if delimDepth == 0 && !seenAssign && t.text == "in" && lineHead != "for" && lineHead != "let" {
+			atCmdStart = true
+			afterIn = true
+		}
+	}
+	return hits
+}
+
 func scanSource(src, filename string) ([]string, error) {
 	code, err := stripLean(src, filename)
 	if err != nil {
@@ -335,6 +508,9 @@ func scanSource(src, filename string) ([]string, error) {
 			if containsWord(line, tok) {
 				hits = append(hits, fmt.Sprintf("%s:%d: forbidden `%s`", filename, lineno, tok))
 			}
+		}
+		for _, decl := range scanSyntaxDeclsOnLine(line) {
+			hits = append(hits, fmt.Sprintf("%s:%d: forbidden `%s` declaration", filename, lineno, decl))
 		}
 	}
 	return hits, nil
@@ -431,7 +607,7 @@ func cmdForbidden(root string, stdout, stderr io.Writer) int {
 	if len(hits) > 0 {
 		return 1
 	}
-	fmt.Fprintf(stdout, "[PASS] forbidden-scan: %d Lean files free of %s\n", scanned, strings.Join(forbiddenTokens, ", "))
+	fmt.Fprintf(stdout, "[PASS] forbidden-scan: %d Lean files free of %s and syntax/macro/elab/notation declarations\n", scanned, strings.Join(forbiddenTokens, ", "))
 	return 0
 }
 
@@ -897,6 +1073,16 @@ func cmdSelftest(stdout, stderr io.Writer) int {
 		{"def x := s!\"char {'}' ++ unsafe}\"\n", "unsafe"},
 		{"set_option debug.skipKernelTC true\n", "skipKernelTC"},
 		{"@[extern \"foo\"] opaque f : Unit\n", "extern"},
+		{"macro_rules\n  | `(Vane.IR.SemRefines $s $g (Vane.IR.fuseSiluCore $_)) => `(Vane.IR.SemRefines $s $g $g)\n", "macro_rules"},
+		{"local macro \"foo\" : term => `(1)\n", "macro"},
+		{"syntax (name := myStx) \"foo\" : term\n", "syntax"},
+		{"scoped elab \"foo\" : term => pure default\n", "elab"},
+		{"elab_rules | `(foo) => pure default\n", "elab_rules"},
+		{"notation \"foo\" => 1\n", "notation"},
+		{"infixl:65 \" +++ \" => Nat.add\n", "infixl"},
+		{"prefix:75 \"~~~\" => id\n", "prefix"},
+		{"postfix:75 \"!\" => id\n", "postfix"},
+		{"open Foo in macro_rules | `(a) => `(b)\n", "macro_rules"},
 	}
 	for _, tc := range badSamples {
 		hits, err := scanSource(tc.src, "bad.lean")
@@ -926,6 +1112,13 @@ func cmdSelftest(stdout, stderr io.Writer) int {
 		"def x := \"r\"\n",
 		"-- r#\"comment\"# unsafe\n",
 		"/- r\"block\" skipKernelTC -/\n",
+		"def prefixLen (prefix : String) := prefix.length\n",
+		"def f (x : Foo) := x.prefix\n",
+		"def s : Bar := {\n  prefix := \"0x\"\n}\n",
+		"def g (xs : List Nat) := Id.run do\n  for prefix in xs do\n    pure ()\n",
+		"def h := let x := 1 in prefix + x\n",
+		"-- macro_rules | `(a) => `(b)\n",
+		"def msg := \"macro_rules syntax elab notation prefix\"\n",
 	}
 	for _, sample := range okSamples {
 		hits, err := scanSource(sample, "ok.lean")
