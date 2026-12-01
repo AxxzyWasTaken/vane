@@ -626,23 +626,406 @@ instance : Fp16Codec UInt16 where
   ofF16 := id
   toF16 := id
 
-/-- Validate an HWX and run it with the fp16 instance on raw surface bytes, dispatching across
-    single-task PE elementwise (`run`) and standalone NE activation (`runNeAct`) tasks. -/
-def runBytes (hwx : ByteArray) (inputs : Array ByteArray) : Except String (Array ByteArray) := do
-  let info ← validateHwx hwx
-  let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
-  let tasks ← decodeTaskStream info.target text
-  let some task := tasks[0]? | .error "program has no task"
-  if tasks.size != 1 then unsupported s!"{tasks.size} tasks (only a single task is modelled)"
+/-! ## Multi-task machine model (PE + NE Act over Input/Output Surfaces, L2 SRAM, and BAR 3 Scratch) -/
+
+/-- ANE L2 SRAM capacity in bytes (2 MiB, matching `Vane.Verify`). -/
+def l2CapacityBytes : Nat := 0x200000
+
+/-- Memory layout of a 3D `(C, H, W)` tensor port.
+    Both layouts use `base + ch * chanStride + y * rowStride + 2 * x`, differing only in which
+    dimension is outer (`chw`: channel outer for DRAM surfaces and BAR 3 scratch;
+    `hcw`: row outer for L2 SRAM). -/
+inductive MemLayout where
+  | chw
+  | hcw
+  deriving Repr, BEq, DecidableEq
+
+/-- A 3D `(C, H, W)` fp16 memory port in either CHW (DRAM/scratch) or HCW (L2 SRAM) layout. -/
+structure MemPort where
+  layout : MemLayout
+  base : Nat
+  chanStride : Nat
+  rowStride : Nat
+  deriving Repr, BEq, DecidableEq
+
+/-- Byte offset of `(ch, y, x)` through `p` (identical formula for `.chw` and `.hcw`). -/
+def MemPort.offset (p : MemPort) (ch y x : Nat) : Nat :=
+  p.base + ch * p.chanStride + y * p.rowStride + 2 * x
+
+/-- Exact inverse of `MemPort.offset` inside `c × h × w`, when strides satisfy `checkStrides`. -/
+def MemPort.coordOf (p : MemPort) (c h w b : Nat) : Option (Nat × Nat × Nat) :=
+  if b < p.base then none else
+    let j := b - p.base
+    match p.layout with
+    | .chw =>
+      let ch := j / p.chanStride
+      let y := j % p.chanStride / p.rowStride
+      let xb := j % p.chanStride % p.rowStride
+      if ch < c ∧ y < h ∧ xb % 2 = 0 ∧ xb / 2 < w then some (ch, y, xb / 2) else none
+    | .hcw =>
+      let y := j / p.rowStride
+      let ch := j % p.rowStride / p.chanStride
+      let xb := j % p.rowStride % p.chanStride
+      if ch < c ∧ y < h ∧ xb % 2 = 0 ∧ xb / 2 < w then some (ch, y, xb / 2) else none
+
+/-- 64-byte aligned byte extent of a `c × h × w` access through `p`. -/
+def MemPort.extent (p : MemPort) (c h w : Nat) : Nat :=
+  match p.layout with
+  | .chw => alignUp (2 * w + (h - 1) * p.rowStride + (c - 1) * p.chanStride) 64
+  | .hcw => alignUp (h * p.rowStride) 64
+
+/-- Alignment and non-overlapping stride checks for a `c × h × w` access through `p`. -/
+def MemPort.checkStrides (p : MemPort) (c h w : Nat) (name : String) : Except String Unit := do
+  match p.layout with
+  | .chw =>
+    if p.base % 64 != 0 || p.rowStride % 64 != 0 || p.chanStride % 64 != 0 then
+      .error s!"{name}: base or strides not 64-byte aligned"
+    if p.rowStride < 2 * w || p.chanStride < h * p.rowStride then
+      .error s!"{name}: strides overlap (row {p.rowStride}, chan {p.chanStride}) for {c}x{h}x{w}"
+  | .hcw =>
+    if p.base % 64 != 0 || p.chanStride % 16 != 0 || p.rowStride % 16 != 0 then
+      .error s!"{name}: L2 base or strides misaligned"
+    if p.chanStride < 2 * w || p.rowStride < c * p.chanStride then
+      .error s!"{name}: L2 strides overlap (chan {p.chanStride}, row {p.rowStride}) for {c}x{h}x{w}"
+
+/-- Data memory domain targeted by a multi-task port. -/
+inductive MemTarget where
+  | inputSurf (addr : UInt64) (span : Nat)
+  | outputSurf (addr : UInt64) (span : Nat)
+  | l2
+  | scratch (size : Nat)
+  deriving Repr, BEq, DecidableEq
+
+/-- A resolved memory domain paired with its 3D strided port. -/
+structure MemRegion where
+  target : MemTarget
+  port : MemPort
+  deriving Repr, BEq, DecidableEq
+
+/-- Multi-task machine state over input surfaces, output surfaces, L2 SRAM, and BAR 3 scratch. -/
+structure ProgState where
+  inputs : Array (ValidatedSurface × Surface UInt16)
+  outputs : Array (ValidatedSurface × Surface UInt16)
+  l2 : Surface UInt16
+  scratch : Surface UInt16
+
+/-- Write a `c × h × w` region through `p` into `buf`, preserving every cell outside `p.coordOf`. -/
+def writeRegion (buf : Surface UInt16) (p : MemPort) (c h w ext : Nat)
+    (val : Nat → Nat → Nat → Option UInt16) : Surface UInt16 :=
+  Array.ofFn (n := max buf.size ((p.base + ext) / 2)) fun i =>
+    match p.coordOf c h w (2 * i.val) with
+    | some (ch, y, x) => val ch y x
+    | none => buf.getD i.val none
+
+/-- Read the fp16 cell buffer corresponding to `target`. -/
+def ProgState.readBuf (st : ProgState) : MemTarget → Except String (Surface UInt16)
+  | .inputSurf addr _ =>
+    match st.inputs.find? (fun p => p.1.sect.addr == addr) with
+    | some p => .ok p.2
+    | none => .error s!"input surface at {toHex addr.toNat} not found in machine state"
+  | .outputSurf addr _ =>
+    match st.outputs.find? (fun p => p.1.sect.addr == addr) with
+    | some p => .ok p.2
+    | none => .error s!"output surface at {toHex addr.toNat} not found in machine state"
+  | .l2 => .ok st.l2
+  | .scratch _ => .ok st.scratch
+
+/-- Write a `c × h × w` region through `p` into the buffer identified by `target`. -/
+def ProgState.writeBuf (st : ProgState) (target : MemTarget) (p : MemPort) (c h w : Nat)
+    (val : Nat → Nat → Nat → Option UInt16) : Except String ProgState :=
+  let ext := p.extent c h w
+  match target with
+  | .inputSurf _ _ => .error "cannot write to an input surface"
+  | .outputSurf addr _ =>
+    if st.outputs.any (fun q => q.1.sect.addr == addr) then
+      .ok { st with
+        outputs := st.outputs.map fun q =>
+          if q.1.sect.addr == addr then (q.1, writeRegion q.2 p c h w ext val) else q }
+    else
+      .error s!"output surface at {toHex addr.toNat} not found in machine state"
+  | .l2 => .ok { st with l2 := writeRegion st.l2 p c h w ext val }
+  | .scratch _ => .ok { st with scratch := writeRegion st.scratch p c h w ext val }
+
+/-- Decode a DMA (input/output surface or BAR 3 scratch) `MemRegion` for a `c × h × w` access. -/
+def decodeDmaMemPort (info : HwxInfo) (ws : Array DecodedWrite)
+    (loAddr hiAddr dmaRowAddr dmaPlaneAddr : Nat)
+    (dir : SurfaceDirection) (c h w : Nat) (label : String) : Except String MemRegion := do
+  let some wLo := ws.find? (·.byteAddr == loAddr) | .error s!"{label}: missing base low register"
+  let some wHi := ws.find? (·.byteAddr == hiAddr) | .error s!"{label}: missing base high register"
+  let some slot := wLo.barSlot | .error s!"{label}: base register carries no BAR slot"
+  if wHi.barSlot != some slot then .error s!"{label}: base low/high BAR slot mismatch"
+  let row := (← reg ws dmaRowAddr s!"{label} row stride").toNat
+  let plane := (← reg ws dmaPlaneAddr s!"{label} plane stride").toNat
+  let port : MemPort := {
+    layout := .chw
+    base := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
+    chanStride := plane
+    rowStride := row
+  }
+  port.checkStrides c h w label
+  let ext := port.extent c h w
+  match ← resolveBarTarget info slot with
+  | .surface s =>
+    if s.direction != dir then unsupported s!"{label} bound to a non-{dir.name} surface"
+    if port.base + ext > min s.span.toNat s.sect.size.toNat then
+      .error s!"{label}: out of bounds: [{port.base}, {port.base + ext}) exceeds surface '{s.shortName}'"
+    let tgt := match dir with
+      | .input => MemTarget.inputSurf s.sect.addr s.span.toNat
+      | .output => MemTarget.outputSurf s.sect.addr s.span.toNat
+    pure { target := tgt, port := port }
+  | .scratch sc =>
+    if slot != barSlotScratch then
+      .error s!"{label}: scratch BAR slot {slot} != {barSlotScratch}"
+    if port.base + ext > sc.size.toNat then
+      .error s!"{label}: out of bounds: [{port.base}, {port.base + ext}) exceeds scratch size {sc.size}"
+    pure { target := .scratch sc.size.toNat, port := port }
+  | .kernel _ => unsupported s!"{label} bound to the kernel section"
+  | .configZero => .error s!"{label}: BAR slot {slot} has zero base"
+
+/-- Decode a multi-task source (`src1` or `src2`) port in either L2 SRAM (`.hcw`) or DMA (`.chw`). -/
+def decodeSrcMemPort (info : HwxInfo) (ws : Array DecodedWrite)
+    (cfgAddr : Nat) (cfgName : String)
+    (l2BaseAddr l2ChanAddr l2RowAddr fmtAddr loAddr hiAddr dmaRowAddr dmaPlaneAddr : Nat)
+    (c h w : Nat) (label : String) : Except String MemRegion := do
+  let cfgLayout := portCfgMultiLayout cfgName
+  let cfgWord ← reg ws cfgAddr cfgName
+  let mode ← decodeFieldChecked cfgLayout cfgWord "mode"
+  if (← decodeFieldChecked cfgLayout cfgWord "P") != 1 then
+    unsupported s!"{label} P != 1"
+  if mode == portModeL2 then
+    let base := (← reg ws l2BaseAddr s!"{label} L2 base").toNat
+    let chanSt := (← reg ws l2ChanAddr s!"{label} L2 chan stride").toNat
+    let rowSt := (← reg ws l2RowAddr s!"{label} L2 row stride").toNat
+    let port : MemPort := { layout := .hcw, base := base, chanStride := chanSt, rowStride := rowSt }
+    port.checkStrides c h w label
+    let ext := port.extent c h w
+    if port.base + ext > l2CapacityBytes then
+      .error s!"{label}: L2 range [{port.base}, {port.base + ext}) exceeds L2 capacity {l2CapacityBytes}"
+    pure { target := .l2, port := port }
+  else if mode == portModeDma then
+    if (← reg ws fmtAddr s!"{label} DMA format") != srcFmtWordP1 then
+      unsupported s!"{label} DMA format"
+    decodeDmaMemPort info ws loAddr hiAddr dmaRowAddr dmaPlaneAddr .input c h w label
+  else
+    unsupported s!"{label} mode {mode}"
+
+/-- Decode a multi-task result (`res`) port in either L2 SRAM (`.hcw`) or DMA (`.chw`). -/
+def decodeResMemPort (info : HwxInfo) (ws : Array DecodedWrite)
+    (c h w : Nat) (label : String) : Except String MemRegion := do
+  let cfgWord ← reg ws regResCfg "resCfg"
+  let mode ← decodeFieldChecked resCfgMultiLayout cfgWord "mode"
+  if (← decodeFieldChecked resCfgMultiLayout cfgWord "P") != 1 then
+    unsupported s!"{label} P != 1"
+  if mode == portModeL2 then
+    let base := (← reg ws regResBase s!"{label} L2 base").toNat
+    let chanSt := (← reg ws regResChanStride s!"{label} L2 chan stride").toNat
+    let rowSt := (← reg ws regResRowStride s!"{label} L2 row stride").toNat
+    let port : MemPort := { layout := .hcw, base := base, chanStride := chanSt, rowStride := rowSt }
+    port.checkStrides c h w label
+    let ext := port.extent c h w
+    if port.base + ext > l2CapacityBytes then
+      .error s!"{label}: L2 range [{port.base}, {port.base + ext}) exceeds L2 capacity {l2CapacityBytes}"
+    pure { target := .l2, port := port }
+  else if mode == portModeDma then
+    if (← reg ws regResFmt "resFmt") != resFmtWordP1 then
+      unsupported s!"{label} DMA format"
+    decodeDmaMemPort info ws regResBaseLo regResBaseHi regResDmaRowStride regResDmaPlaneStride
+      .output c h w label
+  else
+    unsupported s!"{label} mode {mode}"
+
+/-- Multi-task standalone NE LUT decoder checking `regNeCfg`, `regKernelStage`
+    (`sparse = 0, kernEn = 1, kernCfg = 1, isLast, stage = taskId + 1`),
+    `regLutCfg` (`enable = 1, on20 = 1, task = taskId`), `regLutSize = 128`,
+    BAR `.kernel`, Mach-O relocation, 64B alignment, bounds, and `decodePwlLut`. -/
+def decodeLutTableAt (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWrite)
+    (taskId : Nat) (isLast : Bool) : Except String PwlLut := do
+  if (← reg ws regNeCfg "neCfg") != neActCfgValue then
+    unsupported "NE LUT neCfg mismatch"
+  let ksWord ← reg ws regKernelStage "kernelStage"
+  if (← decodeFieldChecked kernelStageMultiLayout ksWord "sparse") != 0 ||
+     (← decodeFieldChecked kernelStageMultiLayout ksWord "kernEn") != 1 ||
+     (← decodeFieldChecked kernelStageMultiLayout ksWord "kernCfg") != 1 ||
+     (← decodeFieldChecked kernelStageMultiLayout ksWord "isLast") != (if isLast then 1 else 0) ||
+     (← decodeFieldChecked kernelStageMultiLayout ksWord "stage").toNat != taskId + 1 then
+    unsupported s!"unsupported NE LUT kernelStage for task {taskId}"
+  let lutCfg ← reg ws regLutCfg "lutCfg"
+  if (← decodeFieldChecked chunkSlotLayout lutCfg "enable") != 1 ||
+     (← decodeFieldChecked chunkSlotLayout lutCfg "on20") != 1 ||
+     (← decodeFieldChecked chunkSlotLayout lutCfg "task").toNat != taskId then
+    unsupported s!"unsupported NE LUT lutCfg for task {taskId}"
+  if (← reg ws regLutSize "lutSize") != 128 then
+    unsupported "NE LUT size != 128"
+  let some wLo := ws.find? (·.byteAddr == regLutBaseLo) | .error "LUT: missing lutBaseLo register"
+  let some wHi := ws.find? (·.byteAddr == regLutBaseHi) | .error "LUT: missing lutBaseHi register"
+  let some slot := wLo.barSlot | .error "LUT: lutBaseLo carries no BAR slot"
+  if wHi.barSlot != some slot then .error "LUT: lutBaseLo/Hi BAR slot mismatch"
+  let kSec ← match ← resolveBarTarget info slot with
+    | .kernel k => pure k
+    | _ => unsupported "LUT BAR slot does not target __KERN_0"
+  if !info.relocPatchOffsets.contains wLo.payloadOffset.toUInt32 then
+    .error "LUT: missing Mach-O relocation for lutBaseLo"
+  let lutOff := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
+  if lutOff % 64 != 0 then .error s!"LUT: offset {lutOff} is not 64-byte aligned"
+  if lutOff + 128 > kSec.size.toNat then
+    .error s!"LUT: range [{lutOff}, {lutOff + 128}) exceeds __KERN_0 size {kSec.size}"
+  let kBytes ← readSlice hwx kSec.offset.toNat kSec.size.toNat
+  decodePwlLut kBytes lutOff
+
+/-- Hardware fp16 PE unary op on a raw fp16 word. -/
+def peF16Unary (op : UnaryOp) (u : UInt16) : UInt16 :=
+  F16Exact.round16 (op.apply (F16Exact.ofBits u))
+
+/-- Hardware fp16 PE one-source chain on a raw fp16 word. -/
+def peF16Chain (inScale bias scale : Option F16Exact) (u : UInt16) : UInt16 :=
+  F16Exact.round16 (chainApply inScale bias scale (F16Exact.ofBits u))
+
+/-- Hardware fp16 PE two-source binary op on raw fp16 words. -/
+def peF16Binary (op : BinaryOp) (a b : UInt16) : UInt16 :=
+  F16Exact.round16 (op.apply (F16Exact.ofBits a) (F16Exact.ofBits b))
+
+/-- Step a one-source task (PE unary/chain or standalone NE activation) on `ProgState`. -/
+def stepOneSrc (info : HwxInfo) (ws : Array DecodedWrite) (known : List Nat)
+    (f : UInt16 → UInt16) (st : ProgState) : Except String ProgState := do
+  if let some w := ws.find? (fun w => !known.contains w.byteAddr) then
+    unsupported s!"register {toHex w.byteAddr} outside the one-source register set"
+  let (c, h, w) ← decodeDims ws
+  if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
+    if s2.value != src2CfgValue then unsupported "enabled second source port"
+  let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+    regSrc1Base regSrc1ChanStride regSrc1RowStride
+    regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+    c h w "source port"
+  let dst ← decodeResMemPort info ws c h w "result port"
+  let srcBuf ← st.readBuf src.target
+  let read (ch y x : Nat) : Option UInt16 := srcBuf.getD (src.port.offset ch y x / 2) none
+  if !allCoords c h w (fun ch y x => (read ch y x).isSome) then
+    .error "input element read by the task holds no value"
+  st.writeBuf dst.target dst.port c h w fun ch y x => (read ch y x).map f
+
+/-- Step a two-source PE binary broadcast task on `ProgState`. -/
+def stepTwoSrc (info : HwxInfo) (ws : Array DecodedWrite) (st : ProgState) :
+    Except String ProgState := do
+  let op ← match ws.find? (·.byteAddr == regPeOp) with
+    | none => .error "two-source PE task without a peOp register"
+    | some w => match BinaryOp.ofWord? w.value with
+      | some op => pure op
+      | none => unsupported s!"two-source peOp {toHex w.value.toNat}"
+  if let some w := ws.find? (fun w => !binaryRegs.contains w.byteAddr) then
+    unsupported s!"register {toHex w.byteAddr} outside the two-source PE register set"
+  let (c, h, w) ← decodeDims ws
+  let bcast ← reg ws regPeBcast "peBcast"
+  let (c1, h1, w1) ← srcDims bcast "src1" c h w
+  let (c2, h2, w2) ← srcDims bcast "src2" c h w
+  let src1 ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+    regSrc1Base regSrc1ChanStride regSrc1RowStride
+    regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+    c1 h1 w1 "source 1 port"
+  let src2 ← decodeSrcMemPort info ws regSrc2Cfg "src2Cfg"
+    regSrc2Base regSrc2ChanStride regSrc2RowStride
+    regSrc2Fmt regSrc2BaseLo regSrc2BaseHi regSrc2DmaRowStride regSrc2DmaPlaneStride
+    c2 h2 w2 "source 2 port"
+  let dst ← decodeResMemPort info ws c h w "result port"
+  let buf1 ← st.readBuf src1.target
+  let buf2 ← st.readBuf src2.target
+  let read1 (ch y x : Nat) : Option UInt16 :=
+    buf1.getD (src1.port.offset (bcastIdx c1 ch) (bcastIdx h1 y) (bcastIdx w1 x) / 2) none
+  let read2 (ch y x : Nat) : Option UInt16 :=
+    buf2.getD (src2.port.offset (bcastIdx c2 ch) (bcastIdx h2 y) (bcastIdx w2 x) / 2) none
+  if !allCoords c h w (fun ch y x => (read1 ch y x).isSome && (read2 ch y x).isSome) then
+    .error "input element read by the task holds no value"
+  st.writeBuf dst.target dst.port c h w fun ch y x =>
+    (read1 ch y x).bind fun a => (read2 ch y x).map fun b => peF16Binary op a b
+
+/-- Execute one decoded PE or standalone NE activation task on `ProgState`. -/
+def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
+    (task : DecodedTask) (st : ProgState) : Except String ProgState := do
+  let ws := task.writes
+  if !(ws.map (·.byteAddr)).toList.Nodup then .error "duplicate register write"
   match classifyTask task with
   | .peOp =>
-    let ins ← inputs.mapM (surfaceOfBytes (α := F16Exact))
-    let outs ← run hwx info ins
-    pure (outs.map bytesOfSurface)
-  | .neAct =>
-    let ins ← inputs.mapM (surfaceOfBytes (α := UInt16))
-    let outs ← runNeAct hwx info ins
-    pure (outs.map bytesOfSurface)
+    let mode ← decodeFieldChecked peCommonLayout (← reg ws regPeCommon "peCommon") "mode"
+    if mode == peCommonTwoSrcValue then stepTwoSrc info ws st
+    else if mode != peCommonOneSrcValue then unsupported s!"PE mode {toHex mode.toNat}"
+    else match ws.find? (·.byteAddr == regPeOp) with
+      | none =>
+        let inScale ← chainConst (α := F16Exact) ws regPeInScale "peInScale"
+        let bias ← chainConst (α := F16Exact) ws regPeBias "peBias"
+        let scale ← chainConst (α := F16Exact) ws regPeScale "peScale"
+        if inScale.isNone && bias.isNone && scale.isNone then
+          .error "PE chain task without a constant"
+        stepOneSrc info ws chainRegs (peF16Chain inScale bias scale) st
+      | some w =>
+        if w.value == peOpAbsValue then stepOneSrc info ws knownRegs (peF16Unary .abs) st
+        else if w.value == peOpSquareValue then stepOneSrc info ws knownRegs (peF16Unary .square) st
+        else unsupported s!"peOp {toHex w.value.toNat}"
+  | .neAct | .neView =>
+    if (← decodeFieldChecked dwGroupsLayout (← reg ws regDwGroups "dwGroups") "perGroupIn") != 1 then
+      unsupported "NE activation dwGroups perGroupIn != 1"
+    let neCom ← reg ws regNeCommon "neCommon"
+    if (← decodeFieldChecked neCommonLayout neCom "kind") != 0 ||
+       (← decodeFieldChecked neCommonLayout neCom "wide3x3") != 0 then
+      unsupported "NE activation neCommon kind != 0 or wide3x3 != 0"
+    if (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "ocg") != 0 then
+      unsupported "NE activation neTile ocg != 0"
+    let neOp ← reg ws regNeOp "neOp"
+    if (← decodeFieldChecked neActOpLayout neOp "noShift") != 1 then
+      unsupported "NE activation with input shift enabled"
+    let relu ← decodeFieldChecked neActOpLayout neOp "relu"
+    let lut ← decodeFieldChecked neActOpLayout neOp "lut"
+    if relu == 1 && lut == 1 then
+      unsupported "NE activation with both relu and lut enabled"
+    if (← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val") != fp16OneBits then
+      unsupported "NE activation pre-LUT scale != 1.0"
+    if lut == 0 && relu == 0 then
+      stepOneSrc info ws neActRegs neNorm st
+    else if lut == 0 && relu == 1 then
+      stepOneSrc info ws neActRegs neRelu st
+    else if lut == 1 && relu == 0 then
+      let pwl ← decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
+      stepOneSrc info ws neActLutRegs pwl.eval st
+    else
+      unsupported "NE activation neOp mode"
   | _ => unsupported "task is neither a PE elementwise task nor a standalone NE activation task"
+
+/-- Execute a list of decoded tasks sequentially starting at `taskId`. -/
+def runTasksFrom (hwx : ByteArray) (info : HwxInfo) (totalTasks : Nat) :
+    Nat → List DecodedTask → ProgState → Except String ProgState
+  | _, [], st => .ok st
+  | taskId, task :: rest, st => do
+    let st' ← stepTask hwx info totalTasks taskId task st
+    runTasksFrom hwx info totalTasks (taskId + 1) rest st'
+
+/-- Run a multi-task (`N ≥ 1`) PE + standalone NE activation HWX program on raw fp16 word
+    input surfaces (in HWX input-surface order), returning the output surfaces. -/
+def runProgram (hwx : ByteArray) (info : HwxInfo) (inputs : Array (Surface UInt16)) :
+    Except String (Array (Surface UInt16)) := do
+  let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
+  let tasks ← decodeTaskStream info.target text
+  if tasks.size < 1 then .error "program has no task"
+  let ins := info.surfaces.filter (·.direction == .input)
+  let outs := info.surfaces.filter (·.direction == .output)
+  if !(ins.map (·.sect.addr)).toList.Nodup then .error "duplicate input surface VM address"
+  if !(outs.map (·.sect.addr)).toList.Nodup then .error "duplicate output surface VM address"
+  if inputs.size != ins.size then
+    .error s!"{inputs.size} input surfaces given, the program has {ins.size}"
+  if !(ins.zip inputs).all (fun p => p.2.size == p.1.span.toNat / 2) then
+    .error "an input surface does not have the cell count of its HWX surface"
+  let st0 : ProgState := {
+    inputs := ins.zip inputs
+    outputs := outs.map fun s => (s, Array.replicate (s.span.toNat / 2) none)
+    l2 := #[]
+    scratch := #[]
+  }
+  let stFinal ← runTasksFrom hwx info tasks.size 0 tasks.toList st0
+  pure (stFinal.outputs.map Prod.snd)
+
+/-- Validate an HWX and run it with the fp16 multi-task machine model (`runProgram`) on raw
+    little-endian fp16 surface bytes. -/
+def runBytes (hwx : ByteArray) (inputs : Array ByteArray) : Except String (Array ByteArray) := do
+  let info ← validateHwx hwx
+  let ins ← inputs.mapM (surfaceOfBytes (α := UInt16))
+  let outs ← runProgram hwx info ins
+  pure (outs.map bytesOfSurface)
 
 end Vane.Spec.Machine
