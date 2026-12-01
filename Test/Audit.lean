@@ -529,7 +529,39 @@ def requiredClosureHashes : List (Name × String) := [
   --           (col : Fin (Vane.Spec.peAneOutDims aneIn h).w),
   --           Vane.Spec.elem (Vane.Spec.peAneOutDims aneIn h) y ch r col =
   --             Vane.Spec.peAneSem aneIn h xs ch r col
-  (`Vane.Proofs.V2.s_c2_pe_unfolded,           "8ba7c983b21ae272fede3d84d5f455fc1de909b1db5b20fc768dc2ee9dd35a48")
+  (`Vane.Proofs.V2.s_c2_pe_unfolded,           "8ba7c983b21ae272fede3d84d5f455fc1de909b1db5b20fc768dc2ee9dd35a48"),
+  -- Vane.Proofs.V2.backend_neact_sound : Vane.Spec.S_c2_neAct
+  (`Vane.Proofs.V2.backend_neact_sound,        "4bffeab8ebfc84acb7c78a528c70e74d28bd3fa9c51fcc8773330b46c2738388"),
+  -- Vane.Proofs.V2.s_c2_neact_unfolded :
+  --   ∀ (aneIn : Vane.Ane.AneProgram) (stripMode : Vane.Ane.StripMode) (allowW : Bool)
+  --     (aneOut : Vane.Ane.AneProgram) (cm : Vane.Backend.SyncAndEmit.CompiledMachineProgram),
+  --     Vane.Backend.SyncAndEmit.compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm) →
+  --     cm.verifySummary.total = 1 →
+  --     (h : Vane.Spec.SingleNeActAneProgram aneIn) →
+  --     ∀ (x : Vane.Spec.Tensor UInt16 (Vane.Spec.neActAneDims aneIn h)),
+  --       ∃ y, Vane.Spec.Machine.runNeAct cm.hwx cm.info #[Vane.Spec.surfaceOf (Vane.Spec.neActAneDims aneIn h) x] = .ok #[y] ∧
+  --         ∀ (ch : Fin (Vane.Spec.neActAneDims aneIn h).c)
+  --           (r : Fin (Vane.Spec.neActAneDims aneIn h).h)
+  --           (col : Fin (Vane.Spec.neActAneDims aneIn h).w),
+  --           Vane.Spec.elem (Vane.Spec.neActAneDims aneIn h) y ch r col =
+  --             some (Vane.Spec.neActAneSem aneIn h x ch r col)
+  (`Vane.Proofs.V2.s_c2_neact_unfolded,        "8719112e6d8920b68ef83e68feb5922c8d6b5304071bea36dd537d1f1d6ff1e4"),
+  -- Vane.Proofs.V2.backend_dag_sound : Vane.Spec.S_c2_dag
+  (`Vane.Proofs.V2.backend_dag_sound,          "8741432969dfd67332839f30af1160dd0e437c882672a8bf862461635a3d94a1"),
+  -- Vane.Proofs.V2.s_c2_dag_unfolded :
+  --   ∀ (aneIn : Vane.Ane.AneProgram) (stripMode : Vane.Ane.StripMode) (allowW : Bool)
+  --     (aneOut : Vane.Ane.AneProgram) (cm : Vane.Backend.SyncAndEmit.CompiledMachineProgram),
+  --     Vane.Backend.SyncAndEmit.compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm) →
+  --     cm.verifySummary.total = aneIn.graph.nodes.size →
+  --     (h : Vane.Spec.DagAneProgram aneIn) →
+  --     ∀ (xs : Vane.Spec.DagAneInputs aneIn h),
+  --       ∃ y, Vane.Spec.Machine.runProgram cm.hwx cm.info (Vane.Spec.dagAneInputSurfaces aneIn h xs) = .ok #[y] ∧
+  --         ∀ (ch : Fin (Vane.Spec.dagAneOutDims aneIn h).c)
+  --           (r : Fin (Vane.Spec.dagAneOutDims aneIn h).h)
+  --           (col : Fin (Vane.Spec.dagAneOutDims aneIn h).w),
+  --           Vane.Spec.elem (Vane.Spec.dagAneOutDims aneIn h) y ch r col =
+  --             some (Vane.Spec.dagAneSem aneIn h xs ch r col)
+  (`Vane.Proofs.V2.s_c2_dag_unfolded,          "86629e678c935aede1f02e90261c475b9d7d40933ffc49a1d2e02d3f86a7cec8")
 ]
 
 structure Report where
