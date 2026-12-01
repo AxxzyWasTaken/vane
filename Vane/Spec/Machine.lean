@@ -450,11 +450,199 @@ def bytesOfSurface {α : Type} [Fp16Codec α] (s : Surface α) : ByteArray :=
     let word : UInt16 := match s.getD (j.val / 2) none with | some v => Fp16Codec.toF16 v | none => 0
     if j.val % 2 == 0 then word.toUInt8 else (word >>> 8).toUInt8)
 
-/-- Validate an HWX and run it with the fp16 instance on raw surface bytes. -/
+/-! ## Standalone Neural Engine (NE) activation semantics (as measured on H16 and H17) -/
+
+/-- NE fp16 normalization: maps `-0.0` (`0x8000`) to `+0.0` (`0x0000`), maps every exponent-31
+    pattern (Inf and all NaNs) to signed infinity `u &&& 0xfc00`, and preserves all normals and
+    subnormals unchanged. -/
+def neNorm (u : UInt16) : UInt16 :=
+  if u == 0x8000 then 0x0000
+  else if (u &&& 0x7c00) == 0x7c00 then u &&& 0xfc00
+  else u
+
+/-- Sign-magnitude integer ordering on fp16 bit patterns, strictly injective on `neNorm` outputs:
+    `-Inf = -31744`, `-minSubnormal = -1`, `+0.0 = 0`, `+minSubnormal = +1`, `+Inf = +31744`. -/
+def f16Ord (u : UInt16) : Int :=
+  let mag : Int := (u &&& 0x7fff).toNat
+  if (u &&& 0x8000) != 0 then -mag else mag
+
+/-- Standalone NE `relu` activation: normalize `u`, then zero out negative values. -/
+def neRelu (u : UInt16) : UInt16 :=
+  let x := neNorm u
+  if (x &&& 0x8000) != 0 then 0x0000 else x
+
+/-- Exact piecewise-linear 128-byte NE LUT (`k = 0x40`, `mode ∈ {0x0001, 0x0021}`,
+    `li = ri = 0`, `ls ∈ {0, +1, -1}`, `rs ∈ {0, +1}`, constant sample table `y[0..32] = f0`). -/
+structure PwlLut where
+  lo : UInt16
+  hi : UInt16
+  outLo : UInt16
+  outHi : UInt16
+  f0 : UInt16
+  ls : UInt16
+  rs : UInt16
+  mode : UInt16
+  deriving Repr, DecidableEq
+
+/-- Bit-exact evaluation of an exact PWL NE LUT on an fp16 input word. -/
+def PwlLut.eval (t : PwlLut) (u : UInt16) : UInt16 :=
+  let x0 := neNorm u
+  let x := if t.mode == 0x0021 then x0 &&& 0x7fff else x0
+  if f16Ord x ≤ f16Ord t.lo then t.outLo
+  else if f16Ord x ≥ f16Ord t.hi then t.outHi
+  else if x == 0x0000 then t.f0
+  else
+    let slope := if (x &&& 0x8000) != 0 then t.ls else t.rs
+    if slope == 0x0000 then 0x0000
+    else if slope == 0x3c00 then x
+    else x ^^^ 0x8000
+
+/-- Decode and validate a 128-byte exact PWL LUT from `__KERN_0` at `lutOff`. -/
+def decodePwlLut (kBytes : ByteArray) (lutOff : Nat) : Except String PwlLut := do
+  if lutOff + 128 > kBytes.size then
+    .error s!"LUT: range [{lutOff}, {lutOff + 128}) exceeds __KERN_0 size {kBytes.size}"
+  let rd (i : Nat) : Except String UInt16 := readU16LE kBytes (lutOff + 2 * i)
+  let lo ← rd 0
+  let hi ← rd 1
+  let outLo ← rd 2
+  let outHi ← rd 3
+  let f0 ← rd 4
+  let ls ← rd 37
+  let li ← rd 38
+  let rs ← rd 39
+  let ri ← rd 40
+  let k ← rd 41
+  let mode ← rd 42
+  if k != 0x0040 then
+    unsupported s!"LUT scale k = {toHex k.toNat} (only exact PWL k = 0x40 is modelled)"
+  if mode != 0x0001 && mode != 0x0021 then
+    unsupported s!"LUT mode = {toHex mode.toNat} (only exact PWL modes 0x0001 and 0x0021 are modelled)"
+  if li != 0 || ri != 0 then
+    unsupported s!"LUT intercepts li = {toHex li.toNat}, ri = {toHex ri.toNat} (only zero intercepts are modelled)"
+  if ls != 0x0000 && ls != 0x3c00 && ls != 0xbc00 then
+    unsupported s!"LUT left slope ls = {toHex ls.toNat} (only 0, +1, -1 are modelled)"
+  if rs != 0x0000 && rs != 0x3c00 then
+    unsupported s!"LUT right slope rs = {toHex rs.toNat} (only 0, +1 are modelled)"
+  for i in [5 : 37] do
+    let y ← rd i
+    if y != f0 then
+      unsupported s!"LUT sample word {i} ({toHex y.toNat}) differs from f0 ({toHex f0.toNat})"
+  for i in [43 : 64] do
+    let r ← rd i
+    if r != 0 then
+      .error s!"LUT reserved word {i} is non-zero ({toHex r.toNat})"
+  if neNorm lo != lo || neNorm hi != hi || neNorm outLo != outLo || neNorm outHi != outHi ||
+      neNorm f0 != f0 then
+    unsupported "LUT boundary/output words must be normalized fp16 values"
+  if f16Ord lo > f16Ord hi then
+    .error s!"LUT lo ({toHex lo.toNat}) > hi ({toHex hi.toNat})"
+  if lo == hi && outLo != outHi then
+    .error s!"LUT lo == hi ({toHex lo.toNat}) with outLo ({toHex outLo.toNat}) != outHi ({toHex outHi.toNat})"
+  pure { lo := lo, hi := hi, outLo := outLo, outHi := outHi, f0 := f0, ls := ls, rs := rs, mode := mode }
+
+/-- Every register a single-task non-LUT standalone NE activation task may write. -/
+def neActRegs : List Nat := [
+  regWin, regHin, regCin, regWout, regHout, regCout, regBatchN, regDwGroups, regTH,
+  regNeCommon, regNeTile, regTargetCfg,
+  regSrc1Cfg, regSrc2Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+  regSrc1RowBytesA, regSrc1RowBytesB,
+  regResCfg, regResBase, regResChanStride, regResRowStride, regResRowBytesA, regResRowBytesB,
+  regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi,
+  regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1Fmt,
+  regResDep, regResBaseLo, regResBaseHi, regResDmaRowStride, regResDmaPlaneStride, regResFmt,
+  regNeOp, regNeScale, regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
+
+/-- Every register a single-task LUT standalone NE activation task may write. -/
+def neActLutRegs : List Nat :=
+  neActRegs ++ [regNeCfg, regLutCfg, regLutSize, regLutBaseLo, regLutBaseHi]
+
+/-- Decode and validate the 128-byte `__KERN_0` LUT descriptor and table for a standalone NE
+    activation task. -/
+def decodeLutTable (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWrite) :
+    Except String PwlLut := do
+  if (← reg ws regNeCfg "neCfg") != neActCfgValue then
+    unsupported "NE LUT neCfg mismatch"
+  let lutCfg ← reg ws regLutCfg "lutCfg"
+  if (← decodeFieldChecked chunkSlotLayout lutCfg "enable") != 1 ||
+     (← decodeFieldChecked chunkSlotLayout lutCfg "on20") != 1 ||
+     (← decodeFieldChecked chunkSlotLayout lutCfg "task") != 0 then
+    unsupported "unsupported NE LUT lutCfg"
+  if (← reg ws regLutSize "lutSize") != 128 then
+    unsupported "NE LUT size != 128"
+  let some wLo := ws.find? (·.byteAddr == regLutBaseLo) | .error "LUT: missing lutBaseLo register"
+  let some wHi := ws.find? (·.byteAddr == regLutBaseHi) | .error "LUT: missing lutBaseHi register"
+  let some slot := wLo.barSlot | .error "LUT: lutBaseLo carries no BAR slot"
+  if wHi.barSlot != some slot then .error "LUT: lutBaseLo/Hi BAR slot mismatch"
+  let kSec ← match ← resolveBarTarget info slot with
+    | .kernel k => pure k
+    | _ => unsupported "LUT BAR slot does not target __KERN_0"
+  if !info.relocPatchOffsets.contains wLo.payloadOffset.toUInt32 then
+    .error "LUT: missing Mach-O relocation for lutBaseLo"
+  let lutOff := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
+  if lutOff % 64 != 0 then .error s!"LUT: offset {lutOff} is not 64-byte aligned"
+  if lutOff + 128 > kSec.size.toNat then
+    .error s!"LUT: range [{lutOff}, {lutOff + 128}) exceeds __KERN_0 size {kSec.size}"
+  let kBytes ← readSlice hwx kSec.offset.toNat kSec.size.toNat
+  decodePwlLut kBytes lutOff
+
+/-- Run a standalone single-task NE activation program on raw fp16 word surfaces. -/
+def runNeAct (hwx : ByteArray) (info : HwxInfo) (inputs : Array (Surface UInt16)) :
+    Except String (Array (Surface UInt16)) := do
+  let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
+  let tasks ← decodeTaskStream info.target text
+  let some task := tasks[0]? | .error "program has no task"
+  if tasks.size != 1 then unsupported s!"{tasks.size} tasks (only a single task is modelled)"
+  let ws := task.writes
+  if !(ws.map (·.byteAddr)).toList.Nodup then .error "duplicate register write"
+  if classifyTask task != .neAct then unsupported "task is not a standalone NE activation task"
+  if (← decodeFieldChecked dwGroupsLayout (← reg ws regDwGroups "dwGroups") "perGroupIn") != 1 then
+    unsupported "NE activation dwGroups perGroupIn != 1"
+  let neCom ← reg ws regNeCommon "neCommon"
+  if (← decodeFieldChecked neCommonLayout neCom "kind") != 0 ||
+     (← decodeFieldChecked neCommonLayout neCom "wide3x3") != 0 then
+    unsupported "NE activation neCommon kind != 0 or wide3x3 != 0"
+  if (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "ocg") != 0 then
+    unsupported "NE activation neTile ocg != 0"
+  let neOp ← reg ws regNeOp "neOp"
+  if (← decodeFieldChecked neActOpLayout neOp "noShift") != 1 then
+    unsupported "NE activation with input shift enabled"
+  let relu ← decodeFieldChecked neActOpLayout neOp "relu"
+  let lut ← decodeFieldChecked neActOpLayout neOp "lut"
+  if relu == 1 && lut == 1 then
+    unsupported "NE activation with both relu and lut enabled"
+  if (← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val") != fp16OneBits then
+    unsupported "NE activation pre-LUT scale != 1.0"
+  if lut == 0 && relu == 0 then
+    runOneSrc info ws inputs neActRegs neNorm
+  else if lut == 0 && relu == 1 then
+    runOneSrc info ws inputs neActRegs neRelu
+  else if lut == 1 && relu == 0 then
+    let pwl ← decodeLutTable hwx info ws
+    runOneSrc info ws inputs neActLutRegs pwl.eval
+  else
+    unsupported "NE activation neOp mode"
+
+instance : Fp16Codec UInt16 where
+  ofF16 := id
+  toF16 := id
+
+/-- Validate an HWX and run it with the fp16 instance on raw surface bytes, dispatching across
+    single-task PE elementwise (`run`) and standalone NE activation (`runNeAct`) tasks. -/
 def runBytes (hwx : ByteArray) (inputs : Array ByteArray) : Except String (Array ByteArray) := do
   let info ← validateHwx hwx
-  let ins ← inputs.mapM (surfaceOfBytes (α := F16Exact))
-  let outs ← run hwx info ins
-  pure (outs.map bytesOfSurface)
+  let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
+  let tasks ← decodeTaskStream info.target text
+  let some task := tasks[0]? | .error "program has no task"
+  if tasks.size != 1 then unsupported s!"{tasks.size} tasks (only a single task is modelled)"
+  match classifyTask task with
+  | .peOp =>
+    let ins ← inputs.mapM (surfaceOfBytes (α := F16Exact))
+    let outs ← run hwx info ins
+    pure (outs.map bytesOfSurface)
+  | .neAct =>
+    let ins ← inputs.mapM (surfaceOfBytes (α := UInt16))
+    let outs ← runNeAct hwx info ins
+    pure (outs.map bytesOfSurface)
+  | _ => unsupported "task is neither a PE elementwise task nor a standalone NE activation task"
 
 end Vane.Spec.Machine

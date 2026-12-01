@@ -22,6 +22,7 @@ import Vane.Backend.ChannelSplit
 import Vane.Backend.Cascade
 import Vane.Backend.MemoryPlan
 import Vane.Backend.ValidatePe
+import Vane.Backend.ValidateNeAct
 
 namespace Vane.Backend.SyncAndEmit
 
@@ -2001,12 +2002,14 @@ private def chooseAutoStripHeightExact
         if worseStreak >= 4 then break
   return best?.map fun (h, _, _) => h
 
-/-- Finalize `compileAneProgram` by running the single-task PE translation validator against
-    the caller's input program `aneIn` whenever the compiled artifact is a single-task HWX. -/
+/-- Finalize `compileAneProgram` by running the single-task PE and standalone NE activation
+    translation validators against the caller's input program `aneIn` whenever the compiled
+    artifact is a single-task HWX. -/
 def finalizeAneCompile (aneIn aneOut : AneProgram) (cm : CompiledMachineProgram) :
     Except String (AneProgram × CompiledMachineProgram) := do
   if cm.verifySummary.total == 1 then
     Vane.Backend.ValidatePe.validateSinglePeHwx aneIn cm.hwx cm.info
+    Vane.Backend.ValidateNeAct.validateSingleNeActHwx aneIn cm.hwx cm.info
   pure (aneOut, cm)
 
 /-- Run the complete L2 → L3 → L4 backend pipeline:

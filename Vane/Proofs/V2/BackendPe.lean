@@ -257,7 +257,7 @@ private theorem checkExpectedPort_elim {s : ValidatedSurface} {p : Machine.Port}
 -- 3. Soundness of `validateOneSrc`, `validateTwoSrc`, and `validateSinglePeHwx`
 -- ============================================================================
 
-private theorem validateOneSrc_sound {α : Type}
+theorem validateOneSrc_sound {α : Type}
     (info : HwxInfo) (ws : Array DecodedWrite) (known : List Nat) (d : TensorDims)
     (hVal : validateOneSrc info ws known d = .ok ())
     (f : α → α) (x : Tensor α d) :
@@ -605,7 +605,8 @@ private theorem finalizeAneCompile_sound
     validateSinglePeHwx aneIn cm.hwx cm.info = .ok () := by
   unfold finalizeAneCompile at h
   split at h
-  · obtain ⟨_, hVal, hPure⟩ := except_bind_ok h
+  · obtain ⟨_, hVal, hRest⟩ := except_bind_ok h
+    obtain ⟨_, _, hPure⟩ := except_bind_ok hRest
     simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPure
     rcases hPure with ⟨rfl, rfl⟩
     exact hVal

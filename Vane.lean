@@ -39,6 +39,7 @@ import Vane.Backend.ChannelSplit
 import Vane.Backend.Cascade
 import Vane.Backend.MemoryPlan
 import Vane.Backend.ValidatePe
+import Vane.Backend.ValidateNeAct
 import Vane.Backend.SyncAndEmit
 import Vane.Graph
 import Vane.IR.ToGraph
@@ -47,6 +48,8 @@ import Vane.Frontend.Onnx
 import Vane.Frontend.Lower
 import Vane.Spec.Machine
 import Vane.Spec.PeAneDesc
+import Vane.Spec.NeActAneDesc
 import Vane.Spec.FrozenCoreFuse
 import Vane.Spec.FrozenBackendPe
+import Vane.Spec.FrozenBackendNeAct
 import Vane.Proofs
