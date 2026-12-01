@@ -6,6 +6,7 @@ import Vane.IR.Semantics
 import Vane.IR.Passes.DCE
 import Vane.IR.Passes.ViewSimplify
 import Vane.IR.Passes.CoreFuse
+import Vane.IR.Pipeline
 import Vane.Backend.LayoutSelect
 import Vane.Backend.ValidateCoreToAne
 import Vane.Backend.SyncAndEmit
@@ -349,6 +350,19 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
     let aneConv ← lowerCoreToAne gConv
     let _ ← compileAneProgram aneConv .off true
 
+    -- MatMul passthrough
+    let gMatmul : SSAGraph CoreOp := {
+      target := .h17
+      inputs := #[(0, "a", mkTy 4 1 8), (1, "b", mkTy 8 1 6)]
+      nodes := #[
+        { name := "mm", op := .matmul false false f16PosOne, inputs := #[0, 1], outputs := #[(2, mkTy 4 1 6)] }
+      ]
+      outputs := #[2]
+    }
+    if (extractCoreDag? gMatmul).isSome then throw "expected extractCoreDag? gMatmul = none"
+    let aneMatmul ← lowerCoreToAne gMatmul
+    let _ ← compileAneProgram aneMatmul .off true
+
     -- Multi-output graph
     let gMulti : SSAGraph CoreOp := {
       target := .h17
@@ -519,6 +533,138 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
     match lowerCoreToAne gNeg { donations := #[(0, 0)] } with
     | .ok _ => throw "donations-in-scope: expected rejection, got .ok"
     | .error msg => checkContains "donations-in-scope" msg "not a modelled fp16 PE/NE-Act DAG"
+  ))
+
+  -- 8. Positive: live duplicate nodes, identical-lowering CoreOps, direct dead-before-live without dce,
+  --    HighOp `Add(Relu(x), Relu(x))` via `runStandardPipeline`, self-edges, and unused graph inputs
+  tasks := tasks.push (fun () => checkOk "v2-core2hwx positive: live duplicate nodes, identical lowerings, dead-before-live, HighOp pipeline, self-edges, unused inputs on H16 & H17" (do
+    let ty := mkTy 4 3 8
+    for tgt in #[Target.h16, Target.h17] do
+      -- (1) `add(abs₁(x), abs₂(x))`
+      let gDupAbs : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", ty)]
+        nodes := #[
+          { name := "a1", op := .elemUnary .abs, inputs := #[0], outputs := #[(1, ty)] },
+          { name := "a2", op := .elemUnary .abs, inputs := #[0], outputs := #[(2, ty)] },
+          { name := "y", op := .elemBinary .add, inputs := #[1, 2], outputs := #[(3, ty)] }
+        ]
+        outputs := #[3]
+      }
+      let _ ← checkE2E s!"{tgt.name} dup-abs-add" gDupAbs 101
+
+      -- (2) `mul(relu₂(x), relu₁(x))`
+      let gDupRelu : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", ty)]
+        nodes := #[
+          { name := "r1", op := .lut .relu, inputs := #[0], outputs := #[(1, ty)] },
+          { name := "r2", op := .lut .relu, inputs := #[0], outputs := #[(2, ty)] },
+          { name := "y", op := .elemBinary .mul, inputs := #[2, 1], outputs := #[(3, ty)] }
+        ]
+        outputs := #[3]
+      }
+      let _ ← checkE2E s!"{tgt.name} dup-relu-mul" gDupRelu 103
+
+      -- (3) `sub(square(abs₁(x)), abs₂(x))`
+      let gDupChain1 : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", ty)]
+        nodes := #[
+          { name := "a1", op := .elemUnary .abs, inputs := #[0], outputs := #[(1, ty)] },
+          { name := "a2", op := .elemUnary .abs, inputs := #[0], outputs := #[(2, ty)] },
+          { name := "sq1", op := .elemUnary .square, inputs := #[1], outputs := #[(3, ty)] },
+          { name := "y", op := .elemBinary .sub, inputs := #[3, 2], outputs := #[(4, ty)] }
+        ]
+        outputs := #[4]
+      }
+      let _ ← checkE2E s!"{tgt.name} dup-sq-abs-sub" gDupChain1 107
+
+      -- (4) `sub(square(abs₁(x)), square(abs₂(x)))`
+      let gDupChain2 : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", ty)]
+        nodes := #[
+          { name := "a1", op := .elemUnary .abs, inputs := #[0], outputs := #[(1, ty)] },
+          { name := "a2", op := .elemUnary .abs, inputs := #[0], outputs := #[(2, ty)] },
+          { name := "sq1", op := .elemUnary .square, inputs := #[1], outputs := #[(3, ty)] },
+          { name := "sq2", op := .elemUnary .square, inputs := #[2], outputs := #[(4, ty)] },
+          { name := "y", op := .elemBinary .sub, inputs := #[3, 4], outputs := #[(5, ty)] }
+        ]
+        outputs := #[5]
+      }
+      let _ ← checkE2E s!"{tgt.name} dup-sq1-sq2-sub" gDupChain2 109
+
+      -- (5) `add(neg(x), scalarMul(-1.0)(x))` (different CoreOps with identical PE chain lowering)
+      let gNegSmul : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", ty)]
+        nodes := #[
+          { name := "n1", op := .elemUnary .neg, inputs := #[0], outputs := #[(1, ty)] },
+          { name := "n2", op := .elemUnary (.scalarMul f16NegOne), inputs := #[0], outputs := #[(2, ty)] },
+          { name := "y", op := .elemBinary .add, inputs := #[1, 2], outputs := #[(3, ty)] }
+        ]
+        outputs := #[3]
+      }
+      let _ ← checkE2E s!"{tgt.name} neg-vs-smul-neg1" gNegSmul 113
+
+      -- (6) Direct caller skipping `dce`: dead `abs(x)` before live `abs(x)` passed directly to `lowerCoreToAne`
+      let gDeadBeforeLive : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", ty)]
+        nodes := #[
+          { name := "dead_abs", op := .elemUnary .abs, inputs := #[0], outputs := #[(1, ty)] },
+          { name := "live_abs", op := .elemUnary .abs, inputs := #[0], outputs := #[(2, ty)] }
+        ]
+        outputs := #[2]
+      }
+      if hCoreDirect : CoreDagGraph gDeadBeforeLive then
+        let aneDirect ← lowerCoreToAne gDeadBeforeLive
+        let (_, cmDirect) ← compileAneProgram aneDirect .off true
+        let envDirect ← mkCoreEnv gDeadBeforeLive 127
+        let some [yCoreDirect] := evalGraphOutputs coreFp16Sem gDeadBeforeLive envDirect
+          | throw s!"{tgt.name} dead-before-live: evalGraphOutputs failed"
+        let some inSurfsDirect := coreInputSurfaces gDeadBeforeLive hCoreDirect envDirect
+          | throw s!"{tgt.name} dead-before-live: coreInputSurfaces failed"
+        let outSurfsDirect ← Machine.runProgram cmDirect.hwx cmDirect.info inSurfsDirect
+        let outBytesDirect ← Machine.runBytes cmDirect.hwx (inSurfsDirect.map bytesOfSurface)
+        let d := coreDagOutDims gDeadBeforeLive hCoreDirect
+        if hsh : yCoreDirect.shape = [1, d.c, d.h, d.w] then
+          let wantBytes := bytesOfSurface (surfaceOf d (tensorValToTensor d yCoreDirect hsh))
+          if outSurfsDirect.size != 1 || outBytesDirect.size != 1 || outBytesDirect[0]! != wantBytes then
+            throw s!"{tgt.name} dead-before-live: HWX output mismatch"
+        else
+          throw s!"{tgt.name} dead-before-live: unexpected shape {yCoreDirect.shape}"
+      else
+        throw s!"{tgt.name} dead-before-live: expected CoreDagGraph"
+
+      -- (7) HighOp `Add(Relu(x), Relu(x))` through `runStandardPipeline` -> `lowerCoreToAne` -> `compileAneProgram`
+      let gHigh : SSAGraph HighOp := {
+        target := tgt
+        inputs := #[(0, "x", ty)]
+        nodes := #[
+          { name := "r1", op := .core (.lut .relu), inputs := #[0], outputs := #[(1, ty)] },
+          { name := "r2", op := .core (.lut .relu), inputs := #[0], outputs := #[(2, ty)] },
+          { name := "y", op := .core (.elemBinary .add), inputs := #[1, 2], outputs := #[(3, ty)] }
+        ]
+        outputs := #[3]
+      }
+      let pipeRes ← runStandardPipeline gHigh
+      let _ ← checkE2E s!"{tgt.name} high-add-relu-relu" pipeRes.coreGraph 131
+
+      -- (8) Self-edge `mul(abs(x), abs(x))` and `add(x, x)` + unused graph input `unused_z`
+      let gSelfUnused : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", ty), (1, "unused_z", mkTy 2 2 8)]
+        nodes := #[
+          { name := "sum_xx", op := .elemBinary .add, inputs := #[0, 0], outputs := #[(2, ty)] },
+          { name := "a", op := .elemUnary .abs, inputs := #[2], outputs := #[(3, ty)] },
+          { name := "sq_mul", op := .elemBinary .mul, inputs := #[3, 3], outputs := #[(4, ty)] }
+        ]
+        outputs := #[4]
+      }
+      let _ ← checkE2E s!"{tgt.name} self-edge+unused-in" gSelfUnused 137
+    pure ()
   ))
 
   runTasks parallel tasks

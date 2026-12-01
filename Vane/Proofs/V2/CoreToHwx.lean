@@ -549,14 +549,30 @@ private theorem evalCoreNodes_satisfies :
 -- 4. Option A Validator Soundness (`validateCoreToAne_sound`)
 -- ============================================================================
 
-private def MapMatchesCore (m : List (ValueId × ValueId)) (vEnv : DagEnv) (cEnvFinal : Env UInt16) :
+private theorem isRelated_iff {rel : List (ValueId × ValueId)} {a c : ValueId} :
+    isRelated rel a c = true ↔ (a, c) ∈ rel := by
+  unfold isRelated
+  rw [List.any_eq_true]
+  constructor
+  · rintro ⟨⟨a', c'⟩, hmem, hp⟩
+    simp only [Bool.and_eq_true, beq_iff_eq] at hp
+    rcases hp with ⟨rfl, rfl⟩
+    exact hmem
+  · intro hmem
+    exact ⟨(a, c), hmem, by simp⟩
+
+private def RelMatchesCore (rel : List (ValueId × ValueId)) (vEnv : DagEnv) (cEnvFinal : Env UInt16) :
     Prop :=
-  ∀ aVid cVid, lookupVid m aVid = some cVid →
+  ∀ aVid cVid, isRelated rel aVid cVid = true →
     ∀ d t, lookupDagVal vEnv aVid = some ⟨d, t⟩ →
       ∃ (cVal : TensorVal UInt16) (hsh : cVal.shape = [1, d.c, d.h, d.w]),
         cEnvFinal cVid = some cVal ∧
         ∀ (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w),
           t ch r col = tensorValToTensor d cVal hsh ch r col
+
+private def RelDomainIn (sEnv : List (ValueId × TensorDims)) (rel : List (ValueId × ValueId)) :
+    Prop :=
+  ∀ p ∈ rel, (lookupShape sEnv p.1).isSome = true
 
 private theorem matchInputs_props :
     ∀ {aInps cInps : List DagAneInput} {m0 : List (ValueId × ValueId)},
@@ -627,196 +643,256 @@ private theorem surfaceOf_tensorValToTensor_eq {d1 d2 : TensorDims} (hd : d1 = d
     surfaceOf d1 (tensorValToTensor d1 t h1) = surfaceOf d2 (tensorValToTensor d2 t h2) := by
   subst hd; rfl
 
-private theorem matchesCoreUnary_spec {cIn : ValueId} {aDims : TensorDims} {aOp : DagNodeOp}
-    {cn : DagAneNode} (h : matchesCoreUnary cIn aDims aOp cn = true) :
-    cn = .unary cIn cn.outId aDims aOp := by
+private theorem matchesCoreUnary_spec {rel : List (ValueId × ValueId)} {aIn : ValueId}
+    {aDims : TensorDims} {aOp : DagNodeOp} {cn : DagAneNode}
+    (h : matchesCoreUnary rel aIn aDims aOp cn = true) :
+    ∃ cIn, isRelated rel aIn cIn = true ∧ cn = .unary cIn cn.outId aDims aOp := by
   cases cn with
   | binary _ _ _ _ _ _ _ _ => simp [matchesCoreUnary] at h
   | unary cIn' cOut cDims cOp =>
     simp only [matchesCoreUnary, Bool.and_eq_true] at h
-    have h1 : cIn' = cIn := beq_iff_eq.mp h.1.1
     have h2 : cDims = aDims := tensorDims_eq_of_beq h.1.2
     have h3 : cOp = aOp := dagNodeOp_eq_of_beq h.2
-    subst h1; subst h2; subst h3; rfl
+    subst h2; subst h3
+    exact ⟨cIn', h.1.1, rfl⟩
 
-private theorem matchesCoreBinary_spec {cX cZ : ValueId} {aXDims aZDims aOutDims : TensorDims}
-    {aOp : PeBinOp} {cn : DagAneNode}
-    (h : matchesCoreBinary cX cZ aXDims aZDims aOutDims aOp cn = true) :
-    cn = .binary cX cZ cn.outId aXDims aZDims aOutDims aOp false := by
+private theorem matchesCoreBinary_spec {rel : List (ValueId × ValueId)} {aX aZ : ValueId}
+    {aXDims aZDims aOutDims : TensorDims} {aOp : PeBinOp} {cn : DagAneNode}
+    (h : matchesCoreBinary rel aX aZ aXDims aZDims aOutDims aOp cn = true) :
+    ∃ cX cZ, isRelated rel aX cX = true ∧ isRelated rel aZ cZ = true ∧
+      cn = .binary cX cZ cn.outId aXDims aZDims aOutDims aOp false := by
   cases cn with
   | unary _ _ _ _ => simp [matchesCoreBinary] at h
   | binary cX' cZ' cOut cXDims cZDims cOutDims cOp cRev =>
     simp only [matchesCoreBinary, Bool.and_eq_true, Bool.not_eq_true'] at h
     rcases h with ⟨⟨⟨⟨⟨⟨hrev, hx⟩, hz⟩, hxd⟩, hzd⟩, hod⟩, hop⟩
-    have h1 : cX' = cX := beq_iff_eq.mp hx
-    have h2 : cZ' = cZ := beq_iff_eq.mp hz
     have h3 : cXDims = aXDims := tensorDims_eq_of_beq hxd
     have h4 : cZDims = aZDims := tensorDims_eq_of_beq hzd
     have h5 : cOutDims = aOutDims := tensorDims_eq_of_beq hod
     have h6 : cOp = aOp := peBinOp_eq_of_beq hop
-    subst hrev; subst h1; subst h2; subst h3; subst h4; subst h5; subst h6; rfl
+    subst hrev; subst h3; subst h4; subst h5; subst h6
+    exact ⟨cX', cZ', hx, hz, rfl⟩
 
 private theorem validateDagNodes_sound :
     ∀ {cnodes : List DagAneNode} {anodes : List DagAneNode}
-      {m mFinal : List (ValueId × ValueId)} {vEnv vEnvFinal : DagEnv} {cEnvFinal : Env UInt16},
+      {sEnv sEnvOut : List (ValueId × TensorDims)}
+      {rel relFinal : List (ValueId × ValueId)} {vEnv vEnvFinal : DagEnv} {cEnvFinal : Env UInt16},
       (∀ cn ∈ cnodes, CoreNodeSatisfied cEnvFinal cn) →
-      MapMatchesCore m vEnv cEnvFinal →
-      validateDagNodes cnodes m anodes = .ok mFinal →
+      DagNodesValid sEnv anodes sEnvOut →
+      RelDomainIn sEnv rel →
+      RelMatchesCore rel vEnv cEnvFinal →
+      validateDagNodes cnodes rel anodes = .ok relFinal →
       evalDagNodes vEnv anodes = some vEnvFinal →
-      MapMatchesCore mFinal vEnvFinal cEnvFinal
-  | _, [], m, mFinal, vEnv, vEnvFinal, _, _, hMap, hVal, hEv => by
-    cases hVal; cases hEv; exact hMap
-  | cnodes, an :: rest, m, mFinal, vEnv, vEnvFinal, cEnvFinal, hSat, hMap, hVal, hEv => by
+      RelMatchesCore relFinal vEnvFinal cEnvFinal
+  | _, [], _, _, rel, relFinal, vEnv, vEnvFinal, _, _, _, _, hRel, hVal, hEv => by
+    cases hVal; cases hEv; exact hRel
+  | cnodes, an :: rest, sEnv, sEnvOut, rel, relFinal, vEnv, vEnvFinal, cEnvFinal,
+    hSat, ⟨hndV, hrestV⟩, hDom, hRel, hVal, hEv => by
     unfold validateDagNodes at hVal
-    obtain ⟨cOutId, hFind, hValRest⟩ := except_bind_ok_c2a hVal
+    obtain ⟨cOutIds, hFind, hValRest⟩ := except_bind_ok_c2a hVal
     unfold evalDagNodes at hEv
     cases hEv1 : evalDagNode vEnv an with
     | none => simp [hEv1] at hEv
     | some vEnv' =>
       simp only [hEv1] at hEv
-      have hMap' : MapMatchesCore ((an.outId, cOutId) :: m) vEnv' cEnvFinal := by
+      have hFreshOut : lookupShape sEnv an.outId = none := by
+        cases an with
+        | unary _ _ _ _ => exact hndV.2.2.2.1
+        | binary _ _ _ _ _ _ _ _ => exact hndV.2.2.2.1
+      have hNotInRel : ∀ cVid, (an.outId, cVid) ∉ rel := by
+        intro cVid hmem
+        have hsome := hDom (an.outId, cVid) hmem
+        simp [hFreshOut] at hsome
+      have hDom' : RelDomainIn ((an.outId, an.outDims) :: sEnv)
+          ((cOutIds.map fun cOut => (an.outId, cOut)) ++ rel) := by
+        intro p hp
+        rcases List.mem_append.mp hp with hpNew | hpOld
+        · rw [List.mem_map] at hpNew
+          rcases hpNew with ⟨cOut, _, rfl⟩
+          simp [lookupShape]
+        · have hne : (an.outId == p.1) = false := by
+            cases hb : (an.outId == p.1)
+            · rfl
+            · exfalso
+              have heq : an.outId = p.1 := beq_iff_eq.mp hb
+              have hsome := hDom p hpOld
+              rw [← heq, hFreshOut] at hsome
+              simp at hsome
+          unfold lookupShape
+          simp only [hne, Bool.false_eq_true, ↓reduceIte]
+          exact hDom p hpOld
+      have hRel' : RelMatchesCore ((cOutIds.map fun cOut => (an.outId, cOut)) ++ rel) vEnv' cEnvFinal := by
         cases an with
         | unary aIn aOut aDims aOp =>
-          unfold findMatchingCoreNode at hFind
-          cases hluM : lookupVid m aIn with
-          | none => simp [hluM] at hFind
-          | some cIn =>
-            simp only [hluM] at hFind
-            cases hFindC : cnodes.find? (matchesCoreUnary cIn aDims aOp) with
-            | none => simp [hFindC] at hFind
-            | some cn =>
-              simp only [hFindC, Except.ok.injEq] at hFind
-              subst hFind
-              have hMem : cn ∈ cnodes := List.mem_of_find?_eq_some hFindC
-              have hPred : matchesCoreUnary cIn aDims aOp cn = true :=
-                List.find?_some hFindC
-              have hCnEq : cn = .unary cIn cn.outId aDims aOp := matchesCoreUnary_spec hPred
-              have hCnSat := hSat cn hMem
-              rw [hCnEq] at hCnSat
-              rcases hCnSat with ⟨txVal, tyVal, hxSh, hySh, hTxEnv, hTyEnv, hCoreEq⟩
-              unfold evalDagNode at hEv1
-              cases hluV : lookupDagVal vEnv aIn with
-              | none => simp [hluV] at hEv1
-              | some val =>
-                rcases val with ⟨dIn, tIn⟩
-                simp only [hluV] at hEv1
-                split at hEv1
-                · rename_i hdEq
-                  subst hdEq
-                  cases hEv1
-                  obtain ⟨cValIn, hInSh, hInEnv, hInEq⟩ := hMap aIn cIn hluM dIn tIn hluV
-                  have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv)
-                  subst hTxEq
-                  intro aVid cVid hlm d t hlv
-                  dsimp only [DagAneNode.outId] at hlm
-                  unfold lookupVid at hlm
-                  unfold lookupDagVal at hlv
-                  by_cases heq : aOut == aVid
-                  · simp only [heq, ↓reduceIte, Option.some.injEq] at hlm hlv
-                    subst hlm
-                    cases hlv
-                    refine ⟨tyVal, hySh, hTyEnv, fun ch r col => ?_⟩
+          unfold findMatchingCoreNodes at hFind
+          dsimp only at hFind
+          split at hFind
+          · cases hFind
+          · cases hFind
+            unfold evalDagNode at hEv1
+            cases hluV : lookupDagVal vEnv aIn with
+            | none => simp [hluV] at hEv1
+            | some val =>
+              rcases val with ⟨dIn, tIn⟩
+              simp only [hluV] at hEv1
+              split at hEv1
+              · rename_i hdEq
+                subst hdEq
+                cases hEv1
+                intro aVid cVid hIsRel d t hlv
+                rw [isRelated_iff] at hIsRel
+                unfold lookupDagVal at hlv
+                by_cases heq : aOut == aVid
+                · have hAVidEq : aVid = aOut := (beq_iff_eq.mp heq).symm
+                  subst hAVidEq
+                  simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlv
+                  cases hlv
+                  rcases List.mem_append.mp hIsRel with hNew | hOld
+                  · rw [List.mem_map] at hNew
+                    rcases hNew with ⟨cOut, hcOutMem, hPair⟩
+                    injection hPair with _ hCOutEq
+                    subst hCOutEq
+                    rw [List.mem_map] at hcOutMem
+                    rcases hcOutMem with ⟨cn, hcnFilt, hcnOut⟩
+                    rw [List.mem_filter] at hcnFilt
+                    rcases hcnFilt with ⟨hcnMem, hcnPred⟩
+                    obtain ⟨cIn, hInRel, hCnEq⟩ := matchesCoreUnary_spec hcnPred
+                    have hCnSat := hSat cn hcnMem
+                    rw [hCnEq] at hCnSat
+                    rcases hCnSat with ⟨txVal, tyVal, hxSh, hySh, hTxEnv, hTyEnv, hCoreEq⟩
+                    obtain ⟨cValIn, hInSh, hInEnv, hInEq⟩ := hRel aIn cIn hInRel dIn tIn hluV
+                    have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv)
+                    subst hTxEq
+                    refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
                     rw [hCoreEq ch r col, ← hInEq ch r col]
-                  · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlm hlv
-                    exact hMap aVid cVid hlm d t hlv
-                · cases hEv1
+                  · exact absurd hOld (hNotInRel cVid)
+                · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+                  rcases List.mem_append.mp hIsRel with hNew | hOld
+                  · rw [List.mem_map] at hNew
+                    rcases hNew with ⟨_, _, hPair⟩
+                    injection hPair with hAOutEq _
+                    dsimp only [DagAneNode.outId] at hAOutEq
+                    subst hAOutEq; simp at heq
+                  · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
+              · cases hEv1
         | binary aX aZ aOut aXDims aZDims aOutDims aOp rev =>
-          unfold findMatchingCoreNode at hFind
+          unfold findMatchingCoreNodes at hFind
           cases rev with
           | true => simp at hFind
           | false =>
             simp only [Bool.false_eq_true, ↓reduceIte] at hFind
-            cases hluX : lookupVid m aX with
-            | none => simp [hluX] at hFind
-            | some cX =>
-              cases hluZ : lookupVid m aZ with
-              | none => simp [hluX, hluZ] at hFind
-              | some cZ =>
-                simp only [hluX, hluZ] at hFind
-                cases hFindC : cnodes.find? (matchesCoreBinary cX cZ aXDims aZDims aOutDims aOp) with
-                | none => simp [hFindC] at hFind
-                | some cn =>
-                  simp only [hFindC, Except.ok.injEq] at hFind
-                  subst hFind
-                  have hMem : cn ∈ cnodes := List.mem_of_find?_eq_some hFindC
-                  have hPred : matchesCoreBinary cX cZ aXDims aZDims aOutDims aOp cn = true :=
-                    List.find?_some hFindC
-                  have hCnEq : cn = .binary cX cZ cn.outId aXDims aZDims aOutDims aOp false :=
-                    matchesCoreBinary_spec hPred
-                  have hCnSat := hSat cn hMem
-                  rw [hCnEq] at hCnSat
-                  rcases hCnSat with ⟨_, txVal, tzVal, tyVal, hxSh, hzSh, hySh, hbxC, hbzC,
-                    hTxEnv, hTzEnv, hTyEnv, hCoreEq⟩
-                  unfold evalDagNode at hEv1
-                  cases hluVX : lookupDagVal vEnv aX with
-                  | none => simp [hluVX] at hEv1
-                  | some valX =>
-                    cases hluVZ : lookupDagVal vEnv aZ with
-                    | none => simp [hluVX, hluVZ] at hEv1
-                    | some valZ =>
-                      rcases valX with ⟨dx, tx⟩
-                      rcases valZ with ⟨dz, tz⟩
-                      simp only [hluVX, hluVZ] at hEv1
-                      split at hEv1
-                      · rename_i hdEqs
-                        rcases hdEqs with ⟨rfl, rfl, houtEq⟩
-                        split at hEv1
-                        · rename_i hbA
-                          cases hEv1
-                          obtain ⟨cValX, hxSh', hXEnv, hXEq⟩ := hMap aX cX hluX dx tx hluVX
-                          obtain ⟨cValZ, hzSh', hZEnv, hZEq⟩ := hMap aZ cZ hluZ dz tz hluVZ
+            split at hFind
+            · cases hFind
+            · cases hFind
+              unfold evalDagNode at hEv1
+              cases hluVX : lookupDagVal vEnv aX with
+              | none => simp [hluVX] at hEv1
+              | some valX =>
+                cases hluVZ : lookupDagVal vEnv aZ with
+                | none => simp [hluVX, hluVZ] at hEv1
+                | some valZ =>
+                  rcases valX with ⟨dx, tx⟩
+                  rcases valZ with ⟨dz, tz⟩
+                  simp only [hluVX, hluVZ] at hEv1
+                  split at hEv1
+                  · rename_i hdEqs
+                    rcases hdEqs with ⟨rfl, rfl, houtEq⟩
+                    split at hEv1
+                    · rename_i hbA
+                      cases hEv1
+                      intro aVid cVid hIsRel d t hlv
+                      rw [isRelated_iff] at hIsRel
+                      unfold lookupDagVal at hlv
+                      by_cases heq : aOut == aVid
+                      · have hAVidEq : aVid = aOut := (beq_iff_eq.mp heq).symm
+                        subst hAVidEq
+                        simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlv
+                        cases hlv
+                        rcases List.mem_append.mp hIsRel with hNew | hOld
+                        · rw [List.mem_map] at hNew
+                          rcases hNew with ⟨cOut, hcOutMem, hPair⟩
+                          injection hPair with _ hCOutEq
+                          subst hCOutEq
+                          rw [List.mem_map] at hcOutMem
+                          rcases hcOutMem with ⟨cn, hcnFilt, hcnOut⟩
+                          rw [List.mem_filter] at hcnFilt
+                          rcases hcnFilt with ⟨hcnMem, hcnPred⟩
+                          obtain ⟨cX, cZ, hXRel, hZRel, hCnEq⟩ := matchesCoreBinary_spec hcnPred
+                          have hCnSat := hSat cn hcnMem
+                          rw [hCnEq] at hCnSat
+                          rcases hCnSat with ⟨_, txVal, tzVal, tyVal, hxSh, hzSh, hySh, hbxC, hbzC,
+                            hTxEnv, hTzEnv, hTyEnv, hCoreEq⟩
+                          obtain ⟨cValX, hxSh', hXEnv, hXEq⟩ := hRel aX cX hXRel dx tx hluVX
+                          obtain ⟨cValZ, hzSh', hZEnv, hZEq⟩ := hRel aZ cZ hZRel dz tz hluVZ
                           have hTxEq : cValX = txVal := Option.some.inj (hXEnv.symm.trans hTxEnv)
                           have hTzEq : cValZ = tzVal := Option.some.inj (hZEnv.symm.trans hTzEnv)
                           subst hTxEq; subst hTzEq
-                          intro aVid cVid hlm d t hlv
-                          dsimp only [DagAneNode.outId] at hlm
-                          unfold lookupVid at hlm
-                          unfold lookupDagVal at hlv
-                          by_cases heq : aOut == aVid
-                          · simp only [heq, ↓reduceIte, Option.some.injEq] at hlm hlv
-                            subst hlm
-                            cases hlv
-                            refine ⟨tyVal, hySh, hTyEnv, fun ch r col => ?_⟩
-                            simp only [Bool.false_eq_true, ↓reduceIte]
-                            rw [hCoreEq ch r col]
-                            have hEqX : tx.bget hbA.1 ch r col =
-                                (tensorValToTensor dx cValX hxSh).bget hbxC ch r col := by
-                              unfold Tensor.bget; exact hXEq _ _ _
-                            have hEqZ : tz.bget hbA.2 ch r col =
-                                (tensorValToTensor dz cValZ hzSh).bget hbzC ch r col := by
-                              unfold Tensor.bget; exact hZEq _ _ _
-                            rw [hEqX, hEqZ]
-                          · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlm hlv
-                            exact hMap aVid cVid hlm d t hlv
-                        · cases hEv1
-                      · cases hEv1
-      exact validateDagNodes_sound hSat hMap' hValRest hEv
+                          refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
+                          simp only [Bool.false_eq_true, ↓reduceIte]
+                          rw [hCoreEq ch r col]
+                          have hEqX : tx.bget hbA.1 ch r col =
+                              (tensorValToTensor dx cValX hxSh).bget hbxC ch r col := by
+                            unfold Tensor.bget; exact hXEq _ _ _
+                          have hEqZ : tz.bget hbA.2 ch r col =
+                              (tensorValToTensor dz cValZ hzSh).bget hbzC ch r col := by
+                            unfold Tensor.bget; exact hZEq _ _ _
+                          rw [hEqX, hEqZ]
+                        · exact absurd hOld (hNotInRel cVid)
+                      · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+                        rcases List.mem_append.mp hIsRel with hNew | hOld
+                        · rw [List.mem_map] at hNew
+                          rcases hNew with ⟨_, _, hPair⟩
+                          injection hPair with hAOutEq _
+                          dsimp only [DagAneNode.outId] at hAOutEq
+                          subst hAOutEq; simp at heq
+                        · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
+                    · cases hEv1
+                  · cases hEv1
+      exact validateDagNodes_sound hSat hrestV hDom' hRel' hValRest hEv
 
-private theorem mapMatchesCore_init_aux :
+private theorem relMatchesCore_init_aux :
     ∀ {n : Nat} (fA fC : Fin n → DagAneInput)
       (xs : (i : Fin n) → Tensor UInt16 (fA i).dims)
       (cEnvFinal : Env UInt16),
+      (List.ofFn fun i : Fin n => (fA i).id).Nodup →
       (∀ i : Fin n,
         ∃ (cVal : TensorVal UInt16) (hsh : cVal.shape = [1, (fA i).dims.c, (fA i).dims.h, (fA i).dims.w]),
           cEnvFinal (fC i).id = some cVal ∧
           ∀ ch r col, xs i ch r col = tensorValToTensor (fA i).dims cVal hsh ch r col) →
-      MapMatchesCore
+      RelMatchesCore
         (List.ofFn fun i : Fin n => ((fA i).id, (fC i).id))
         (List.ofFn fun i : Fin n => ((fA i).id, (⟨(fA i).dims, xs i⟩ : DagVal)))
         cEnvFinal
-  | 0, _, _, _, _, _ => by
-    intro aVid cVid hlm; simp [List.ofFn, lookupVid] at hlm
-  | k + 1, fA, fC, xs, cEnvFinal, hAll => by
-    intro aVid cVid hlm d t hlv
-    rw [List.ofFn_succ, lookupVid] at hlm
+  | 0, _, _, _, _, _, _ => by
+    intro aVid cVid hRel; simp [List.ofFn, isRelated] at hRel
+  | k + 1, fA, fC, xs, cEnvFinal, hNd, hAll => by
+    rw [List.ofFn_succ, List.nodup_cons] at hNd
+    intro aVid cVid hRel d t hlv
+    rw [isRelated_iff, List.ofFn_succ, List.mem_cons] at hRel
     rw [List.ofFn_succ, lookupDagVal] at hlv
     by_cases heq : (fA 0).id == aVid
-    · simp only [heq, ↓reduceIte, Option.some.injEq] at hlm hlv
-      subst hlm; cases hlv
-      exact hAll 0
-    · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlm hlv
-      exact mapMatchesCore_init_aux (fun i => fA i.succ) (fun i => fC i.succ)
-        (fun i => xs i.succ) cEnvFinal (fun i => hAll i.succ) aVid cVid hlm d t hlv
+    · have hAEq : aVid = (fA 0).id := (beq_iff_eq.mp heq).symm
+      subst hAEq
+      simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlv
+      cases hlv
+      rcases hRel with hHead | hTail
+      · injection hHead with _ hCEq
+        subst hCEq
+        exact hAll 0
+      · exfalso
+        rw [List.mem_ofFn] at hTail
+        rcases hTail with ⟨j, hj⟩
+        injection hj with hIdEq _
+        apply hNd.1
+        rw [List.mem_ofFn]
+        exact ⟨j, hIdEq⟩
+    · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+      rcases hRel with hHead | hTail
+      · injection hHead with hIdEq _
+        simp [hIdEq] at heq
+      · exact relMatchesCore_init_aux (fun i => fA i.succ) (fun i => fC i.succ)
+          (fun i => xs i.succ) cEnvFinal hNd.2 (fun i => hAll i.succ)
+          aVid cVid (isRelated_iff.mpr hTail) d t hlv
 
 private theorem coreInputSurfacesList_ofFn :
     ∀ {n : Nat} (fC : Fin n → DagAneInput) (fS : Fin n → Machine.Surface UInt16) (env : Env UInt16),
@@ -877,20 +953,18 @@ theorem validateCoreToAne_sound
     have hDag : DagAneProgram aneProg := by simp [DagAneProgram, hExtAne]
     have hAdescEq : adesc = dagAneDesc aneProg hDag := by simp [dagAneDesc, hExtAne]
     subst hAdescEq
-    obtain ⟨m0, hMatchIn, hRest1⟩ := except_bind_ok_c2a hVal
-    obtain ⟨mFinal, hValNodes, hOutCheck⟩ := except_bind_ok_c2a hRest1
+    obtain ⟨rel0, hMatchIn, hRest1⟩ := except_bind_ok_c2a hVal
+    obtain ⟨relFinal, hValNodes, hOutCheck⟩ := except_bind_ok_c2a hRest1
     split at hOutCheck
     · cases hOutCheck
-    · rename_i hOutIdNotNe
+    · rename_i hOutNotRel
       split at hOutCheck
       · cases hOutCheck
       · rename_i hOutDimNotNe
-        have hOutIdEq : lookupVid mFinal (dagAneDesc aneProg hDag).outId = some cdesc.outId := by
-          cases hlu : lookupVid mFinal (dagAneDesc aneProg hDag).outId with
-          | none => simp [hlu] at hOutIdNotNe
-          | some v =>
-            simp only [hlu, bne_iff_ne, ne_eq, Option.some.injEq, Decidable.not_not] at hOutIdNotNe
-            rw [hOutIdNotNe]
+        have hOutRel : isRelated relFinal (dagAneDesc aneProg hDag).outId cdesc.outId = true := by
+          cases hr : isRelated relFinal (dagAneDesc aneProg hDag).outId cdesc.outId
+          · dsimp only [cdesc] at hr; simp [hr] at hOutNotRel
+          · rfl
         have hOutDimEq : (dagAneDesc aneProg hDag).outDims = cdesc.outDims :=
           tensorDims_eq_of_not_bne_c2a hOutDimNotNe
         have hDim : dagAneOutDims aneProg hDag = coreDagOutDims g hCore := hOutDimEq
@@ -1011,8 +1085,8 @@ theorem validateCoreToAne_sound
                                 rw [dite_eq_left_of_eq_true (eq_true hcSh), hxsEq]
                                 exact congrArg some (surfaceOf_tensorValToTensor_eq hDimEqI cVal hcSh hcShA)
                               exact ⟨cVal, hcShA, hInpEq ▸ hcEnv, hInpEq ▸ hPresI, hxsEq, hSurfEq⟩
-                            -- Establish `MapMatchesCore m0 (initDagEnv (dagAneDesc aneProg hDag) xs) cEnvFinal`
-                            have hm0OfFn : m0 = List.ofFn fun i : Fin (dagAneDesc aneProg hDag).inputs.size =>
+                            -- Establish `RelMatchesCore rel0 (initDagEnv (dagAneDesc aneProg hDag) xs) cEnvFinal`
+                            have hrel0OfFn : rel0 = List.ofFn fun i : Fin (dagAneDesc aneProg hDag).inputs.size =>
                                 ((dagAneDesc aneProg hDag).inputs[i].id, (cdesc.inputs[i.val]'(by omega)).id) := by
                               rw [hm0Zip]
                               apply List.ext_getElem
@@ -1021,29 +1095,46 @@ theorem validateCoreToAne_sound
                                 simp only [List.getElem_map, List.getElem_zip, Array.getElem_toList,
                                   List.getElem_ofFn, Fin.getElem_fin]
                                 rfl
-                            have hMap0 : MapMatchesCore m0 (initDagEnv (dagAneDesc aneProg hDag) xs) cEnvFinal := by
-                              rw [hm0OfFn]
+                            -- Evaluate `dagAneDesc aneProg hDag` via `evalDagNodes_valid`
+                            have hAdescValid : (dagAneDesc aneProg hDag).Valid := dagAneDesc_valid aneProg hDag
+                            rcases hAdescValid with ⟨_, _, _, hAInNd, _, sEnvAne, hNodesV, _, hOutAne⟩
+                            have hAInNdOfFn : (List.ofFn fun i : Fin (dagAneDesc aneProg hDag).inputs.size =>
+                                (dagAneDesc aneProg hDag).inputs[i].id).Nodup := by
+                              have hEqList : (List.ofFn fun i : Fin (dagAneDesc aneProg hDag).inputs.size =>
+                                  (dagAneDesc aneProg hDag).inputs[i].id) =
+                                  (dagAneDesc aneProg hDag).inputs.toList.map (·.id) := by
+                                apply List.ext_getElem
+                                · simp
+                                · intro j hj1 hj2; simp
+                              rw [hEqList]; exact hAInNd
+                            have hRel0 : RelMatchesCore rel0 (initDagEnv (dagAneDesc aneProg hDag) xs) cEnvFinal := by
+                              rw [hrel0OfFn]
                               unfold initDagEnv
-                              apply mapMatchesCore_init_aux
+                              apply relMatchesCore_init_aux
                                 (fun i : Fin (dagAneDesc aneProg hDag).inputs.size => (dagAneDesc aneProg hDag).inputs[i])
                                 (fun i : Fin (dagAneDesc aneProg hDag).inputs.size => cdesc.inputs[i.val]'(by omega))
-                                xs cEnvFinal
+                                xs cEnvFinal hAInNdOfFn
                               intro i
                               obtain ⟨cVal, hsh, _, hFinal, hxsEq, _⟩ := hEachIn i
                               exact ⟨cVal, hsh, hFinal, fun ch r col => by rw [hxsEq]⟩
-                            -- Evaluate `dagAneDesc aneProg hDag` via `evalDagNodes_valid`
-                            have hAdescValid : (dagAneDesc aneProg hDag).Valid := dagAneDesc_valid aneProg hDag
-                            rcases hAdescValid with ⟨_, _, _, _, _, sEnvAne, hNodesV, _, hOutAne⟩
+                            have hDom0 : RelDomainIn (dagInputShapeEnv (dagAneDesc aneProg hDag).inputs.toList) rel0 := by
+                              rw [hrel0OfFn]
+                              intro p hp
+                              rw [List.mem_ofFn] at hp
+                              rcases hp with ⟨i, rfl⟩
+                              have hlu := lookupShape_dagInputShapeEnv_of_nodup hAInNd i.val (by simp)
+                              simp only [Array.getElem_toList] at hlu
+                              simp [hlu]
                             obtain ⟨vEnvFinal, hEvDag, hShapesOut⟩ :=
                               evalDagNodes_valid (initDagEnv_shapesMatch (dagAneDesc aneProg hDag) xs) hNodesV
                             obtain ⟨tOut, htOut⟩ := hShapesOut (dagAneDesc aneProg hDag).outId
                               (dagAneDesc aneProg hDag).outDims hOutAne
-                            have hMapFinal : MapMatchesCore mFinal vEnvFinal cEnvFinal :=
+                            have hRelFinal : RelMatchesCore relFinal vEnvFinal cEnvFinal :=
                               validateDagNodes_sound
                                 (fun cn hm => hSatCore cn (hCdescNodes ▸ hm))
-                                hMap0 hValNodes hEvDag
+                                hNodesV hDom0 hRel0 hValNodes hEvDag
                             obtain ⟨cOutVal, hOutSh, hOutEnv, hOutEq⟩ :=
-                              hMapFinal (dagAneDesc aneProg hDag).outId cdesc.outId hOutIdEq
+                              hRelFinal (dagAneDesc aneProg hDag).outId cdesc.outId hOutRel
                                 (dagAneDesc aneProg hDag).outDims tOut htOut
                             have hYEq : yVal = cOutVal := by
                               rw [hCdescOutId] at hOutEnv
