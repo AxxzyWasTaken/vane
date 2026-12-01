@@ -145,6 +145,37 @@ private def expectRejectedWith (label wantSubstr : String)
 private def containsSubstr (s sub : String) : Bool :=
   (s.splitOn sub).length > 1
 
+/-- Assert `Machine.runProgram` fails with an error containing `wantSubstr`. -/
+private def expectRunProgRejectedWith (label wantSubstr : String)
+    (hwx : ByteArray) (info : HwxInfo) (inSurfs : Array (Machine.Surface UInt16)) :
+    Except String Unit :=
+  match Machine.runProgram hwx info inSurfs with
+  | .ok _ => throw s!"{label}: expected Machine.runProgram rejection containing '{wantSubstr}', but got .ok"
+  | .error msg =>
+    if !containsSubstr msg wantSubstr then
+      throw s!"{label}: expected Machine.runProgram error containing '{wantSubstr}', got '{msg}'"
+    else
+      pure ()
+
+/-- Assert `Machine.runBytes` fails (optionally requiring `wantSubstr` when non-empty). -/
+private def expectRunBytesRejected (label : String) (hwx : ByteArray)
+    (inBytes : Array ByteArray) (wantSubstr : String := "") : Except String Unit :=
+  match Machine.runBytes hwx inBytes with
+  | .ok _ => throw s!"{label}: expected Machine.runBytes rejection, but got .ok"
+  | .error msg =>
+    if !wantSubstr.isEmpty && !containsSubstr msg wantSubstr then
+      throw s!"{label}: expected Machine.runBytes error containing '{wantSubstr}', got '{msg}'"
+    else
+      pure ()
+
+/-- Decode `resCfg.direct` for task `taskIdx` in a compiled HWX. -/
+private def decodeResDirectAt (cm : CompiledMachineProgram) (taskIdx : Nat) : Except String UInt32 := do
+  let text ← readSlice cm.hwx cm.info.textSection.offset.toNat cm.info.textSection.size.toNat
+  let tasks ← decodeTaskStream cm.info.target text
+  let some t := tasks[taskIdx]? | throw s!"missing task {taskIdx}"
+  let cfgWord ← Machine.reg t.writes regResCfg "resCfg"
+  decodeFieldChecked resCfgMultiLayout cfgWord "direct"
+
 /-- Check how many tasks read/write L2 vs BAR 3 scratch in a compiled HWX. -/
 private def countStorageDomains (cm : CompiledMachineProgram) :
     Except String (Array Nat × Array Nat) := do
@@ -276,6 +307,52 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
         }
       }
       checks := checks.push fun () => do let _ ← checkDagEndToEnd s!"{tgt.name}/2in-two-branch" twoBranchProg 23; pure ()
+
+      -- 2d. Read-read sharing on BOTH an input surface `add(x, x)` and an L2-resident intermediate `add(v, v)`
+      let selfShareProg : AneProgram := {
+        graph := {
+          target := tgt
+          inputs := #[(0, "x", ty)]
+          nodes := #[
+            { name := "in_self_add", op := .pe (.binary .add false) none, inputs := #[0, 0], outputs := #[(1, ty)] },
+            { name := "l2_self_add", op := .pe (.binary .add false) none, inputs := #[1, 1], outputs := #[(2, ty)] }
+          ]
+          outputs := #[2]
+        }
+        defaultPlacement := .l2
+      }
+      checks := checks.push fun () => do
+        let cm ← checkDagEndToEnd s!"{tgt.name}/self-add-in-and-l2" selfShareProg 37
+        let (l2Bases, _) ← countStorageDomains cm
+        if l2Bases.size != 1 then
+          throw s!"{tgt.name}/self-add-in-and-l2: expected 1 L2 intermediate, got {l2Bases.size}"
+
+      -- 2e. Boundary shapes (`C = 1`, `H = 1`) and multi-task `neAct .copy` at `taskId > 0` (`.neView`)
+      for (tag, bd) in #[
+        ("1x1x16", ({ c := 1, h := 1, w := 16 } : TensorDims)),
+        ("1x4x11", ({ c := 1, h := 4, w := 11 } : TensorDims)),
+        ("4x1x11", ({ c := 4, h := 1, w := 11 } : TensorDims))
+      ] do
+        let bty := mkTy bd
+        let boundaryCopyProg : AneProgram := {
+          graph := {
+            target := tgt
+            inputs := #[(0, "x", bty)]
+            nodes := #[
+              { name := "n0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, bty)] },
+              { name := "n1", op := .neAct (.act .copy) none 0, inputs := #[1], outputs := #[(2, bty)] }
+            ]
+            outputs := #[2]
+          }
+          defaultPlacement := .l2
+        }
+        checks := checks.push fun () => do
+          let cm ← checkDagEndToEnd s!"{tgt.name}/boundary-copy-{tag}" boundaryCopyProg 41
+          let text ← readSlice cm.hwx cm.info.textSection.offset.toNat cm.info.textSection.size.toNat
+          let decTasks ← decodeTaskStream cm.info.target text
+          let cls1 := Vane.Verify.classifyTask decTasks[1]!
+          if cls1 != .neView && cls1 != .neAct then
+            throw s!"{tgt.name}/boundary-copy-{tag}: expected .neView/.neAct at task 1, got {repr cls1}"
     runChecks parallel checks
   ))
 
@@ -336,7 +413,7 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
         if l2Bases.size != 3 || scratchBases.size != 2 then
           throw s!"{tgt.name}/6chain-mixed-l2-dram: expected 3 L2 & 2 scratch, got {l2Bases.size} L2, {scratchBases.size} scratch"
 
-      -- 3d. Automatic L2+BAR 3 spilling on a diamond whose long-lived edge exceeds 2 MiB L2
+      -- 3d. Automatic L2+BAR 3 spilling on a diamond whose live edges exceed 2 MiB L2 (with Machine.runBytes cross-check)
       let bigD : TensorDims := { c := 16, h := 128, w := 320 }
       let bigTy := mkTy bigD
       let autoSpillProg : AneProgram := {
@@ -353,13 +430,51 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
         defaultPlacement := .auto
       }
       checks := checks.push fun () => do
-        let (_, cm) ← compileAneProgram autoSpillProg .off true
-        if cm.verifySummary.total != 3 then
-          throw s!"{tgt.name}/auto-spill: expected total=3, got {cm.verifySummary.total}"
+        let cm ← checkDagEndToEnd s!"{tgt.name}/auto-spill" autoSpillProg 43
         let (_, scratchBases) ← countStorageDomains cm
         if scratchBases.isEmpty then
           throw s!"{tgt.name}/auto-spill: expected BAR 3 scratch spilling under auto placement"
-        validateDagHwx autoSpillProg cm.hwx cm.info
+
+    -- 3e. Multi-task staged (`direct = 0`) PE DAG on H16 (`10000x2x88` triggers k=5, lastStrip=24, direct=0)
+    checks := checks.push fun () => do
+      let stD : TensorDims := { c := 10000, h := 2, w := 88 }
+      let stTy := mkTy stD
+      let stagedPeDag : AneProgram := {
+        graph := {
+          target := .h16
+          inputs := #[(0, "x", stTy)]
+          nodes := #[
+            { name := "n0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, stTy)] },
+            { name := "n1", op := .pe (.binary .add false) none, inputs := #[0, 1], outputs := #[(2, stTy)] }
+          ]
+          outputs := #[2]
+        }
+        defaultPlacement := .dram
+      }
+      let (_, cmSt) ← compileAneProgram stagedPeDag .off true
+      if cmSt.verifySummary.total != 2 then
+        throw s!"h16/staged-pe-dag: expected total=2, got {cmSt.verifySummary.total}"
+      let d1 ← decodeResDirectAt cmSt 1
+      if d1 != 0 then
+        throw s!"h16/staged-pe-dag: expected task 1 resCfg.direct = 0 (staged), got {d1}"
+      validateDagHwx stagedPeDag cmSt.hwx cmSt.info
+      -- Also verify small multi-task NE Act staged hint (`shPref=3, direct=false`) end-to-end
+      let stNeD : TensorDims := { c := 4, h := 4, w := 40 }
+      let stNeTy := mkTy stNeD
+      let stNeHint : NeActTilePlan := { logNE := 0, f := 0, fat := 0, shPref := 3, shMax := 3, tileHeight := 2 }
+      let stagedNeDag : AneProgram := {
+        graph := {
+          target := .h16
+          inputs := #[(0, "x", stNeTy)]
+          nodes := #[
+            { name := "n0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, stNeTy)] },
+            { name := "n1", op := .neAct (.act (.lut .sign)) (some stNeHint) 0, inputs := #[1], outputs := #[(2, stNeTy)] }
+          ]
+          outputs := #[2]
+        }
+        defaultPlacement := .l2
+      }
+      let _ ← checkDagEndToEnd "h16/staged-ne-hint-dag" stagedNeDag 47
     runChecks parallel checks
   ))
 
@@ -407,6 +522,28 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
       throw "convDag must not satisfy DagAneProgram"
     let (_, cmConv) ← compileAneProgram convDag .off true
     validateDagHwx convDag cmConv.hwx cmConv.info
+
+    -- Non-fp16 dtypes (`f32`, `u8`) must NOT satisfy `DagAneProgram`
+    let f32Ty : TensorType := { shape := #[1, d.c, d.h, d.w], dtype := .f32 }
+    let u8Ty : TensorType := { shape := #[1, d.c, d.h, d.w], dtype := .u8 }
+    let f32Dag : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", f32Ty)]
+        nodes := #[{ name := "n0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, f32Ty)] }]
+        outputs := #[1]
+      }
+    }
+    let u8OutDag : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", ty)]
+        nodes := #[{ name := "n0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, u8Ty)] }]
+        outputs := #[1]
+      }
+    }
+    if DagAneProgram f32Dag then throw "f32Dag must not satisfy DagAneProgram"
+    if DagAneProgram u8OutDag then throw "u8OutDag must not satisfy DagAneProgram"
   ))
 
   -- 5. Negative tamper tests with specific expected error substrings
@@ -568,6 +705,217 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
       ident := some "vane"
     }
     expectRejectedWith "extra trailing task" "expected 2 tasks, got 3" progA threeEmit.hwx threeEmit.info
+
+    -- Prepare input surface & bytes for `Machine.runProgram` / `Machine.runBytes` checks on `d`
+    let xSurf := surfaceOf d (mkU16Tensor d 7)
+    let xBytes := bytesOfSurface xSurf
+
+    -- 5o. Finding 1: DMA `src1Stage` colliding with a live L2 resident value (Fixture B task 1
+    --     `regSrc1Base := task 0 regResBase`). BOTH `validateDagHwx` and `Machine.runBytes` MUST reject!
+    let b1Src1StageOff ← findRegFileOffsetAt cmB.hwx cmB.info 1 regSrc1Base
+    let src1StageOvHwx ← putU32LE cmB.hwx b1Src1StageOff b0Base
+    let src1StageOvInfo ← validateHwx src1StageOvHwx
+    expectRejectedWith "DMA src1Stage overlaps live L2 value" "overlaps live value 1"
+      progB src1StageOvHwx src1StageOvInfo
+    expectRunProgRejectedWith "DMA src1Stage overlaps live L2 value" "holds no value"
+      src1StageOvHwx src1StageOvInfo #[xSurf]
+    expectRunBytesRejected "DMA src1Stage overlaps live L2 value" src1StageOvHwx #[xBytes] "holds no value"
+
+    -- 5p. Finding 1: DMA `resStage` colliding with a live L2 resident value read by the same task
+    --     (Fixture B task 2 `regResBase := task 1 regResBase`). BOTH `validateDagHwx` and `Machine.runBytes` MUST reject!
+    let b1Base ← readU32LE cmB.hwx b1ResOff
+    let b2ResStageOff ← findRegFileOffsetAt cmB.hwx cmB.info 2 regResBase
+    let resStageOvHwx ← putU32LE cmB.hwx b2ResStageOff b1Base
+    expectRejectedWith "DMA resStage overlaps live L2 src2" "overlapping intra-task L2 ranges"
+      progB resStageOvHwx cmB.info
+    expectRunProgRejectedWith "DMA resStage overlaps live L2 src2" "overlapping intra-task L2 ranges"
+      resStageOvHwx cmB.info #[xSurf]
+    expectRunBytesRejected "DMA resStage overlaps live L2 src2" resStageOvHwx #[xBytes]
+
+    -- Fixture D: 4-task chain for same-task source/result overlap tests (Finding 2)
+    let progD_L2 : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", ty)]
+        nodes := #[
+          { name := "t0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, ty)] },
+          { name := "t1", op := .pe (.unary .square) none, inputs := #[1], outputs := #[(2, ty)] },
+          { name := "t2", op := .neAct (.act .relu) none 0, inputs := #[2], outputs := #[(3, ty)] },
+          { name := "t3", op := .pe (.unary .abs) none, inputs := #[3], outputs := #[(4, ty)] }
+        ]
+        outputs := #[4]
+      }
+      defaultPlacement := .l2
+    }
+    let (_, cmDL2) ← compileAneProgram progD_L2 .off true
+
+    -- 5q. Finding 2: Same-task source/result overlap in L2: delta 0 AND delta +64
+    let d1SrcOff ← findRegFileOffsetAt cmDL2.hwx cmDL2.info 1 regSrc1Base
+    let d1ResOff ← findRegFileOffsetAt cmDL2.hwx cmDL2.info 1 regResBase
+    let d1SrcBase ← readU32LE cmDL2.hwx d1SrcOff
+    let sameL2Delta0 ← putU32LE cmDL2.hwx d1ResOff d1SrcBase
+    expectRejectedWith "same-task L2 src/res overlap delta 0" "overlapping same-task source"
+      progD_L2 sameL2Delta0 cmDL2.info
+    expectRunProgRejectedWith "same-task L2 src/res overlap delta 0" "overlapping same-task source"
+      sameL2Delta0 cmDL2.info #[xSurf]
+    expectRunBytesRejected "same-task L2 src/res overlap delta 0" sameL2Delta0 #[xBytes]
+
+    let sameL2Delta64 ← putU32LE cmDL2.hwx d1ResOff (d1SrcBase + 64)
+    expectRejectedWith "same-task L2 src/res overlap delta +64" "overlapping same-task source"
+      progD_L2 sameL2Delta64 cmDL2.info
+    expectRunProgRejectedWith "same-task L2 src/res overlap delta +64" "overlapping same-task source"
+      sameL2Delta64 cmDL2.info #[xSurf]
+    expectRunBytesRejected "same-task L2 src/res overlap delta +64" sameL2Delta64 #[xBytes]
+
+    -- 5r. Finding 2: Same-task source/result overlap in BAR 3 scratch (delta 0)
+    let progD_Sc : AneProgram := { progD_L2 with defaultPlacement := .dram }
+    let (_, cmDSc) ← compileAneProgram progD_Sc .off true
+    let sc1SrcOff ← findRegFileOffsetAt cmDSc.hwx cmDSc.info 1 regSrc1BaseLo
+    let sc1ResOff ← findRegFileOffsetAt cmDSc.hwx cmDSc.info 1 regResBaseLo
+    let sc1SrcBase ← readU32LE cmDSc.hwx sc1SrcOff
+    let sameScDelta0 ← putU32LE cmDSc.hwx sc1ResOff sc1SrcBase
+    expectRejectedWith "same-task scratch src/res overlap delta 0" "overlapping same-task source"
+      progD_Sc sameScDelta0 cmDSc.info
+    expectRunProgRejectedWith "same-task scratch src/res overlap delta 0" "overlapping same-task source"
+      sameScDelta0 cmDSc.info #[xSurf]
+    expectRunBytesRejected "same-task scratch src/res overlap delta 0" sameScDelta0 #[xBytes]
+
+    -- 5s. Shifted partial overlap (+64) against a live L2 value (Fixture B task 1 `regResBase := b0Base + 64`)
+    let shiftOvL2Hwx ← putU32LE cmB.hwx b1ResOff (b0Base + 64)
+    expectRejectedWith "shifted partial L2 overlap (+64)" "overlaps live value 1"
+      progB shiftOvL2Hwx cmB.info
+
+    -- 5t. Reading a pruned / non-live value: tamper task 2 `regSrc1Base` to task 0's pruned base (`v1`),
+    --     plus direct `validateDagNodeTask` rejection when `inId` is absent from `loc`.
+    let d0ResBase ← readU32LE cmDL2.hwx (← findRegFileOffsetAt cmDL2.hwx cmDL2.info 0 regResBase)
+    let d2SrcOff ← findRegFileOffsetAt cmDL2.hwx cmDL2.info 2 regSrc1Base
+    let prunedSrcHwx ← putU32LE cmDL2.hwx d2SrcOff d0ResBase
+    expectRejectedWith "reading pruned L2 slot" "source port region mismatch"
+      progD_L2 prunedSrcHwx cmDL2.info
+    let outsA := cmA.info.surfaces.filter (·.direction == .output)
+    let textD ← readSlice cmDL2.hwx cmDL2.info.textSection.offset.toNat cmDL2.info.textSection.size.toNat
+    let decD ← decodeTaskStream cmDL2.info.target textD
+    match validateDagNodeTask cmDL2.hwx cmDL2.info outsA[0]! 4 2 (.unary 99 3 d .peAbs) decD[2]! [] with
+    | .ok _ => throw "non-live input ValueId: expected rejection, got .ok"
+    | .error msg =>
+      if !containsSubstr msg "is not live" then
+        throw s!"non-live input ValueId: expected 'is not live', got '{msg}'"
+
+    -- 5u. Wrong PE op at taskId > 0 (Fixture B task 1 `square` tampered to `abs`)
+    let b1OpOff ← findRegFileOffsetAt cmB.hwx cmB.info 1 regPeOp
+    let badOpTask1 ← putU32LE cmB.hwx b1OpOff peOpAbsValue
+    expectRejectedWith "wrong PE op at task 1" "expected peOp square"
+      progB badOpTask1 (← validateHwx badOpTask1)
+
+    -- 5v. Chain-constant mismatch at taskId > 0
+    let chainDag : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", ty)]
+        nodes := #[
+          { name := "n0", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, ty)] },
+          { name := "n1", op := .pe (.unary (.chain none (some 0x3c00) none)) none, inputs := #[1], outputs := #[(2, ty)] }
+        ]
+        outputs := #[2]
+      }
+      defaultPlacement := .l2
+    }
+    let (_, cmChain) ← compileAneProgram chainDag .off true
+    let biasOff ← findRegFileOffsetAt cmChain.hwx cmChain.info 1 regPeBias
+    let badBiasHwx ← putU32LE cmChain.hwx biasOff (f16ToF32Bits 0x4000)
+    expectRejectedWith "chain constant mismatch" "peBias"
+      chainDag badBiasHwx (← validateHwx badBiasHwx)
+
+    -- 5w. NE `relu`/`lut` flag mismatch (Fixture A task 1 `relu6`: flip lut=0, relu=1)
+    let neOpOff ← findRegFileOffsetAt cmA.hwx cmA.info 1 regNeOp
+    let badNeOpW ← encodeWord neActOpLayout #[("noShift", 1), ("relu", 1), ("lut", 0)]
+    let badNeOpHwx ← putU32LE cmA.hwx neOpOff badNeOpW
+    expectRejectedWith "NE relu/lut flag mismatch" "expected neOp (lut=1, relu=0)"
+      progA badNeOpHwx cmA.info
+
+    -- 5x. Duplicate register write (retarget task 0 `regPeOp` record header to `regWin`)
+    let dupHdrOff := peOpOff - 4
+    let oldDupHdr ← readU32LE cmA.hwx dupHdrOff
+    let dupHdr : UInt32 := (oldDupHdr &&& 0xffff0000) ||| (regWin / 4).toUInt32
+    let dupRegHwx ← putU32LE cmA.hwx dupHdrOff dupHdr
+    expectRejectedWith "duplicate register write" "duplicate register write"
+      progA dupRegHwx cmA.info
+
+    -- 5y. Swapped input surfaces on a 2-input program
+    let twoInProg : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", ty), (1, "y", ty)]
+        nodes := #[
+          { name := "n0", op := .pe (.binary .sub false) none, inputs := #[0, 1], outputs := #[(2, ty)] },
+          { name := "n1", op := .neAct (.act .relu) none 0, inputs := #[2], outputs := #[(3, ty)] }
+        ]
+        outputs := #[3]
+      }
+      defaultPlacement := .l2
+    }
+    let (_, cmTwoIn) ← compileAneProgram twoInProg .off true
+    let inSurfsTwo := cmTwoIn.info.surfaces.filter (·.direction == .input)
+    let swappedInInfo : HwxInfo := {
+      cmTwoIn.info with
+      surfaces := cmTwoIn.info.surfaces.map fun s =>
+        if s.direction == .input then
+          if s.sect.addr == inSurfsTwo[0]!.sect.addr then inSurfsTwo[1]! else inSurfsTwo[0]!
+        else s
+    }
+    expectRejectedWith "swapped input surfaces" "source 1 port region mismatch"
+      twoInProg cmTwoIn.hwx swappedInInfo
+
+    -- 5z. Input and output span mismatch
+    let badInSpanInfo : HwxInfo := {
+      cmA.info with
+      surfaces := cmA.info.surfaces.map fun s =>
+        if s.direction == .input then { s with span := s.span + 64 } else s
+    }
+    expectRejectedWith "input surface span mismatch" "input surface"
+      progA cmA.hwx badInSpanInfo
+
+    let badOutSpanInfo : HwxInfo := {
+      cmA.info with
+      surfaces := cmA.info.surfaces.map fun s =>
+        if s.direction == .output then
+          { s with span := s.span + 64, sect := { s.sect with size := s.sect.size + 64 } }
+        else s
+    }
+    expectRejectedWith "output surface span mismatch" "output surface span"
+      progA cmA.hwx badOutSpanInfo
+
+    -- 5aa. L2 range past 2 MiB (`regResBase := 0x1fffc0`)
+    let a0ResBaseOff ← findRegFileOffsetAt cmA.hwx cmA.info 0 regResBase
+    let oobL2Hwx ← putU32LE cmA.hwx a0ResBaseOff 0x1fffc0
+    expectRejectedWith "L2 range past 2 MiB" "exceeds L2 capacity"
+      progA oobL2Hwx cmA.info
+
+    -- 5ab. Scratch range out of bounds (`regResBaseLo := sc.size`)
+    let some scSecC := cmC.info.scratchSection | throw "missing scratch section in cmC"
+    let oobScHwx ← putU32LE cmC.hwx c0ResOff scSecC.size.toUInt32
+    expectRejectedWith "scratch range out of bounds" "exceeds scratch size"
+      progC oobScHwx cmC.info
+
+    -- 5ac. Broadcast-dims mismatch (tamper `regPeBcast` on a broadcast DAG)
+    let bcastTy := mkTy { c := 4, h := 1, w := 1 }
+    let bcastDag : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", ty), (1, "b", bcastTy)]
+        nodes := #[
+          { name := "n0", op := .pe (.binary .add false) none, inputs := #[0, 1], outputs := #[(2, ty)] },
+          { name := "n1", op := .neAct (.act .relu) none 0, inputs := #[2], outputs := #[(3, ty)] }
+        ]
+        outputs := #[3]
+      }
+      defaultPlacement := .l2
+    }
+    let (_, cmBcast) ← compileAneProgram bcastDag .off true
+    let bcastOff ← findRegFileOffsetAt cmBcast.hwx cmBcast.info 0 regPeBcast
+    let badBcastHwx ← putU32LE cmBcast.hwx bcastOff 0
+    expectRejectedWith "broadcast dims mismatch" "broadcast dims"
+      bcastDag badBcastHwx cmBcast.info
   ))
 
   runTasks parallel tasks

@@ -626,7 +626,22 @@ instance : Fp16Codec UInt16 where
   ofF16 := id
   toF16 := id
 
-/-! ## Multi-task machine model (PE + NE Act over Input/Output Surfaces, L2 SRAM, and BAR 3 Scratch) -/
+/-! ## Multi-task machine model (PE + NE Act over Input/Output Surfaces, L2 SRAM, and BAR 3 Scratch)
+
+### Model Assumptions & Scope
+- `runProgram` executes decoded tasks sequentially in task-stream order without modelling
+  inter-task wait/handoff bits, `depKind`/`depDist`, `liveL2Mask`, or task headers; those
+  synchronization and framing invariants remain verified independently by `Vane.Verify`.
+- DMA-mode ports (`portModeDma`) still stage tiles through L2 SRAM on hardware (`src1Stage`,
+  `src2Stage`, `resStage`). `stepOneSrc` and `stepTwoSrc` decode those exact L2 staging
+  footprints (matching `Vane.Verify`), enforce intra-task L2 write disjointness (allowing
+  read-read sharing such as `add(v, v)`), reject same-task source/result overlaps in any
+  shared memory target (L2, BAR 3 scratch, or output surface), and poison every DMA staging
+  range in `ProgState.l2` to `none`.
+- Standalone `neAct .copy` in multi-task streams emits the standard task header word 4 and
+  classifies as `.neView` (rather than `.neAct`); `stepTask` accepts both `.neAct` and
+  `.neView` while `neCommonLayout` rejects transpose bits (`kind != 0`).
+-/
 
 /-- ANE L2 SRAM capacity in bytes (2 MiB, matching `Vane.Verify`). -/
 def l2CapacityBytes : Nat := 0x200000
@@ -709,13 +724,158 @@ structure ProgState where
   l2 : Surface UInt16
   scratch : Surface UInt16
 
-/-- Write a `c × h × w` region through `p` into `buf`, preserving every cell outside `p.coordOf`. -/
+/-- Write a `c × h × w` region through `p` into `buf`, clearing non-coordinate padding cells
+    inside `[p.base, p.base + ext)` to `none` (matching 64-byte hardware DMA line writes) and
+    preserving every cell outside `[p.base, p.base + ext)`. -/
 def writeRegion (buf : Surface UInt16) (p : MemPort) (c h w ext : Nat)
     (val : Nat → Nat → Nat → Option UInt16) : Surface UInt16 :=
   Array.ofFn (n := max buf.size ((p.base + ext) / 2)) fun i =>
     match p.coordOf c h w (2 * i.val) with
     | some (ch, y, x) => val ch y x
-    | none => buf.getD i.val none
+    | none =>
+      if p.base ≤ 2 * i.val ∧ 2 * i.val < p.base + ext then none
+      else buf.getD i.val none
+
+/-- Half-open byte range `[lo, hi)` inside ANE L2 SRAM. -/
+structure L2Range where
+  lo : Nat
+  hi : Nat
+  deriving Repr, BEq, DecidableEq
+
+/-- `true` iff two half-open L2 byte ranges `[a.lo, a.hi)` and `[b.lo, b.hi)` are disjoint. -/
+def L2Range.disjoint (a b : L2Range) : Bool :=
+  a.hi <= b.lo || b.hi <= a.lo
+
+/-- An intra-task L2 SRAM access (either a resident read/write or a DMA staging write). -/
+structure L2Access where
+  range : L2Range
+  isWrite : Bool
+  deriving Repr, BEq, DecidableEq
+
+/-- Poison every fp16 cell in `[lo, hi)` to `none`, modelling DMA L2 staging clobbers. -/
+def poisonRange (buf : Surface UInt16) (lo hi : Nat) : Surface UInt16 :=
+  Array.ofFn (n := buf.size) fun i =>
+    if lo ≤ 2 * i.val ∧ 2 * i.val < hi then none
+    else buf.getD i.val none
+
+/-- Poison a sequence of DMA L2 staging ranges in `buf`. -/
+def poisonRanges (buf : Surface UInt16) : List L2Range → Surface UInt16
+  | [] => buf
+  | r :: rs => poisonRanges (poisonRange buf r.lo r.hi) rs
+
+/-- `true` iff two `MemTarget`s refer to the same underlying hardware memory buffer. -/
+def memTargetsAlias : MemTarget → MemTarget → Bool
+  | .l2, .l2 => true
+  | .scratch _, .scratch _ => true
+  | .outputSurf a1 _, .outputSurf a2 _ => a1 == a2
+  | .inputSurf a1 _, .inputSurf a2 _ => a1 == a2
+  | _, _ => false
+
+/-- Reject same-task overlap between a source region and result region in the same memory target. -/
+def checkSrcDstDisjoint (src : MemRegion) (sc sh sw : Nat) (dst : MemRegion) (dc dh dw : Nat)
+    (label : String) : Except String Unit :=
+  if memTargetsAlias src.target dst.target then
+    let sLo := src.port.base
+    let sHi := sLo + src.port.extent sc sh sw
+    let dLo := dst.port.base
+    let dHi := dLo + dst.port.extent dc dh dw
+    if dHi <= sLo || sHi <= dLo then .ok ()
+    else .error s!"{label}: overlapping same-task source [{sLo}, {sHi}) and result [{dLo}, {dHi})"
+  else .ok ()
+
+/-- Decode tile height `TH` and require `1 ≤ th ≤ h`. -/
+def decodeTh (ws : Array DecodedWrite) (h : Nat) : Except String Nat := do
+  let th := (← decodeFieldChecked (dim16Layout "TH") (← reg ws regTH "TH") "val").toNat
+  if th == 0 || th > h then
+    .error s!"invalid tile height TH={th} for H={h}"
+  pure th
+
+/-- Validate a DMA L2 staging range `[lo, lo + size)`: 64B-aligned, non-empty, within 2 MiB L2. -/
+def checkStageRange (lo size : Nat) (label : String) : Except String L2Range := do
+  let hi := lo + size
+  if lo % 64 != 0 then
+    .error s!"{label}: L2 staging base {lo} is not 64-byte aligned"
+  if !(lo < hi) then
+    .error s!"{label}: L2 staging range [{lo}, {hi}) is empty"
+  if hi > l2CapacityBytes then
+    .error s!"{label}: L2 staging range [{lo}, {hi}) exceeds L2 capacity {l2CapacityBytes}"
+  pure { lo := lo, hi := hi }
+
+/-- Decode the L2 staging range of a source port (`none` if L2-resident; `some [lo, hi)` if DMA). -/
+def decodeSrcStage (ws : Array DecodedWrite) (isNeAct : Bool) (src : MemRegion)
+    (sh th l2BaseAddr l2RowAddr : Nat) (label : String) : Except String (Option L2Range) :=
+  match src.target with
+  | .l2 => pure none
+  | _ => do
+    let lo := (← reg ws l2BaseAddr s!"{label} L2 staging base").toNat
+    let row := (← reg ws l2RowAddr s!"{label} L2 staging row stride").toNat
+    let size := (if isNeAct then th else if sh > 1 then th else 1) * row
+    some <$> checkStageRange lo size label
+
+/-- Decode the L2 staging range of a result port (`none` if L2-resident; `some [lo, hi)` if DMA). -/
+def decodeResStage (ws : Array DecodedWrite) (isNeAct : Bool) (dst : MemRegion)
+    (c w th : Nat) (label : String) : Except String (Option L2Range) :=
+  match dst.target with
+  | .l2 => pure none
+  | _ => do
+    let cfgWord ← reg ws regResCfg "resCfg"
+    let direct ← decodeFieldChecked resCfgMultiLayout cfgWord "direct"
+    let lo := (← reg ws regResBase s!"{label} L2 staging base").toNat
+    let size ←
+      if direct == 1 then
+        if isNeAct then
+          let f := (← decodeFieldChecked neCommonLayout (← reg ws regNeCommon "neCommon") "F").toNat
+          let fat := (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "fat").toNat
+          pure (((1 : Nat) <<< (f + fat)) * 512)
+        else
+          let k := (← decodeFieldChecked peTileLayout (← reg ws regPeTile "peTile") "k").toNat
+          let stripW := (1 : Nat) <<< k
+          let expDrow := 2 * min (alignUp w 8) (max stripW 32)
+          pure (alignUp (max 2048 (min (c * expDrow * th) (4 * expDrow * th))) 64)
+      else
+        let row := (← reg ws regResRowStride s!"{label} L2 staging row stride").toNat
+        pure (th * row)
+    some <$> checkStageRange lo size label
+
+/-- Convert a `MemRegion` to an `L2Access` iff it targets `.l2`. -/
+def l2AccessOfRegion (r : MemRegion) (c h w : Nat) (isWrite : Bool) : Option L2Access :=
+  match r.target with
+  | .l2 => some { range := { lo := r.port.base, hi := r.port.base + r.port.extent c h w }, isWrite := isWrite }
+  | _ => none
+
+/-- Collect intra-task L2 accesses for a one-source task (resident ports + DMA staging writes). -/
+def oneSrcL2Accesses (src dst : MemRegion) (c h w : Nat)
+    (srcStage? dstStage? : Option L2Range) : List L2Access :=
+  (l2AccessOfRegion src c h w false).toList ++
+  (srcStage?.map fun r => { range := r, isWrite := true : L2Access }).toList ++
+  (l2AccessOfRegion dst c h w true).toList ++
+  (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList
+
+/-- Collect intra-task L2 accesses for a two-source task (resident ports + DMA staging writes). -/
+def twoSrcL2Accesses (src1 : MemRegion) (c1 h1 w1 : Nat) (src2 : MemRegion) (c2 h2 w2 : Nat)
+    (dst : MemRegion) (c h w : Nat)
+    (src1Stage? src2Stage? dstStage? : Option L2Range) : List L2Access :=
+  (l2AccessOfRegion src1 c1 h1 w1 false).toList ++
+  (src1Stage?.map fun r => { range := r, isWrite := true : L2Access }).toList ++
+  (l2AccessOfRegion src2 c2 h2 w2 false).toList ++
+  (src2Stage?.map fun r => { range := r, isWrite := true : L2Access }).toList ++
+  (l2AccessOfRegion dst c h w true).toList ++
+  (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList
+
+/-- Verify `a` does not overlap any write-conflicting access in `rest` (read-read sharing allowed). -/
+def checkL2Pairwise (a : L2Access) : List L2Access → Except String Unit
+  | [] => .ok ()
+  | b :: rest => do
+    if (a.isWrite || b.isWrite) && !a.range.disjoint b.range then
+      .error s!"overlapping intra-task L2 ranges [{a.range.lo}, {a.range.hi}) and [{b.range.lo}, {b.range.hi})"
+    checkL2Pairwise a rest
+
+/-- Verify pairwise intra-task L2 disjointness across all write-involving access pairs. -/
+def checkIntraTaskL2 : List L2Access → Except String Unit
+  | [] => .ok ()
+  | a :: rest => do
+    checkL2Pairwise a rest
+    checkIntraTaskL2 rest
 
 /-- Read the fp16 cell buffer corresponding to `target`. -/
 def ProgState.readBuf (st : ProgState) : MemTarget → Except String (Surface UInt16)
@@ -885,11 +1045,12 @@ def peF16Binary (op : BinaryOp) (a b : UInt16) : UInt16 :=
   F16Exact.round16 (op.apply (F16Exact.ofBits a) (F16Exact.ofBits b))
 
 /-- Step a one-source task (PE unary/chain or standalone NE activation) on `ProgState`. -/
-def stepOneSrc (info : HwxInfo) (ws : Array DecodedWrite) (known : List Nat)
+def stepOneSrc (info : HwxInfo) (ws : Array DecodedWrite) (known : List Nat) (isNeAct : Bool)
     (f : UInt16 → UInt16) (st : ProgState) : Except String ProgState := do
   if let some w := ws.find? (fun w => !known.contains w.byteAddr) then
     unsupported s!"register {toHex w.byteAddr} outside the one-source register set"
   let (c, h, w) ← decodeDims ws
+  let th ← decodeTh ws h
   if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
     if s2.value != src2CfgValue then unsupported "enabled second source port"
   let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
@@ -897,11 +1058,16 @@ def stepOneSrc (info : HwxInfo) (ws : Array DecodedWrite) (known : List Nat)
     regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
     c h w "source port"
   let dst ← decodeResMemPort info ws c h w "result port"
+  checkSrcDstDisjoint src c h w dst c h w "one-source task"
+  let srcStage? ← decodeSrcStage ws isNeAct src h th regSrc1Base regSrc1RowStride "source port"
+  let dstStage? ← decodeResStage ws isNeAct dst c w th "result port"
+  checkIntraTaskL2 (oneSrcL2Accesses src dst c h w srcStage? dstStage?)
   let srcBuf ← st.readBuf src.target
   let read (ch y x : Nat) : Option UInt16 := srcBuf.getD (src.port.offset ch y x / 2) none
   if !allCoords c h w (fun ch y x => (read ch y x).isSome) then
     .error "input element read by the task holds no value"
-  st.writeBuf dst.target dst.port c h w fun ch y x => (read ch y x).map f
+  let st' ← st.writeBuf dst.target dst.port c h w fun ch y x => (read ch y x).map f
+  pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }
 
 /-- Step a two-source PE binary broadcast task on `ProgState`. -/
 def stepTwoSrc (info : HwxInfo) (ws : Array DecodedWrite) (st : ProgState) :
@@ -914,6 +1080,7 @@ def stepTwoSrc (info : HwxInfo) (ws : Array DecodedWrite) (st : ProgState) :
   if let some w := ws.find? (fun w => !binaryRegs.contains w.byteAddr) then
     unsupported s!"register {toHex w.byteAddr} outside the two-source PE register set"
   let (c, h, w) ← decodeDims ws
+  let th ← decodeTh ws h
   let bcast ← reg ws regPeBcast "peBcast"
   let (c1, h1, w1) ← srcDims bcast "src1" c h w
   let (c2, h2, w2) ← srcDims bcast "src2" c h w
@@ -926,6 +1093,12 @@ def stepTwoSrc (info : HwxInfo) (ws : Array DecodedWrite) (st : ProgState) :
     regSrc2Fmt regSrc2BaseLo regSrc2BaseHi regSrc2DmaRowStride regSrc2DmaPlaneStride
     c2 h2 w2 "source 2 port"
   let dst ← decodeResMemPort info ws c h w "result port"
+  checkSrcDstDisjoint src1 c1 h1 w1 dst c h w "two-source task (src1)"
+  checkSrcDstDisjoint src2 c2 h2 w2 dst c h w "two-source task (src2)"
+  let src1Stage? ← decodeSrcStage ws false src1 h1 th regSrc1Base regSrc1RowStride "source 1 port"
+  let src2Stage? ← decodeSrcStage ws false src2 h2 th regSrc2Base regSrc2RowStride "source 2 port"
+  let dstStage? ← decodeResStage ws false dst c w th "result port"
+  checkIntraTaskL2 (twoSrcL2Accesses src1 c1 h1 w1 src2 c2 h2 w2 dst c h w src1Stage? src2Stage? dstStage?)
   let buf1 ← st.readBuf src1.target
   let buf2 ← st.readBuf src2.target
   let read1 (ch y x : Nat) : Option UInt16 :=
@@ -934,8 +1107,9 @@ def stepTwoSrc (info : HwxInfo) (ws : Array DecodedWrite) (st : ProgState) :
     buf2.getD (src2.port.offset (bcastIdx c2 ch) (bcastIdx h2 y) (bcastIdx w2 x) / 2) none
   if !allCoords c h w (fun ch y x => (read1 ch y x).isSome && (read2 ch y x).isSome) then
     .error "input element read by the task holds no value"
-  st.writeBuf dst.target dst.port c h w fun ch y x =>
+  let st' ← st.writeBuf dst.target dst.port c h w fun ch y x =>
     (read1 ch y x).bind fun a => (read2 ch y x).map fun b => peF16Binary op a b
+  pure { st' with l2 := poisonRanges st'.l2 (src1Stage?.toList ++ src2Stage?.toList ++ dstStage?.toList) }
 
 /-- Execute one decoded PE or standalone NE activation task on `ProgState`. -/
 def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
@@ -954,10 +1128,10 @@ def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
         let scale ← chainConst (α := F16Exact) ws regPeScale "peScale"
         if inScale.isNone && bias.isNone && scale.isNone then
           .error "PE chain task without a constant"
-        stepOneSrc info ws chainRegs (peF16Chain inScale bias scale) st
+        stepOneSrc info ws chainRegs false (peF16Chain inScale bias scale) st
       | some w =>
-        if w.value == peOpAbsValue then stepOneSrc info ws knownRegs (peF16Unary .abs) st
-        else if w.value == peOpSquareValue then stepOneSrc info ws knownRegs (peF16Unary .square) st
+        if w.value == peOpAbsValue then stepOneSrc info ws knownRegs false (peF16Unary .abs) st
+        else if w.value == peOpSquareValue then stepOneSrc info ws knownRegs false (peF16Unary .square) st
         else unsupported s!"peOp {toHex w.value.toNat}"
   | .neAct | .neView =>
     if (← decodeFieldChecked dwGroupsLayout (← reg ws regDwGroups "dwGroups") "perGroupIn") != 1 then
@@ -978,12 +1152,12 @@ def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
     if (← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val") != fp16OneBits then
       unsupported "NE activation pre-LUT scale != 1.0"
     if lut == 0 && relu == 0 then
-      stepOneSrc info ws neActRegs neNorm st
+      stepOneSrc info ws neActRegs true neNorm st
     else if lut == 0 && relu == 1 then
-      stepOneSrc info ws neActRegs neRelu st
+      stepOneSrc info ws neActRegs true neRelu st
     else if lut == 1 && relu == 0 then
       let pwl ← decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
-      stepOneSrc info ws neActLutRegs pwl.eval st
+      stepOneSrc info ws neActLutRegs true pwl.eval st
     else
       unsupported "NE activation neOp mode"
   | _ => unsupported "task is neither a PE elementwise task nor a standalone NE activation task"

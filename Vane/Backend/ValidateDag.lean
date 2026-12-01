@@ -109,7 +109,7 @@ def regionDisjointFromWrite (resReg : Machine.MemRegion) (resDims : TensorDims)
     let liveHi := liveLo + liveReg.port.extent liveDims.c liveDims.h liveDims.w
     resHi <= liveLo || liveHi <= resLo
 
-/-- Check that a write to `(resReg, resDims)` is disjoint from every surviving live binding. -/
+/-- Check that a write to `(resReg, resDims)` is disjoint from every live binding in `loc`. -/
 def checkDisjointAll (resReg : Machine.MemRegion) (resDims : TensorDims) (taskId : Nat) :
     LiveLocMap → Except String Unit
   | [] => .ok ()
@@ -118,16 +118,42 @@ def checkDisjointAll (resReg : Machine.MemRegion) (resDims : TensorDims) (taskId
       s!"DAG validator (task {taskId}): result region overlaps live value {v}"
     checkDisjointAll resReg resDims taskId rest
 
-/-- Validate a one-source task's register allowlist, dimensions, disabled `src2Cfg`, source region
-    matching `expSrc`, and decoded result region (ensuring any output-surface write targets `out0`). -/
+/-- Check that every DMA L2 staging range in `stages` is disjoint from `liveRange`. -/
+def checkStagesDisjointRange (liveRange : Machine.L2Range) (v : ValueId) (taskId : Nat) :
+    List Machine.L2Range → Except String Unit
+  | [] => .ok ()
+  | stg :: rest => do
+    guardOk (stg.disjoint liveRange)
+      s!"DAG validator (task {taskId}): DMA L2 staging [{stg.lo}, {stg.hi}) overlaps live value {v}"
+    checkStagesDisjointRange liveRange v taskId rest
+
+/-- Check that every DMA L2 staging range in `stages` is disjoint from every live L2 binding. -/
+def checkStageDisjointAll (stages : List Machine.L2Range) (taskId : Nat) :
+    LiveLocMap → Except String Unit
+  | [] => .ok ()
+  | (v, liveReg, liveDims) :: rest => do
+    match liveReg.target with
+    | .l2 =>
+      let liveRange : Machine.L2Range := {
+        lo := liveReg.port.base
+        hi := liveReg.port.base + liveReg.port.extent liveDims.c liveDims.h liveDims.w
+      }
+      checkStagesDisjointRange liveRange v taskId stages
+    | _ => pure ()
+    checkStageDisjointAll stages taskId rest
+
+/-- Validate a one-source task's register allowlist, dimensions, tile height, disabled `src2Cfg`,
+    source region matching `expSrc`, decoded result region, same-task source/result disjointness,
+    and DMA L2 staging ranges + intra-task L2 disjointness. -/
 def validateDagOneSrc (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array DecodedWrite)
-    (known : List Nat) (dims : TensorDims) (expSrc : Machine.MemRegion) (taskId : Nat) :
-    Except String Machine.MemRegion := do
+    (known : List Nat) (isNeAct : Bool) (dims : TensorDims) (expSrc : Machine.MemRegion)
+    (taskId : Nat) : Except String (Machine.MemRegion × List Machine.L2Range) := do
   requireNone (ws.find? (fun w => !known.contains w.byteAddr)) fun w =>
     s!"DAG validator (task {taskId}): register {toHex w.byteAddr} outside allowed one-source register set"
   let (c, h, w) ← Machine.decodeDims ws
   guardOk (c == dims.c && h == dims.h && w == dims.w)
     s!"DAG validator (task {taskId}): decoded dims {c}x{h}x{w} != expected {dims.c}x{dims.h}x{dims.w}"
+  let th ← Machine.decodeTh ws h
   checkDisabledSrc2 ws
   let src ← Machine.decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
     regSrc1Base regSrc1ChanStride regSrc1RowStride
@@ -138,13 +164,19 @@ def validateDagOneSrc (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array Dec
   let dst ← Machine.decodeResMemPort info ws c h w "result port"
   guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
     s!"DAG validator (task {taskId}): result port targets unknown output surface"
-  pure dst
+  Machine.checkSrcDstDisjoint src c h w dst c h w "one-source task"
+  let srcStage? ← Machine.decodeSrcStage ws isNeAct src h th regSrc1Base regSrc1RowStride "source port"
+  let dstStage? ← Machine.decodeResStage ws isNeAct dst c w th "result port"
+  Machine.checkIntraTaskL2 (Machine.oneSrcL2Accesses src dst c h w srcStage? dstStage?)
+  pure (dst, srcStage?.toList ++ dstStage?.toList)
 
-/-- Validate a two-source PE binary task's registers, opcode, broadcast dims, both source regions,
-    and decoded result region. -/
+/-- Validate a two-source PE binary task's registers, opcode, dims, tile height, broadcast dims,
+    both source regions, decoded result region, same-task source/result disjointness, and DMA L2
+    staging ranges + intra-task L2 disjointness. -/
 def validateDagTwoSrc (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array DecodedWrite)
     (binOp : PeBinOp) (rev : Bool) (xDims zDims outDims : TensorDims)
-    (xReg zReg : Machine.MemRegion) (taskId : Nat) : Except String Machine.MemRegion := do
+    (xReg zReg : Machine.MemRegion) (taskId : Nat) :
+    Except String (Machine.MemRegion × List Machine.L2Range) := do
   let wOp ← requireSome (ws.find? (·.byteAddr == regPeOp))
     s!"DAG validator (task {taskId}): two-source PE task missing peOp register"
   guardOk (wOp.value == binOp.regValue)
@@ -154,6 +186,7 @@ def validateDagTwoSrc (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array Dec
   let (c, h, w) ← Machine.decodeDims ws
   guardOk (c == outDims.c && h == outDims.h && w == outDims.w)
     s!"DAG validator (task {taskId}): decoded dims {c}x{h}x{w} != expected {outDims.c}x{outDims.h}x{outDims.w}"
+  let th ← Machine.decodeTh ws h
   let bcast ← Machine.reg ws regPeBcast "peBcast"
   let (c1, h1, w1) ← Machine.srcDims bcast "src1" c h w
   let (c2, h2, w2) ← Machine.srcDims bcast "src2" c h w
@@ -180,13 +213,20 @@ def validateDagTwoSrc (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array Dec
   let dst ← Machine.decodeResMemPort info ws c h w "result port"
   guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
     s!"DAG validator (task {taskId}): result port targets unknown output surface"
-  pure dst
+  Machine.checkSrcDstDisjoint src1 c1 h1 w1 dst c h w "two-source task (src1)"
+  Machine.checkSrcDstDisjoint src2 c2 h2 w2 dst c h w "two-source task (src2)"
+  let src1Stage? ← Machine.decodeSrcStage ws false src1 h1 th regSrc1Base regSrc1RowStride "source 1 port"
+  let src2Stage? ← Machine.decodeSrcStage ws false src2 h2 th regSrc2Base regSrc2RowStride "source 2 port"
+  let dstStage? ← Machine.decodeResStage ws false dst c w th "result port"
+  Machine.checkIntraTaskL2
+    (Machine.twoSrcL2Accesses src1 c1 h1 w1 src2 c2 h2 w2 dst c h w src1Stage? src2Stage? dstStage?)
+  pure (dst, src1Stage?.toList ++ src2Stage?.toList ++ dstStage?.toList)
 
-/-- Validate the op, registers, ports, and LUT (if any) of one `(nd, task)` pair, returning the
-    decoded result `MemRegion`. -/
+/-- Validate the op, registers, ports, LUT (if any), and DMA L2 staging ranges of one `(nd, task)`
+    pair, returning the decoded result `MemRegion` and DMA staging ranges. -/
 def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
     (totalTasks taskId : Nat) (nd : DagAneNode) (task : DecodedTask) (loc : LiveLocMap) :
-    Except String Machine.MemRegion := do
+    Except String (Machine.MemRegion × List Machine.L2Range) := do
   let ws := task.writes
   match nd with
   | .unary inId _ dims op =>
@@ -206,7 +246,7 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
         s!"DAG validator (task {taskId}): unary abs task missing peOp register"
       guardOk (wOp.value == peOpAbsValue)
         s!"DAG validator (task {taskId}): expected peOp abs, got {toHex wOp.value.toNat}"
-      validateDagOneSrc info out0 ws Machine.knownRegs dims srcReg taskId
+      validateDagOneSrc info out0 ws Machine.knownRegs false dims srcReg taskId
     | .peSquare =>
       guardOk (classifyTask task == .peOp)
         s!"DAG validator (task {taskId}): expected PE task for square"
@@ -218,7 +258,7 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
         s!"DAG validator (task {taskId}): unary square task missing peOp register"
       guardOk (wOp.value == peOpSquareValue)
         s!"DAG validator (task {taskId}): expected peOp square, got {toHex wOp.value.toNat}"
-      validateDagOneSrc info out0 ws Machine.knownRegs dims srcReg taskId
+      validateDagOneSrc info out0 ws Machine.knownRegs false dims srcReg taskId
     | .peChain inScale bias scale =>
       guardOk (classifyTask task == .peOp)
         s!"DAG validator (task {taskId}): expected PE task for chain"
@@ -233,9 +273,7 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
       checkChainReg ws regPeInScale inScale "peInScale"
       checkChainReg ws regPeBias bias "peBias"
       checkChainReg ws regPeScale scale "peScale"
-      validateDagOneSrc info out0 ws Machine.chainRegs dims srcReg taskId
-    | .peBinary _ _ =>
-      .error s!"DAG validator (task {taskId}): binary op in unary node"
+      validateDagOneSrc info out0 ws Machine.chainRegs false dims srcReg taskId
     | .neAct actOp =>
       let clsOk : Bool := match actOp with
         | .copy => classifyTask task == .neAct || classifyTask task == .neView
@@ -270,14 +308,14 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
         let expRelu : UInt32 := match actOp with | .relu => 1 | _ => 0
         guardOk (lut == 0 && relu == expRelu)
           s!"DAG validator (task {taskId}): expected neOp (lut=0, relu={expRelu}), got (lut={lut}, relu={relu})"
-        validateDagOneSrc info out0 ws Machine.neActRegs dims srcReg taskId
+        validateDagOneSrc info out0 ws Machine.neActRegs true dims srcReg taskId
       | some expPwl =>
         guardOk (lut == 1 && relu == 0)
           s!"DAG validator (task {taskId}): expected neOp (lut=1, relu=0), got (lut={lut}, relu={relu})"
         let pwl ← Machine.decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
         guardOk (pwl == expPwl)
           s!"DAG validator (task {taskId}): decoded PWL LUT {repr pwl} != expected {repr expPwl}"
-        validateDagOneSrc info out0 ws Machine.neActLutRegs dims srcReg taskId
+        validateDagOneSrc info out0 ws Machine.neActLutRegs true dims srcReg taskId
   | .binary xId zId _ xDims zDims outDims binOp rev =>
     let (xReg, xD) ← requireSome (lookupLoc loc xId)
       s!"DAG validator (task {taskId}): input value {xId} is not live"
@@ -293,17 +331,19 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
       s!"DAG validator (task {taskId}): expected two-source PE mode, got {toHex mode.toNat}"
     validateDagTwoSrc info out0 ws binOp rev xDims zDims outDims xReg zReg taskId
 
-/-- Validate one `(nd, task)` step at `taskId`, returning the updated `LiveLocMap` after pruning
-    dead bindings and verifying byte-range disjointness against all surviving live values. -/
+/-- Validate one `(nd, task)` step at `taskId`, enforcing disjointness of both the result region
+    and all DMA L2 staging ranges against all currently live values (including sources whose
+    `lastUse == taskId`) before pruning dead bindings (`lastUse ≤ taskId`). -/
 def validateDagStep (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
     (totalTasks : Nat) (lastUse : ValueId → Nat)
     (taskId : Nat) (nd : DagAneNode) (task : DecodedTask) (loc : LiveLocMap) :
     Except String LiveLocMap := do
   guardOk (decide (task.writes.map (·.byteAddr)).toList.Nodup)
     s!"DAG validator (task {taskId}): duplicate register write"
-  let dst ← validateDagNodeTask hwx info out0 totalTasks taskId nd task loc
+  let (dst, stages) ← validateDagNodeTask hwx info out0 totalTasks taskId nd task loc
+  checkDisjointAll dst nd.outDims taskId loc
+  checkStageDisjointAll stages taskId loc
   let pruned := loc.filter fun e => lastUse e.1 > taskId
-  checkDisjointAll dst nd.outDims taskId pruned
   pure ((nd.outId, dst, nd.outDims) :: pruned)
 
 /-- Validate a sequence of `(nd, task)` steps starting at `taskId`. -/

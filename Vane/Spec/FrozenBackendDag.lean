@@ -8,6 +8,14 @@ States the frozen end-to-end soundness specification `S_c2_dag` relating
 `Vane.Backend.SyncAndEmit.compileAneProgram` on a caller-supplied unstripped multi-task (`N ≥ 1`)
 PE + standalone NE activation DAG `aneIn` (`cm.verifySummary.total = aneIn.graph.nodes.size`) to
 `Vane.Spec.Machine.runProgram` over Input/Output Surfaces, L2 SRAM, and BAR 3 DRAM Scratch.
+
+### Machine-Model Assumptions
+- `Machine.runProgram` steps tasks sequentially in task-stream order without modelling wait/handoff
+  bits, `depKind`, `liveL2Mask`, or task headers (which remain checked independently by `Vane.Verify`).
+- `Machine.runProgram` models DMA L2 staging footprints (`src1Stage`, `src2Stage`, `resStage`) by
+  checking intra-task L2 write disjointness and poisoning those ranges in `ProgState.l2`, and
+  accepts `.neView` alongside `.neAct` for multi-task standalone `neAct .copy` tasks whose
+  standard task header word 4 classifies as `.neView` (with `neCommonLayout` rejecting transpose bits).
 -/
 
 namespace Vane.Spec

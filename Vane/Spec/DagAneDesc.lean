@@ -28,12 +28,11 @@ instance instDecidableBcastValid (d out : TensorDims) : Decidable (BcastValid d 
   unfold BcastValid
   infer_instance
 
-/-- Spec-owned operation descriptor for nodes in a modelled multi-task PE + NE Act DAG. -/
+/-- Spec-owned operation descriptor for unary nodes in a modelled multi-task PE + NE Act DAG. -/
 inductive DagNodeOp where
   | peAbs
   | peSquare
   | peChain (inScale bias scale : Option UInt16)
-  | peBinary (op : PeBinOp) (rev : Bool)
   | neAct (op : NeActOpDesc)
   deriving Repr, BEq, DecidableEq
 
@@ -42,7 +41,6 @@ def DagNodeOp.Valid : DagNodeOp → Prop
   | .peAbs => True
   | .peSquare => True
   | .peChain inScale bias scale => (inScale.isSome || bias.isSome || scale.isSome) = true
-  | .peBinary _ _ => False
   | .neAct op => op.Valid
 
 /-- Spec-owned descriptor of one graph input in a `DagAneDesc`. -/
@@ -123,22 +121,24 @@ def DagAneDesc.Valid (desc : DagAneDesc) : Prop :=
     lookupShape (dagInputShapeEnv desc.inputs.toList) desc.outId = none ∧
     lookupShape envFinal desc.outId = some desc.outDims
 
-/-- Extract distinct positive-4D graph inputs in graph-input order. -/
+/-- Extract distinct positive-4D fp16 graph inputs in graph-input order. -/
 def extractDagInputs : List (ValueId × String × TensorType) → Option (List DagAneInput)
   | [] => some []
   | (id, _, ty) :: rest =>
-    match parseDims4D? ty.shape, extractDagInputs rest with
+    if ty.dtype != .fp16 then none
+    else match parseDims4D? ty.shape, extractDagInputs rest with
     | some d, some inps =>
       if inps.any (fun inp => inp.id == id) then none
       else some ({ id := id, dims := d } :: inps)
     | _, _ => none
 
-/-- Extract one modelled PE or standalone NE activation node against the current shape environment. -/
+/-- Extract one modelled fp16 PE or standalone NE activation node against the current shape environment. -/
 def extractDagNode (env : List (ValueId × TensorDims)) (nd : IRNode AneOp) :
     Option (DagAneNode × List (ValueId × TensorDims)) :=
   match nd.outputs.toList with
   | [(outId, outTy)] =>
-    if (lookupShape env outId).isSome then none
+    if outTy.dtype != .fp16 then none
+    else if (lookupShape env outId).isSome then none
     else match parseDims4D? outTy.shape with
       | none => none
       | some outDims =>
@@ -271,7 +271,6 @@ def evalDagUnaryOp : DagNodeOp → UInt16 → UInt16
       (bias.map fun h => PeScalar.const (α := F16Exact) (f16ToF32Bits h))
       (scale.map fun h => PeScalar.const (α := F16Exact) (f16ToF32Bits h))
       u
-  | .peBinary _ _, u => u
   | .neAct op, u => op.eval u
 
 /-- Evaluate one `DagAneNode` in the pure mathematical value environment. -/
@@ -399,30 +398,32 @@ private theorem extractDagInputs_props :
   | [], _, h => by cases h; exact ⟨rfl, List.nodup_nil, by intro _ hmem; cases hmem⟩
   | (id, nm, ty) :: rest, inps, h => by
     unfold extractDagInputs at h
-    cases hd : parseDims4D? ty.shape with
-    | none => simp [hd] at h
-    | some d =>
-      cases hr : extractDagInputs rest with
-      | none => simp [hd, hr] at h
-      | some inps' =>
-        simp only [hd, hr] at h
-        split at h
-        · cases h
-        · rename_i hnot
-          cases h
-          have ⟨hlen, hnd, hpos⟩ := extractDagInputs_props hr
-          have hnotMem : id ∉ inps'.map (·.id) := by
-            intro hmem
-            rw [List.mem_map] at hmem
-            rcases hmem with ⟨inp, hinp, hid⟩
-            apply hnot
-            rw [List.any_eq_true]
-            exact ⟨inp, hinp, beq_iff_eq.mpr hid⟩
-          refine ⟨by simp [hlen], List.nodup_cons.mpr ⟨hnotMem, hnd⟩, ?_⟩
-          intro inp hmem
-          rcases List.mem_cons.mp hmem with rfl | hmem'
-          · exact parseDims4D_pos_dag hd
-          · exact hpos inp hmem'
+    split at h
+    · cases h
+    · cases hd : parseDims4D? ty.shape with
+      | none => simp [hd] at h
+      | some d =>
+        cases hr : extractDagInputs rest with
+        | none => simp [hd, hr] at h
+        | some inps' =>
+          simp only [hd, hr] at h
+          split at h
+          · cases h
+          · rename_i hnot
+            cases h
+            have ⟨hlen, hnd, hpos⟩ := extractDagInputs_props hr
+            have hnotMem : id ∉ inps'.map (·.id) := by
+              intro hmem
+              rw [List.mem_map] at hmem
+              rcases hmem with ⟨inp, hinp, hid⟩
+              apply hnot
+              rw [List.any_eq_true]
+              exact ⟨inp, hinp, beq_iff_eq.mpr hid⟩
+            refine ⟨by simp [hlen], List.nodup_cons.mpr ⟨hnotMem, hnd⟩, ?_⟩
+            intro inp hmem
+            rcases List.mem_cons.mp hmem with rfl | hmem'
+            · exact parseDims4D_pos_dag hd
+            · exact hpos inp hmem'
 
 private theorem lookupShape_pos_of_all {env : List (ValueId × TensorDims)}
     (hall : ∀ p ∈ env, 0 < p.2.c ∧ 0 < p.2.h ∧ 0 < p.2.w)
@@ -470,98 +471,100 @@ private theorem extractDagNode_valid {env : List (ValueId × TensorDims)} {nd : 
   · rename_i outId outTy _
     split at h
     · cases h
-    · rename_i hfresh
-      have hfreshNone : lookupShape env outId = none := by
-        cases hl : lookupShape env outId with
-        | none => rfl
-        | some _ => simp [hl] at hfresh
-      split at h
+    · split at h
       · cases h
-      · rename_i outDims hout
-        have houtPos := parseDims4D_pos_dag hout
+      · rename_i hfresh
+        have hfreshNone : lookupShape env outId = none := by
+          cases hl : lookupShape env outId with
+          | none => rfl
+          | some _ => simp [hl] at hfresh
         split at h
-        · -- pe unary
-          rename_i op _ _
+        · cases h
+        · rename_i outDims hout
+          have houtPos := parseDims4D_pos_dag hout
           split at h
-          · rename_i inId _
+          · -- pe unary
+            rename_i op _ _
             split at h
-            · rename_i inDims hin
+            · rename_i inId _
               split at h
-              · cases h
-              · rename_i hdeq
-                have hdeq' : inDims = outDims := tensorDims_eq_of_not_bne hdeq
-                subst hdeq'
+              · rename_i inDims hin
                 split at h
                 · cases h
-                  refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin, trivial⟩, rfl, ?_⟩
-                  intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
-                  · exact houtPos
-                  · exact hall p hm'
-                · cases h
-                  refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin, trivial⟩, rfl, ?_⟩
-                  intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
-                  · exact houtPos
-                  · exact hall p hm'
-                · rename_i inScale bias scale
+                · rename_i hdeq
+                  have hdeq' : inDims = outDims := tensorDims_eq_of_not_bne hdeq
+                  subst hdeq'
                   split at h
-                  · rename_i hany
-                    cases h
-                    refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin, hany⟩, rfl, ?_⟩
+                  · cases h
+                    refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin, trivial⟩, rfl, ?_⟩
                     intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
                     · exact houtPos
                     · exact hall p hm'
                   · cases h
-                · cases h
-            · cases h
-          · cases h
-        · -- pe binary
-          rename_i op rev _ _
-          split at h
-          · rename_i xId zId _
-            split at h
-            · rename_i xDims zDims hx hz
-              split at h
-              · rename_i hbc
-                cases h
-                have hxp := lookupShape_pos_of_all hall hx
-                have hzp := lookupShape_pos_of_all hall hz
-                unfold bcastCompatible at hbc
-                simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hbc
-                rcases hbc with ⟨⟨⟨⟨⟨⟨⟨⟨hoc, hoh⟩, how⟩, hxc⟩, hxh⟩, hxw⟩, hzc⟩, hzh⟩, hzw⟩
-                have houtEq : outDims = bcastDims xDims zDims := by
-                  cases outDims; simp [bcastDims] at hoc hoh how ⊢; exact ⟨hoc, hoh, how⟩
-                refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hx, hz, houtEq,
-                  ⟨hxp.1, hxp.2.1, hxp.2.2, hxc, hxh, hxw⟩,
-                  ⟨hzp.1, hzp.2.1, hzp.2.2, hzc, hzh, hzw⟩⟩, rfl, ?_⟩
-                intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
-                · exact houtPos
-                · exact hall p hm'
+                    refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin, trivial⟩, rfl, ?_⟩
+                    intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                    · exact houtPos
+                    · exact hall p hm'
+                  · rename_i inScale bias scale
+                    split at h
+                    · rename_i hany
+                      cases h
+                      refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin, hany⟩, rfl, ?_⟩
+                      intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                      · exact houtPos
+                      · exact hall p hm'
+                    · cases h
+                  · cases h
               · cases h
             · cases h
-          · cases h
-        · -- neAct
-          rename_i spec _ _ _
-          split at h
-          · rename_i inId _
+          · -- pe binary
+            rename_i op rev _ _
             split at h
-            · rename_i inDims hin
+            · rename_i xId zId _
               split at h
-              · cases h
-              · rename_i hdeq
-                have hdeq' : inDims = outDims := tensorDims_eq_of_not_bne hdeq
-                subst hdeq'
+              · rename_i xDims zDims hx hz
                 split at h
-                · rename_i actOp hact
+                · rename_i hbc
                   cases h
-                  refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin,
-                    extractNeActOp_valid_dag hact⟩, rfl, ?_⟩
+                  have hxp := lookupShape_pos_of_all hall hx
+                  have hzp := lookupShape_pos_of_all hall hz
+                  unfold bcastCompatible at hbc
+                  simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hbc
+                  rcases hbc with ⟨⟨⟨⟨⟨⟨⟨⟨hoc, hoh⟩, how⟩, hxc⟩, hxh⟩, hxw⟩, hzc⟩, hzh⟩, hzw⟩
+                  have houtEq : outDims = bcastDims xDims zDims := by
+                    cases outDims; simp [bcastDims] at hoc hoh how ⊢; exact ⟨hoc, hoh, how⟩
+                  refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hx, hz, houtEq,
+                    ⟨hxp.1, hxp.2.1, hxp.2.2, hxc, hxh, hxw⟩,
+                    ⟨hzp.1, hzp.2.1, hzp.2.2, hzc, hzh, hzw⟩⟩, rfl, ?_⟩
                   intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
                   · exact houtPos
                   · exact hall p hm'
                 · cases h
+              · cases h
+            · cases h
+          · -- neAct
+            rename_i spec _ _ _
+            split at h
+            · rename_i inId _
+              split at h
+              · rename_i inDims hin
+                split at h
+                · cases h
+                · rename_i hdeq
+                  have hdeq' : inDims = outDims := tensorDims_eq_of_not_bne hdeq
+                  subst hdeq'
+                  split at h
+                  · rename_i actOp hact
+                    cases h
+                    refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin,
+                      extractNeActOp_valid_dag hact⟩, rfl, ?_⟩
+                    intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                    · exact houtPos
+                    · exact hall p hm'
+                  · cases h
+              · cases h
             · cases h
           · cases h
-        · cases h
   · cases h
 
 private theorem extractDagNodes_valid :

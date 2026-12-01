@@ -547,7 +547,7 @@ def requiredClosureHashes : List (Name × String) := [
   --             some (Vane.Spec.neActAneSem aneIn h x ch r col)
   (`Vane.Proofs.V2.s_c2_neact_unfolded,        "8719112e6d8920b68ef83e68feb5922c8d6b5304071bea36dd537d1f1d6ff1e4"),
   -- Vane.Proofs.V2.backend_dag_sound : Vane.Spec.S_c2_dag
-  (`Vane.Proofs.V2.backend_dag_sound,          "048e95fab9a1ed55aeb7d9d5ae826bf42c12b638159de82184c57d447bfab5af"),
+  (`Vane.Proofs.V2.backend_dag_sound,          "8741432969dfd67332839f30af1160dd0e437c882672a8bf862461635a3d94a1"),
   -- Vane.Proofs.V2.s_c2_dag_unfolded :
   --   ∀ (aneIn : Vane.Ane.AneProgram) (stripMode : Vane.Ane.StripMode) (allowW : Bool)
   --     (aneOut : Vane.Ane.AneProgram) (cm : Vane.Backend.SyncAndEmit.CompiledMachineProgram),
@@ -561,7 +561,7 @@ def requiredClosureHashes : List (Name × String) := [
   --           (col : Fin (Vane.Spec.dagAneOutDims aneIn h).w),
   --           Vane.Spec.elem (Vane.Spec.dagAneOutDims aneIn h) y ch r col =
   --             some (Vane.Spec.dagAneSem aneIn h xs ch r col)
-  (`Vane.Proofs.V2.s_c2_dag_unfolded,          "eae360bfd368dfbdc3beb38cc239c754fb2b777ba7263173cef5d5586e4710dc")
+  (`Vane.Proofs.V2.s_c2_dag_unfolded,          "86629e678c935aede1f02e90261c475b9d7d40933ffc49a1d2e02d3f86a7cec8")
 ]
 
 structure Report where
