@@ -15,6 +15,7 @@ import Vane.IR.Graph
 import Vane.IR.Validate
 import Vane.IR.Passes.Quantize
 import Vane.Ane.Types
+import Vane.Backend.ValidateCoreToAne
 
 namespace Vane.Backend.LayoutSelect
 
@@ -252,13 +253,13 @@ private def buildScaledIdentityFp16Bytes (c : Nat) (diagScale : Float) (ctx : St
 -- L1b (`SSAGraph CoreOp`) → L2 (`AneProgram` / `SSAGraph AneOp`)
 -- ============================================================================
 
-/-- Lower a validated rank-N `SSAGraph CoreOp` into a 4D `[1, C, H, W]` value-semantic
-    `AneProgram` (`SSAGraph AneOp`).
+/-- Unvalidated core implementation of L1b (`CoreOp`) → L2 (`AneProgram`) layout selection.
     - Absorbs `CoreOp.const` and `CoreOp.dequantize(const (.quant spec))` into `AneOp.neConv`.
     - Canonicalizes `Linear` → `neConv 1x1`, batched 3D/4D/head-stacked `MatMul` → `neMatmul`.
     - Inserts `dmaView` ONLY when a layout/transpose cannot be satisfied zero-copy.
-    - Preserves ALL graph inputs (`1..3`) and MULTIPLE graph outputs (`1..3`, `in + out <= 4`). -/
-def lowerCoreToAne (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
+    - Preserves ALL graph inputs (`1..3`) and MULTIPLE graph outputs (`1..3`, `in + out <= 4`).
+    Wrapped by `lowerCoreToAne`, which runs `finalizeLowerCoreToAne` (Option A validator). -/
+def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     Except String AneProgram := do
   validateGraph g
   if g.inputs.isEmpty then
@@ -1373,5 +1374,18 @@ def lowerCoreToAne (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     weightBytes := weightBytes
     outputLogicalShapes := outLogShapes
   }
+
+/-- Finalize `lowerCoreToAne` by running the Option A CoreIR → AneProgram translation validator. -/
+def finalizeLowerCoreToAne (g : SSAGraph CoreOp) (prog : AneProgram) :
+    Except String AneProgram := do
+  Vane.Backend.ValidateCoreToAne.validateCoreToAne g prog
+  pure prog
+
+/-- Lower a validated rank-N `SSAGraph CoreOp` into a 4D `[1, C, H, W]` value-semantic
+    `AneProgram` (`SSAGraph AneOp`), validated by `Vane.Backend.ValidateCoreToAne.validateCoreToAne`. -/
+def lowerCoreToAne (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
+    Except String AneProgram := do
+  let prog ← lowerCoreToAneRaw g opts
+  finalizeLowerCoreToAne g prog
 
 end Vane.Backend.LayoutSelect
