@@ -201,20 +201,20 @@ private def vCoverMin (w stripW fat : Nat) : Nat :=
   let c64 := vCover (alignUp w 64) stripW wuBase
   min (min c8 c16) (min c32 c64)
 
-private def vSrcPx (kernelSize stride winReg padLeft stripW : Nat) : Nat :=
-  if kernelSize == 1 then
+private def vSrcPx (kh kw sx sy winReg padLeft stripW : Nat) : Nat :=
+  if kh == 1 && kw == 1 && sx == 1 && sy == 1 then
     min (alignUp winReg 8) (max stripW 32)
   else
-    let ti := stride * stripW
+    let ti := sx * stripW
     let r := alignUp winReg 8
-    let halo : Int := if padLeft > 0 then 8 else 0
+    let halo : Int := if padLeft > 0 then ((alignUp (padLeft + kw) 8 : Nat) : Int) else 0
     let flr : Int := if ti > 8 then ((min ti 32 : Nat) : Int) else 24
     let lookahead : Int := halo + min ((r : Int) - 2 * ((max ti 16 : Nat) : Int)) 32
-    let extra : Nat := (max flr lookahead).toNat
+    let extra : Nat := max (max flr lookahead).toNat (alignUp kw 8)
     min r (ti + extra)
 
-private def vChs (kernelSize stride winReg padLeft stripW : Nat) : Nat :=
-  2 * vSrcPx kernelSize stride winReg padLeft stripW
+private def vChs (kh kw sx sy winReg padLeft stripW : Nat) : Nat :=
+  2 * vSrcPx kh kw sx sy winReg padLeft stripW
 
 private def vDchs (wout stripW : Nat) : Nat :=
   2 * min (alignUp wout 8) (max stripW 32)
@@ -223,20 +223,20 @@ private def vIsDirect (target : Target) (fat shMax wout : Nat) : Bool :=
   target.profile.directThreshold fat shMax >= min 32 wout
 
 /-- Independent linear tile scan for maximum input rows buffered per output row tile. -/
-private def vInRows (kernelSize h stride pt hout th : Nat) : Nat := Id.run do
+private def vInRows (kh kw h sy sx pt hout th : Nat) : Nat := Id.run do
   if th == 0 || hout == 0 then
     return 0
-  if kernelSize == 1 then
+  if kh == 1 && kw == 1 && sx == 1 && sy == 1 then
     return min th h
-  let rk := alignUp 3 stride
+  let rk := alignUp kh sy
   let nTiles := vCeilDiv hout th
   let mut best := 0
   for i in [:nTiles] do
     let y0 := i * th
     let y1 := min hout (y0 + th)
     if y1 > y0 then
-      let hi := min h ((y1 - 1) * stride + rk - pt)
-      let lo := y0 * stride - pt
+      let hi := min h ((y1 - 1) * sy + rk - pt)
+      let lo := y0 * sy - pt
       let rows := hi - lo
       if rows > best then
         best := rows
@@ -281,30 +281,33 @@ private def vMaxBlockSlots (isDepthwise : Bool) (cin cout f effOcg : Nat) : Nat 
         best := slots
   return best
 
-/-- Independently verify 3x3 `(same | valid | strip)` spatial geometry and return expected `(Win, Hin)`. -/
-private def vVerify3x3Geometry (fullH fullW stride hout wout pt pl : Nat) : Except String (Nat × Nat) := do
-  let sameHo := vCeilDiv fullH stride
-  let sameWo := vCeilDiv fullW stride
-  let samePt := if sameHo == 0 then 0 else ((sameHo - 1) * stride + 3 - fullH) / 2
-  let samePl := if sameWo == 0 then 0 else ((sameWo - 1) * stride + 3 - fullW) / 2
-  let matchesSame := sameHo == hout && sameWo == wout && samePt == pt && samePl == pl
-  let matchesValid :=
-    fullH >= 3 && fullW >= 3 &&
-    (fullH - 3) / stride + 1 == hout &&
-    (fullW - 3) / stride + 1 == wout &&
-    pt == 0 && pl == 0
-  let matchesStrip :=
-    stride == 1 && pl == 1 && wout == fullW && pt <= 1 && hout >= 1 &&
-    hout + 2 >= fullH + pt && hout + 2 - fullH - pt <= 1
-  if !matchesSame && !matchesValid && !matchesStrip then
-    throw s!"3x3 spatial geometry mismatch: input=({fullH}x{fullW}), stride={stride}, output=({hout}x{wout}), pad=(pt={pt}, pl={pl}) matches neither same, valid, nor strip"
-  if stride == 1 then
-    pure (fullW, fullH)
-  else
-    let rk := alignUp 3 stride
-    let cropW := min fullW ((wout - 1) * stride + rk - pl)
-    let cropH := min fullH ((hout - 1) * stride + rk - pt)
-    pure (cropW, cropH)
+/-- Independently verify general rectangular `kh × kw` `(same | valid | strip | explicit)` spatial geometry
+    and return expected `(Win, Hin)`. -/
+private def vVerifyConvGeometry
+    (fullH fullW kh kw sy sx hout wout pt pl : Nat) : Except String (Nat × Nat) := do
+  if hout == 0 || wout == 0 then
+    throw s!"{kh}x{kw} spatial geometry mismatch: Hout={hout}, Wout={wout} must be >= 1"
+  if pt >= kh || pl >= kw then
+    throw s!"{kh}x{kw} spatial geometry mismatch: pad (pt={pt}, pl={pl}) must satisfy pt < {kh}, pl < {kw}"
+  if kh == 2 && pt == 0 && (hout - 1) * sy + 2 > fullH then
+    throw s!"{kh}x{kw} spatial geometry mismatch: kh=2 with pt=0 and bottom overhang ((Hout-1)*sy+2={(hout - 1) * sy + 2} > H={fullH}) is forbidden"
+  if kw == 2 && pl == 0 && (wout - 1) * sx + 2 > fullW then
+    throw s!"{kh}x{kw} spatial geometry mismatch: kw=2 with pl=0 and right overhang ((Wout-1)*sx+2={(wout - 1) * sx + 2} > W={fullW}) is forbidden"
+  let mut hOk := false
+  for pb in [:kh] do
+    if fullH + pt + pb >= kh && (fullH + pt + pb - kh) / sy + 1 == hout then
+      hOk := true
+  let mut wOk := false
+  for pr in [:kw] do
+    if fullW + pl + pr >= kw && (fullW + pl + pr - kw) / sx + 1 == wout then
+      wOk := true
+  if !hOk || !wOk then
+    throw s!"{kh}x{kw} spatial geometry mismatch: input=({fullH}x{fullW}), stride=({sy}x{sx}), output=({hout}x{wout}), pad=(pt={pt}, pl={pl}) has no valid pb < {kh}, pr < {kw}"
+  let rkW := alignUp kw sx
+  let rkH := alignUp kh sy
+  let expWin := if sx == 1 then fullW else min fullW ((wout - 1) * sx + rkW - pl)
+  let expHin := if sy == 1 then fullH else min fullH ((hout - 1) * sy + rkH - pt)
+  pure (expWin, expHin)
 
 private def vPopcount16 (m : UInt16) : Nat := Id.run do
   let mut cnt := 0
@@ -317,7 +320,7 @@ private def vPopcount16 (m : UInt16) : Nat := Id.run do
     `__KERN_0` bytes `[chunkStart, chunkEnd)`. -/
 private def vVerifySparseChunkBytes
     (kBytes : ByteArray)
-    (chunkStart chunkEnd : Nat)
+    (chunkStart chunkEnd cinW phaseTaps : Nat)
     (blocks : Array (Nat × Nat))
     (biasInKernel : Bool)
     (label : String) : Except String Unit := do
@@ -343,12 +346,17 @@ private def vVerifySparseChunkBytes
     if bodyEnd > chunkEnd then
       throw s!"{label}: sparse block {bi} body [{pos + 3}, {bodyEnd}) exceeds chunk end {chunkEnd}"
     let mut vPos := pos + 3
+    let mut vecCount := 0
     while vPos < bodyEnd do
       let mask ← readU16LE kBytes vPos
       let nextPos := vPos + 2 + 2 * vPopcount16 mask
       if nextPos > bodyEnd then
         throw s!"{label}: sparse block {bi} vector at {vPos} overruns body end {bodyEnd}"
       vPos := nextPos
+      vecCount := vecCount + 1
+    let expVecs := alignUp (cinW * phaseTaps * alignUp n 2) 16 / 16
+    if vecCount != expVecs then
+      throw s!"{label}: sparse block {bi} decoded {vecCount} 16-slot vectors != expected {expVecs}"
     pos := bodyEnd
     bi := bi + 1
   pure ()
@@ -1317,9 +1325,16 @@ def verifyConvTaskMulti
         throw s!"{prefixMsg}: H17 quantized neCfg bit 28 (h17Flag={h17FlagBit}) != expected {expH17} (must be 0 when hasZeroPoint=1)"
 
   -- 6. Kernel-specific geometry, dwGroups, ocg/coverage safety, and wide3x3 / bit 27 precondition
-  let (kernelSize, stride, isDepthwise) ←
-    if kw == 1 && kh == 1 then
-      if sx != 1 || sy != 1 || pl != 0 || pt != 0 || hx != 1 || vy != 1 then
+  if hx != 1 || vy != 1 then
+    throw s!"{prefixMsg}: convCfg hx={hx}, vy={vy} must both be 1"
+  if kh == 0 || kh > 16 || kw == 0 || kw > 8 then
+    throw s!"{prefixMsg}: unsupported conv kernel size kh={kh}, kw={kw} (expected 1..16 x 1..8)"
+  if (sx != 1 && sx != 2) || (sy != 1 && sy != 2) then
+    throw s!"{prefixMsg}: convCfg strides sx={sx}, sy={sy} must be 1 or 2"
+  let is1x1S1 := kw == 1 && kh == 1 && sx == 1 && sy == 1
+  let isDepthwise ←
+    if is1x1S1 then
+      if pl != 0 || pt != 0 then
         throw s!"{prefixMsg}: convCfg {toHex wConvCfg.value.toNat} is not a stride-1 1x1 convolution"
       if wout != winReg || hout != hinReg || winReg != fullW || hinReg != fullH then
         throw s!"{prefixMsg}: output/input spatial dims ({hout}x{wout}, {hinReg}x{winReg}) != input ({fullH}x{fullW}) for 1x1 conv"
@@ -1332,14 +1347,9 @@ def verifyConvTaskMulti
       let maxCout := target.profile.conv1x1MaxCout f ocg
       if cout > maxCout then
         throw s!"{prefixMsg}: 1x1 Cout={cout} exceeds {target.name} coverage {maxCout} (F={f}, ocg={ocg})"
-      pure (1, 1, false)
-    else if kw == 3 && kh == 3 then
-      if sx != sy || (sx != 1 && sx != 2) then
-        throw s!"{prefixMsg}: convCfg strides sx={sx}, sy={sy} must be equal and 1 or 2"
-      if hx != 1 || vy != 1 then
-        throw s!"{prefixMsg}: convCfg hx={hx}, vy={vy} must both be 1"
-      let s := sx
-      let (expWin, expHin) ← vVerify3x3Geometry fullH fullW s hout wout pt pl
+      pure false
+    else
+      let (expWin, expHin) ← vVerifyConvGeometry fullH fullW kh kw sy sx hout wout pt pl
       let isDw ← match findDecodedWrite task.writes regDwGroups with
         | none => pure false
         | some wDw =>
@@ -1350,42 +1360,46 @@ def verifyConvTaskMulti
             throw s!"{prefixMsg}: dwGroups (0x0030) requires Cin == Cout > 1 (got Cin={cin}, Cout={cout})"
           pure true
       if winReg != expWin then
-        throw s!"{prefixMsg}: Win={winReg} != expected {expWin} (W={fullW}, s={s})"
+        throw s!"{prefixMsg}: Win={winReg} != expected {expWin} (W={fullW}, sx={sx})"
       if hinReg != expHin then
-        throw s!"{prefixMsg}: Hin={hinReg} != expected {expHin} (H={fullH}, s={s})"
+        throw s!"{prefixMsg}: Hin={hinReg} != expected {expHin} (H={fullH}, sy={sy})"
       if isDw then
         if ocg != 0 then
           throw s!"{prefixMsg}: dwGroups (0x0030) depthwise mode requires ocg=0, got ocg={ocg}"
       else
         let prof := target.profile
-        let maxOcg := if s == 1 then prof.dense3x3Stride1MaxOcg else 4
+        let maxOcg := if sx == 1 && sy == 1 then prof.dense3x3Stride1MaxOcg else 4
         if ocg > maxOcg then
-          throw s!"{prefixMsg}: {prof.name} dense 3x3 stride-{s} ocg={ocg} exceeds maximum {maxOcg}"
+          throw s!"{prefixMsg}: {prof.name} dense {kh}x{kw} stride-({sy},{sx}) ocg={ocg} exceeds maximum {maxOcg}"
         let singleCap := (1 : Nat) <<< (f + ocg)
-        let multiRoundOk := s == 1 && prof.dense3x3Stride1MultiRoundF4Ocg3 && f == 4 && ocg == 3
+        let multiRoundOk := kh == 3 && kw == 3 && sx == 1 && sy == 1 && prof.dense3x3Stride1MultiRoundF4Ocg3 && f == 4 && ocg == 3
         if cout > singleCap && !multiRoundOk then
-          throw s!"{prefixMsg}: {prof.name} dense 3x3 stride-{s} Cout={cout} exceeds coverage {singleCap} (F={f}, ocg={ocg})"
-      pure (3, s, isDw)
-    else
-      throw s!"{prefixMsg}: unsupported conv kernel size kh={kh}, kw={kw} (expected 1x1 or 3x3)"
+          throw s!"{prefixMsg}: {prof.name} dense {kh}x{kw} stride-({sy},{sx}) Cout={cout} exceeds coverage {singleCap} (F={f}, ocg={ocg})"
+      pure isDw
 
   let effOcg := if isDepthwise then 0 else ocg
-  let isSparse := kernelSize == 3 && stride == 2
+  let isSparse := neCfgSparse == 1
+  if isSparse && (sx == 1 && sy == 1) then
+    throw s!"{prefixMsg}: sparse flag {neCfgSparse} is forbidden for stride (1,1) convolution"
 
   if !isFp16 then
     if isDepthwise then
       throw s!"{prefixMsg}: quantized weights (wKind={wKind}) are only supported for dense convolutions"
-    if isSparse then
-      throw s!"{prefixMsg}: quantized weights (wKind={wKind}) are not supported for stride-2 sparse convolutions"
+    if isSparse || sx != 1 || sy != 1 then
+      throw s!"{prefixMsg}: quantized weights (wKind={wKind}) are not supported for stride-2 sparse convolutions (got {kh}x{kw} s={sy}x{sx})"
+    if !((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) then
+      throw s!"{prefixMsg}: quantized weights (wKind={wKind}) are only supported for stride-1 1x1 and 3x3 convolutions (got {kh}x{kw})"
     if (hasZeroPoint || isUnsignedWeightKind wKind) && wide3x3Bit != 0 then
       throw s!"{prefixMsg}: neCommon bit 27 must be 0 when hasZeroPoint={hasZeroPoint} or unsigned weight kind (wKind={wKind})"
-  if kernelSize == 3 && wide3x3Bit == 1 then
+  if wide3x3Bit == 1 then
+    if kh != 3 || kw != 3 then
+      throw s!"{prefixMsg}: neCommon wide3x3=1 is only legal for 3x3 conv (got {kh}x{kw})"
     if !target.profile.supportsWide3x3 then
       throw s!"{prefixMsg}: neCommon wide3x3=1 is illegal on {target.name}"
     if isDepthwise then
       throw s!"{prefixMsg}: neCommon wide3x3=1 is illegal for depthwise 3x3 conv"
-    if stride != 1 then
-      throw s!"{prefixMsg}: neCommon wide3x3=1 is illegal for stride-{stride} 3x3 conv"
+    if sx != 1 || sy != 1 then
+      throw s!"{prefixMsg}: neCommon wide3x3=1 is illegal for stride-({sy},{sx}) 3x3 conv"
     let rep := ((1 : Nat) <<< logNE) >>> f
     let mbs := vMaxBlockSlots isDepthwise cin cout f effOcg
     if mbs > 32768 * rep then
@@ -1415,7 +1429,7 @@ def verifyConvTaskMulti
   else
     let wSrc1RowA ← requireDecodedWrite task.writes regSrc1RowBytesA "src1RowBytesA"
     let wSrc1RowB ← requireDecodedWrite task.writes regSrc1RowBytesB "src1RowBytesB"
-    let expectedChs := vChs kernelSize stride winReg pl stripW
+    let expectedChs := vChs kh kw sx sy winReg pl stripW
     if wSrc1Chs.value.toNat != expectedChs then
       throw s!"{prefixMsg}: src1ChanStride {wSrc1Chs.value} != expected chs {expectedChs} (srcPx narrowing forbidden)"
     let minSrcRow := cin * expectedChs
@@ -1423,7 +1437,7 @@ def verifyConvTaskMulti
       throw s!"{prefixMsg}: src1RowStride {wSrc1Row.value} incompatible with Cin*chs={minSrcRow} + 16*srcSkew"
     if wSrc1RowA.value.toNat != minSrcRow || wSrc1RowB.value.toNat != minSrcRow then
       throw s!"{prefixMsg}: src1RowBytesA/B ({wSrc1RowA.value}, {wSrc1RowB.value}) != Cin*chs ({minSrcRow})"
-    let inRows := vInRows kernelSize fullH stride pt hout th
+    let inRows := vInRows kh kw fullH sy sx pt hout th
     let srcBytes := inRows * wSrc1Row.value.toNat
     l2Accs := l2Accs.push { lo := srcBase, hi := srcBase + srcBytes, isWrite := true, role := .src1Stage }
 
@@ -1471,9 +1485,6 @@ def verifyConvTaskMulti
   vCheckTaskL2Accesses l2Accs prefixMsg
 
   -- 8. Verify NE block, neOp, neScale, sparse consistency across 0x4900 and 0x5500, and scalarBias/biasShift rules
-  let expectedSparse : UInt32 := if isSparse then 1 else 0
-  if neCfgSparse != expectedSparse then
-    throw s!"{prefixMsg}: sparse flag {neCfgSparse} disagrees with stride {stride} (expected {expectedSparse})"
   vVerifyKernelStageMulti task.writes taskId isLast true isSparse prefixMsg
 
   let wNeOp ← requireDecodedWrite task.writes regNeOp "neOp"
@@ -1594,7 +1605,8 @@ def verifyConvTaskMulti
         expectedSlotMap := expectedSlotMap.set! s (some blocks)
 
   let cinW := if isDepthwise then 1 else cin
-  let taps := kernelSize * kernelSize
+  let taps := kh * kw
+  let phaseTaps := alignUp kh sy * alignUp kw sx
   let mut activeChunks := 0
 
   for s in [:16] do
@@ -1659,16 +1671,16 @@ def verifyConvTaskMulti
 
         let groupOuts := vGroupOuts blocks
         if !isSparse then
-          let minBytes := alignUp (lutOverhead + 2 * groupOuts * (cinW * taps + (if biasInKernel then 1 else 0))) vDmaLineBytes
+          let minBytes := alignUp (lutOverhead + 2 * groupOuts * (cinW * phaseTaps + (if biasInKernel then 1 else 0))) vDmaLineBytes
           if cSz < minBytes then
-            throw s!"{prefixMsg}: chunk slot {s} size {cSz}B < minimum required {minBytes}B for stride-1 kernel"
+            throw s!"{prefixMsg}: chunk slot {s} size {cSz}B < minimum required {minBytes}B for dense kernel"
         else
           let minBytes := alignUp (lutOverhead + 2 * (if biasInKernel then groupOuts else 0) + 3 * blocks.size) vDmaLineBytes
           if cSz < minBytes then
-            throw s!"{prefixMsg}: chunk slot {s} size {cSz}B < minimum required {minBytes}B for stride-2 sparse kernel"
+            throw s!"{prefixMsg}: chunk slot {s} size {cSz}B < minimum required {minBytes}B for sparse kernel"
           if let some kBytes := kernelBytes? then
             vVerifySparseChunkBytes kBytes (kernBaseOff + cOff + lutOverhead) (kernBaseOff + cOff + cSz)
-              blocks biasInKernel s!"{prefixMsg} chunk slot {s}"
+              cinW phaseTaps blocks biasInKernel s!"{prefixMsg} chunk slot {s}"
 
       dramAccs := dramAccs.push {
         resource := .kernel

@@ -370,16 +370,16 @@ theorem neConv_neTile_wu_invariant (t : Tiling) (hSum : t.f + t.fat ≤ t.logNE)
   unfold Tiling.wu
   omega
 
-/-- `ConvSpec` 1×1 `convCfg` field bounds: for any 1×1 `ConvSpec` with positive dims,
+/-- `ConvSpec` 1×1 `convCfg` field bounds: for any 1×1 stride-`(1,1)` `ConvSpec` with positive dims,
     `(kw=1, kh=1, sx=1, sy=1, pl=0, pt=0, hx=1, vy=1)` and `outH = h > 0`, `outW = w > 0`. -/
 theorem neConv_1x1_convCfg_legal (sh : ConvSpec)
-    (hk : sh.kernelSize = 1) (hs : sh.stride = 1)
+    (h1x1 : sh.is1x1 = true)
     (hh : sh.h > 0) (hw : sh.w > 0) :
     sh.padLeft = 0 ∧ sh.padTop = 0 ∧ sh.outH = sh.h ∧ sh.outW = sh.w ∧
     sh.outH > 0 ∧ sh.outW > 0 ∧
     ∃ wCfg, encodeWord convCfgLayout #[
-      ("kw", sh.kernelSize.toUInt32), ("kh", sh.kernelSize.toUInt32),
-      ("sx", sh.stride.toUInt32), ("sy", sh.stride.toUInt32),
+      ("kw", sh.kw.toUInt32), ("kh", sh.kh.toUInt32),
+      ("sx", sh.sx.toUInt32), ("sy", sh.sy.toUInt32),
       ("pl", sh.padLeft.toUInt32), ("pt", sh.padTop.toUInt32),
       ("hx", 1), ("vy", 1)
     ] = .ok wCfg ∧
@@ -389,12 +389,16 @@ theorem neConv_1x1_convCfg_legal (sh : ConvSpec)
       decodeFieldChecked convCfgLayout wCfg "sy" = .ok 1 ∧
       decodeFieldChecked convCfgLayout wCfg "pl" = .ok 0 ∧
       decodeFieldChecked convCfgLayout wCfg "pt" = .ok 0 := by
-  have hpl : sh.padLeft = 0 := by unfold ConvSpec.padLeft; simp [hk]
-  have hpt : sh.padTop = 0 := by unfold ConvSpec.padTop; simp [hk]
-  have hoH : sh.outH = sh.h := by unfold ConvSpec.outH; simp [hk]
-  have hoW : sh.outW = sh.w := by unfold ConvSpec.outW; simp [hk]
+  have hpl : sh.padLeft = 0 := by unfold ConvSpec.padLeft; simp [h1x1]
+  have hpt : sh.padTop = 0 := by unfold ConvSpec.padTop; simp [h1x1]
+  have hoH : sh.outH = sh.h := by unfold ConvSpec.outH; simp [h1x1]
+  have hoW : sh.outW = sh.w := by unfold ConvSpec.outW; simp [h1x1]
+  have hFields : sh.kh = 1 ∧ sh.kw = 1 ∧ sh.sy = 1 ∧ sh.sx = 1 := by
+    unfold ConvSpec.is1x1 at h1x1
+    simp only [Bool.and_eq_true, beq_iff_eq] at h1x1
+    exact ⟨h1x1.1.1.1, h1x1.1.1.2, h1x1.1.2, h1x1.2⟩
   refine ⟨hpl, hpt, hoH, hoW, by omega, by omega, ?_⟩
-  rw [hk, hs, hpl, hpt]
+  rw [hFields.1, hFields.2.1, hFields.2.2.1, hFields.2.2.2, hpl, hpt]
   exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- `ConvSpec` 3×3 `convCfg` round-trip for all legal padding modes (`.same`, `.valid`, `.strip pt pb`
@@ -575,18 +579,18 @@ private theorem checkConvDenseChunks64KLoop_sound
       · exact ih (g0 + 1) (by omega) hOk g hgt hlt hPos
 
 /-- Direct soundness of `Vane.Tiling.checkConvDenseChunks64K` (called by `chooseConvTaskPlan`
-    and `ChannelSplit`): whenever `sh.stride = 1` and `checkConvDenseChunks64K = .ok ()`,
+    and `ChannelSplit`): whenever `sh.isSparse = false` and `checkConvDenseChunks64K = .ok ()`,
     every non-empty output group's `__KERN_0` chunk size is 64B-aligned AND `≤ maxKernelChunkBytes` (64 KiB)! -/
 theorem checkConvDenseChunks64K_sound
     (sh : ConvSpec) (t : Tiling) (extraChunkBytes : Nat) (hasBiasInKernel : Bool)
-    (hStride : sh.stride = 1)
+    (hNotSparse : sh.isSparse = false)
     (hOk : checkConvDenseChunks64K sh t extraChunkBytes hasBiasInKernel = .ok ()) :
     ∀ g < (1 : Nat) <<< t.f,
       (groupOutputBlocksConv sh t g).foldl (fun (acc : Nat) (_, n) => acc + n) 0 > 0 →
       convDenseGroupChunkBytes sh t extraChunkBytes hasBiasInKernel g % 64 = 0 ∧
       convDenseGroupChunkBytes sh t extraChunkBytes hasBiasInKernel g ≤ maxKernelChunkBytes := by
   unfold checkConvDenseChunks64K at hOk
-  simp only [hStride, beq_self_eq_true, ↓reduceIte] at hOk
+  simp only [hNotSparse, Bool.not_false, ↓reduceIte] at hOk
   intro g hg hPos
   exact checkConvDenseChunks64KLoop_sound sh t extraChunkBytes hasBiasInKernel
     ((1 : Nat) <<< t.f) ((1 : Nat) <<< t.f) 0 (by omega) hOk g (Nat.zero_le _) hg hPos
@@ -609,11 +613,11 @@ theorem convOcgSafety_bounds (target : Target) (sh : ConvSpec) (t : Tiling)
   | dense =>
     rw [hMode] at hOk
     dsimp only at hOk
-    by_cases hgt : t.ocg > (if sh.kernelSize == 3 && sh.stride == 1 then
+    by_cases hgt : t.ocg > (if !sh.is1x1 && sh.sx == 1 && sh.sy == 1 then
         target.profile.dense3x3Stride1MaxOcg else 4)
     · simp only [hgt, ↓reduceIte] at hOk
       cases hOk
-    · have hMaxLe4 : (if sh.kernelSize == 3 && sh.stride == 1 then
+    · have hMaxLe4 : (if !sh.is1x1 && sh.sx == 1 && sh.sy == 1 then
           target.profile.dense3x3Stride1MaxOcg else 4) ≤ 4 := by
         split
         · cases target <;> decide

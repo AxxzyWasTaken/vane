@@ -199,11 +199,11 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
       let qFmt? : Option QuantFormat := match weight with | .quant q => some q.format | .fp16 _ => none
       let cKey : ConvKernCacheKey := {
         weightGroupId := wgId
-        kernelSize := cp.shape.kernelSize
+        kernelSize := if cp.shape.kh == cp.shape.kw then cp.shape.kh else cp.shape.kh * 64 + cp.shape.kw
         mode := cp.shape.effMode
         cin := cp.shape.cin
         cout := cp.shape.cout
-        stride := cp.shape.stride
+        stride := if cp.shape.sy == cp.shape.sx then cp.shape.sy else cp.shape.sy * 8 + cp.shape.sx
         act := act
         hasBias := bias.isSome
         quantFmt? := qFmt?
@@ -1083,8 +1083,8 @@ private def emitNeConvTask
   let wHout ← encodeWord (dim16Layout "Hout") #[("val", ← natToU32Checked ho "Hout")]
   let coutU32 ← natToU32Checked sh.cout "Cout"
   let wConvCfg ← encodeWord convCfgLayout #[
-    ("kw", ← natToU32Checked sh.kernelSize "kw"), ("kh", ← natToU32Checked sh.kernelSize "kh"),
-    ("sx", ← natToU32Checked sh.stride "sx"), ("sy", ← natToU32Checked sh.stride "sy"),
+    ("kw", ← natToU32Checked sh.kw "kw"), ("kh", ← natToU32Checked sh.kh "kh"),
+    ("sx", ← natToU32Checked sh.sx "sx"), ("sy", ← natToU32Checked sh.sy "sy"),
     ("pl", ← natToU32Checked sh.padLeft "pl"), ("pt", ← natToU32Checked sh.padTop "pt"),
     ("hx", 1), ("vy", 1)
   ]
@@ -1106,7 +1106,7 @@ private def emitNeConvTask
       pure (b27, wCfg, wOp, wSc, sb?, pq.slots)
     | none =>
       let some packed := pt.packedKernel? | throw s!"internal error: missing packed kernel on '{pt.task.name}'"
-      let wide3x3 := computeWide3x3Conv target sh cp.tiling
+      let wide3x3 := false
       let hasLut := packed.lutPayload.isSome
       let neScaleVal : UInt32 := match packed.lutPayload with | some lp => lp.preScaleBits.toUInt32 | none => fp16OneBits
       let wCfg ← encodeWord (neCfgLayout target) #[("sparse", if sparse then 1 else 0)]

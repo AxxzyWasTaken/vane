@@ -404,17 +404,19 @@ theorem conv3x3_strip_outH_and_inRows (mode : Conv3x3Mode) (h w cin cout pt pb t
     inRowsConv sh th = maxTileInRowsLinear h 1 pt sh.outH th (ceilDiv sh.outH th) := by
   intro sh
   have hout : sh.outH = h + pt + pb - 2 := by
-    simp only [sh, ConvSpec.outH]
+    simp only [sh, ConvSpec.outH, ConvSpec.is1x1, ConvSpec.kh, ConvSpec.kw, ConvSpec.sy, ConvSpec.sx]
     have hp1 : decide (pt > 1) = false := decide_eq_false (by omega)
     have hp2 : decide (pb > 1) = false := decide_eq_false (by omega)
     have hp3 : decide (h + pt + pb < 3) = false := decide_eq_false (by omega)
-    simp only [hp1, hp2, hp3]
+    simp only [Option.getD_none, hp1, hp2, hp3]
     rfl
   have houtPos : sh.outH ≥ 1 := by omega
   have hptEq : sh.padTop = pt := by
-    simp [sh, ConvSpec.padTop]
+    simp [sh, ConvSpec.padTop, ConvSpec.is1x1, ConvSpec.kh, ConvSpec.kw, ConvSpec.sy, ConvSpec.sx]
   have hin : inRowsConv sh th = maxTileInRowsLinear h 1 pt sh.outH th (ceilDiv sh.outH th) := by
-    simp only [inRowsConv, sh, hptEq]
+    have hptLe : decide (pt ≤ 1) = true := decide_eq_true hpt
+    simp only [inRowsConv, sh, hptEq, ConvSpec.is1x1, ConvSpec.kh, ConvSpec.kw, ConvSpec.sy, ConvSpec.sx,
+      Option.getD_none, hptLe]
     exact inRows3x3_eq_max h 1 pt sh.outH th (Or.inl rfl) hpt hth houtPos
   exact ⟨hout, houtPos, hin⟩
 

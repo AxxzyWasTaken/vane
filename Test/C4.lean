@@ -230,19 +230,17 @@ private def naiveConv2DRef
   return (out, ho, wo)
 
 private def assertCoreConvsNative (g : SSAGraph CoreOp) (ctx : String) : Except String Unit := do
+  let mut tyMap : Array (ValueId × TensorType) := g.inputs.map fun (v, _, ty) => (v, ty)
   for nd in g.nodes do
-    match nd.op with
-    | .conv kh kw sh sw pads groups _ _ =>
-      let is1x1 := kh == 1 && kw == 1 && sh == 1 && sw == 1 && groups == 1 && pads == #[0, 0, 0, 0]
-      let is3x3Valid := pads == #[0, 0, 0, 0]
-      let is3x3SameS1 := sh == 1 && pads == #[1, 1, 1, 1]
-      let is3x3SameS2 := sh == 2 && pads.size == 4 &&
-        (pads[0]! == 0 || pads[0]! == 1) && (pads[1]! == 0 || pads[1]! == 1) &&
-        pads[2]! == 1 && pads[3]! == 1
-      let is3x3 := kh == 3 && kw == 3 && sw == sh && (is3x3Valid || is3x3SameS1 || is3x3SameS2)
-      if !is1x1 && !is3x3 then
+    for (ov, oty) in nd.outputs do
+      tyMap := tyMap.push (ov, oty)
+    match nd.op, nd.outputs.toList with
+    | .conv kh kw sh sw pads groups _ _, [(_, outTy)] =>
+      let xShape := (tyMap.find? fun e => e.1 == nd.inputs.getD 0 0).map (·.2.shape) |>.getD #[]
+      let cout := outTy.shape.getD 1 0
+      if !isNativeConvOp xShape kh kw sh sw pads groups cout then
         throw s!"{ctx}: non-native conv remaining after pipeline: {nd.name} ({kh}x{kw} s={sh}x{sw} p={pads.toList} g={groups})"
-    | _ => pure ()
+    | _, _ => pure ()
 
 private def mkNonUniformF32 (n : Nat) (scale : Float := 0.125) (seed : Nat := 1) : Array Float :=
   Array.ofFn (n := n) fun i =>
@@ -722,9 +720,9 @@ def runC4Tests (parallel : Bool := true) : IO (Array TestResult) := do
           throw s!"{tgt.name}: expected Conv1d+BN1d fusedBnCount=1, got {coBn.lowered.summary.fusedBnCount}")
       checks := checks.push (fun () => do
         let coBnQ ← compileOnnx mBn { target := tgt, quantize := some .int4 }
-        let _ ← verifyCompiledOnnx coBnQ
-        if coBnQ.lowered.summary.quantizedConvCount == 0 then
-          throw s!"{tgt.name}: expected Conv1d --quantize int4 to quantize decomposed sub-convs")
+        let sBnQ ← verifyCompiledOnnx coBnQ
+        if sBnQ.neConv != 1 then
+          throw s!"{tgt.name}: expected native Conv1d K=5 --quantize int4 fp16 fallback to emit 1 neConv, got {sBnQ.neConv}")
       checks := checks.push (fun () => do
         let co7 ← compileOnnx m7s2 { target := tgt }
         let _ ← verifyCompiledOnnx co7)
@@ -757,22 +755,22 @@ def runC4Tests (parallel : Bool := true) : IO (Array TestResult) := do
         checks := checks.push (fun () => do
           let co ← compileOnnx m { target := tgt }
           let _ ← verifyCompiledOnnx co)
-      -- Quantized int4 & pal4 on decomposed 5x5 and int4 on 7x7
+      -- Quantized int4 & pal4 on native 5x5 / 7x7 cleanly fall back to native fp16 (1 neConv task)
       checks := checks.push (fun () => do
         let co5Q4 ← compileOnnx m5s1 { target := tgt, quantize := some .int4 }
-        let _ ← verifyCompiledOnnx co5Q4
-        if co5Q4.lowered.summary.quantizedConvCount == 0 then
-          throw s!"{tgt.name}: expected 5x5 --quantize int4 to quantize sub-convs")
+        let s5Q4 ← verifyCompiledOnnx co5Q4
+        if s5Q4.neConv != 1 then
+          throw s!"{tgt.name}: expected native 5x5 --quantize int4 fp16 fallback to emit 1 neConv, got {s5Q4.neConv}")
       checks := checks.push (fun () => do
         let co5Pal ← compileOnnx m5s1 { target := tgt, quantize := some (.pal 4) }
-        let _ ← verifyCompiledOnnx co5Pal
-        if co5Pal.lowered.summary.quantizedConvCount == 0 then
-          throw s!"{tgt.name}: expected 5x5 --quantize pal4 to quantize sub-convs")
+        let s5Pal ← verifyCompiledOnnx co5Pal
+        if s5Pal.neConv != 1 then
+          throw s!"{tgt.name}: expected native 5x5 --quantize pal4 fp16 fallback to emit 1 neConv, got {s5Pal.neConv}")
       checks := checks.push (fun () => do
         let co7Q4 ← compileOnnx m7s1 { target := tgt, quantize := some .int4 }
-        let _ ← verifyCompiledOnnx co7Q4
-        if co7Q4.lowered.summary.quantizedConvCount == 0 then
-          throw s!"{tgt.name}: expected 7x7 --quantize int4 to quantize sub-convs")
+        let s7Q4 ← verifyCompiledOnnx co7Q4
+        if s7Q4.neConv != 1 then
+          throw s!"{tgt.name}: expected native 7x7 --quantize int4 fp16 fallback to emit 1 neConv, got {s7Q4.neConv}")
     runChecks parallel checks
   ))
 

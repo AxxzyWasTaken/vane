@@ -126,29 +126,39 @@ private def resolveBroadcast (shapeA shapeB : Array Nat) (ctx : String) :
   checkOp shapeB vB "RHS"
   pure (outLogical, outVane)
 
-private def resolveConv3x3PadMode (h w stride : Nat) (pads : Array Nat) (ctx : String) :
+private def resolveConvPadMode (h w kh kw sh sw : Nat) (pads : Array Nat) (ctx : String) :
     Except String (PadMode × Nat × Nat) := do
   if pads.size != 4 then
-    throw s!"{ctx}: conv3x3 pads must have length 4, got {pads.size}"
+    throw s!"{ctx}: conv pads must have length 4, got {pads.size}"
   let pt := pads[0]!; let pl := pads[1]!; let pb := pads[2]!; let pr := pads[3]!
-  if h + pt + pb < 3 || w + pl + pr < 3 then
-    throw s!"{ctx}: conv3x3 padded spatial dims ({h + pt + pb},{w + pl + pr}) < 3"
-  let onnxHo := (h + pt + pb - 3) / stride + 1
-  let onnxWo := (w + pl + pr - 3) / stride + 1
-  if h >= 3 && w >= 3 then
-    let shValid : ConvSpec := { kernelSize := 3, mode := .dense, h := h, w := w, cin := 1, cout := 1, stride := stride, pad := .valid }
-    if onnxHo == shValid.outH && onnxWo == shValid.outW && pt == 0 && pl == 0 && pb == 0 && pr == 0 then
-      return (.valid, shValid.outH, shValid.outW)
-  let shSame : ConvSpec := { kernelSize := 3, mode := .dense, h := h, w := w, cin := 1, cout := 1, stride := stride, pad := .same }
-  let padTotalH := if (shSame.outH - 1) * stride + 3 > h then (shSame.outH - 1) * stride + 3 - h else 0
-  let padTotalW := if (shSame.outW - 1) * stride + 3 > w then (shSame.outW - 1) * stride + 3 - w else 0
-  let ptS := shSame.padTop
-  let plS := shSame.padLeft
+  if pt >= kh || pl >= kw || pb >= kh || pr >= kw then
+    throw s!"{ctx}: conv({kh}x{kw}) pads=[{pt},{pl},{pb},{pr}] must satisfy pt,pb < {kh} and pl,pr < {kw}"
+  if h + pt + pb < kh || w + pl + pr < kw then
+    throw s!"{ctx}: conv({kh}x{kw}) padded spatial dims ({h + pt + pb},{w + pl + pr}) < ({kh},{kw})"
+  let onnxHo := (h + pt + pb - kh) / sh + 1
+  let onnxWo := (w + pl + pr - kw) / sw + 1
+  if onnxHo == 0 || onnxWo == 0 then
+    throw s!"{ctx}: conv({kh}x{kw}) produced zero output dims ({onnxHo}x{onnxWo})"
+  if kh == 2 && pt == 0 && (onnxHo - 1) * sh + 2 > h then
+    throw s!"{ctx}: conv({kh}x{kw}) with pt=0 and bottom overhang is forbidden on H16"
+  if kw == 2 && pl == 0 && (onnxWo - 1) * sw + 2 > w then
+    throw s!"{ctx}: conv({kh}x{kw}) with pl=0 and right overhang is forbidden on H16"
+  if h >= kh && w >= kw && pt == 0 && pl == 0 && pb == 0 && pr == 0 then
+    let validHo := (h - kh) / sh + 1
+    let validWo := (w - kw) / sw + 1
+    if onnxHo == validHo && onnxWo == validWo then
+      return (.valid, validHo, validWo)
+  let sameHo := ceilDiv h sh
+  let sameWo := ceilDiv w sw
+  let padTotalH := if (sameHo - 1) * sh + kh > h then (sameHo - 1) * sh + kh - h else 0
+  let padTotalW := if (sameWo - 1) * sw + kw > w then (sameWo - 1) * sw + kw - w else 0
+  let ptS := padTotalH / 2
+  let plS := padTotalW / 2
   let pbS := padTotalH - ptS
   let prS := padTotalW - plS
-  if onnxHo == shSame.outH && onnxWo == shSame.outW && pt == ptS && pl == plS && pb == pbS && pr == prS then
-    return (.same, shSame.outH, shSame.outW)
-  throw s!"{ctx}: conv3x3 padding (pads=[{pt},{pl},{pb},{pr}], out={onnxHo}x{onnxWo}) for {h}x{w} stride={stride} does not match Vane conv3x3 'valid' or 'same'"
+  if onnxHo == sameHo && onnxWo == sameWo && pt == ptS && pl == plS && pb == pbS && pr == prS then
+    return (.same, sameHo, sameWo)
+  return (.explicit pt pl pb pr, onnxHo, onnxWo)
 
 private def validateFiniteFp16Scalar (v : Float) (ctx : String) : Except String UInt16 := do
   if v.isNaN || v.isInf then
@@ -552,9 +562,7 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
         throw s!"{ctx}: incompatible Conv channels cin={cin} cout={cout} group={groups} weight_cin_per_g={cinPerG}"
 
       let wgId := nextWgId; nextWgId := nextWgId + 1
-      if kh == 1 && kw == 1 then
-        if sh != 1 || sw != 1 then
-          throw s!"{ctx}: conv1x1 requires strides [1,1], got [{sh},{sw}]"
+      if kh == 1 && kw == 1 && sh == 1 && sw == 1 then
         if groups != 1 then
           throw s!"{ctx}: conv1x1 requires group=1, got {groups}"
         if pads != #[0, 0, 0, 0] then
@@ -566,22 +574,23 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
         aneNodes := nds'; nodeMeta := ms'; sh4Map := shM'; nextId := nid'
         valMap := valMap.push (outVid, aOut)
         logTyMap := logTyMap.push (outVid, outTy)
-      else if kh == 3 && kw == 3 then
-        if sh != sw || (sh != 1 && sh != 2) then
-          throw s!"{ctx}: conv3x3 requires symmetric stride 1 or 2, got [{sh},{sw}]"
+      else if 1 ≤ kh && kh ≤ 16 && 1 ≤ kw && kw ≤ 8 then
+        if (sh != 1 && sh != 2) || (sw != 1 && sw != 2) then
+          throw s!"{ctx}: conv{kh}x{kw} requires strides 1 or 2, got [{sh},{sw}]"
         let mode ←
           if groups == 1 then pure ConvMode.dense
           else if groups == cin && cout == cin then pure ConvMode.depthwise
-          else throw s!"{ctx}: grouped conv3x3 (group={groups}, cin={cin}, cout={cout}) is not supported"
-        let (padMode, ho, wo) ← resolveConv3x3PadMode h w sh pads ctx
+          else throw s!"{ctx}: grouped conv{kh}x{kw} (group={groups}, cin={cin}, cout={cout}) is not supported"
+        let (padMode, ho, wo) ← resolveConvPadMode h w kh kw sh sw pads ctx
         let outSh : Shape4D := { n := 1, c := cout, h := ho, w := wo }
+        let lbl := if kh == 3 && kw == 3 then "conv3x3" else s!"conv{kh}x{kw}"
         let (aOut, nds', ms', shM', nid') := pushAneNode aneNodes nodeMeta sh4Map nextId
-          baseName baseName (.neConv 3 3 sh sw padMode mode cin cout weightData bBytes? act none wgId "conv3x3") #[xAVid] outSh
+          baseName baseName (.neConv kh kw sh sw padMode mode cin cout weightData bBytes? act none wgId lbl) #[xAVid] outSh
         aneNodes := nds'; nodeMeta := ms'; sh4Map := shM'; nextId := nid'
         valMap := valMap.push (outVid, aOut)
         logTyMap := logTyMap.push (outVid, outTy)
       else
-        throw s!"{ctx}: unsupported Conv kernel size {kh}x{kw} (supported: 1x1, 3x3)"
+        throw s!"{ctx}: unsupported Conv kernel size {kh}x{kw} (supported: 1..16 x 1..8)"
 
     | .matmul trA trB scaleBits =>
       if nd.inputs.size != 2 || nd.outputs.size != 1 then

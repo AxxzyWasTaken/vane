@@ -205,7 +205,7 @@ def checkHStripEligible (prog : AneProgram) : Except String (Nat × Nat × Array
     let outSh ← lookupShape shMap nd.outputs[0]!.1 nd.name
     let rad ← match nd.op with
       | .neConv kh kw sh sw pad _ _ _ _ _ _ _ _ _ =>
-        if kh == 1 && kw == 1 then
+        if kh == 1 && kw == 1 && sh == 1 && sw == 1 then
           if outSh.w != wFull then
             throw s!"spatial strip fusion ineligible: node '{nd.name}' width {outSh.w} != {wFull}"
           pure 0
@@ -214,7 +214,7 @@ def checkHStripEligible (prog : AneProgram) : Except String (Nat × Nat × Array
             throw s!"spatial strip fusion ineligible: node '{nd.name}' width {outSh.w} != {wFull}"
           pure 1
         else
-          throw s!"spatial strip fusion ineligible: node '{nd.name}' conv3x3 requires stride=1 and pad=same (got stride={sh}, pad={pad.name})"
+          throw s!"spatial strip fusion ineligible: node '{nd.name}' conv{kh}x{kw} requires stride=1 and pad=same (got stride={sh}x{sw}, pad={pad.name})"
       | .pe (.unary _) _ =>
         if outSh.w != wFull then
           throw s!"spatial strip fusion ineligible: node '{nd.name}' width {outSh.w} != {wFull}"
@@ -326,7 +326,7 @@ def unrollHStripCascade (prog : AneProgram) (hFull : Nat) (radii : Array Nat)
         | some (.inr ni) =>
           let hasDown := g.nodes.any fun nd => nd.inputs.contains ov
           match g.nodes[ni]!.op with
-          | .neConv 1 1 .. => !hasDown
+          | .neConv 1 1 1 1 .. => !hasDown
           | .dmaView .. => !hasDown
           | _ => false
         | _ => false
