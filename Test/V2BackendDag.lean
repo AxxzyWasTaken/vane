@@ -16,6 +16,8 @@ open Vane.Register
 open Vane.Program
 open Vane.Pe
 open Vane.Lut
+open Vane.Conv
+open Vane.Tiling
 open Vane.IR
 open Vane.Ane
 open Vane.Backend.ValidateDag
@@ -478,8 +480,8 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
     runChecks parallel checks
   ))
 
-  -- 4. Positive: Out-of-scope DAG passthrough (`silu` and `conv1x1`)
-  tasks := tasks.push (fun () => checkOk "v2-dag positive: out-of-scope DAGs (silu, conv1x1) pass compileAneProgram & validateDagHwx no-op" (do
+  -- 4. Positive: Out-of-scope DAG passthrough (`silu`, `conv+gelu`, `conv+silu`, non-fp16)
+  tasks := tasks.push (fun () => checkOk "v2-dag positive: out-of-scope DAGs (silu, conv+gelu, conv+silu, non-fp16) pass compileAneProgram & validateDagHwx no-op" (do
     let d : TensorDims := { c := 4, h := 4, w := 8 }
     let ty := mkTy d
     let siluDag : AneProgram := {
@@ -504,24 +506,41 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
       if !containsSubstr msg "unsupported" then
         throw s!"siluDag: expected 'unsupported' error from Machine.runBytes, got '{msg}'"
 
-    -- Conv1x1 + PE DAG passthrough
+    -- Conv1x1 with non-exact fused LUT (`gelu`) + PE DAG passthrough
     let wBytes := ByteArray.mk (Array.replicate (2 * 4 * 4) 0)
-    let convDag : AneProgram := {
+    let convGeluDag : AneProgram := {
       graph := {
         target := .h17
         inputs := #[(0, "x", ty)]
         nodes := #[
-          { name := "c0", op := .neConv 1 1 1 1 .same .dense 4 4 (.fp16 wBytes) none .none none 0 "conv1x1",
+          { name := "c0", op := .neConv 1 1 1 1 .same .dense 4 4 (.fp16 wBytes) none (.lut .gelu) none 0 "conv1x1_gelu",
             inputs := #[0], outputs := #[(1, ty)] },
           { name := "p1", op := .pe (.unary .abs) none, inputs := #[1], outputs := #[(2, ty)] }
         ]
         outputs := #[2]
       }
     }
-    if DagAneProgram convDag then
-      throw "convDag must not satisfy DagAneProgram"
-    let (_, cmConv) ← compileAneProgram convDag .off true
-    validateDagHwx convDag cmConv.hwx cmConv.info
+    if DagAneProgram convGeluDag then
+      throw "convGeluDag must not satisfy DagAneProgram"
+    let (_, cmConvGelu) ← compileAneProgram convGeluDag .off true
+    validateDagHwx convGeluDag cmConvGelu.hwx cmConvGelu.info
+
+    -- Conv1x1 with non-exact fused LUT (`silu`) DAG passthrough
+    let convSiluDag : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", ty)]
+        nodes := #[
+          { name := "c0", op := .neConv 1 1 1 1 .same .dense 4 4 (.fp16 wBytes) none (.lut .silu) none 0 "conv1x1_silu",
+            inputs := #[0], outputs := #[(1, ty)] }
+        ]
+        outputs := #[1]
+      }
+    }
+    if DagAneProgram convSiluDag then
+      throw "convSiluDag must not satisfy DagAneProgram"
+    let (_, cmConvSilu) ← compileAneProgram convSiluDag .off true
+    validateDagHwx convSiluDag cmConvSilu.hwx cmConvSilu.info
 
     -- Non-fp16 dtypes (`f32`, `u8`) must NOT satisfy `DagAneProgram`
     let f32Ty : TensorType := { shape := #[1, d.c, d.h, d.w], dtype := .f32 }
@@ -916,6 +935,326 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
     let badBcastHwx ← putU32LE cmBcast.hwx bcastOff 0
     expectRejectedWith "broadcast dims mismatch" "broadcast dims"
       bcastDag badBcastHwx cmBcast.info
+  ))
+
+  -- 6. Positive: Native fp16 NE conv matrix on H16 & H17 (all geometries, strides, padding,
+  --    dense/dw, sparse with -0.0, Cout=1 scalarBias, biasInKernel, relu, fused LUTs, Q15.16 edges)
+  let mkF16Bytes (count seed : Nat) (sparseZeros : Bool := false) : ByteArray :=
+    let pal : Array UInt16 :=
+      if sparseZeros then
+        #[0x0000, 0x8000, 0x3c00, 0x0000, 0xbc00, 0x8000, 0x3800, 0x0000, 0xb800, 0x3400, 0x0000, 0x4000]
+      else
+        #[0x3c00, 0xbc00, 0x3800, 0xb800, 0x3400, 0xb400, 0x4000, 0xc000, 0x0000, 0x8000, 0x0001, 0x3e00]
+    Id.run do
+      let mut out := ByteArray.emptyWithCapacity (2 * count)
+      for i in [:count] do
+        let w := pal.getD ((i * 7 + seed * 3) % pal.size) 0x3c00
+        out := out.push (w &&& 0xff).toUInt8
+        out := out.push ((w >>> 8) &&& 0xff).toUInt8
+      return out
+
+  let mkSingleConvProg (tgt : Target) (inD outD : TensorDims)
+      (kh kw sh sw : Nat) (pad : PadMode) (mode : ConvMode)
+      (withBias : Bool) (act : ConvActivation) (seed : Nat)
+      (sparseZeros : Bool := false) (placement : EdgePlacementMode := .auto) : AneProgram :=
+    let isDw := !(kh == 1 && kw == 1 && sh == 1 && sw == 1) && mode == .depthwise && inD.c > 1
+    let cinW := if isDw then 1 else inD.c
+    let wBytes := mkF16Bytes (outD.c * cinW * kh * kw) seed sparseZeros
+    let b? := if withBias then some (mkF16Bytes outD.c (seed + 19)) else none
+    {
+      graph := {
+        target := tgt
+        inputs := #[(0, "x", mkTy inD)]
+        nodes := #[{
+          name := "conv0"
+          op := .neConv kh kw sh sw pad mode inD.c outD.c (.fp16 wBytes) b? act none 0 "conv0"
+          inputs := #[0]
+          outputs := #[(1, mkTy outD)]
+        }]
+        outputs := #[1]
+      }
+      defaultPlacement := placement
+    }
+
+  tasks := tasks.push (fun () => checkOk "v2-dag positive: native fp16 NE conv matrix (1x1..7x7, dense/dw, strides, sparse -0.0, Cout=1, bias, relu, fused LUT, Q15.16 edges) on H16 & H17" (do
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    for tgt in #[Target.h16, Target.h17] do
+      let tname := tgt.name
+      -- 1x1 dense: none, bias, relu, fused LUTs (relu6, clip, abs), Cout=1 scalarBias
+      checks := checks.push fun () => do
+        let _ ← checkDagEndToEnd s!"{tname}/conv1x1-none"
+          (mkSingleConvProg tgt { c := 4, h := 4, w := 8 } { c := 6, h := 4, w := 8 } 1 1 1 1 .same .dense false .none 1) 1
+        let _ ← checkDagEndToEnd s!"{tname}/conv1x1-bias-relu"
+          (mkSingleConvProg tgt { c := 4, h := 4, w := 8 } { c := 6, h := 4, w := 8 } 1 1 1 1 .same .dense true .relu 2) 2
+        let _ ← checkDagEndToEnd s!"{tname}/conv1x1-bias-relu6"
+          (mkSingleConvProg tgt { c := 4, h := 4, w := 8 } { c := 6, h := 4, w := 8 } 1 1 1 1 .same .dense true (.lut .relu6) 3) 3
+        let _ ← checkDagEndToEnd s!"{tname}/conv1x1-bias-clip"
+          (mkSingleConvProg tgt { c := 4, h := 4, w := 8 } { c := 6, h := 4, w := 8 } 1 1 1 1 .same .dense true (.lut (.clip (-1.5) 2.5)) 4) 4
+        let _ ← checkDagEndToEnd s!"{tname}/conv1x1-bias-abs"
+          (mkSingleConvProg tgt { c := 4, h := 4, w := 8 } { c := 6, h := 4, w := 8 } 1 1 1 1 .same .dense true (.lut .abs) 5) 5
+        let _ ← checkDagEndToEnd s!"{tname}/conv1x1-cout1-scalarBias"
+          (mkSingleConvProg tgt { c := 4, h := 4, w := 8 } { c := 1, h := 4, w := 8 } 1 1 1 1 .same .dense true .relu 6) 6
+      -- 3x3 s=1/2 dense & depthwise (including sparse 3x3 s=2 with -0.0 weights!)
+      checks := checks.push fun () => do
+        let _ ← checkDagEndToEnd s!"{tname}/conv3x3-s1-dense-same"
+          (mkSingleConvProg tgt { c := 4, h := 6, w := 8 } { c := 4, h := 6, w := 8 } 3 3 1 1 .same .dense true .relu 10) 10
+        let _ ← checkDagEndToEnd s!"{tname}/conv3x3-s1-dense-valid"
+          (mkSingleConvProg tgt { c := 4, h := 6, w := 8 } { c := 4, h := 4, w := 6 } 3 3 1 1 .valid .dense true (.lut .relu6) 11) 11
+        let _ ← checkDagEndToEnd s!"{tname}/conv3x3-s1-dense-strip"
+          (mkSingleConvProg tgt { c := 4, h := 6, w := 8 } { c := 4, h := 5, w := 8 } 3 3 1 1 (.strip 0 1) .dense false .none 12) 12
+        let _ ← checkDagEndToEnd s!"{tname}/conv3x3-s2-dense-sparse-negzero"
+          (mkSingleConvProg tgt { c := 4, h := 8, w := 8 } { c := 6, h := 4, w := 4 } 3 3 2 2 .same .dense true .none 13 true) 13
+        let _ ← checkDagEndToEnd s!"{tname}/conv3x3-s1-dw"
+          (mkSingleConvProg tgt { c := 6, h := 6, w := 8 } { c := 6, h := 6, w := 8 } 3 3 1 1 .same .depthwise true .relu 14) 14
+        let _ ← checkDagEndToEnd s!"{tname}/conv3x3-s2-dw"
+          (mkSingleConvProg tgt { c := 6, h := 8, w := 8 } { c := 6, h := 4, w := 4 } 3 3 2 2 .same .depthwise true (.lut .relu6) 15) 15
+        let _ ← checkDagEndToEnd s!"{tname}/conv3x3-cout1-scalarBias"
+          (mkSingleConvProg tgt { c := 4, h := 6, w := 8 } { c := 1, h := 6, w := 8 } 3 3 1 1 .same .dense true .none 16) 16
+      -- Rectangular 5x5, 7x7 s=(2,2) stem, 1x7, 7x1, 2x2 valid (cropped s=2), asym strides (2,1) & (1,2)
+      checks := checks.push fun () => do
+        let _ ← checkDagEndToEnd s!"{tname}/conv5x5-s1-same"
+          (mkSingleConvProg tgt { c := 3, h := 7, w := 8 } { c := 4, h := 7, w := 8 } 5 5 1 1 .same .dense true .relu 20) 20
+        let _ ← checkDagEndToEnd s!"{tname}/conv7x7-s2-stem-small"
+          (mkSingleConvProg tgt { c := 3, h := 16, w := 16 } { c := 8, h := 8, w := 8 } 7 7 2 2 (.explicit 3 3 3 3) .dense true .relu 21) 21
+        let _ ← checkDagEndToEnd s!"{tname}/conv1x7-same"
+          (mkSingleConvProg tgt { c := 4, h := 5, w := 9 } { c := 4, h := 5, w := 9 } 1 7 1 1 .same .dense true .none 22) 22
+        let _ ← checkDagEndToEnd s!"{tname}/conv7x1-same"
+          (mkSingleConvProg tgt { c := 4, h := 9, w := 5 } { c := 4, h := 9, w := 5 } 7 1 1 1 .same .dense false (.lut .abs) 23) 23
+        let _ ← checkDagEndToEnd s!"{tname}/conv2x2-valid-s1"
+          (mkSingleConvProg tgt { c := 4, h := 6, w := 8 } { c := 4, h := 5, w := 7 } 2 2 1 1 .valid .dense true .none 24) 24
+        -- Cropped stride-2 consumer: H=9, W=9, kh=kw=2, sy=sx=2, valid -> Ho=Wo=4, hinReg=8 < 9, winReg=8 < 9
+        let _ ← checkDagEndToEnd s!"{tname}/conv2x2-valid-s2-cropped"
+          (mkSingleConvProg tgt { c := 4, h := 9, w := 9 } { c := 4, h := 4, w := 4 } 2 2 2 2 .valid .dense true .relu 25) 25
+        let _ ← checkDagEndToEnd s!"{tname}/conv3x3-asym-s2x1"
+          (mkSingleConvProg tgt { c := 4, h := 8, w := 7 } { c := 4, h := 4, w := 7 } 3 3 2 1 .same .dense true .none 26) 26
+        let _ ← checkDagEndToEnd s!"{tname}/conv3x3-asym-s1x2"
+          (mkSingleConvProg tgt { c := 4, h := 7, w := 8 } { c := 4, h := 7, w := 4 } 3 3 1 2 .same .dense true .none 27) 27
+      -- Full ResNet-50 stem (Cin=3, Cout=64, 224x224, 7x7 s=2 p=3) satisfies DagAneProgram & validateDagHwx
+      checks := checks.push fun () => do
+        let stemProg := mkSingleConvProg tgt { c := 3, h := 224, w := 224 } { c := 64, h := 112, w := 112 }
+          7 7 2 2 (.explicit 3 3 3 3) .dense true .relu 30
+        if !DagAneProgram stemProg then
+          throw s!"{tname}/resnet50-stem: expected DagAneProgram = true"
+        let (_, cmStem) ← compileAneProgram stemProg .off true
+        if cmStem.verifySummary.total != 1 then
+          throw s!"{tname}/resnet50-stem: expected total=1, got {cmStem.verifySummary.total}"
+        validateDagHwx stemProg cmStem.hwx cmStem.info
+      -- Q15.16 edge values (subnormals, overflow 0x7bff, ±Inf, NaN, -32768.0 bias 0xf800)
+      checks := checks.push fun () => do
+        let edgeW : Array UInt16 := #[
+          0x0001, 0x8001, 0x7bff, 0xfbff, 0x7c00, 0xfc00, 0x7e00, 0xfe00,
+          0x3c00, 0xbc00, 0x0000, 0x8000, 0x5640, 0xd640, 0x03ff, 0x83ff
+        ]
+        let mut wBs := ByteArray.emptyWithCapacity (2 * edgeW.size)
+        for u in edgeW do
+          wBs := wBs.push (u &&& 0xff).toUInt8
+          wBs := wBs.push ((u >>> 8) &&& 0xff).toUInt8
+        let edgeB : Array UInt16 := #[0xf800, 0x7bff, 0x7c00, 0x7e00]
+        let mut bBs := ByteArray.emptyWithCapacity (2 * edgeB.size)
+        for u in edgeB do
+          bBs := bBs.push (u &&& 0xff).toUInt8
+          bBs := bBs.push ((u >>> 8) &&& 0xff).toUInt8
+        let dEdge : TensorDims := { c := 4, h := 3, w := 6 }
+        let edgeProg : AneProgram := {
+          graph := {
+            target := tgt
+            inputs := #[(0, "x", mkTy dEdge)]
+            nodes := #[{
+              name := "conv_edge"
+              op := .neConv 1 1 1 1 .same .dense 4 4 (.fp16 wBs) (some bBs) .none none 0 "conv_edge"
+              inputs := #[0]
+              outputs := #[(1, mkTy dEdge)]
+            }]
+            outputs := #[1]
+          }
+        }
+        let _ ← checkDagEndToEnd s!"{tname}/conv1x1-q15-edges" edgeProg 31
+    runChecks parallel checks
+  ))
+
+  -- 7. Positive: Mixed NE Conv + PE + NE Act multi-task DAGs (L2 SRAM & BAR 3 scratch,
+  --    residual skip, depthwise-separable, live-interval reuse, cropped stride-2 consumer)
+  tasks := tasks.push (fun () => checkOk "v2-dag positive: mixed Conv + PE + NE Act multi-task DAGs (residual, dw-sep, L2 & BAR 3 reuse, cropped consumer) on H16 & H17" (do
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    for tgt in #[Target.h16, Target.h17] do
+      let tname := tgt.name
+      for place in #[EdgePlacementMode.l2, EdgePlacementMode.dram] do
+        let pname := reprStr place
+        -- (a) Residual block: x -> Conv 3x3 (bias, relu) -> Conv 3x3 (bias) -> PE add(., x) -> NE Act relu6
+        checks := checks.push fun () => do
+          let d : TensorDims := { c := 4, h := 6, w := 8 }
+          let ty := mkTy d
+          let w1 := mkF16Bytes (4 * 4 * 9) 41
+          let b1 := mkF16Bytes 4 42
+          let w2 := mkF16Bytes (4 * 4 * 9) 43
+          let b2 := mkF16Bytes 4 44
+          let resDag : AneProgram := {
+            graph := {
+              target := tgt
+              inputs := #[(0, "x", ty)]
+              nodes := #[
+                { name := "c1", op := .neConv 3 3 1 1 .same .dense 4 4 (.fp16 w1) (some b1) .relu none 0 "c1",
+                  inputs := #[0], outputs := #[(1, ty)] },
+                { name := "c2", op := .neConv 3 3 1 1 .same .dense 4 4 (.fp16 w2) (some b2) .none none 0 "c2",
+                  inputs := #[1], outputs := #[(2, ty)] },
+                { name := "add", op := .pe (.binary .add false) none, inputs := #[2, 0], outputs := #[(3, ty)] },
+                { name := "act", op := .neAct (.act (.lut .relu6)) none 0, inputs := #[3], outputs := #[(4, ty)] }
+              ]
+              outputs := #[4]
+            }
+            defaultPlacement := place
+          }
+          let _ ← checkDagEndToEnd s!"{tname}/{pname}/residual-block" resDag 45
+        -- (b) Depthwise-separable + live-interval reuse chain:
+        --     x -> Conv 3x3 dw (relu) -> Conv 1x1 (bias, lut relu6) -> PE abs -> Conv 1x1 (bias)
+        checks := checks.push fun () => do
+          let d : TensorDims := { c := 4, h := 6, w := 8 }
+          let ty := mkTy d
+          let wDw := mkF16Bytes (4 * 1 * 9) 51
+          let bDw := mkF16Bytes 4 52
+          let wPw1 := mkF16Bytes (6 * 4 * 1) 53
+          let bPw1 := mkF16Bytes 6 54
+          let dMid : TensorDims := { c := 6, h := 6, w := 8 }
+          let tyMid := mkTy dMid
+          let wPw2 := mkF16Bytes (4 * 6 * 1) 55
+          let bPw2 := mkF16Bytes 4 56
+          let dwSepDag : AneProgram := {
+            graph := {
+              target := tgt
+              inputs := #[(0, "x", ty)]
+              nodes := #[
+                { name := "dw", op := .neConv 3 3 1 1 .same .depthwise 4 4 (.fp16 wDw) (some bDw) .relu none 0 "dw",
+                  inputs := #[0], outputs := #[(1, ty)] },
+                { name := "pw1", op := .neConv 1 1 1 1 .same .dense 4 6 (.fp16 wPw1) (some bPw1) (.lut .relu6) none 0 "pw1",
+                  inputs := #[1], outputs := #[(2, tyMid)] },
+                { name := "abs", op := .pe (.unary .abs) none, inputs := #[2], outputs := #[(3, tyMid)] },
+                { name := "pw2", op := .neConv 1 1 1 1 .same .dense 6 4 (.fp16 wPw2) (some bPw2) .none none 0 "pw2",
+                  inputs := #[3], outputs := #[(4, ty)] }
+              ]
+              outputs := #[4]
+            }
+            defaultPlacement := place
+          }
+          let _ ← checkDagEndToEnd s!"{tname}/{pname}/dw-sep-reuse" dwSepDag 57
+      -- (c) Cropped stride-2 consumer over BAR 3 scratch (MemoryPlan forces .dram when cropped):
+      --     x (9x9) -> PE abs -> Conv 2x2 valid s=(2,2) (hinReg=8 < 9, winReg=8 < 9) -> NE Act relu
+      checks := checks.push fun () => do
+        let dIn : TensorDims := { c := 4, h := 9, w := 9 }
+        let dOut : TensorDims := { c := 4, h := 4, w := 4 }
+        let w2x2 := mkF16Bytes (4 * 4 * 4) 61
+        let b2x2 := mkF16Bytes 4 62
+        let croppedDag : AneProgram := {
+          graph := {
+            target := tgt
+            inputs := #[(0, "x", mkTy dIn)]
+            nodes := #[
+              { name := "abs", op := .pe (.unary .abs) none, inputs := #[0], outputs := #[(1, mkTy dIn)] },
+              { name := "c2x2", op := .neConv 2 2 2 2 .valid .dense 4 4 (.fp16 w2x2) (some b2x2) .none none 0 "c2x2",
+                inputs := #[1], outputs := #[(2, mkTy dOut)] },
+              { name := "relu", op := .neAct (.act .relu) none 0, inputs := #[2], outputs := #[(3, mkTy dOut)] }
+            ]
+            outputs := #[3]
+          }
+          defaultPlacement := .auto
+        }
+        let _ ← checkDagEndToEnd s!"{tname}/cropped-s2-consumer" croppedDag 63
+    runChecks parallel checks
+  ))
+
+  -- 8. Negative tamper tests for NE Conv: flip weight (dense & sparse), biasInKernel, scalarBias,
+  --    wide3x3=1, convCfg (pl/pt/sx/kh), fused LUT byte, neOp (relu), chunk slot offset
+  tasks := tasks.push (fun () => checkOk "v2-dag negative: validateDagHwx rejects every NE conv tamper class" (do
+    -- Fixture 1: Dense 3x3 s=1 with bias & relu (H17)
+    let progDense := mkSingleConvProg .h17 { c := 4, h := 6, w := 8 } { c := 4, h := 6, w := 8 }
+      3 3 1 1 .same .dense true .relu 71
+    let (_, cmDense) ← compileAneProgram progDense .off true
+    let some kSecDense := cmDense.info.kernelSection | throw "missing __KERN_0 in cmDense"
+    -- (8a) Flip a dense weight byte in __KERN_0 (after 8-byte bias block at offset 64+)
+    let wOff := kSecDense.offset.toNat + 64
+    let badDenseW := cmDense.hwx.set! wOff (cmDense.hwx.get! wOff ^^^ 0x3c)
+    expectRejectedWith "neConv dense weight flip" "decoded NE conv weights mismatch"
+      progDense badDenseW (← validateHwx badDenseW)
+    -- (8b) Flip a biasInKernel byte in __KERN_0 (at offset 0)
+    let bOff := kSecDense.offset.toNat
+    let badDenseB := cmDense.hwx.set! bOff (cmDense.hwx.get! bOff ^^^ 0x3c)
+    expectRejectedWith "neConv biasInKernel flip" "decoded NE conv bias mismatch"
+      progDense badDenseB (← validateHwx badDenseB)
+    -- (8c) Flip wide3x3 = 1 in regNeCommon (bit 27)
+    let neComOff ← findRegFileOffsetAt cmDense.hwx cmDense.info 0 regNeCommon
+    let oldNeCom ← readU32LE cmDense.hwx neComOff
+    let badWide3x3 ← putU32LE cmDense.hwx neComOff (oldNeCom ||| ((1 : UInt32) <<< 27))
+    expectRejectedWith "neConv wide3x3=1" "wide3x3=0"
+      progDense badWide3x3 cmDense.info
+    -- (8d) Tamper convCfg (pl, pt, sx, kh)
+    let convCfgOff ← findRegFileOffsetAt cmDense.hwx cmDense.info 0 regConvCfg
+    let badCfgPl ← encodeWord convCfgLayout
+      #[("kw", 3), ("kh", 3), ("sx", 1), ("sy", 1), ("pl", 0), ("pt", 1), ("hx", 1), ("vy", 1)]
+    expectRejectedWith "neConv convCfg pl tamper" "NE convCfg"
+      progDense (← putU32LE cmDense.hwx convCfgOff badCfgPl) cmDense.info
+    let badCfgPt ← encodeWord convCfgLayout
+      #[("kw", 3), ("kh", 3), ("sx", 1), ("sy", 1), ("pl", 1), ("pt", 0), ("hx", 1), ("vy", 1)]
+    expectRejectedWith "neConv convCfg pt tamper" "NE convCfg"
+      progDense (← putU32LE cmDense.hwx convCfgOff badCfgPt) cmDense.info
+    let badCfgSx ← encodeWord convCfgLayout
+      #[("kw", 3), ("kh", 3), ("sx", 2), ("sy", 1), ("pl", 1), ("pt", 1), ("hx", 1), ("vy", 1)]
+    expectRejectedWith "neConv convCfg sx tamper" "NE convCfg"
+      progDense (← putU32LE cmDense.hwx convCfgOff badCfgSx) cmDense.info
+    let badCfgKh ← encodeWord convCfgLayout
+      #[("kw", 3), ("kh", 5), ("sx", 1), ("sy", 1), ("pl", 1), ("pt", 1), ("hx", 1), ("vy", 1)]
+    expectRejectedWith "neConv convCfg kh tamper" "NE convCfg"
+      progDense (← putU32LE cmDense.hwx convCfgOff badCfgKh) cmDense.info
+    -- (8e) Tamper neOp (flip relu bit 16 off)
+    let neOpOff ← findRegFileOffsetAt cmDense.hwx cmDense.info 0 regNeOp
+    let oldNeOp ← readU32LE cmDense.hwx neOpOff
+    let badNeOp ← putU32LE cmDense.hwx neOpOff (oldNeOp &&& (~~~((1 : UInt32) <<< 16)))
+    expectRejectedWith "neConv neOp relu tamper" "expected NE conv post-op relu"
+      progDense badNeOp cmDense.info
+    -- (8f) Tamper chunk slot offset (`regChunkOffset 0`)
+    let chunkOffAddr ← findRegFileOffsetAt cmDense.hwx cmDense.info 0 (regChunkOffset 0)
+    let oldChunkOff ← readU32LE cmDense.hwx chunkOffAddr
+    let badChunkOff ← putU32LE cmDense.hwx chunkOffAddr (oldChunkOff + 64)
+    expectRejectedWith "neConv chunk offset tamper" "NE conv"
+      progDense badChunkOff cmDense.info
+
+    -- Fixture 2: Sparse 3x3 s=(2,2) dense conv -> flip a byte in the sparse weight payload
+    let progSparse := mkSingleConvProg .h17 { c := 4, h := 8, w := 8 } { c := 4, h := 4, w := 4 }
+      3 3 2 2 .same .dense true .none 72 true
+    let (_, cmSparse) ← compileAneProgram progSparse .off true
+    let some kSecSparse := cmSparse.info.kernelSection | throw "missing __KERN_0 in cmSparse"
+    let spOff := kSecSparse.offset.toNat + 64
+    let badSparseW := cmSparse.hwx.set! spOff (cmSparse.hwx.get! spOff ^^^ 0x55)
+    expectRejectedWith "neConv sparse weight flip" "NE conv"
+      progSparse badSparseW (← validateHwx badSparseW)
+
+    -- Fixture 3: Cout = 1 (`scalarBias`) -> flip regScalarBias
+    let progScBias := mkSingleConvProg .h17 { c := 4, h := 4, w := 8 } { c := 1, h := 4, w := 8 }
+      1 1 1 1 .same .dense true .none 73
+    let (_, cmScBias) ← compileAneProgram progScBias .off true
+    let scBiasOff ← findRegFileOffsetAt cmScBias.hwx cmScBias.info 0 regScalarBias
+    let oldScBias ← readU32LE cmScBias.hwx scBiasOff
+    let badScBias ← putU32LE cmScBias.hwx scBiasOff (oldScBias ^^^ 0x3c00)
+    expectRejectedWith "neConv scalarBias flip" "decoded NE conv bias mismatch"
+      progScBias badScBias cmScBias.info
+
+    -- Fixture 4a: Fused PWL LUT (`relu6`, multi-group Cout=4) -> flip a LUT byte in group 0 only
+    let progLut := mkSingleConvProg .h17 { c := 4, h := 4, w := 8 } { c := 4, h := 4, w := 8 }
+      1 1 1 1 .same .dense true (.lut .relu6) 74
+    let (_, cmLut) ← compileAneProgram progLut .off true
+    let some kSecLut := cmLut.info.kernelSection | throw "missing __KERN_0 in cmLut"
+    let lutByteOff := kSecLut.offset.toNat + 2
+    let badLut := cmLut.hwx.set! lutByteOff (cmLut.hwx.get! lutByteOff ^^^ 0x11)
+    expectRejectedWith "neConv fused LUT cross-group divergence" "fused LUT in group 1 differs from earlier group"
+      progLut badLut (← validateHwx badLut)
+
+    -- Fixture 4b: Fused PWL LUT (`relu6`, single-group Cout=1) -> flip a LUT byte to trigger decoded LUT mismatch
+    let progLut1 := mkSingleConvProg .h17 { c := 4, h := 4, w := 8 } { c := 1, h := 4, w := 8 }
+      1 1 1 1 .same .dense true (.lut .relu6) 75
+    let (_, cmLut1) ← compileAneProgram progLut1 .off true
+    let some kSecLut1 := cmLut1.info.kernelSection | throw "missing __KERN_0 in cmLut1"
+    let lutByteOff1 := kSecLut1.offset.toNat + 2
+    let badLut1 := cmLut1.hwx.set! lutByteOff1 (cmLut1.hwx.get! lutByteOff1 ^^^ 0x11)
+    expectRejectedWith "neConv fused LUT byte flip" "decoded NE conv fused PWL LUT mismatch"
+      progLut1 badLut1 (← validateHwx badLut1)
   ))
 
   runTasks parallel tasks

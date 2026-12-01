@@ -44,7 +44,7 @@ def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
 /-- Lower bound on user-declared theorems in `Vane.Proofs`; guards against an
 empty or truncated audit passing silently. -/
-def minProofTheorems : Nat := 733
+def minProofTheorems : Nat := 865
 
 def proofsModule : Name := `Vane.Proofs
 
@@ -548,7 +548,7 @@ def requiredClosureHashes : List (Name × String) := [
   --             some (Vane.Spec.neActAneSem aneIn h x ch r col)
   (`Vane.Proofs.V2.s_c2_neact_unfolded,        "33490c2051b84e96cf1a7c66302118c6564e90b2c51f3545b5840cb76711e47e"),
   -- Vane.Proofs.V2.backend_dag_sound : Vane.Spec.S_c2_dag
-  (`Vane.Proofs.V2.backend_dag_sound,          "ed92f3cf154d2861cc7d1249906323aa2a0f6dc38b83070cb0e587dfc02ae39a"),
+  (`Vane.Proofs.V2.backend_dag_sound,          "127bfd9c79256f3bd5aa480e9ea9343268bb75390b12e55271ca481732c03608"),
   -- Vane.Proofs.V2.s_c2_dag_unfolded :
   --   ∀ (aneIn : Vane.Ane.AneProgram) (stripMode : Vane.Ane.StripMode) (allowW : Bool)
   --     (aneOut : Vane.Ane.AneProgram) (cm : Vane.Backend.SyncAndEmit.CompiledMachineProgram),
@@ -562,9 +562,9 @@ def requiredClosureHashes : List (Name × String) := [
   --           (col : Fin (Vane.Spec.dagAneOutDims aneIn h).w),
   --           Vane.Spec.elem (Vane.Spec.dagAneOutDims aneIn h) y ch r col =
   --             some (Vane.Spec.dagAneSem aneIn h xs ch r col)
-  (`Vane.Proofs.V2.s_c2_dag_unfolded,          "e8e0df503ae8542d20733ff322430fa0ef3c8535bc7eb62acba12f977ec96298"),
+  (`Vane.Proofs.V2.s_c2_dag_unfolded,          "bacd24f8a3fdc0a91014785c047ef00c09cb59028c8af852a538af52a9e0895a"),
   -- Vane.Proofs.V2.e2e_core_to_hwx_sound : Vane.Spec.S_e2e_core_to_hwx
-  (`Vane.Proofs.V2.e2e_core_to_hwx_sound,      "e7c66dab0f9bd3270db88eb6bdeac3544b29fd0cba01eadcbff4e9c1ea7749e2"),
+  (`Vane.Proofs.V2.e2e_core_to_hwx_sound,      "12526c33e92b4a3971f99787ef9a14928268682abeddbe1a908b35aa8389140a"),
   -- Vane.Proofs.V2.s_e2e_core_to_hwx_unfolded :
   --   ∀ (g0 : Vane.IR.SSAGraph Vane.IR.CoreOp) (fuel : Nat) (opts : Vane.Backend.LayoutSelect.LayoutSelectOptions)
   --     (stripMode : Vane.Ane.StripMode) (allowW : Bool)
@@ -587,7 +587,7 @@ def requiredClosureHashes : List (Name × String) := [
   --             Vane.Spec.elem (Vane.Spec.coreDagOutDims g2 hCore) yHwx ch r col =
   --               some (yCore.data ⟨Vane.Spec.flatIdx4D (Vane.Spec.coreDagOutDims g2 hCore) ch.val r.val col.val,
   --                 hsh ▸ Vane.Spec.flatIdx4D_lt (Vane.Spec.coreDagOutDims g2 hCore) ch r col⟩)
-  (`Vane.Proofs.V2.s_e2e_core_to_hwx_unfolded, "16bde36e1ec1a7ba0fe251937248e003d4a96002e8bd6d9e3bd73ca824973a6b")
+  (`Vane.Proofs.V2.s_e2e_core_to_hwx_unfolded, "608ede050f9d5a90205ff25bbc3e0c73db02a910eb3efdde641c246fd3e0c375")
 ]
 
 structure Report where

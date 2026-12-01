@@ -335,20 +335,33 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
     let aneSp ← lowerCoreToAne gSoftplus
     let _ ← compileAneProgram aneSp .off true
 
-    -- Conv with const weights
+    -- Out-of-scope convs: non-exact fused LUT (`gelu`) and 9x9 non-native kernel
     let wBytes := ByteArray.mk (Array.replicate (4 * 4 * 2) 0)
-    let gConv : SSAGraph CoreOp := {
+    let gConvGelu : SSAGraph CoreOp := {
       target := .h17
       inputs := #[(0, "x", ty)]
       nodes := #[
         { name := "w", op := .const (.fp16 wBytes), inputs := #[], outputs := #[(1, { shape := #[4, 4, 1, 1], dtype := .fp16 })] },
-        { name := "conv", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none, inputs := #[0, 1], outputs := #[(2, ty)] }
+        { name := "conv", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false (.lut .gelu), inputs := #[0, 1], outputs := #[(2, ty)] }
       ]
       outputs := #[2]
     }
-    if (extractCoreDag? gConv).isSome then throw "expected extractCoreDag? gConv = none"
-    let aneConv ← lowerCoreToAne gConv
-    let _ ← compileAneProgram aneConv .off true
+    if (extractCoreDag? gConvGelu).isSome then throw "expected extractCoreDag? gConvGelu = none"
+    let aneConvGelu ← lowerCoreToAne gConvGelu
+    let _ ← compileAneProgram aneConvGelu .off true
+
+    let wBytes9 := ByteArray.mk (Array.replicate (4 * 4 * 9 * 9 * 2) 0)
+    let gConv9x9 : SSAGraph CoreOp := {
+      target := .h17
+      inputs := #[(0, "x", mkTy 4 10 10)]
+      nodes := #[
+        { name := "w", op := .const (.fp16 wBytes9), inputs := #[], outputs := #[(1, { shape := #[4, 4, 9, 9], dtype := .fp16 })] },
+        { name := "conv", op := .conv 9 9 1 1 #[4, 4, 4, 4] 1 false .none, inputs := #[0, 1], outputs := #[(2, mkTy 4 10 10)] }
+      ]
+      outputs := #[2]
+    }
+    if (extractCoreDag? gConv9x9).isSome then throw "expected extractCoreDag? gConv9x9 = none"
+    validateCoreToAne gConv9x9 aneConvGelu
 
     -- MatMul passthrough
     let gMatmul : SSAGraph CoreOp := {
@@ -665,6 +678,253 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
       }
       let _ ← checkE2E s!"{tgt.name} self-edge+unused-in" gSelfUnused 137
     pure ()
+  ))
+
+  let mkCoreF16Bytes (count seed : Nat) (sparseZeros : Bool := false) : ByteArray :=
+    let pal : Array UInt16 :=
+      if sparseZeros then
+        #[0x0000, 0x8000, 0x3c00, 0x0000, 0xbc00, 0x3800, 0x0000, 0xb800, 0x3400]
+      else
+        #[0x3c00, 0xbc00, 0x3800, 0xb800, 0x3400, 0xb400, 0x4000, 0xc000, 0x0000, 0x8000]
+    Id.run do
+      let mut out := ByteArray.emptyWithCapacity (2 * count)
+      for i in [:count] do
+        let w := pal.getD ((i * 7 + seed * 5) % pal.size) 0x3c00
+        out := out.push (w &&& 0xff).toUInt8
+        out := out.push ((w >>> 8) &&& 0xff).toUInt8
+      return out
+
+  let mkCoreF32Floats (count seed : Nat) : Array Float :=
+    let pal : Array Float := #[1.0, -1.0, 0.5, -0.5, 0.25, 2.0, 0.0]
+    Array.ofFn (n := count) fun i => pal.getD ((i.val * 5 + seed * 3) % pal.size) 1.0
+
+  -- 9. Positive: End-to-end CoreIR -> HWX with native fp16 NE convs on H16 & H17
+  --    (ResNet residual block, MobileNet dw-sep, 7x7 stem, 5x5, 1x7, asym stride, cropped 2x2 s=2,
+  --     Cout=1, f32 const weights/bias, duplicate live convs)
+  tasks := tasks.push (fun () => checkOk "v2-core2hwx positive: ResNet residual, MobileNet dw-sep, 7x7 stem, 5x5, 1x7, asym/cropped conv, Cout=1, f32 consts, duplicate live convs on H16 & H17" (do
+    for tgt in #[Target.h16, Target.h17] do
+      let tname := tgt.name
+      -- (1) ResNet-style residual block: x -> Conv 3x3 (bias, relu) -> Conv 3x3 (bias) -> Add(., x) -> ReLU6
+      let tyR := mkTy 4 6 8
+      let gResNet : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", tyR)]
+        nodes := #[
+          { name := "w1", op := .const (.fp16 (mkCoreF16Bytes (4 * 4 * 9) 1)), inputs := #[],
+            outputs := #[(1, { shape := #[4, 4, 3, 3], dtype := .fp16 })] },
+          { name := "b1", op := .const (.fp16 (mkCoreF16Bytes 4 2)), inputs := #[],
+            outputs := #[(2, { shape := #[4], dtype := .fp16 })] },
+          { name := "c1", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 true .relu, inputs := #[0, 1, 2],
+            outputs := #[(3, tyR)] },
+          { name := "w2", op := .const (.fp16 (mkCoreF16Bytes (4 * 4 * 9) 3)), inputs := #[],
+            outputs := #[(4, { shape := #[4, 4, 3, 3], dtype := .fp16 })] },
+          { name := "b2", op := .const (.fp16 (mkCoreF16Bytes 4 4)), inputs := #[],
+            outputs := #[(5, { shape := #[4], dtype := .fp16 })] },
+          { name := "c2", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 true .none, inputs := #[3, 4, 5],
+            outputs := #[(6, tyR)] },
+          { name := "add", op := .elemBinary .add, inputs := #[6, 0], outputs := #[(7, tyR)] },
+          { name := "act", op := .lut (.lut .relu6), inputs := #[7], outputs := #[(8, tyR)] }
+        ]
+        outputs := #[8]
+      }
+      let _ ← checkE2E s!"{tname} resnet-block-l2" gResNet 151 { placement := .l2 }
+      let _ ← checkE2E s!"{tname} resnet-block-dram" gResNet 152 { placement := .dram }
+
+      -- (2) MobileNet-style depthwise-separable block: Conv 3x3 dw (relu) -> Conv 1x1 (bias, lut relu6)
+      let tyM := mkTy 4 6 8
+      let tyMOut := mkTy 6 6 8
+      let gMob : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", tyM)]
+        nodes := #[
+          { name := "wdw", op := .const (.fp16 (mkCoreF16Bytes (4 * 1 * 9) 11)), inputs := #[],
+            outputs := #[(1, { shape := #[4, 1, 3, 3], dtype := .fp16 })] },
+          { name := "bdw", op := .const (.fp16 (mkCoreF16Bytes 4 12)), inputs := #[],
+            outputs := #[(2, { shape := #[4], dtype := .fp16 })] },
+          { name := "dw", op := .conv 3 3 1 1 #[1, 1, 1, 1] 4 true .relu, inputs := #[0, 1, 2],
+            outputs := #[(3, tyM)] },
+          { name := "wpw", op := .const (.fp16 (mkCoreF16Bytes (6 * 4 * 1) 13)), inputs := #[],
+            outputs := #[(4, { shape := #[6, 4, 1, 1], dtype := .fp16 })] },
+          { name := "bpw", op := .const (.fp16 (mkCoreF16Bytes 6 14)), inputs := #[],
+            outputs := #[(5, { shape := #[6], dtype := .fp16 })] },
+          { name := "pw", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 true (.lut .relu6), inputs := #[3, 4, 5],
+            outputs := #[(6, tyMOut)] }
+        ]
+        outputs := #[6]
+      }
+      let _ ← checkE2E s!"{tname} mobilenet-dwsep" gMob 153
+
+      -- (3) Rectangular convs: 7x7 s=2 p=3 stem, 5x5 same, 1x7 same, 3x3 s=(2,1), cropped 2x2 s=(2,2)
+      let gStem : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", mkTy 3 16 16)]
+        nodes := #[
+          { name := "w", op := .const (.fp16 (mkCoreF16Bytes (8 * 3 * 49) 21)), inputs := #[],
+            outputs := #[(1, { shape := #[8, 3, 7, 7], dtype := .fp16 })] },
+          { name := "b", op := .const (.fp16 (mkCoreF16Bytes 8 22)), inputs := #[],
+            outputs := #[(2, { shape := #[8], dtype := .fp16 })] },
+          { name := "c", op := .conv 7 7 2 2 #[3, 3, 3, 3] 1 true .relu, inputs := #[0, 1, 2],
+            outputs := #[(3, mkTy 8 8 8)] }
+        ]
+        outputs := #[3]
+      }
+      let _ ← checkE2E s!"{tname} conv7x7-stem" gStem 155
+
+      let g5x5 : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", mkTy 3 7 8)]
+        nodes := #[
+          { name := "w", op := .const (.fp16 (mkCoreF16Bytes (4 * 3 * 25) 23)), inputs := #[],
+            outputs := #[(1, { shape := #[4, 3, 5, 5], dtype := .fp16 })] },
+          { name := "c", op := .conv 5 5 1 1 #[2, 2, 2, 2] 1 false .none, inputs := #[0, 1],
+            outputs := #[(2, mkTy 4 7 8)] }
+        ]
+        outputs := #[2]
+      }
+      let _ ← checkE2E s!"{tname} conv5x5" g5x5 157
+
+      let g1x7 : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", mkTy 4 5 9)]
+        nodes := #[
+          { name := "w", op := .const (.fp16 (mkCoreF16Bytes (4 * 4 * 7) 25)), inputs := #[],
+            outputs := #[(1, { shape := #[4, 4, 1, 7], dtype := .fp16 })] },
+          { name := "c", op := .conv 1 7 1 1 #[0, 3, 0, 3] 1 false (.lut .abs), inputs := #[0, 1],
+            outputs := #[(2, mkTy 4 5 9)] }
+        ]
+        outputs := #[2]
+      }
+      let _ ← checkE2E s!"{tname} conv1x7" g1x7 159
+
+      let gAsym : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", mkTy 4 8 7)]
+        nodes := #[
+          { name := "w", op := .const (.fp16 (mkCoreF16Bytes (4 * 4 * 9) 27)), inputs := #[],
+            outputs := #[(1, { shape := #[4, 4, 3, 3], dtype := .fp16 })] },
+          { name := "c", op := .conv 3 3 2 1 #[1, 1, 1, 1] 1 false .none, inputs := #[0, 1],
+            outputs := #[(2, mkTy 4 4 7)] }
+        ]
+        outputs := #[2]
+      }
+      let _ ← checkE2E s!"{tname} conv3x3-s2x1" gAsym 161
+
+      let gCrop : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", mkTy 4 9 9)]
+        nodes := #[
+          { name := "w", op := .const (.fp16 (mkCoreF16Bytes (4 * 4 * 4) 29)), inputs := #[],
+            outputs := #[(1, { shape := #[4, 4, 2, 2], dtype := .fp16 })] },
+          { name := "c", op := .conv 2 2 2 2 #[0, 0, 0, 0] 1 false .relu, inputs := #[0, 1],
+            outputs := #[(2, mkTy 4 4 4)] }
+        ]
+        outputs := #[2]
+      }
+      let _ ← checkE2E s!"{tname} conv2x2-valid-s2-cropped" gCrop 163
+
+      -- (4) Cout=1 (scalarBias) + f32 const weight/bias payloads + sparse 3x3 s=2
+      let gF32Const : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", mkTy 4 6 8)]
+        nodes := #[
+          { name := "w", op := .const (.f32 (mkCoreF32Floats (1 * 4 * 9) 31)), inputs := #[],
+            outputs := #[(1, { shape := #[1, 4, 3, 3], dtype := .f32 })] },
+          { name := "b", op := .const (.f32 (mkCoreF32Floats 1 32)), inputs := #[],
+            outputs := #[(2, { shape := #[1], dtype := .f32 })] },
+          { name := "c", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 true .none, inputs := #[0, 1, 2],
+            outputs := #[(3, mkTy 1 6 8)] }
+        ]
+        outputs := #[3]
+      }
+      let _ ← checkE2E s!"{tname} conv3x3-cout1-f32const" gF32Const 165
+
+      -- (5) Duplicate live convs: Add(Conv₁(x), Conv₂(x)) exercising relational validator!
+      let wDup := mkCoreF16Bytes (4 * 4 * 9) 35 true
+      let bDup := mkCoreF16Bytes 4 36
+      let gDupConv : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", mkTy 4 8 8)]
+        nodes := #[
+          { name := "w1", op := .const (.fp16 wDup), inputs := #[],
+            outputs := #[(1, { shape := #[4, 4, 3, 3], dtype := .fp16 })] },
+          { name := "b1", op := .const (.fp16 bDup), inputs := #[],
+            outputs := #[(2, { shape := #[4], dtype := .fp16 })] },
+          { name := "c1", op := .conv 3 3 2 2 #[1, 1, 1, 1] 1 true .none, inputs := #[0, 1, 2],
+            outputs := #[(3, mkTy 4 4 4)] },
+          { name := "w2", op := .const (.fp16 wDup), inputs := #[],
+            outputs := #[(4, { shape := #[4, 4, 3, 3], dtype := .fp16 })] },
+          { name := "b2", op := .const (.fp16 bDup), inputs := #[],
+            outputs := #[(5, { shape := #[4], dtype := .fp16 })] },
+          { name := "c2", op := .conv 3 3 2 2 #[1, 1, 1, 1] 1 true .none, inputs := #[0, 4, 5],
+            outputs := #[(6, mkTy 4 4 4)] },
+          { name := "sum", op := .elemBinary .add, inputs := #[3, 6],
+            outputs := #[(7, mkTy 4 4 4)] }
+        ]
+        outputs := #[7]
+      }
+      let _ ← checkE2E s!"{tname} dup-live-conv-add" gDupConv 167
+    pure ()
+  ))
+
+  -- 10. Negative tamper tests on `validateCoreToAne` for NE Conv (weight, bias, pad, stride, act)
+  tasks := tasks.push (fun () => checkOk "v2-core2hwx negative: validateCoreToAne rejects tampered NE conv weight, bias, pad, stride, and activation" (do
+    let ty := mkTy 4 6 8
+    let wBs := mkCoreF16Bytes (4 * 4 * 9) 41
+    let bBs := mkCoreF16Bytes 4 42
+    let gConvBase : SSAGraph CoreOp := {
+      target := .h17
+      inputs := #[(0, "x", ty)]
+      nodes := #[
+        { name := "w", op := .const (.fp16 wBs), inputs := #[],
+          outputs := #[(1, { shape := #[4, 4, 3, 3], dtype := .fp16 })] },
+        { name := "b", op := .const (.fp16 bBs), inputs := #[],
+          outputs := #[(2, { shape := #[4], dtype := .fp16 })] },
+        { name := "c", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 true .relu, inputs := #[0, 1, 2],
+          outputs := #[(3, ty)] }
+      ]
+      outputs := #[3]
+    }
+    let aneBase ← lowerCoreToAne gConvBase
+    let mapConv (f : AneOp → AneOp) : AneProgram := {
+      aneBase with
+      graph := { aneBase.graph with nodes := aneBase.graph.nodes.map fun nd => { nd with op := f nd.op } }
+    }
+    -- (a) Tampered weight byte
+    let aneBadW := mapConv fun op => match op with
+      | .neConv kh kw sh sw pad mode cin cout (.fp16 wb) b? act tl wg lbl =>
+        .neConv kh kw sh sw pad mode cin cout (.fp16 (wb.set! 0 (wb.get! 0 ^^^ 0x3c))) b? act tl wg lbl
+      | other => other
+    expectValidateRejected "neConv-bad-weight" "no matching CoreIR neConv node" gConvBase aneBadW
+    -- (b) Tampered bias byte
+    let aneBadB := mapConv fun op => match op with
+      | .neConv kh kw sh sw pad mode cin cout wd (some bb) act tl wg lbl =>
+        .neConv kh kw sh sw pad mode cin cout wd (some (bb.set! 0 (bb.get! 0 ^^^ 0x3c))) act tl wg lbl
+      | other => other
+    expectValidateRejected "neConv-bad-bias" "no matching CoreIR neConv node" gConvBase aneBadB
+    -- (c) Dropped bias
+    let aneDropB := mapConv fun op => match op with
+      | .neConv kh kw sh sw pad mode cin cout wd _ act tl wg lbl =>
+        .neConv kh kw sh sw pad mode cin cout wd none act tl wg lbl
+      | other => other
+    expectValidateRejected "neConv-drop-bias" "no matching CoreIR neConv node" gConvBase aneDropB
+    -- (d) Tampered padding (explicit 0 1 2 1 instead of 1 1 1 1: same outH/outW but wrong pt!)
+    let aneBadPad := mapConv fun op => match op with
+      | .neConv kh kw sh sw _ mode cin cout wd b? act tl wg lbl =>
+        .neConv kh kw sh sw (.explicit 0 1 2 1) mode cin cout wd b? act tl wg lbl
+      | other => other
+    expectValidateRejected "neConv-bad-pad" "no matching CoreIR neConv node" gConvBase aneBadPad
+    -- (e) Tampered activation (.relu -> .none)
+    let aneBadAct := mapConv fun op => match op with
+      | .neConv kh kw sh sw pad mode cin cout wd b? _ tl wg lbl =>
+        .neConv kh kw sh sw pad mode cin cout wd b? .none tl wg lbl
+      | other => other
+    expectValidateRejected "neConv-bad-act" "no matching CoreIR neConv node" gConvBase aneBadAct
+    -- (f) Tampered stride (1 -> 2)
+    let aneBadStride := mapConv fun op => match op with
+      | .neConv kh kw _ sw pad mode cin cout wd b? act tl wg lbl =>
+        .neConv kh kw 2 sw pad mode cin cout wd b? act tl wg lbl
+      | other => other
+    expectValidateRejected "neConv-bad-stride" "not a modelled fp16" gConvBase aneBadStride
   ))
 
   runTasks parallel tasks

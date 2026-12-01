@@ -46,7 +46,7 @@ def matchInputs : List DagAneInput → List DagAneInput → Except String (List 
 def matchesCoreUnary (rel : List (ValueId × ValueId)) (aIn : ValueId)
     (aDims : TensorDims) (aOp : DagNodeOp) : DagAneNode → Bool
   | .unary cIn' _ cDims cOp => isRelated rel aIn cIn' && cDims == aDims && cOp == aOp
-  | .binary .. => false
+  | _ => false
 
 /-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` binary node (`rev = false`) under `rel`. -/
 def matchesCoreBinary (rel : List (ValueId × ValueId)) (aX aZ : ValueId)
@@ -55,7 +55,20 @@ def matchesCoreBinary (rel : List (ValueId × ValueId)) (aX aZ : ValueId)
     !cRev && isRelated rel aX cX' && isRelated rel aZ cZ' &&
     cXDims == aXDims && cZDims == aZDims && cOutDims == aOutDims &&
     cOp == aOp
-  | .unary .. => false
+  | _ => false
+
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` NE conv node under `rel`. -/
+def matchesCoreNeConv (rel : List (ValueId × ValueId)) (aIn : ValueId)
+    (aInDims aOutDims : TensorDims) (aKh aKw aSy aSx aPt aPl : Nat) (aIsDw : Bool)
+    (aWeights : Array UInt16) (aBias? : Option (Array UInt16)) (aAct : ConvActDesc) :
+    DagAneNode → Bool
+  | .neConv cIn' _ cInDims cOutDims cKh cKw cSy cSx cPt cPl cIsDw cWeights cBias? cAct =>
+    isRelated rel aIn cIn' &&
+    cInDims == aInDims && cOutDims == aOutDims &&
+    cKh == aKh && cKw == aKw && cSy == aSy && cSx == aSx &&
+    cPt == aPt && cPl == aPl && cIsDw == aIsDw &&
+    cWeights == aWeights && cBias? == aBias? && cAct == aAct
+  | _ => false
 
 /-- Find every matching CoreIR node for one lowered `DagAneNode` and return all matching CoreIR
     output `ValueId`s (failing if no match exists or if a binary node has `rev = true`). -/
@@ -78,6 +91,14 @@ def findMatchingCoreNodes (cnodes : List DagAneNode) (an : DagAneNode)
         .error s!"validateCoreToAne: no matching CoreIR binary node for op={repr aOp} dims={repr aOutDims} aneInputs=(%{aX}, %{aZ})"
       else
         .ok cOutIds
+  | .neConv aIn _ aInDims aOutDims aKh aKw aSy aSx aPt aPl aIsDw aWeights aBias? aAct =>
+    let cOutIds :=
+      (cnodes.filter (matchesCoreNeConv rel aIn aInDims aOutDims aKh aKw aSy aSx aPt aPl aIsDw
+        aWeights aBias? aAct)).map DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR neConv node ({aKh}x{aKw}, s={aSy}x{aSx}, p={aPt},{aPl}, dw={aIsDw}) dims={repr aOutDims} aneInput=%{aIn}"
+    else
+      .ok cOutIds
 
 /-- Validate every lowered `DagAneNode` in topological order, extending the equivalence relation
     with `(an.outId, cOut)` for every matching CoreIR node `cn`. -/
