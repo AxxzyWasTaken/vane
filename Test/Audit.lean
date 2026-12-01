@@ -30,7 +30,7 @@ It also checks:
    constant declared in ANY `Vane.*` module — including compiler-generated
    auxiliaries (recursive helpers, pattern-match auxiliaries), typeclass
    instances, verifier decoders, inductive types, constructors, and recursors —
-   stopping recursion ONLY at the explicit 3-entry `closureStopList` of
+   stopping recursion ONLY at the explicit 4-entry `closureStopList` of
    production functions under proof, and checks the canonical framed SHA-256
    digest against the pinned value.
 -/
@@ -64,6 +64,7 @@ decoupled from frozen specification closure hashes. -/
 def closureStopList : List Lean.Name := [
   `Vane.IR.fuseSiluCore,
   `Vane.IR.fuseConvActCore,
+  `Vane.Backend.LayoutSelect.lowerCoreToAne,
   `Vane.Backend.SyncAndEmit.compileAneProgram
 ]
 
@@ -561,7 +562,32 @@ def requiredClosureHashes : List (Name × String) := [
   --           (col : Fin (Vane.Spec.dagAneOutDims aneIn h).w),
   --           Vane.Spec.elem (Vane.Spec.dagAneOutDims aneIn h) y ch r col =
   --             some (Vane.Spec.dagAneSem aneIn h xs ch r col)
-  (`Vane.Proofs.V2.s_c2_dag_unfolded,          "86629e678c935aede1f02e90261c475b9d7d40933ffc49a1d2e02d3f86a7cec8")
+  (`Vane.Proofs.V2.s_c2_dag_unfolded,          "86629e678c935aede1f02e90261c475b9d7d40933ffc49a1d2e02d3f86a7cec8"),
+  -- Vane.Proofs.V2.e2e_core_to_hwx_sound : Vane.Spec.S_e2e_core_to_hwx
+  (`Vane.Proofs.V2.e2e_core_to_hwx_sound,      "4fc96847d08a94196df7476184855c1833276672d2045ae6affbdbf8bffe4494"),
+  -- Vane.Proofs.V2.s_e2e_core_to_hwx_unfolded :
+  --   ∀ (g0 : Vane.IR.SSAGraph Vane.IR.CoreOp) (fuel : Nat) (opts : Vane.Backend.LayoutSelect.LayoutSelectOptions)
+  --     (stripMode : Vane.Ane.StripMode) (allowW : Bool)
+  --     (aneProg aneOut : Vane.Ane.AneProgram) (cm : Vane.Backend.SyncAndEmit.CompiledMachineProgram),
+  --     Vane.IR.WellFormed g0 →
+  --     let g2 := Vane.IR.fuseSiluCore (Vane.IR.viewSimplify (Vane.IR.dce g0) fuel)
+  --     (hCore : Vane.Spec.CoreDagGraph g2) →
+  --     Vane.Backend.LayoutSelect.lowerCoreToAne g2 opts = .ok aneProg →
+  --     Vane.Backend.SyncAndEmit.compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm) →
+  --     cm.verifySummary.total = aneProg.graph.nodes.size →
+  --     ∀ (env : Vane.IR.Env UInt16) (yCore : Vane.IR.TensorVal UInt16),
+  --       Vane.IR.evalGraphOutputs Vane.Spec.coreFp16Sem g0 env = some [yCore] →
+  --       ∃ (inSurfs : Array (Vane.Spec.Machine.Surface UInt16)) (yHwx : Vane.Spec.Machine.Surface UInt16),
+  --         Vane.Spec.coreInputSurfaces g2 hCore env = some inSurfs ∧
+  --         Vane.Spec.Machine.runProgram cm.hwx cm.info inSurfs = .ok #[yHwx] ∧
+  --         ∃ (hsh : yCore.shape = [1, (Vane.Spec.coreDagOutDims g2 hCore).c, (Vane.Spec.coreDagOutDims g2 hCore).h, (Vane.Spec.coreDagOutDims g2 hCore).w]),
+  --           ∀ (ch : Fin (Vane.Spec.coreDagOutDims g2 hCore).c)
+  --             (r : Fin (Vane.Spec.coreDagOutDims g2 hCore).h)
+  --             (col : Fin (Vane.Spec.coreDagOutDims g2 hCore).w),
+  --             Vane.Spec.elem (Vane.Spec.coreDagOutDims g2 hCore) yHwx ch r col =
+  --               some (yCore.data ⟨Vane.Spec.flatIdx4D (Vane.Spec.coreDagOutDims g2 hCore) ch.val r.val col.val,
+  --                 hsh ▸ Vane.Spec.flatIdx4D_lt (Vane.Spec.coreDagOutDims g2 hCore) ch r col⟩)
+  (`Vane.Proofs.V2.s_e2e_core_to_hwx_unfolded, "2fb179f7f0748dfc04350c59586859391fd3c007ef164e898256c9c7eba17481")
 ]
 
 structure Report where

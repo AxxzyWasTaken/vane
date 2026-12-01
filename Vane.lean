@@ -35,6 +35,7 @@ import Vane.IR.Pipeline
 import Vane.Ane.Types
 import Vane.Machine.Types
 import Vane.Backend.LayoutSelect
+import Vane.Backend.ValidateCoreToAne
 import Vane.Backend.ChannelSplit
 import Vane.Backend.Cascade
 import Vane.Backend.MemoryPlan
@@ -51,8 +52,10 @@ import Vane.Spec.Machine
 import Vane.Spec.PeAneDesc
 import Vane.Spec.NeActAneDesc
 import Vane.Spec.DagAneDesc
+import Vane.Spec.CoreFp16Sem
 import Vane.Spec.FrozenCoreFuse
 import Vane.Spec.FrozenBackendPe
 import Vane.Spec.FrozenBackendNeAct
 import Vane.Spec.FrozenBackendDag
+import Vane.Spec.FrozenCoreToHwx
 import Vane.Proofs
