@@ -548,7 +548,7 @@ def requiredClosureHashes : List (Name × String) := [
   --             some (Vane.Spec.neActAneSem aneIn h x ch r col)
   (`Vane.Proofs.V2.s_c2_neact_unfolded,        "33490c2051b84e96cf1a7c66302118c6564e90b2c51f3545b5840cb76711e47e"),
   -- Vane.Proofs.V2.backend_dag_sound : Vane.Spec.S_c2_dag
-  (`Vane.Proofs.V2.backend_dag_sound,          "127bfd9c79256f3bd5aa480e9ea9343268bb75390b12e55271ca481732c03608"),
+  (`Vane.Proofs.V2.backend_dag_sound,          "ad947927929c763ca699d8e5f50c2dbb1e544cdab61f7f9b080e040828457d51"),
   -- Vane.Proofs.V2.s_c2_dag_unfolded :
   --   ∀ (aneIn : Vane.Ane.AneProgram) (stripMode : Vane.Ane.StripMode) (allowW : Bool)
   --     (aneOut : Vane.Ane.AneProgram) (cm : Vane.Backend.SyncAndEmit.CompiledMachineProgram),
@@ -562,9 +562,9 @@ def requiredClosureHashes : List (Name × String) := [
   --           (col : Fin (Vane.Spec.dagAneOutDims aneIn h).w),
   --           Vane.Spec.elem (Vane.Spec.dagAneOutDims aneIn h) y ch r col =
   --             some (Vane.Spec.dagAneSem aneIn h xs ch r col)
-  (`Vane.Proofs.V2.s_c2_dag_unfolded,          "bacd24f8a3fdc0a91014785c047ef00c09cb59028c8af852a538af52a9e0895a"),
+  (`Vane.Proofs.V2.s_c2_dag_unfolded,          "5ec4ede055127c02c2f79bd0aeb19e03af0f8b80c4f03a3aa963b52e97fe6d00"),
   -- Vane.Proofs.V2.e2e_core_to_hwx_sound : Vane.Spec.S_e2e_core_to_hwx
-  (`Vane.Proofs.V2.e2e_core_to_hwx_sound,      "12526c33e92b4a3971f99787ef9a14928268682abeddbe1a908b35aa8389140a"),
+  (`Vane.Proofs.V2.e2e_core_to_hwx_sound,      "1083f0b5d9959f9c5cd0c8ceaf4511f2c56a0cfe02a19ce564968612c71df5a4"),
   -- Vane.Proofs.V2.s_e2e_core_to_hwx_unfolded :
   --   ∀ (g0 : Vane.IR.SSAGraph Vane.IR.CoreOp) (fuel : Nat) (opts : Vane.Backend.LayoutSelect.LayoutSelectOptions)
   --     (stripMode : Vane.Ane.StripMode) (allowW : Bool)
@@ -587,7 +587,7 @@ def requiredClosureHashes : List (Name × String) := [
   --             Vane.Spec.elem (Vane.Spec.coreDagOutDims g2 hCore) yHwx ch r col =
   --               some (yCore.data ⟨Vane.Spec.flatIdx4D (Vane.Spec.coreDagOutDims g2 hCore) ch.val r.val col.val,
   --                 hsh ▸ Vane.Spec.flatIdx4D_lt (Vane.Spec.coreDagOutDims g2 hCore) ch r col⟩)
-  (`Vane.Proofs.V2.s_e2e_core_to_hwx_unfolded, "608ede050f9d5a90205ff25bbc3e0c73db02a910eb3efdde641c246fd3e0c375")
+  (`Vane.Proofs.V2.s_e2e_core_to_hwx_unfolded, "57ea630754a2669e98f591c7309134214012780ccddfeda2da22d8caf695a4e0")
 ]
 
 structure Report where

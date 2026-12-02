@@ -1257,6 +1257,44 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
       progLut1 badLut1 (← validateHwx badLut1)
   ))
 
+  -- 9. Positive: Silicon-verified Q15.16 NE MAC edge-case unit tests (ne-conv-nm.md §1.1–1.4)
+  tasks := tasks.push (fun () => checkOk "v2-dag positive: Q15.16 NE MAC edge cases (uniform expRaw=31 decode, sticky Inf absorption, ±Inf finalization)" (do
+    let expectU16 (label : String) (got want : UInt16) : Except String Unit :=
+      if got != want then throw s!"{label}: got 0x{Nat.toDigits 16 got.toNat |> String.ofList}, want 0x{Nat.toDigits 16 want.toNat |> String.ofList}"
+      else pure ()
+    let expectAcc (label : String) (got want : MacAcc) : Except String Unit :=
+      if got != want then throw s!"{label}: got {repr got}, want {repr want}"
+      else pure ()
+    -- (a) Uniform expRaw=31 decoding as e=+16 in macProd
+    expectU16 "macProd 0x0001 0x7c00" (q15ToFp16 (macProd 0x0001 0x7c00)) 0x1c00
+    expectU16 "macProd 0x0001 0x7e00" (q15ToFp16 (macProd 0x0001 0x7e00)) 0x1e00
+    expectU16 "macProd 0x03ff 0x7fff" (q15ToFp16 (macProd 0x03ff 0x7fff)) 0x47fd
+    expectAcc "macProd 0x3800 0x7c00 overflows to posInf"
+      (macProd 0x3800 0x7c00) { val := 0, posInf := true, negInf := false }
+    expectAcc "biasToQ15 0x7c00 overflows to posInf"
+      (biasToQ15 0x7c00) { val := 0, posInf := true, negInf := false }
+    expectAcc "biasToQ15 0xffff overflows to negInf"
+      (biasToQ15 0xffff) { val := 0, posInf := false, negInf := true }
+    -- (b) Sticky Inf absorbs finite operands and never triggers opposite-sign overflow
+    let neg16384 := macProd 0x3c00 0xf400 -- -16384.0 = -1073741824 in Q15.16
+    let posInfAcc : MacAcc := { val := 0, posInf := true, negInf := false }
+    let afterNegs := macAdd (macAdd (macAdd posInfAcc neg16384) neg16384) neg16384
+    expectAcc "macAdd posInf + 3x(-16384.0) stays posInf" afterNegs posInfAcc
+    expectU16 "q15ToFp16 after posInf + 3x(-16384.0)" (q15ToFp16 afterNegs) 0x7c00
+    let directAbsorb := macAdd { val := -2000000000, posInf := true, negInf := false }
+      { val := -2000000000, posInf := false, negInf := false }
+    expectAcc "macAdd sticky posInf + large negative finite stays posInf" directAbsorb posInfAcc
+    let pos16384 := macProd 0x3c00 0x7400
+    let negInfAcc : MacAcc := { val := 0, posInf := false, negInf := true }
+    let afterPos := macAdd (macAdd (macAdd negInfAcc pos16384) pos16384) pos16384
+    expectAcc "macAdd negInf + 3x(+16384.0) stays negInf" afterPos negInfAcc
+    expectU16 "q15ToFp16 after negInf + 3x(+16384.0)" (q15ToFp16 afterPos) 0xfc00
+    -- (c) Sticky Inf finalization in q15ToFp16
+    expectU16 "q15ToFp16 posInf" (q15ToFp16 { val := 0, posInf := true, negInf := false }) 0x7c00
+    expectU16 "q15ToFp16 negInf" (q15ToFp16 { val := 0, posInf := false, negInf := true }) 0xfc00
+    expectU16 "q15ToFp16 posInf && negInf" (q15ToFp16 { val := 0, posInf := true, negInf := true }) 0x0000
+  ))
+
   runTasks parallel tasks
 
 end V2BackendDagTests

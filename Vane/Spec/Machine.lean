@@ -669,29 +669,25 @@ def macProd (x w : UInt16) : MacAcc :=
     let neg := (x >>> 15) != (w >>> 15)
     let exRaw := ((x >>> 10) &&& 0x1f).toNat
     let ewRaw := ((w >>> 10) &&& 0x1f).toNat
-    if exRaw == 31 || ewRaw == 31 then
+    let fx := (x &&& 0x3ff).toNat
+    let fw := (w &&& 0x3ff).toNat
+    let ex : Int := if exRaw == 0 then -14 else (exRaw : Int) - 15
+    let ew : Int := if ewRaw == 0 then -14 else (ewRaw : Int) - 15
+    let mx : Nat := if exRaw == 0 then fx else 1024 + fx
+    let mw : Nat := if ewRaw == 0 then fw else 1024 + fw
+    let m : Nat := mx * mw
+    let expSum : Int := ex + ew
+    let q : Nat :=
+      if expSum ≥ 4 then
+        m <<< (expSum - 4).toNat
+      else
+        let shift := (4 - expSum).toNat
+        (m + ((1 : Nat) <<< (shift - 1))) >>> shift
+    if q ≥ q15OverflowLimit then
       if neg then { val := 0, posInf := false, negInf := true }
       else { val := 0, posInf := true, negInf := false }
     else
-      let fx := (x &&& 0x3ff).toNat
-      let fw := (w &&& 0x3ff).toNat
-      let ex : Int := if exRaw == 0 then -14 else (exRaw : Int) - 15
-      let ew : Int := if ewRaw == 0 then -14 else (ewRaw : Int) - 15
-      let mx : Nat := if exRaw == 0 then fx else 1024 + fx
-      let mw : Nat := if ewRaw == 0 then fw else 1024 + fw
-      let m : Nat := mx * mw
-      let expSum : Int := ex + ew
-      let q : Nat :=
-        if expSum ≥ 4 then
-          m <<< (expSum - 4).toNat
-        else
-          let shift := (4 - expSum).toNat
-          (m + ((1 : Nat) <<< (shift - 1))) >>> shift
-      if q ≥ q15OverflowLimit then
-        if neg then { val := 0, posInf := false, negInf := true }
-        else { val := 0, posInf := true, negInf := false }
-      else
-        { val := if neg then -(q : Int) else (q : Int), posInf := false, negInf := false }
+      { val := if neg then -(q : Int) else (q : Int), posInf := false, negInf := false }
 
 /-- Exact fp16 bias conversion to signed Q15.16 (`biasToQ15`). -/
 def biasToQ15 (b : UInt16) : MacAcc :=
@@ -700,39 +696,38 @@ def biasToQ15 (b : UInt16) : MacAcc :=
   else
     let neg := (b >>> 15) == 1
     let ebRaw := ((b >>> 10) &&& 0x1f).toNat
-    if ebRaw == 31 then
+    let fb := (b &&& 0x3ff).toNat
+    let eb : Int := if ebRaw == 0 then -14 else (ebRaw : Int) - 15
+    let mb : Nat := if ebRaw == 0 then fb else 1024 + fb
+    let q : Nat :=
+      if eb + 6 ≥ 0 then
+        mb <<< (eb + 6).toNat
+      else
+        let shift := (-(eb + 6)).toNat
+        (mb + ((1 : Nat) <<< (shift - 1))) >>> shift
+    if q ≥ q15OverflowLimit then
       if neg then { val := 0, posInf := false, negInf := true }
       else { val := 0, posInf := true, negInf := false }
     else
-      let fb := (b &&& 0x3ff).toNat
-      let eb : Int := if ebRaw == 0 then -14 else (ebRaw : Int) - 15
-      let mb : Nat := if ebRaw == 0 then fb else 1024 + fb
-      let q : Nat :=
-        if eb + 6 ≥ 0 then
-          mb <<< (eb + 6).toNat
-        else
-          let shift := (-(eb + 6)).toNat
-          (mb + ((1 : Nat) <<< (shift - 1))) >>> shift
-      if q ≥ q15OverflowLimit then
-        if neg then { val := 0, posInf := false, negInf := true }
-        else { val := 0, posInf := true, negInf := false }
-      else
-        { val := if neg then -(q : Int) else (q : Int), posInf := false, negInf := false }
+      { val := if neg then -(q : Int) else (q : Int), posInf := false, negInf := false }
 
 /-- Signed 32-bit Q15.16 accumulation with sticky `posInf` / `negInf` flags (`macAdd`). -/
 def macAdd (a b : MacAcc) : MacAcc :=
   let pos := a.posInf || b.posInf
   let neg := a.negInf || b.negInf
-  let sum := a.val + b.val
-  if sum > q15MaxVal then { val := 0, posInf := true, negInf := neg }
-  else if sum < q15MinVal then { val := 0, posInf := pos, negInf := true }
-  else { val := sum, posInf := pos, negInf := neg }
+  if pos || neg then
+    { val := 0, posInf := pos, negInf := neg }
+  else
+    let sum := a.val + b.val
+    if sum > q15MaxVal then { val := 0, posInf := true, negInf := false }
+    else if sum < q15MinVal then { val := 0, posInf := false, negInf := true }
+    else { val := sum, posInf := false, negInf := false }
 
-/-- Final Q15.16 → fp16 conversion with ties-away-from-zero rounding and saturation (`q15ToFp16`). -/
+/-- Final Q15.16 → fp16 conversion with ties-away-from-zero rounding and ±Inf overflow (`q15ToFp16`). -/
 def q15ToFp16 (a : MacAcc) : UInt16 :=
   if a.posInf && a.negInf then 0x0000
-  else if a.posInf then 0x7bff
-  else if a.negInf then 0xfbff
+  else if a.posInf then 0x7c00
+  else if a.negInf then 0xfc00
   else if a.val == 0 then 0x0000
   else
     let sign : UInt16 := if a.val < 0 then 0x8000 else 0x0000
@@ -750,7 +745,7 @@ def q15ToFp16 (a : MacAcc) : UInt16 :=
           let rounded := (m + ((1 : Nat) <<< (s - 1))) >>> s
           if rounded == 2048 then (exp0 + 1, 1024) else (exp0, rounded)
       if exp ≥ 31 then
-        sign ||| 0x7bff
+        sign ||| 0x7c00
       else
         sign ||| (exp.toUInt16 <<< 10) ||| (mant - 1024).toUInt16
 
