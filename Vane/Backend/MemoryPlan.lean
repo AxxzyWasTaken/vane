@@ -515,14 +515,18 @@ private def isLogicalBufL2Eligible
     let cons := tasks[j]!
     if cons.inputs.contains outVid then
       match cons.op with
-      | .neConv 3 3 sh _ pad mode cin cout _ _ _ _ _ _ =>
-        if sh == 2 then
+      | .neConv kh kw sh sw pad mode cin cout _ _ _ _ _ _ =>
+        if sh > 1 || sw > 1 then
           let cMode := mode.toConv3x3Mode?.getD .dense
-          let cs : ConvSpec := {
-            kernelSize := 3, mode := cMode, h := pt.outShape.h, w := pt.outShape.w,
-            cin := cin, cout := cout, stride := sh, pad := pad
-          }
-          if cs.winReg != cs.w || cs.hinReg != cs.h then
+          let cs : ConvSpec :=
+            if kh == 3 && kw == 3 && sh == sw then
+              { kernelSize := 3, mode := cMode, h := pt.outShape.h, w := pt.outShape.w,
+                cin := cin, cout := cout, stride := sh, pad := pad }
+            else
+              { kernelSize := max kh kw, mode := cMode, h := pt.outShape.h, w := pt.outShape.w,
+                cin := cin, cout := cout, stride := max sh sw, pad := pad,
+                kh? := some kh, kw? := some kw, sy? := some sh, sx? := some sw }
+          if cs.winReg != pt.outShape.w || cs.hinReg != pt.outShape.h then
             return false
       | .pe (.pool op kh kw sh sw pad excl) _ | .neAct (.nePool op kh kw sh sw pad excl) _ _ =>
         let pspec : PoolSpec := {
@@ -715,11 +719,11 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
               let pNd := g.nodes[pIdx]!
               let pSh ← getSh iv pNd.name
               match pNd.op with
-              | .neConv 1 1 .. =>
+              | .neConv 1 1 1 1 .. =>
                 offsets := offsets.push (cCursor * outPlaneSt)
                 prodIdxs := prodIdxs.push pIdx
                 cCursor := cCursor + pSh.c
-              | .neConv 3 3 .. =>
+              | .neConv .. =>
                 if isOutSurf then canAlias := false
                 else
                   offsets := offsets.push (cCursor * outPlaneSt)
@@ -738,7 +742,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
               prodSubviewOf := prodSubviewOf.set! prodIdxs[k]! (some (outVid, offsets[k]!))
         | none =>
           -- Zero-copy contiguous C-axis slice if NOT a graph output, input is a graph input surface,
-          -- and ALL consumers are `neConv 1x1`!
+          -- and ALL consumers are `neConv 1x1 s=(1,1)`!
           let outVid := nd.outputs[0]!.1
           let inVid := nd.inputs[0]!
           let inIsInputSurf := g.inputs.any fun e => e.1 == inVid
@@ -750,7 +754,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
               if cNd.inputs.contains outVid then
                 hasAnyConsumer := true
                 match cNd.op with
-                | .neConv 1 1 .. => pure ()
+                | .neConv 1 1 1 1 .. => pure ()
                 | _ => allConsumersConv1x1 := false
             if hasAnyConsumer && allConsumersConv1x1 then
               skippedNodes := skippedNodes.set! ni true
@@ -897,7 +901,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       let isStripped := writerIdxs.any fun ti => origTasks[ti]!.resWin.fullH > 0
       let allWritersDirectCapable := !writerIdxs.isEmpty && writerIdxs.all fun ti =>
         match origTasks[ti]!.op with
-        | .neConv 1 1 .. => true
+        | .neConv 1 1 1 1 .. => true
         | .dmaView .. => true
         | _ => false
       let canWriteDirect := isHomogeneousPack && !isInput && !isDupOut && !hasDownstream && allWritersDirectCapable
@@ -1128,22 +1132,29 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       let resIsL2 := taskOutSurfIdx[t]!.isNone && (lookupPlaced placedL2 repOfTask[t]!).isSome
       let lp? := taskLutPayloads[t]!
       let planRes : Except String MachineTilePlan := match pt.op with
-        | .neConv kh _ sh _ pad mode cin cout weight bias _ _ _ _ => do
+        | .neConv kh kw sh sw pad mode cin cout weight bias _ _ _ _ => do
           let inSh ← getSh pt.inputs[0]! pt.name
           let cMode ← match mode.toConv3x3Mode? with
             | some cm => pure cm
             | none => throw s!"node '{pt.name}': grouped conv mode '{mode.name}' is not supported"
           let inH := if pt.src1Win.fullH > 0 then
             -- Input surface window height equals expected input height for this strip
-            if kh == 1 then pt.outShape.h
+            if kh == 1 && kw == 1 then pt.outShape.h
             else match pad with
               | .strip ptop pbot => pt.outShape.h + 2 - ptop - pbot
               | _ => inSh.h
             else inSh.h
-          let cs : ConvSpec := {
-            kernelSize := kh, mode := cMode, h := inH, w := inSh.w,
-            cin := cin, cout := cout, stride := sh, pad := pad
-          }
+          let cs : ConvSpec :=
+            if kh == 1 && kw == 1 && sh == 1 && sw == 1 then
+              { kernelSize := 1, mode := cMode, h := inH, w := inSh.w,
+                cin := cin, cout := cout, stride := 1, pad := pad }
+            else if kh == 3 && kw == 3 && sh == sw then
+              { kernelSize := 3, mode := cMode, h := inH, w := inSh.w,
+                cin := cin, cout := cout, stride := sh, pad := pad }
+            else
+              { kernelSize := max kh kw, mode := cMode, h := inH, w := inSh.w,
+                cin := cin, cout := cout, stride := max sh sw, pad := pad,
+                kh? := some kh, kw? := some kw, sy? := some sh, sx? := some sw }
           let srcIsL2 := isVidL2 pt.inputs[0]!
           let extraLut := if lp?.isSome then lutTableBytes else 0
           let shiftBits? := lp?.bind (·.inputShiftBits)

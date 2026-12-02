@@ -22,7 +22,7 @@ def dequantizeSpecToFp16 (q : QuantWeightSpec) (cout inner : Nat) : Except Strin
   let mut out := ByteArray.emptyWithCapacity (2 * total)
   if q.format.isPalette then
     for i in [:total] do
-      let idx := q.codes.data[i]!.toNat
+      let idx := (q.codes.get! i).toNat
       let h := q.palette.getD idx 0
       out := pushU16LE out h
   else
@@ -44,7 +44,7 @@ def dequantizeSpecToFp16 (q : QuantWeightSpec) (cout inner : Nat) : Except Strin
           else if z >= 128 then (z : Int) - 256 else (z : Int)
       let rowBase := o * inner
       for j in [:inner] do
-        let rawByte := q.codes.data[rowBase + j]!.toNat
+        let rawByte := (q.codes.get! (rowBase + j)).toNat
         let codeInt : Int :=
           match q.format with
           | .int8 => if rawByte >= 128 then (rawByte : Int) - 256 else (rawByte : Int)

@@ -252,8 +252,8 @@ theorem validateConvTiling_full_bounds
     t.wu ≤ 3 ∧
     (sh.effMode = .depthwise → t.ocg = 0) ∧
     (sh.effMode = .dense →
-      t.ocg ≤ (if sh.kernelSize == 3 && sh.stride == 1 then target.profile.dense3x3Stride1MaxOcg else 4)) ∧
-    (sh.effMode = .dense → sh.kernelSize = 1 → sh.cout ≤ target.profile.conv1x1MaxCout t.f t.ocg) ∧
+      t.ocg ≤ (if !sh.is1x1 && sh.sx == 1 && sh.sy == 1 then target.profile.dense3x3Stride1MaxOcg else 4)) ∧
+    (sh.effMode = .dense → sh.is1x1 = true → sh.cout ≤ target.profile.conv1x1MaxCout t.f t.ocg) ∧
     8 ≤ stripWidth t ∧ stripWidth t ≤ 256 ∧
     t.shPref ≤ t.shMax ∧ t.shMax ≤ 4 ∧
     1 ≤ t.tileHeight ∧ t.tileHeight ≤ sh.outH ∧
@@ -290,20 +290,20 @@ theorem validateConvTiling_full_bounds
     obtain ⟨h0, _⟩ := except_if_err_ok hocg
     simpa using h0
   have hocgDense : sh.effMode = .dense →
-      t.ocg ≤ (if sh.kernelSize == 3 && sh.stride == 1 then target.profile.dense3x3Stride1MaxOcg else 4) := by
+      t.ocg ≤ (if !sh.is1x1 && sh.sx == 1 && sh.sy == 1 then target.profile.dense3x3Stride1MaxOcg else 4) := by
     intro hd
     unfold validateConvOcgSafety at hocg
     rw [hd] at hocg
     dsimp only at hocg
     obtain ⟨hle, _⟩ := except_if_err_ok hocg
     omega
-  have hcov1x1 : sh.effMode = .dense → sh.kernelSize = 1 →
+  have hcov1x1 : sh.effMode = .dense → sh.is1x1 = true →
       sh.cout ≤ target.profile.conv1x1MaxCout t.f t.ocg := by
     intro hd hk1
     unfold validateConvCoverageSafety at hcov
     rw [hd] at hcov
     dsimp only at hcov
-    simp only [hk1, beq_self_eq_true, ↓reduceIte] at hcov
+    simp only [hk1, ↓reduceIte] at hcov
     obtain ⟨hle, _⟩ := except_if_err_ok hcov
     omega
   exact ⟨by omega, by omega, by omega, by omega, hocgDw, hocgDense, hcov1x1,
@@ -355,8 +355,8 @@ theorem chooseConvTiling_legal
     t.logNE ≤ 4 ∧ t.fat ≤ 1 ∧ t.f + t.fat ≤ t.logNE ∧ t.wu ≤ 3 ∧
     (sh.effMode = .depthwise → t.ocg = 0) ∧
     (sh.effMode = .dense →
-      t.ocg ≤ (if sh.kernelSize == 3 && sh.stride == 1 then target.profile.dense3x3Stride1MaxOcg else 4)) ∧
-    (sh.effMode = .dense → sh.kernelSize = 1 → sh.cout ≤ target.profile.conv1x1MaxCout t.f t.ocg) ∧
+      t.ocg ≤ (if !sh.is1x1 && sh.sx == 1 && sh.sy == 1 then target.profile.dense3x3Stride1MaxOcg else 4)) ∧
+    (sh.effMode = .dense → sh.is1x1 = true → sh.cout ≤ target.profile.conv1x1MaxCout t.f t.ocg) ∧
     8 ≤ stripWidth t ∧ stripWidth t ≤ 256 ∧
     t.shPref ≤ t.shMax ∧ t.shMax ≤ 4 ∧
     1 ≤ t.tileHeight ∧ t.tileHeight ≤ sh.outH ∧
@@ -379,7 +379,7 @@ theorem chooseTiling_conv1x1_legal
     l2UseBytes target sh t ≤ l2CapacityBytes := by
   have hb := chooseConvTiling_legal target sh.toConvSpec t 0 false h
   have heff : sh.toConvSpec.effMode = .dense := rfl
-  have hk1 : sh.toConvSpec.kernelSize = 1 := rfl
+  have hk1 : sh.toConvSpec.is1x1 = true := rfl
   have hocg4 := hb.2.2.2.2.2.1 heff
   have hcov := hb.2.2.2.2.2.2.1 heff hk1
   exact ⟨hb.1, hb.2.1, hb.2.2.1, hb.2.2.2.1, hocg4, hcov,
@@ -400,7 +400,12 @@ theorem chooseConv3x3Tiling_legal
     1 ≤ t.tileHeight ∧ t.tileHeight ≤ sh.outH ∧
     l2UseBytes3x3 target sh t ≤ l2CapacityBytes := by
   have hb := chooseConvTiling_legal target sh.toConvSpec t 0 false h
-  exact ⟨hb.1, hb.2.1, hb.2.2.1, hb.2.2.2.1, hb.2.2.2.2.1, hb.2.2.2.2.2.1,
+  have hocg : sh.effMode = .dense →
+      t.ocg ≤ (if sh.stride == 1 then target.profile.dense3x3Stride1MaxOcg else 4) := by
+    intro hd
+    have h1 := hb.2.2.2.2.2.1 hd
+    simpa [Conv3x3Shape.toConvSpec, ConvSpec.is1x1, ConvSpec.kh, ConvSpec.kw, ConvSpec.sx, ConvSpec.sy] using h1
+  exact ⟨hb.1, hb.2.1, hb.2.2.1, hb.2.2.2.1, hb.2.2.2.2.1, hocg,
     hb.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.2.2.1,
     hb.2.2.2.2.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
 

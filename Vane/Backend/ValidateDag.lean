@@ -222,8 +222,110 @@ def validateDagTwoSrc (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array Dec
     (Machine.twoSrcL2Accesses src1 c1 h1 w1 src2 c2 h2 w2 dst c h w src1Stage? src2Stage? dstStage?)
   pure (dst, src1Stage?.toList ++ src2Stage?.toList ++ dstStage?.toList)
 
-/-- Validate the op, registers, ports, LUT (if any), and DMA L2 staging ranges of one `(nd, task)`
-    pair, returning the decoded result `MemRegion` and DMA staging ranges. -/
+/-- Normalize signed zero (`-0.0 = 0x8000`) to `+0.0 = 0x0000` for NE MAC weight comparison
+    (matching hardware zero-skipping sparse encoding and `macProd` zero short-circuit). -/
+def zeroNormF16 (w : UInt16) : UInt16 :=
+  if (w &&& 0x7fff) == 0 then 0x0000 else w
+
+/-- `true` iff two weight arrays have identical length and agree up to signed-zero normalization. -/
+def weightsMatch (a b : Array UInt16) : Bool :=
+  a.size == b.size &&
+  (List.range a.size).all fun i => zeroNormF16 (a.getD i 0x0000) == zeroNormF16 (b.getD i 0x0000)
+
+/-- Validate the `dwGroups` register presence and depthwise constraints for an NE conv task. -/
+def checkDagNeConvDw (ws : Array DecodedWrite) (taskId cin cout kh kw sy sx ocg : Nat)
+    (isDw : Bool) : Except String Unit := do
+  let dwW? := ws.find? (·.byteAddr == regDwGroups)
+  if isDw then
+    let wDw ← requireSome dwW?
+      s!"DAG validator (task {taskId}): depthwise NE conv missing dwGroups register"
+    let pgi ← decodeFieldChecked dwGroupsLayout wDw.value "perGroupIn"
+    guardOk (pgi == 1 && cin == cout && cin > 1 && ocg == 0 && !(kh == 1 && kw == 1 && sx == 1 && sy == 1))
+      s!"DAG validator (task {taskId}): invalid depthwise NE conv dwGroups/ocg configuration"
+  else
+    requireNone dwW? fun _ =>
+      s!"DAG validator (task {taskId}): dense NE conv must not write dwGroups register"
+
+/-- Validate the fused post-MAC activation (`none`, `relu`, or PWL LUT) of a decoded NE conv kernel. -/
+def checkDagNeConvAct (taskId : Nat) (kern : Machine.DecodedNeConvKernel) (act : ConvActDesc) :
+    Except String Unit := do
+  match act with
+  | .none =>
+    guardOk (kern.relu == false && kern.pwl? == none)
+      s!"DAG validator (task {taskId}): expected NE conv post-op none"
+  | .relu =>
+    guardOk (kern.relu == true && kern.pwl? == none)
+      s!"DAG validator (task {taskId}): expected NE conv post-op relu"
+  | .lut actOp =>
+    let expPwl ← requireSome (expectedPwlLut? actOp)
+      s!"DAG validator (task {taskId}): unsupported NE conv fused LUT op {repr actOp}"
+    guardOk (kern.relu == false && kern.pwl? == some expPwl)
+      s!"DAG validator (task {taskId}): decoded NE conv fused PWL LUT mismatch"
+
+/-- Validate a native fp16 NE convolution task's register allowlist, dims, convCfg, tile height,
+    disabled `src2Cfg`, `neCommon`/`neTile`/`dwGroups`, decoded `__KERN_0` kernel (weights, bias,
+    fused ReLU or PWL LUT), source & result regions, same-task source/result disjointness, and
+    DMA L2 staging ranges + intra-task L2 disjointness. -/
+def validateDagNeConv (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
+    (totalTasks taskId : Nat) (ws : Array DecodedWrite)
+    (inDims outDims : TensorDims) (kh kw sy sx pt pl : Nat) (isDw : Bool)
+    (weights : Array UInt16) (bias? : Option (Array UInt16)) (act : ConvActDesc)
+    (expSrc : Machine.MemRegion) :
+    Except String (Machine.MemRegion × List Machine.L2Range) := do
+  requireNone (ws.find? (fun w => !Machine.neConvRegs.contains w.byteAddr)) fun w =>
+    s!"DAG validator (task {taskId}): register {toHex w.byteAddr} outside allowed NE conv register set"
+  let (cin, hin, win, cout, hout, wout) ← Machine.decodeNeConvDims ws
+  let expHin := Machine.convHinReg inDims.h kh sy pt outDims.h
+  let expWin := Machine.convWinReg inDims.w kw sx pl outDims.w
+  guardOk (cin == inDims.c && hin == expHin && win == expWin &&
+      cout == outDims.c && hout == outDims.h && wout == outDims.w)
+    s!"DAG validator (task {taskId}): NE conv dims ({cin}x{hin}x{win} -> {cout}x{hout}x{wout}) != expected ({inDims.c}x{expHin}x{expWin} -> {outDims.c}x{outDims.h}x{outDims.w})"
+  let (dkh, dkw, dsy, dsx, dpt, dpl) ← Machine.decodeNeConvCfg ws hin win hout wout
+  guardOk (dkh == kh && dkw == kw && dsy == sy && dsx == sx && dpt == pt && dpl == pl)
+    s!"DAG validator (task {taskId}): NE convCfg ({dkh}x{dkw}, s={dsy}x{dsx}, p={dpt},{dpl}) != expected ({kh}x{kw}, s={sy}x{sx}, p={pt},{pl})"
+  let th ← Machine.decodeTh ws hout
+  checkDisabledSrc2 ws
+  let neComWord ← Machine.reg ws regNeCommon "neCommon"
+  let kind ← decodeFieldChecked neCommonLayout neComWord "kind"
+  let wide3x3 ← decodeFieldChecked neCommonLayout neComWord "wide3x3"
+  guardOk (kind == 0 && wide3x3 == 0)
+    s!"DAG validator (task {taskId}): NE conv expected neCommon kind=0, wide3x3=0"
+  let f := (← decodeFieldChecked neCommonLayout neComWord "F").toNat
+  let neTileWord ← Machine.reg ws regNeTile "neTile"
+  let ocg := (← decodeFieldChecked neTileLayout neTileWord "ocg").toNat
+  let fat := (← decodeFieldChecked neTileLayout neTileWord "fat").toNat
+  let wu := (← decodeFieldChecked neTileLayout neTileWord "WU").toNat
+  checkDagNeConvDw ws taskId cin cout kh kw sy sx ocg isDw
+  let kern ← Machine.decodeNeConvKernel hwx info ws taskId (taskId + 1 == totalTasks)
+    cin cout kh kw sy sx isDw f ocg fat wu
+  guardOk (weightsMatch kern.weights weights)
+    s!"DAG validator (task {taskId}): decoded NE conv weights mismatch"
+  let expBias : Array UInt16 := match bias? with
+    | some b => b
+    | none => Array.replicate cout 0x0000
+  guardOk (kern.bias == expBias)
+    s!"DAG validator (task {taskId}): decoded NE conv bias mismatch"
+  checkDagNeConvAct taskId kern act
+  let src ← Machine.decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+    regSrc1Base regSrc1ChanStride regSrc1RowStride
+    regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+    cin hin win "source port"
+  guardOk (decide (src = expSrc))
+    s!"DAG validator (task {taskId}): NE conv source port region mismatch"
+  guardOk (match src.target with | .l2 => hin == inDims.h && win == inDims.w | _ => true)
+    s!"DAG validator (task {taskId}): L2-resident NE conv source cannot be cropped"
+  let dst ← Machine.decodeResMemPort info ws cout hout wout "result port"
+  guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
+    s!"DAG validator (task {taskId}): NE conv result port targets unknown output surface"
+  Machine.checkSrcDstDisjoint src cin hin win dst cout hout wout "NE conv task"
+  let srcStage? ← Machine.decodeNeConvSrcStage ws src kh kw hin sy sx pt hout th "source port"
+  let effOcg := if isDw then 0 else ocg
+  let dstStage? ← Machine.decodeNeConvResStage ws dst f effOcg fat th "result port"
+  Machine.checkIntraTaskL2 (Machine.neConvL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
+  pure (dst, srcStage?.toList ++ dstStage?.toList)
+
+/-- Validate the op, registers, ports, LUT/kernel (if any), and DMA L2 staging ranges of one
+    `(nd, task)` pair, returning the decoded result `MemRegion` and DMA staging ranges. -/
 def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
     (totalTasks taskId : Nat) (nd : DagAneNode) (task : DecodedTask) (loc : LiveLocMap) :
     Except String (Machine.MemRegion × List Machine.L2Range) := do
@@ -330,6 +432,15 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
     guardOk (mode == peCommonTwoSrcValue)
       s!"DAG validator (task {taskId}): expected two-source PE mode, got {toHex mode.toNat}"
     validateDagTwoSrc info out0 ws binOp rev xDims zDims outDims xReg zReg taskId
+  | .neConv inId _ inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
+    let (srcReg, srcD) ← requireSome (lookupLoc loc inId)
+      s!"DAG validator (task {taskId}): input value {inId} is not live"
+    guardOk (decide (srcD = inDims))
+      s!"DAG validator (task {taskId}): NE conv input value {inId} dims mismatch"
+    guardOk (classifyTask task == .neConv)
+      s!"DAG validator (task {taskId}): expected NE conv task"
+    validateDagNeConv hwx info out0 totalTasks taskId ws inDims outDims kh kw sy sx pt pl isDw
+      weights bias? act srcReg
 
 /-- Validate one `(nd, task)` step at `taskId`, enforcing disjointness of both the result region
     and all DMA L2 staging ranges against all currently live values (including sources whose

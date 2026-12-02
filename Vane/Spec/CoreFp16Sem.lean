@@ -24,6 +24,7 @@ namespace Vane.Spec
 open Vane.Float16
 open Vane.Pe
 open Vane.Lut
+open Vane.Conv
 open Vane.IR
 open Vane.Spec.Machine
 
@@ -149,9 +150,106 @@ def coreBinaryToPeBinOp? : ElemBinaryOp → Option PeBinOp
   | .min => some .min
   | .div => none
 
+/-- Convert an fp16 or finite f32 `CoreOp.const` payload to `nElems` fp16 words. -/
+def constPayloadToF16Words? (p : ConstPayload) (dt : DType) (nElems : Nat) : Option (Array UInt16) :=
+  match p, dt with
+  | .fp16 bytes, .fp16 =>
+    if bytes.size == 2 * nElems then some (f16BytesToWords bytes) else none
+  | .f32 vals, .f32 =>
+    if vals.size != nElems then none
+    else match p.toFp16Bytes "const" with
+      | .ok bytes =>
+        if bytes.size == 2 * nElems then some (f16BytesToWords bytes) else none
+      | .error _ => none
+  | _, _ => none
+
+/-- Check native fp16 NE convolution geometry on `CoreOp.conv` parameters and return
+    `(pt, pl, isDw)` if legal. -/
+def checkCoreConvGeom? (inD outD : TensorDims) (kh kw sy sx : Nat) (pads : Array Nat)
+    (groups : Nat) : Option (Nat × Nat × Bool) :=
+  match pads.toList with
+  | [pt, pl, pb, pr] =>
+    let is1x1 := kh == 1 && kw == 1 && sy == 1 && sx == 1
+    let groupOk :=
+      if is1x1 then groups == 1 && pt == 0 && pl == 0 && pb == 0 && pr == 0
+      else groups == 1 || (groups == inD.c && outD.c == inD.c)
+    let isDw := !is1x1 && groups == inD.c && outD.c == inD.c && inD.c > 1
+    let ok :=
+      1 <= kh && kh <= 16 && 1 <= kw && kw <= 8 &&
+      (sy == 1 || sy == 2) && (sx == 1 || sx == 2) &&
+      groupOk &&
+      pt < kh && pl < kw && pb < kh && pr < kw &&
+      inD.h + pt + pb >= kh && inD.w + pl + pr >= kw &&
+      outD.h == (inD.h + pt + pb - kh) / sy + 1 &&
+      outD.w == (inD.w + pl + pr - kw) / sx + 1 &&
+      !(kh == 2 && pt == 0 && (outD.h - 1) * sy + 2 > inD.h) &&
+      !(kw == 2 && pl == 0 && (outD.w - 1) * sx + 2 > inD.w)
+    if ok then some (pt, pl, isDw) else none
+  | _ => none
+
+/-- Check weight and optional bias shapes for `evalCoreConvVal`. -/
+def coreConvWBShapeOk (w : TensorVal UInt16) (b? : Option (TensorVal UInt16))
+    (inC outC kh kw : Nat) (isDw : Bool) : Bool :=
+  let cinW := if isDw then 1 else inC
+  w.shape == [outC, cinW, kh, kw] &&
+  match b? with
+  | none => true
+  | some b => b.shape == [outC]
+
+/-- Hardware-exact fp16 compute evaluation for one native `CoreOp.conv` node. -/
+def evalCoreConvVal (kh kw sy sx : Nat) (pads : Array Nat) (groups : Nat)
+    (act : ConvActivation) (x w : TensorVal UInt16) (b? : Option (TensorVal UInt16))
+    (outTy : TensorType) : Option (List (TensorVal UInt16)) :=
+  if outTy.dtype != .fp16 then none
+  else match parseDims4DList? x.shape, parseDims4D? outTy.shape, extractConvAct? act with
+    | some inD, some outD, some actDesc =>
+      match checkCoreConvGeom? inD outD kh kw sy sx pads groups with
+      | some (pt, pl, isDw) =>
+        if hx : x.shape = [1, inD.c, inD.h, inD.w] then
+          if coreConvWBShapeOk w b? inD.c outD.c kh kw isDw then
+            let cinW := if isDw then 1 else inD.c
+            let tx := tensorValToTensor inD x hx
+            let readIn (ch y x : Nat) : UInt16 :=
+              if hc : ch < inD.c ∧ y < inD.h ∧ x < inD.w then
+                tx ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+              else 0x0000
+            let weightAt (oc ci tp : Nat) : UInt16 :=
+              let idx := (oc * cinW + ci) * (kh * kw) + tp
+              if hi : idx < shapeProd w.shape then w.data ⟨idx, hi⟩ else 0x0000
+            let biasAt (oc : Nat) : UInt16 :=
+              match b? with
+              | none => 0x0000
+              | some b => if hi : oc < shapeProd b.shape then b.data ⟨oc, hi⟩ else 0x0000
+            let outT : Tensor UInt16 outD := fun ch r col =>
+              actDesc.eval (evalNeConvPixel inD.h inD.w cinW kh kw sy sx pt pl isDw
+                readIn weightAt biasAt ch.val r.val col.val)
+            some [tensorToTensorVal outD outT]
+          else none
+        else none
+      | none => none
+    | _, _, _ => none
+
 /-- Hardware-exact fp16 compute evaluator for modelled `CoreOp`s over `TensorVal UInt16`. -/
 def coreFp16EvalCompute :
     CoreOp → List (TensorVal UInt16) → List TensorType → Option (List (TensorVal UInt16))
+  | .const payload, [], [outTy] =>
+    if !outTy.hasPositiveDims then none
+    else match constPayloadToF16Words? payload outTy.dtype (shapeProd outTy.shape.toList) with
+      | some words =>
+        some [{
+          shape := outTy.shape.toList
+          data := fun idx => words.getD idx.val 0x0000
+        }]
+      | none => none
+  | .conv kh kw sh sw pads groups hasBias act, ins, [outTy] =>
+    match ins with
+    | [x, w] =>
+      if hasBias then none
+      else evalCoreConvVal kh kw sh sw pads groups act x w none outTy
+    | [x, w, b] =>
+      if !hasBias then none
+      else evalCoreConvVal kh kw sh sw pads groups act x w (some b) outTy
+    | _ => none
   | .elemUnary uop, [x], [outTy] =>
     if outTy.dtype != .fp16 then none
     else match coreUnaryToDagOp? uop, parseDims4D? outTy.shape with
@@ -190,12 +288,43 @@ def coreFp16EvalCompute :
       | _, _ => none
   | _, _, _ => none
 
+private theorem evalCoreConvVal_len (kh kw sy sx : Nat) (pads : Array Nat) (groups : Nat)
+    (act : ConvActivation) (x w : TensorVal UInt16) (b? : Option (TensorVal UInt16))
+    (outTy : TensorType) (outs : List (TensorVal UInt16))
+    (h : evalCoreConvVal kh kw sy sx pads groups act x w b? outTy = some outs) :
+    outs.length = 1 := by
+  unfold evalCoreConvVal at h
+  split at h
+  · cases h
+  · split at h
+    · split at h
+      · split at h
+        · split at h
+          · cases h; rfl
+          · cases h
+        · cases h
+      · cases h
+    · cases h
+
 theorem coreFp16EvalCompute_len :
     ∀ op ins outTys outs, coreFp16EvalCompute op ins outTys = some outs →
       outs.length = outTys.length := by
   intro op ins outTys outs h
   unfold coreFp16EvalCompute at h
   split at h
+  · split at h
+    · cases h
+    · split at h
+      · cases h; rfl
+      · cases h
+  · split at h
+    · split at h
+      · cases h
+      · exact evalCoreConvVal_len _ _ _ _ _ _ _ _ _ _ _ _ h
+    · split at h
+      · cases h
+      · exact evalCoreConvVal_len _ _ _ _ _ _ _ _ _ _ _ _ h
+    · cases h
   · split at h
     · cases h
     · split at h
@@ -229,7 +358,7 @@ def coreFp16Sem : OpSemantics CoreOp UInt16 :=
 -- 3. CoreIR DAG Descriptor & Decidable Extractor (`extractCoreDag?`)
 -- ============================================================================
 
-/-- Spec-owned descriptor of a modelled fp16 PE + NE Act `SSAGraph CoreOp` DAG. -/
+/-- Spec-owned descriptor of a modelled fp16 PE + NE Act + NE Conv `SSAGraph CoreOp` DAG. -/
 structure CoreDagDesc where
   inputs : Array DagAneInput
   nodes : Array DagAneNode
@@ -237,61 +366,114 @@ structure CoreDagDesc where
   outDims : TensorDims
   deriving Repr, BEq, DecidableEq
 
-/-- Extract one modelled fp16 PE or standalone NE activation `CoreOp` node against `env`. -/
-def extractCoreDagNode (env : List (ValueId × TensorDims)) (nd : IRNode CoreOp) :
-    Option (DagAneNode × List (ValueId × TensorDims)) :=
+/-- Association list tracking extracted constant tensors `(id, shape, fp16Words)`. -/
+abbrev CoreConstEnv := List (ValueId × List Nat × Array UInt16)
+
+/-- Look up a constant tensor in `constEnv`. -/
+def lookupCoreConst (cEnv : CoreConstEnv) (v : ValueId) : Option (List Nat × Array UInt16) :=
+  match cEnv with
+  | [] => none
+  | (k, sh, ws) :: rest => if k == v then some (sh, ws) else lookupCoreConst rest v
+
+/-- Extract one modelled fp16 `CoreOp` node (`const`, `conv`, `elemUnary`, `elemBinary`, `lut`)
+    against `(env, cEnv)`. `const` nodes extend `cEnv` without emitting a `DagAneNode`. -/
+def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv)
+    (nd : IRNode CoreOp) :
+    Option (Option DagAneNode × List (ValueId × TensorDims) × CoreConstEnv) :=
   match nd.outputs.toList with
   | [(outId, outTy)] =>
-    if outTy.dtype != .fp16 then none
-    else if (lookupShape env outId).isSome then none
-    else match parseDims4D? outTy.shape with
-      | none => none
-      | some outDims =>
-        match nd.op with
-        | .elemUnary uop =>
-          match nd.inputs.toList with
-          | [inId] =>
-            match lookupShape env inId, coreUnaryToDagOp? uop with
-            | some inDims, some dagOp =>
-              if inDims != outDims then none
-              else some (.unary inId outId outDims dagOp, (outId, outDims) :: env)
-            | _, _ => none
-          | _ => none
-        | .elemBinary bop =>
-          match nd.inputs.toList with
-          | [xId, zId] =>
-            match lookupShape env xId, lookupShape env zId, coreBinaryToPeBinOp? bop with
-            | some xDims, some zDims, some peBin =>
-              if bcastCompatible xDims zDims outDims then
-                some (.binary xId zId outId xDims zDims outDims peBin false, (outId, outDims) :: env)
-              else none
-            | _, _, _ => none
-          | _ => none
-        | .lut act =>
-          match nd.inputs.toList with
-          | [inId] =>
-            match lookupShape env inId, extractNeActOp? act with
-            | some inDims, some actOp =>
-              if inDims != outDims then none
-              else some (.unary inId outId outDims (.neAct actOp), (outId, outDims) :: env)
-            | _, _ => none
-          | _ => none
-        | _ => none
+    if (lookupShape env outId).isSome || (lookupCoreConst cEnv outId).isSome then none
+    else match nd.op with
+      | .const payload =>
+        if !nd.inputs.isEmpty || !outTy.hasPositiveDims then none
+        else match constPayloadToF16Words? payload outTy.dtype (shapeProd outTy.shape.toList) with
+          | some words => some (none, env, (outId, outTy.shape.toList, words) :: cEnv)
+          | none => none
+      | _ =>
+        if outTy.dtype != .fp16 then none
+        else match parseDims4D? outTy.shape with
+          | none => none
+          | some outDims =>
+            match nd.op with
+            | .elemUnary uop =>
+              match nd.inputs.toList with
+              | [inId] =>
+                match lookupShape env inId, coreUnaryToDagOp? uop with
+                | some inDims, some dagOp =>
+                  if inDims != outDims then none
+                  else some (some (.unary inId outId outDims dagOp), (outId, outDims) :: env, cEnv)
+                | _, _ => none
+              | _ => none
+            | .elemBinary bop =>
+              match nd.inputs.toList with
+              | [xId, zId] =>
+                match lookupShape env xId, lookupShape env zId, coreBinaryToPeBinOp? bop with
+                | some xDims, some zDims, some peBin =>
+                  if bcastCompatible xDims zDims outDims then
+                    some (some (.binary xId zId outId xDims zDims outDims peBin false),
+                      (outId, outDims) :: env, cEnv)
+                  else none
+                | _, _, _ => none
+              | _ => none
+            | .lut act =>
+              match nd.inputs.toList with
+              | [inId] =>
+                match lookupShape env inId, extractNeActOp? act with
+                | some inDims, some actOp =>
+                  if inDims != outDims then none
+                  else some (some (.unary inId outId outDims (.neAct actOp)), (outId, outDims) :: env, cEnv)
+                | _, _ => none
+              | _ => none
+            | .conv kh kw sh sw pads groups hasBias act =>
+              match extractConvAct? act with
+              | none => none
+              | some actDesc =>
+                let parsed? : Option (ValueId × ValueId × Option ValueId) :=
+                  match nd.inputs.toList with
+                  | [xId, wId] => if !hasBias then some (xId, wId, none) else none
+                  | [xId, wId, bId] => if hasBias then some (xId, wId, some bId) else none
+                  | _ => none
+                match parsed? with
+                | none => none
+                | some (xId, wId, bId?) =>
+                  match lookupShape env xId, lookupCoreConst cEnv wId with
+                  | some inDims, some (wShape, wWords) =>
+                    match checkCoreConvGeom? inDims outDims kh kw sh sw pads groups with
+                    | none => none
+                    | some (pt, pl, isDw) =>
+                      let cinW := if isDw then 1 else inDims.c
+                      if wShape != [outDims.c, cinW, kh, kw] then none
+                      else match bId? with
+                        | none =>
+                          some (some (.neConv xId outId inDims outDims kh kw sh sw pt pl isDw
+                            wWords none actDesc), (outId, outDims) :: env, cEnv)
+                        | some bId =>
+                          match lookupCoreConst cEnv bId with
+                          | some (bShape, bWords) =>
+                            if bShape != [outDims.c] then none
+                            else some (some (.neConv xId outId inDims outDims kh kw sh sw pt pl isDw
+                              wWords (some bWords) actDesc), (outId, outDims) :: env, cEnv)
+                          | none => none
+                  | _, _ => none
+            | _ => none
   | _ => none
 
 /-- Extract a topological sequence of modelled CoreIR DAG nodes. -/
-def extractCoreDagNodes (env : List (ValueId × TensorDims)) :
-    List (IRNode CoreOp) → Option (List DagAneNode × List (ValueId × TensorDims))
-  | [] => some ([], env)
+def extractCoreDagNodes (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv) :
+    List (IRNode CoreOp) → Option (List DagAneNode × List (ValueId × TensorDims) × CoreConstEnv)
+  | [] => some ([], env, cEnv)
   | nd :: rest =>
-    match extractCoreDagNode env nd with
+    match extractCoreDagNode env cEnv nd with
     | none => none
-    | some (cNode, env') =>
-      match extractCoreDagNodes env' rest with
+    | some (cNode?, env', cEnv') =>
+      match extractCoreDagNodes env' cEnv' rest with
       | none => none
-      | some (cNodes, envFinal) => some (cNode :: cNodes, envFinal)
+      | some (cNodes, envFinal, cEnvFinal) =>
+        match cNode? with
+        | none => some (cNodes, envFinal, cEnvFinal)
+        | some cNode => some (cNode :: cNodes, envFinal, cEnvFinal)
 
-/-- Spec-owned decidable extractor for fp16 PE + NE Act `SSAGraph CoreOp` DAGs
+/-- Spec-owned decidable extractor for fp16 PE + NE Act + NE Conv `SSAGraph CoreOp` DAGs
     (`1..3` fp16 positive-4D inputs, `1` non-aliased fp16 output, `nodes.size ≥ 1`, fresh SSA IDs). -/
 def extractCoreDag? (g : SSAGraph CoreOp) : Option CoreDagDesc :=
   if g.nodes.size < 1 || g.inputs.size < 1 || g.inputs.size > 3 then none
@@ -301,10 +483,10 @@ def extractCoreDag? (g : SSAGraph CoreOp) : Option CoreDagDesc :=
       | none => none
       | some inps =>
         let env0 := dagInputShapeEnv inps
-        match extractCoreDagNodes env0 g.nodes.toList with
+        match extractCoreDagNodes env0 [] g.nodes.toList with
         | none => none
-        | some (cNodes, envFinal) =>
-          if (lookupShape env0 outId).isSome then none
+        | some (cNodes, envFinal, _) =>
+          if cNodes.isEmpty || (lookupShape env0 outId).isSome then none
           else match lookupShape envFinal outId with
             | none => none
             | some outDims =>

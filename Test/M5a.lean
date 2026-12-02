@@ -166,11 +166,11 @@ def runM5aTests (parallel : Bool := true) : IO (Array TestResult) := do
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseStripPadConv setup failed: {e}")
 
-  tasks := tasks.push (fun () => checkErr "m5a neg: illegal strip padding pb=2 (Hin=5, pt=0, Hout=5) rejected by verifier" (do
+  tasks := tasks.push (fun () => checkErr "m5a neg: illegal strip padding pt=3 >= kh=3 (Hin=5, pt=3, Hout=5) rejected by verifier" (do
     let fCfg ← findM5aTaskRegOffset baseStripPadConv.hwx baseStripPadConv.info 0 regConvCfg
     let origCfg ← readU32LE baseStripPadConv.hwx fCfg
-    -- Clear pt bits [27:22] from 1 to 0 while keeping Hin=5, Hout=5 -> implies pb = 5+2-5-0 = 2
-    let badCfg := origCfg &&& (~~~((0x3f : UInt32) <<< 22))
+    -- Set pt bits [27:22] from 1 to 3 (>= kh=3) while keeping Hin=5, Hout=5
+    let badCfg := (origCfg &&& (~~~((0x3f : UInt32) <<< 22))) ||| ((3 : UInt32) <<< 22)
     tamperM5aTaskReg baseStripPadConv.hwx baseStripPadConv.info 0 regConvCfg badCfg
   ) "3x3 spatial geometry mismatch")
 

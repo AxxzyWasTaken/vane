@@ -42,8 +42,8 @@ def opWeightGroupId : AneOp → Nat
 def maxExistingWeightGroupId (g : SSAGraph AneOp) : Nat :=
   g.nodes.foldl (fun acc nd => max acc (opWeightGroupId nd.op)) 0
 
-/-- Check whether a single-task `3x3` dense stride-1 fp16 conv fits within 64 KiB kernel chunks. -/
-private def conv3x3SingleTaskFits (target : Target) (sh : ConvSpec)
+/-- Check whether a single-task dense fp16 conv fits within 64 KiB kernel chunks and channel coverage. -/
+private def convDenseSingleTaskFits (target : Target) (sh : ConvSpec)
     (extraLutBytes : Nat) (biasInKernel : Bool) : Bool := Id.run do
   let maxF := min 4 (ceilLog2 sh.cout)
   for logNE in #[4, 3, 2, 1, 0] do
@@ -57,18 +57,18 @@ private def conv3x3SingleTaskFits (target : Target) (sh : ConvSpec)
               shPref := 0, shMax := 0, tileHeight := 1
             }
             if (checkConvDenseChunks64K sh probe extraLutBytes biasInKernel).isOk &&
-               (validateConvOcgSafety target sh probe).isOk then
+               (validateConvOcgSafety target sh probe).isOk &&
+               (validateConvCoverageSafety target sh probe).isOk then
               return true
   return false
 
-/-- Compute SOK channel slices for a `3x3` dense stride-1 fp16 conv when single-task chunks exceed 64 KiB. -/
-private def chooseConv3x3OutputSlices
-    (target : Target) (h w cin cout extraLutBytes : Nat) (hasEffBias : Bool) :
+/-- Compute SOK channel slices for a general dense fp16 conv when single-task chunks exceed 64 KiB or coverage. -/
+private def chooseConvDenseOutputSlices
+    (target : Target) (fullSh : ConvSpec) (extraLutBytes : Nat) (hasEffBias : Bool) :
     Except String (Array Nat) := do
-  let fullSh : ConvSpec := { kernelSize := 3, mode := .dense, h := h, w := w, cin := cin, cout := cout, stride := 1, pad := .same }
-  if conv3x3SingleTaskFits target fullSh extraLutBytes (hasEffBias && cout > 1) then
+  let cout := fullSh.cout
+  if convDenseSingleTaskFits target fullSh extraLutBytes (hasEffBias && cout > 1) then
     return #[cout]
-  -- Find largest chunk size `dc <= cout` that fits 64 KiB kernel chunks
   let mut bestDc : Nat := 0
   let mut lo : Nat := 1
   let mut hi : Nat := cout
@@ -76,14 +76,14 @@ private def chooseConv3x3OutputSlices
     if lo > hi then break
     let mid := (lo + hi) / 2
     let shM : ConvSpec := { fullSh with cout := mid }
-    if conv3x3SingleTaskFits target shM extraLutBytes (hasEffBias && mid > 1) then
+    if convDenseSingleTaskFits target shM extraLutBytes (hasEffBias && mid > 1) then
       bestDc := mid
       lo := mid + 1
     else
       if mid == 0 then break
       hi := mid - 1
   if bestDc == 0 then
-    throw s!"SOK conv3x3 split: even Cout=1 exceeds 64 KiB kernel chunk cap for Cin={cin}"
+    throw s!"SOK conv{fullSh.kh}x{fullSh.kw} split: even Cout=1 exceeds 64 KiB kernel chunk cap for Cin={fullSh.cin}"
   let numSlices := ceilDiv cout bestDc
   pure (balancedSlices cout numSlices).toArray
 
@@ -165,7 +165,7 @@ def channelSplitPass (prog : AneProgram) : Except String AneProgram := do
       let inSh ← lookupSh shMap inVid
       let outSh ← tensorTypeToShape4D outTy s!"ChannelSplit '{nd.name}'"
 
-      if kh == 1 && kw == 1 && mode == .dense then
+      if kh == 1 && kw == 1 && sh == 1 && sw == 1 && mode == .dense then
         match weight with
         | .quant q =>
           if let .lut lspec := act then
@@ -260,23 +260,32 @@ def channelSplitPass (prog : AneProgram) : Except String AneProgram := do
             newMeta := newMeta.push { ndMeta with logicalId := nd.name }
             shMap := shMap.push (outVid, outSh)
 
-      else if kh == 3 && kw == 3 && mode == .dense && sh == 1 && sw == 1 && pad == .same then
+      else if mode == .dense && !(kh == 3 && kw == 3 && sh == 2 && sw == 2) then
         match weight with
         | .fp16 wBytes =>
+          let fullSh : ConvSpec :=
+            if kh == 3 && kw == 3 && sh == sw then
+              { kernelSize := 3, mode := .dense, h := inSh.h, w := inSh.w,
+                cin := cin, cout := cout, stride := sh, pad := pad }
+            else
+              { kernelSize := max kh kw, mode := .dense, h := inSh.h, w := inSh.w,
+                cin := cin, cout := cout, stride := max sh sw, pad := pad,
+                kh? := some kh, kw? := some kw, sy? := some sh, sx? := some sw }
           let lutPayload? ← match act with
             | .lut lspec => some <$> buildLutTable lspec
             | _ => pure none
           let shiftBits? := lutPayload?.bind (·.inputShiftBits)
           let hasEffBias := bias.isSome || shiftBits?.isSome
           let extraLutBytes := if lutPayload?.isSome then lutTableBytes else 0
-          let slices ← chooseConv3x3OutputSlices g.target inSh.h inSh.w cin cout extraLutBytes hasEffBias
+          let slices ← chooseConvDenseOutputSlices g.target fullSh extraLutBytes hasEffBias
           if slices.size <= 1 then
             newNodes := newNodes.push nd
             newMeta := newMeta.push ndMeta
             shMap := shMap.push (outVid, outSh)
           else
-            if wBytes.size != 2 * cout * cin * 9 then
-              throw s!"node '{nd.name}' ({opLbl}): weights byte size {wBytes.size} != expected {2 * cout * cin * 9}"
+            let taps := kh * kw
+            if wBytes.size != 2 * cout * cin * taps then
+              throw s!"node '{nd.name}' ({opLbl}): weights byte size {wBytes.size} != expected {2 * cout * cin * taps}"
             if let some b := bias then
               if b.size != 2 * cout then
                 throw s!"node '{nd.name}' ({opLbl}): bias byte size {b.size} != expected {2 * cout}"
@@ -286,14 +295,14 @@ def channelSplitPass (prog : AneProgram) : Except String AneProgram := do
             for si in [:slices.size] do
               let c0 := starts[si]!
               let dc := slices[si]!
-              let wSlice := wBytes.extract (2 * c0 * cin * 9) (2 * (c0 + dc) * cin * 9)
+              let wSlice := wBytes.extract (2 * c0 * cin * taps) (2 * (c0 + dc) * cin * taps)
               let bSlice? := bias.map fun b => b.extract (2 * c0) (2 * (c0 + dc))
               let slVid := nextVid; nextVid := nextVid + 1
               let slSh : Shape4D := { outSh with c := dc }
               let slWg := nextWgId; nextWgId := nextWgId + 1
               newNodes := newNodes.push {
                 name := s!"{nd.name}_s{si}"
-                op := .neConv 3 3 1 1 .same .dense cin dc (.fp16 wSlice) bSlice? act tiling slWg opLbl
+                op := .neConv kh kw sh sw pad .dense cin dc (.fp16 wSlice) bSlice? act tiling slWg opLbl
                 inputs := #[inVid]
                 outputs := #[(slVid, shape4DToTensorType slSh)]
               }
@@ -301,7 +310,7 @@ def channelSplitPass (prog : AneProgram) : Except String AneProgram := do
               shMap := shMap.push (slVid, slSh)
               sliceVids := sliceVids.push slVid
               sliceShapes := sliceShapes.push slSh
-            -- For 3x3, output surfaces require `cout == s.channels`, so aliasable is false when writing directly to an output surface
+            -- For non-1x1 convs, output surfaces require `cout == s.channels`, so aliasable is false when writing directly to an output surface
             let isGraphOut := g.outputs.contains outVid
             let joinDesc := dmaViewSpecFromConcat sliceShapes 1 outSh (aliasable := !isGraphOut)
             newNodes := newNodes.push {
@@ -313,48 +322,53 @@ def channelSplitPass (prog : AneProgram) : Except String AneProgram := do
             newMeta := newMeta.push { ndMeta with logicalId := nd.name }
             shMap := shMap.push (outVid, outSh)
         | .quant q =>
-          if let .lut lspec := act then
-            throw s!"node '{nd.name}' ({opLbl}): fused LUT activation '{lspec.name}' is not supported with quantized weights"
-          validateQuantWeightSpec q cout cin 9
-          let slices ← chooseConv3x3OutputSlicesQuant g.target inSh.h inSh.w cin cout q bias.isSome
-          if slices.size <= 1 then
-            newNodes := newNodes.push nd
-            newMeta := newMeta.push ndMeta
-            shMap := shMap.push (outVid, outSh)
-          else
-            if let some b := bias then
-              if b.size != 2 * cout then
-                throw s!"node '{nd.name}' ({opLbl}): bias byte size {b.size} != expected {2 * cout}"
-            let starts := prefixStarts slices.toList
-            let mut sliceVids : Array ValueId := Array.mkEmpty slices.size
-            let mut sliceShapes : Array Shape4D := Array.mkEmpty slices.size
-            for si in [:slices.size] do
-              let c0 := starts[si]!
-              let dc := slices[si]!
-              let qSlice ← sliceQuantWeightSpec q c0 dc cin 9
-              let bSlice? := bias.map fun b => b.extract (2 * c0) (2 * (c0 + dc))
-              let slVid := nextVid; nextVid := nextVid + 1
-              let slSh : Shape4D := { outSh with c := dc }
-              let slWg := nextWgId; nextWgId := nextWgId + 1
+          if kh == 3 && kw == 3 && sh == 1 && sw == 1 && pad == .same then
+            if let .lut lspec := act then
+              throw s!"node '{nd.name}' ({opLbl}): fused LUT activation '{lspec.name}' is not supported with quantized weights"
+            validateQuantWeightSpec q cout cin 9
+            let slices ← chooseConv3x3OutputSlicesQuant g.target inSh.h inSh.w cin cout q bias.isSome
+            if slices.size <= 1 then
+              newNodes := newNodes.push nd
+              newMeta := newMeta.push ndMeta
+              shMap := shMap.push (outVid, outSh)
+            else
+              if let some b := bias then
+                if b.size != 2 * cout then
+                  throw s!"node '{nd.name}' ({opLbl}): bias byte size {b.size} != expected {2 * cout}"
+              let starts := prefixStarts slices.toList
+              let mut sliceVids : Array ValueId := Array.mkEmpty slices.size
+              let mut sliceShapes : Array Shape4D := Array.mkEmpty slices.size
+              for si in [:slices.size] do
+                let c0 := starts[si]!
+                let dc := slices[si]!
+                let qSlice ← sliceQuantWeightSpec q c0 dc cin 9
+                let bSlice? := bias.map fun b => b.extract (2 * c0) (2 * (c0 + dc))
+                let slVid := nextVid; nextVid := nextVid + 1
+                let slSh : Shape4D := { outSh with c := dc }
+                let slWg := nextWgId; nextWgId := nextWgId + 1
+                newNodes := newNodes.push {
+                  name := s!"{nd.name}_s{si}"
+                  op := .neConv 3 3 1 1 .same .dense cin dc (.quant qSlice) bSlice? act tiling slWg opLbl
+                  inputs := #[inVid]
+                  outputs := #[(slVid, shape4DToTensorType slSh)]
+                }
+                newMeta := newMeta.push { ndMeta with logicalId := nd.name }
+                shMap := shMap.push (slVid, slSh)
+                sliceVids := sliceVids.push slVid
+                sliceShapes := sliceShapes.push slSh
+              let isGraphOut := g.outputs.contains outVid
+              let joinDesc := dmaViewSpecFromConcat sliceShapes 1 outSh (aliasable := !isGraphOut)
               newNodes := newNodes.push {
-                name := s!"{nd.name}_s{si}"
-                op := .neConv 3 3 1 1 .same .dense cin dc (.quant qSlice) bSlice? act tiling slWg opLbl
-                inputs := #[inVid]
-                outputs := #[(slVid, shape4DToTensorType slSh)]
+                name := s!"{nd.name}_sok_join"
+                op := .dmaView joinDesc "sok_concat"
+                inputs := sliceVids
+                outputs := #[(outVid, outTy)]
               }
               newMeta := newMeta.push { ndMeta with logicalId := nd.name }
-              shMap := shMap.push (slVid, slSh)
-              sliceVids := sliceVids.push slVid
-              sliceShapes := sliceShapes.push slSh
-            let isGraphOut := g.outputs.contains outVid
-            let joinDesc := dmaViewSpecFromConcat sliceShapes 1 outSh (aliasable := !isGraphOut)
-            newNodes := newNodes.push {
-              name := s!"{nd.name}_sok_join"
-              op := .dmaView joinDesc "sok_concat"
-              inputs := sliceVids
-              outputs := #[(outVid, outTy)]
-            }
-            newMeta := newMeta.push { ndMeta with logicalId := nd.name }
+              shMap := shMap.push (outVid, outSh)
+          else
+            newNodes := newNodes.push nd
+            newMeta := newMeta.push ndMeta
             shMap := shMap.push (outVid, outSh)
       else
         newNodes := newNodes.push nd

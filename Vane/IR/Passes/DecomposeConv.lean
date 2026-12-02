@@ -89,19 +89,32 @@ def isNativeConv3x3Pads (h w s : Nat) (pads : Array Nat) : Bool :=
       validOk || sameOk
 
 /-- Return `true` iff a `CoreOp.conv` node is already natively supported by `Vane.Verify`
-    (`1x1` dense stride-1 unpadded, or `3x3` dense/depthwise symmetric stride-1/2 valid/same). -/
+    (`1x1 s=(1,1)` dense unpadded, or general `1 ≤ kh ≤ 16`, `1 ≤ kw ≤ 8`, `sh,sw ∈ {1,2}`,
+    dense or true depthwise, `pt,pb < kh`, `pl,pr < kw`, passing the H16 `2x2` overhang guard). -/
 def isNativeConvOp (xShape : Array Nat) (kh kw sh sw : Nat) (pads : Array Nat) (groups : Nat)
     (cout : Nat) : Bool :=
   if xShape.size == 2 then
     kh == 1 && kw == 1 && sh == 1 && sw == 1 && groups == 1 && pads == #[0, 0, 0, 0]
   else if xShape.size == 4 then
     let cin := xShape[1]!; let h := xShape[2]!; let w := xShape[3]!
-    if kh == 1 && kw == 1 then
-      sh == 1 && sw == 1 && groups == 1 && pads == #[0, 0, 0, 0]
-    else if kh == 3 && kw == 3 then
-      sh == sw && (sh == 1 || sh == 2) &&
-      (groups == 1 || (groups == cin && cout == cin && cin > 1)) &&
-      isNativeConv3x3Pads h w sh pads
+    if cin == 0 || cout == 0 || h == 0 || w == 0 then
+      false
+    else if kh == 1 && kw == 1 && sh == 1 && sw == 1 then
+      groups == 1 && pads == #[0, 0, 0, 0]
+    else if 1 ≤ kh && kh ≤ 16 && 1 ≤ kw && kw ≤ 8 &&
+            (sh == 1 || sh == 2) && (sw == 1 || sw == 2) &&
+            pads.size == 4 &&
+            (groups == 1 || (groups == cin && cout == cin && cin > 1)) then
+      let pt := pads[0]!; let pl := pads[1]!; let pb := pads[2]!; let pr := pads[3]!
+      if pt < kh && pl < kw && pb < kh && pr < kw &&
+         h + pt + pb >= kh && w + pl + pr >= kw then
+        let ho := (h + pt + pb - kh) / sh + 1
+        let wo := (w + pl + pr - kw) / sw + 1
+        let kh2Ok := !(kh == 2 && pt == 0 && (ho - 1) * sh + 2 > h)
+        let kw2Ok := !(kw == 2 && pl == 0 && (wo - 1) * sw + 2 > w)
+        ho >= 1 && wo >= 1 && kh2Ok && kw2Ok
+      else
+        false
     else
       false
   else
@@ -471,7 +484,9 @@ def decomposeConvPass (g : SSAGraph CoreOp) : Except String (SSAGraph CoreOp) :=
           -- Check whether each group conv is natively quant-capable and weight is `dequantize(const .quant)`
           let nativePerGroup := isNativeConvOp #[1, cinG, h, w] kh kw sh sw pads 1 coutG
           let quantPerGroup? : Option (QuantFormat × QuantWeightSpec) :=
-            if nativePerGroup && sh == 1 && sw == 1 && (act == .none || act == .relu) then
+            if nativePerGroup && sh == 1 && sw == 1 &&
+               ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) &&
+               (act == .none || act == .relu) then
               match lookupDeqCoreMap st.deqMap wId with
               | some (fmt, qId) =>
                 match lookupConstCoreMap st.constMap qId with
