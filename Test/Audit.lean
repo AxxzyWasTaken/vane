@@ -44,7 +44,7 @@ def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
 /-- Lower bound on user-declared theorems in `Vane.Proofs`; guards against an
 empty or truncated audit passing silently. -/
-def minProofTheorems : Nat := 865
+def minProofTheorems : Nat := 969
 
 def proofsModule : Name := `Vane.Proofs
 
@@ -587,7 +587,12 @@ def requiredClosureHashes : List (Name × String) := [
   --             Vane.Spec.elem (Vane.Spec.coreDagOutDims g2 hCore) yHwx ch r col =
   --               some (yCore.data ⟨Vane.Spec.flatIdx4D (Vane.Spec.coreDagOutDims g2 hCore) ch.val r.val col.val,
   --                 hsh ▸ Vane.Spec.flatIdx4D_lt (Vane.Spec.coreDagOutDims g2 hCore) ch r col⟩)
-  (`Vane.Proofs.V2.s_e2e_core_to_hwx_unfolded, "57ea630754a2669e98f591c7309134214012780ccddfeda2da22d8caf695a4e0")
+  (`Vane.Proofs.V2.s_e2e_core_to_hwx_unfolded, "57ea630754a2669e98f591c7309134214012780ccddfeda2da22d8caf695a4e0"),
+  (`Vane.Proofs.V2.concurrent_deadlock_free, "b87dd2748fe684d7d13678d4f63a92afaf9037c1728522dcb21bd9f436e23f51"),
+  (`Vane.Proofs.V2.concurrent_race_free, "544024051857fe2e916f38abb95de4e8825a50ffd4d9de8876b3d8ea6c8a4f81"),
+  (`Vane.Proofs.V2.concurrent_trace_serializable, "ed45e3c9c2850c212b077cac4d851b0d378c836a61153b6540563dedd9773c54"),
+  (`Vane.Proofs.V2.e2e_core_to_hwx_concurrent_sound, "a90004ab5f277507e5164930a39c59f51b365d1bc792ef9392f0035f9b31f0c4"),
+  (`Vane.Proofs.V2.s_e2e_core_to_hwx_concurrent_unfolded, "ac8a822dcaadf1752eda5481d7f9588f2616462e0b19b93d0d76b8fa67ab03b9")
 ]
 
 structure Report where

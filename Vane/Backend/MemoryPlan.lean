@@ -277,12 +277,11 @@ def choosePeTaskPlan
 
 private def neActStageBasesForTh
     (target : Target) (c _h w : Nat) (probe : NeActTiling)
-    (srcIsL2 resIsL2 : Bool) (occupied : List Range) (th : Nat) (srcFloor32 : Bool := false) :
+    (srcIsL2 resIsL2 : Bool) (occupied : List Range) (th : Nat) :
     Option (Nat × Nat × Nat) :=
   let stripW := probe.stripWidth
   let direct := if resIsL2 then false else neActIsDirect target w probe
-  let effSrcStrip := if srcFloor32 then max stripW 32 else stripW
-  let row := 2 * min (alignUp w 8) effSrcStrip
+  let row := 2 * min (alignUp w 8) (max stripW 32)
   let u := c * row
   let srcSz := if srcIsL2 then 0 else th * u
   let drow := 2 * min (alignUp w 8) (max stripW 32)
@@ -308,13 +307,13 @@ private def neActStageBasesForTh
 
 def chooseNeActTaskPlan
     (target : Target) (c h w : Nat)
-    (srcIsL2 resIsL2 : Bool) (occupied : List Range) (srcFloor32 : Bool := false) :
+    (srcIsL2 resIsL2 : Bool) (occupied : List Range) :
     Except String NeActTaskPlan := do
   for shPref in [:5] do
     let probe : NeActTiling := {
       logNE := 0, f := 0, fat := 0, shPref := shPref, shMax := shPref, tileHeight := 1
     }
-    if let some (sb, rb, pk) := neActStageBasesForTh target c h w probe srcIsL2 resIsL2 occupied h srcFloor32 then
+    if let some (sb, rb, pk) := neActStageBasesForTh target c h w probe srcIsL2 resIsL2 occupied h then
       let direct := if resIsL2 then false else neActIsDirect target w probe
       return {
         tiling := { probe with tileHeight := h }
@@ -327,7 +326,7 @@ def chooseNeActTaskPlan
       for _ in [:20] do
         if lo > hi then break
         let mid := (lo + hi) / 2
-        match neActStageBasesForTh target c h w probe srcIsL2 resIsL2 occupied mid srcFloor32 with
+        match neActStageBasesForTh target c h w probe srcIsL2 resIsL2 occupied mid with
         | some (sb, rb, pk) =>
           best := some (mid, sb, rb, pk)
           lo := mid + 1
@@ -1173,9 +1172,8 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           let inDims : TensorDims := { c := inSh.c, h := pt.outShape.h, w := pt.outShape.w }
           let srcIsL2 := isVidL2 pt.inputs[0]!
           match kind with
-          | .act actSpec =>
-            let srcFloor32 := actSpec == NeActSpec.copy && n > 1
-            let ap ← chooseNeActTaskPlan g.target inDims.c inDims.h inDims.w srcIsL2 resIsL2 liveRanges srcFloor32
+          | .act _ =>
+            let ap ← chooseNeActTaskPlan g.target inDims.c inDims.h inDims.w srcIsL2 resIsL2 liveRanges
             pure (.neAct ap lp?)
           | .channelReduce _ =>
             let fullInDims := shape4DToDims inSh
@@ -1481,8 +1479,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         rSrc ++ rRes
       | .neAct ap _ =>
         let stripW := ap.tiling.stripWidth
-        let effSrcStrip := match pt.op with | .neAct (.act .copy) _ _ => if n > 1 then max stripW 32 else stripW | _ => stripW
-        let u := pt.outShape.c * (2 * min (alignUp pt.outShape.w 8) effSrcStrip)
+        let u := pt.outShape.c * (2 * min (alignUp pt.outShape.w 8) (max stripW 32))
         let rSrc := if !src1IsL2Buf then [{ base := ap.srcStageBase, bytes := alignUp (ap.tiling.tileHeight * u) dmaLineBytes }] else []
         let du := pt.outShape.c * (2 * min (alignUp pt.outShape.w 8) (max stripW 32))
         let rRes := if !resIsL2Buf then

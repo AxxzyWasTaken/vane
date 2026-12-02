@@ -856,8 +856,41 @@ def runM3Tests (parallel : Bool := true) : IO (Array TestResult) := do
         throw s!"expected l2UseBytes <= 2 MiB, got {cBig.l2UseBytes}"
       let sBig ← verifyHwxTasksSummary cBig.hwx cBig.info (requireKnownTask := true)
       if sBig.neAct != 1 then throw "large C standalone NE act failed"
+    -- Staged direct=0 standalone NE act (shPref=3, T=16, W=64, C=8192 & C=16384):
+    -- enforces 64B DMA cache-line floor 0x4114 == 64 (and 0x4150 == 64) on both H16 & H17.
+    for tgt in #[Target.h16, Target.h17] do
+      for (cVal, hVal, thVal) in #[(8192, 2, 2), (16384, 1, 1)] do
+        subChecks := subChecks.push fun () => do
+          let tStaged : NeActTiling := {
+            logNE := 0, f := 0, fat := 0, shPref := 3, shMax := 3, tileHeight := thVal
+          }
+          let cSt ← compileNeAct tgt (.lut .tanh) cVal hVal 64 (tilingOverride := some tStaged)
+          if cSt.direct then
+            throw s!"expected direct=false (staged) for {tgt.name} shPref=3 W=64 C={cVal}"
+          let vSrcChs ← readU32LE cSt.hwx (← findRegFileOffset cSt.hwx cSt.info regSrc1ChanStride)
+          let vResChs ← readU32LE cSt.hwx (← findRegFileOffset cSt.hwx cSt.info regResChanStride)
+          if vSrcChs != 64 || vResChs != 64 then
+            throw s!"expected 0x4114=64 and 0x4150=64 for {tgt.name} shPref=3 W=64 C={cVal}, got ({vSrcChs}, {vResChs})"
+          let info2 ← validateHwx cSt.hwx
+          let sSt ← verifyHwxTasksSummary cSt.hwx info2 (requireKnownTask := true)
+          if sSt.neAct != 1 || sSt.total != 1 then
+            throw s!"staged standalone NE act verification failed for {tgt.name} C={cVal}"
     runChecks parallel subChecks
   ))
+
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (neAct): patching staged shPref=3 W=64 0x4114 down to 32 rejected by S3" (do
+    let tStaged : NeActTiling := {
+      logNE := 0, f := 0, fat := 0, shPref := 3, shMax := 3, tileHeight := 1
+    }
+    let cSt ← compileNeAct .h16 (.lut .tanh) 8192 2 64 (tilingOverride := some tStaged)
+    let h1 ← putU32LE cSt.hwx (← findRegFileOffset cSt.hwx cSt.info regSrc1ChanStride) 32
+    let h2 ← putU32LE h1 (← findRegFileOffset h1 cSt.info regSrc1RowStride) (8192 * 32)
+    let h3 ← putU32LE h2 (← findRegFileOffset h2 cSt.info regSrc1RowBytesA) (8192 * 32)
+    let h4 ← putU32LE h3 (← findRegFileOffset h3 cSt.info regSrc1RowBytesB) (8192 * 32)
+    let badInfo ← validateHwx h4
+    let _ ← verifyHwxTasks h4 badInfo (requireKnownTask := true)
+    pure ()
+  ) "64B DMA line floor")
 
   -- 5. Fused conv + LUT activation (1x1 dense, 3x3 dense s1/s2, 3x3 dw s1/s2, Cout=1 & Cout>1, 64KiB boundary)
   tasks := tasks.push (fun () => checkOk "m3: fused 1x1 & 3x3 (dense, depthwise, stride-2 sparse) conv + LUT on H16 & H17" (do

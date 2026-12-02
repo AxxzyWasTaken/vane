@@ -465,7 +465,7 @@ structure NeActL2Layout where
 
 def computeNeActL2 (target : Target) (c _h w : Nat) (t : NeActTiling) : NeActL2Layout :=
   let stripW := t.stripWidth
-  let row := 2 * min (alignUp w 8) stripW
+  let row := 2 * min (alignUp w 8) (max stripW 32)
   let u := c * row
   let size1 := t.tileHeight * u
   let direct := neActIsDirect target w t
@@ -550,7 +550,7 @@ def chooseNeActTiling (target : Target) (c h w : Nat) : Except String NeActTilin
       tileHeight := 1
     }
     let stripW := probe.stripWidth
-    let row := 2 * min (alignUp w 8) stripW
+    let row := 2 * min (alignUp w 8) (max stripW 32)
     let u := c * row
     let direct := neActIsDirect target w probe
     let drow := 2 * min (alignUp w 8) (max stripW 32)

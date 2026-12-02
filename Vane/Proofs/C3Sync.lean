@@ -139,18 +139,18 @@ theorem hb_imp_hbl (fps : Array VerifiedTaskFootprint) {k i : Nat} (h : HB fps k
   | single hs => exact Relation.TransGen.single (stepHB_imp_stepHBL_local fps _ _ hs)
   | tail _ hs ih => exact Relation.TransGen.tail ih (stepHB_imp_stepHBL_local fps _ _ hs)
 
-/-- PE program-order chain: for ANY two PE tasks `k < j < fps.size`, `HB fps k j` holds unconditionally! -/
-theorem pe_programOrder_chain (fps : Array VerifiedTaskFootprint) :
+/-- PE L2 program-order chain: for ANY two PE tasks `k < j < fps.size`, `HBL fps k j` holds unconditionally! -/
+theorem pe_l2_programOrder_chain (fps : Array VerifiedTaskFootprint) :
     ∀ j k, k < j → j < fps.size →
-      fps[k]!.engine = .pe → fps[j]!.engine = .pe → HB fps k j := by
+      fps[k]!.engine = .pe → fps[j]!.engine = .pe → HBL fps k j := by
   intro j
   induction j using Nat.strongRecOn with
   | ind j ih =>
     intro k hkj hjSz hkPe hjPe
     obtain ⟨p, hpEq, hkp, hpj, hpSz, hpPe⟩ :=
       vLatestEngBefore_ge_of_mem fps .pe j k hkj (Nat.lt_trans hkj hjSz) hkPe
-    have hStep : stepHB fps p j = true := by
-      unfold stepHB
+    have hStep : stepHBL fps p j = true := by
+      unfold stepHBL
       have hnot : (!(decide (p < j) && decide (j < fps.size))) = false := by simp [hpj, hjSz]
       rw [hnot]; simp only [Bool.false_eq_true, ↓reduceIte]
       have hpo : (fps[j]!.engine == Engine.pe && vLatestEngBefore fps Engine.pe j == some p) = true := by
@@ -185,77 +185,94 @@ theorem ne_l2_programOrder_chain (fps : Array VerifiedTaskFootprint) :
     · have hkpLt : k < p := by omega
       exact Relation.TransGen.tail (ih p hpj k hkpLt hpSz hkNe hpNe) hStep
 
-/-- Setting `waitNe5` (on `src1`, or `src2` for PE) establishes a direct whole-task `HB` edge
+/-- Setting `0x4104` `src1WaitNe5` establishes a direct whole-task `HB` edge
     from EVERY earlier NE task `k < i`. -/
 theorem waitNe5_implies_hb_all_prior_ne (fps : Array VerifiedTaskFootprint) (k i : Nat)
     (hki : k < i) (hiSz : i < fps.size) (hkNe : fps[k]!.engine = .ne)
-    (hw5 : fps[i]!.sync.src1WaitNe5 = true ∨ (fps[i]!.engine = .pe ∧ fps[i]!.sync.src2WaitNe5 = true)) :
+    (hw5 : fps[i]!.sync.src1WaitNe5 = true) :
     HB fps k i := by
   apply Relation.TransGen.single
   unfold stepHB
   have hnot : (!(decide (k < i) && decide (i < fps.size))) = false := by simp [hki, hiSz]
   rw [hnot]; simp only [Bool.false_eq_true, ↓reduceIte]
-  have hw : (fps[k]!.engine == Engine.ne && (fps[i]!.sync.src1WaitNe5 || (fps[i]!.engine == Engine.pe && fps[i]!.sync.src2WaitNe5))) = true := by
-    rw [hkNe, engine_beq_self]
-    rcases hw5 with h1 | ⟨hPe, h2⟩
-    · simp [h1]
-    · rw [hPe, engine_beq_self, h2]; simp
+  have hw : (fps[k]!.engine == Engine.ne && fps[i]!.sync.src1WaitNe5) = true := by
+    rw [hkNe, engine_beq_self, hw5]; rfl
   simp [hw]
 
-/-- Setting `waitPe22` (on `src1`, or `src2` for PE) establishes whole-task `HB` from
-    EVERY earlier PE task `k < i` (via PE program-order chain to `latestPe` + `wPe`). -/
-theorem waitPe22_implies_hb_all_prior_pe (fps : Array VerifiedTaskFootprint) (k i : Nat)
+/-- Setting `0x4104` `src1WaitPe22` establishes a direct whole-task `HB` edge from the latest earlier PE task. -/
+theorem waitPe22_implies_hb_latest_pe (fps : Array VerifiedTaskFootprint) (j i : Nat)
+    (hiSz : i < fps.size) (hLat : vLatestEngBefore fps .pe i = some j)
+    (hw22 : fps[i]!.sync.src1WaitPe22 = true) :
+    HB fps j i := by
+  obtain ⟨hji, _, hjPe⟩ := vLatestEngBefore_spec fps .pe i j hLat
+  apply Relation.TransGen.single
+  unfold stepHB
+  have hnot : (!(decide (j < i) && decide (i < fps.size))) = false := by simp [hji, hiSz]
+  rw [hnot]; simp only [Bool.false_eq_true, ↓reduceIte]
+  have hw : (fps[j]!.engine == Engine.pe && vLatestEngBefore fps Engine.pe i == some j &&
+      fps[i]!.sync.src1WaitPe22) = true := by
+    rw [hjPe, hLat, engine_beq_self, hw22]; simp
+  simp [hw]
+
+/-- Transitive PE `bit 22` chain: if every PE task `p` with `k < p ≤ j` sets `0x4104` `src1WaitPe22`,
+    then `HB fps k j` holds for any two PE tasks `k < j < fps.size`. -/
+theorem pe_waitPe22_chain_hb (fps : Array VerifiedTaskFootprint) :
+    ∀ j k, k < j → j < fps.size →
+      fps[k]!.engine = .pe → fps[j]!.engine = .pe →
+      (∀ p, k < p → p ≤ j → fps[p]!.engine = .pe → fps[p]!.sync.src1WaitPe22 = true) →
+      HB fps k j := by
+  intro j
+  induction j using Nat.strongRecOn with
+  | ind j ih =>
+    intro k hkj hjSz hkPe hjPe hChain
+    obtain ⟨p, hpEq, hkp, hpj, hpSz, hpPe⟩ :=
+      vLatestEngBefore_ge_of_mem fps .pe j k hkj (Nat.lt_trans hkj hjSz) hkPe
+    have hStep : HB fps p j :=
+      waitPe22_implies_hb_latest_pe fps p j hjSz hpEq (hChain j hkj (Nat.le_refl j) hjPe)
+    by_cases hEq : k = p
+    · subst hEq; exact hStep
+    · have hkpLt : k < p := by omega
+      have hPrev : HB fps k p := ih p hpj k hkpLt hpSz hkPe hpPe
+        (fun q hkq hqp hqPe => hChain q hkq (Nat.le_trans hqp (Nat.le_of_lt hpj)) hqPe)
+      exact Relation.TransGen.trans hPrev hStep
+
+/-- Setting `0x4104` `src1WaitPe22` on task `i` plus chaining `0x4104` `src1WaitPe22` across
+    intermediate PE tasks `k < p < i` establishes whole-task `HB fps k i` from ANY earlier PE task `k < i`. -/
+theorem waitPe22_chain_implies_hb_prior_pe (fps : Array VerifiedTaskFootprint) (k i : Nat)
     (hki : k < i) (hiSz : i < fps.size) (hkPe : fps[k]!.engine = .pe)
-    (hw22 : fps[i]!.sync.src1WaitPe22 = true ∨ (fps[i]!.engine = .pe ∧ fps[i]!.sync.src2WaitPe22 = true)) :
+    (hw22 : fps[i]!.sync.src1WaitPe22 = true)
+    (hChain : ∀ p, k < p → p < i → fps[p]!.engine = .pe → fps[p]!.sync.src1WaitPe22 = true) :
     HB fps k i := by
   obtain ⟨p, hpEq, hkp, hpi, hpSz, hpPe⟩ :=
     vLatestEngBefore_ge_of_mem fps .pe i k hki (Nat.lt_trans hki hiSz) hkPe
-  have hStep : stepHB fps p i = true := by
-    unfold stepHB
-    have hnot : (!(decide (p < i) && decide (i < fps.size))) = false := by simp [hpi, hiSz]
-    rw [hnot]; simp only [Bool.false_eq_true, ↓reduceIte]
-    have hw : (fps[p]!.engine == Engine.pe && vLatestEngBefore fps Engine.pe i == some p &&
-        (fps[i]!.sync.src1WaitPe22 || (fps[i]!.engine == Engine.pe && fps[i]!.sync.src2WaitPe22))) = true := by
-      rw [hpPe, hpEq, engine_beq_self]
-      rcases hw22 with h1 | ⟨hPe, h2⟩
-      · simp [h1]
-      · rw [hPe, engine_beq_self, h2]; simp
-    simp [hw]
+  have hStep : HB fps p i := waitPe22_implies_hb_latest_pe fps p i hiSz hpEq hw22
   by_cases hEq : k = p
-  · subst hEq
-    exact Relation.TransGen.single hStep
+  · subst hEq; exact hStep
   · have hkpLt : k < p := by omega
-    exact Relation.TransGen.tail (pe_programOrder_chain fps p k hkpLt hpSz hkPe hpPe) hStep
+    have hPrev : HB fps k p := pe_waitPe22_chain_hb fps p k hkpLt hpSz hkPe hpPe
+      (fun q hkq hqp hqPe => hChain q hkq (Nat.lt_of_le_of_lt hqp hpi) hqPe)
+    exact Relation.TransGen.trans hPrev hStep
 
-/-- Setting `waitNe5` also establishes L2-level `HBL` from EVERY earlier NE task `k < i`. -/
+/-- Setting `0x4104` `src1WaitNe5` also establishes L2-level `HBL` from EVERY earlier NE task `k < i`. -/
 theorem waitNe5_implies_hbl_all_prior_ne (fps : Array VerifiedTaskFootprint) (k i : Nat)
     (hki : k < i) (hiSz : i < fps.size) (hkNe : fps[k]!.engine = .ne)
-    (hw5 : fps[i]!.sync.src1WaitNe5 = true ∨ (fps[i]!.engine = .pe ∧ fps[i]!.sync.src2WaitNe5 = true)) :
+    (hw5 : fps[i]!.sync.src1WaitNe5 = true) :
     HBL fps k i :=
   hb_imp_hbl fps (waitNe5_implies_hb_all_prior_ne fps k i hki hiSz hkNe hw5)
 
-/-- Setting `waitPe22` also establishes L2-level `HBL` from EVERY earlier PE task `k < i`. -/
+/-- Setting `0x4104` `src1WaitPe22` establishes L2-level `HBL` from EVERY earlier PE task `k < i`
+    (via PE L2 program-order chain to `latestPe` + `wPe`). -/
 theorem waitPe22_implies_hbl_all_prior_pe (fps : Array VerifiedTaskFootprint) (k i : Nat)
     (hki : k < i) (hiSz : i < fps.size) (hkPe : fps[k]!.engine = .pe)
-    (hw22 : fps[i]!.sync.src1WaitPe22 = true ∨ (fps[i]!.engine = .pe ∧ fps[i]!.sync.src2WaitPe22 = true)) :
-    HBL fps k i :=
-  hb_imp_hbl fps (waitPe22_implies_hb_all_prior_pe fps k i hki hiSz hkPe hw22)
-
-/-- Non-RAW `depKind ∈ {1, 2}` at `depDist = 0` establishes a direct `HB` edge `j → j + 1`. -/
-theorem depNonRaw_implies_hb (fps : Array VerifiedTaskFootprint) (j : Nat)
-    (hiSz : j + 1 < fps.size)
-    (hDma : fps[j + 1]!.sync.hasSrc1Dma = true)
-    (hKind : fps[j + 1]!.sync.src1DepKind = 1 ∨ fps[j + 1]!.sync.src1DepKind = 2)
-    (hDist : fps[j + 1]!.sync.src1DepDist = 0)
-    (hNotRaw : vSrc1DramReadsFromWrite fps[j]! fps[j + 1]! = false) :
-    HB fps j (j + 1) := by
-  apply Relation.TransGen.single
-  unfold stepHB
-  have hnot : (!(decide (j < j + 1) && decide (j + 1 < fps.size))) = false := by simp [hiSz]
-  rw [hnot]; simp only [Bool.false_eq_true, ↓reduceIte]
-  rcases hKind with hk1 | hk2
-  · simp [hDma, hk1, hDist, hNotRaw]
-  · simp [hDma, hk2, hDist, hNotRaw]
+    (hw22 : fps[i]!.sync.src1WaitPe22 = true) :
+    HBL fps k i := by
+  obtain ⟨p, hpEq, hkp, hpi, hpSz, hpPe⟩ :=
+    vLatestEngBefore_ge_of_mem fps .pe i k hki (Nat.lt_trans hki hiSz) hkPe
+  have hStep : HBL fps p i := hb_imp_hbl fps (waitPe22_implies_hb_latest_pe fps p i hiSz hpEq hw22)
+  by_cases hEq : k = p
+  · subst hEq; exact hStep
+  · have hkpLt : k < p := by omega
+    exact Relation.TransGen.trans (pe_l2_programOrder_chain fps p k hkpLt hpSz hkPe hpPe) hStep
 
 -- ============================================================================
 -- 3B. Monotonicity & Redundant-Handoff Cleanup Soundness
@@ -308,31 +325,12 @@ theorem stepHB_mono_waitBits (fps1 fps2 : Array VerifiedTaskFootprint)
     have hi1 : fps1[i]! = fps1[i] := getElem!_pos fps1 i hlt.2
     have hi2 : fps2[i]! = fps2[i]'(hSz ▸ hlt.2) := getElem!_pos fps2 i (hSz ▸ hlt.2)
     rw [hj1, hi1] at h
-    rw [hj2, hi2, ← hLat .pe i (Nat.le_of_lt hlt.2), ← hLat .ne i (Nat.le_of_lt hlt.2)]
-    rw [← hSj.1, ← hSi.1, ← hSj.2.1, ← hSi.2.1]
-    have hRaw : vSrc1DramReadsFromWrite (fps2[j]'(hSz ▸ hjLt)) (fps2[i]'(hSz ▸ hlt.2)) =
-                vSrc1DramReadsFromWrite fps1[j] fps1[i] := by
-      unfold vSrc1DramReadsFromWrite
-      rw [← hSj.2.2.1, ← hSi.2.2.1]
-    have hD1 : (fps2[i]'(hSz ▸ hlt.2)).sync.hasSrc1Dma = fps1[i].sync.hasSrc1Dma := hSi.2.2.2.sameDma1.symm
-    have hK1 : (fps2[i]'(hSz ▸ hlt.2)).sync.src1DepKind = fps1[i].sync.src1DepKind := hSi.2.2.2.sameKind1.symm
-    have hDi1 : (fps2[i]'(hSz ▸ hlt.2)).sync.src1DepDist = fps1[i].sync.src1DepDist := hSi.2.2.2.sameDist1.symm
-    rw [hRaw, hD1, hK1, hDi1]
+    rw [hj2, hi2, ← hLat .pe i (Nat.le_of_lt hlt.2)]
+    rw [← hSj.1]
     simp only [Bool.or_eq_true, Bool.and_eq_true] at h ⊢
-    rcases h with (((h1 | h2) | h3) | h4) | h5
-    · left; left; left; left; exact h1
-    · left; left; left; right; exact h2
-    · left; left; right
-      refine ⟨h3.1, ?_⟩
-      rcases h3.2 with hw1 | ⟨hpe, hw2⟩
-      · left; exact hSi.2.2.2.waitNe5 hw1
-      · right; exact ⟨hpe, hSi.2.2.2.src2WaitNe5 hw2⟩
-    · left; right
-      refine ⟨h4.1, ?_⟩
-      rcases h4.2 with hw1 | ⟨hpe, hw2⟩
-      · left; exact hSi.2.2.2.waitPe22 hw1
-      · right; exact ⟨hpe, hSi.2.2.2.src2WaitPe22 hw2⟩
-    · right; exact h5
+    rcases h with ⟨hNe, hw5⟩ | ⟨⟨hPe, hLp⟩, hw22⟩
+    · left; exact ⟨hNe, hSi.2.2.2.waitNe5 hw5⟩
+    · right; exact ⟨⟨hPe, hLp⟩, hSi.2.2.2.waitPe22 hw22⟩
   · have hn1 : (!(decide (j < i) && decide (i < fps1.size))) = true := by
       simp only [Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not]
       by_cases h1 : j < i
@@ -371,8 +369,8 @@ theorem cleanupFootprints_preserves_stepHB (fps : Array VerifiedTaskFootprint) (
     rw [getElem!_pos (cleanupFootprints fps) j (hSz ▸ hj),
         getElem!_pos (cleanupFootprints fps) i (hSz ▸ hlt.2),
         getElem!_pos fps j hj, getElem!_pos fps i hlt.2]
-    rw [hLat .pe i, hLat .ne i]
-    simp [cleanupFootprints, cleanupRedundantHandoffs, vSrc1DramReadsFromWrite]
+    rw [hLat .pe i]
+    simp [cleanupFootprints, cleanupRedundantHandoffs]
   · have hn : (!(decide (j < i) && decide (i < fps.size))) = true := by
       simp only [Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not]
       by_cases h1 : j < i
@@ -384,8 +382,8 @@ theorem cleanupFootprints_preserves_stepHB (fps : Array VerifiedTaskFootprint) (
 theorem cleanupFootprints_preserves_stepHBL (fps : Array VerifiedTaskFootprint) (j i : Nat) :
     stepHBL (cleanupFootprints fps) j i = stepHBL fps j i := by
   have hSz : (cleanupFootprints fps).size = fps.size := Array.size_map
-  have hLat : ∀ m, vLatestEngBefore (cleanupFootprints fps) .ne m = vLatestEngBefore fps .ne m := by
-    intro m
+  have hLat : ∀ eng m, vLatestEngBefore (cleanupFootprints fps) eng m = vLatestEngBefore fps eng m := by
+    intro eng m
     induction m with
     | zero => rfl
     | succ r ihr =>
@@ -401,7 +399,8 @@ theorem cleanupFootprints_preserves_stepHBL (fps : Array VerifiedTaskFootprint) 
   by_cases hlt : j < i ∧ i < fps.size
   · have hn : (!(decide (j < i) && decide (i < fps.size))) = false := by simp [hlt.1, hlt.2]
     rw [hn]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [getElem!_pos (cleanupFootprints fps) i (hSz ▸ hlt.2), getElem!_pos fps i hlt.2, hLat i]
+    rw [getElem!_pos (cleanupFootprints fps) i (hSz ▸ hlt.2), getElem!_pos fps i hlt.2,
+        hLat .ne i, hLat .pe i]
     simp [cleanupFootprints]
   · have hn : (!(decide (j < i) && decide (i < fps.size))) = true := by
       simp only [Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not]
@@ -461,45 +460,27 @@ theorem cleanupFootprints_preserves_buildHBReachTables (fps : Array VerifiedTask
     exact hLatAux fps.size 0 none none _ _ (by omega) (Nat.zero_le _)
   unfold buildHBReachTables
   rw [hLatEq, hSz]
-  have hStepEq : ∀ (a b : Nat → Nat → Bool), (∀ j i, a j i = b j i) → reachTable a fps.size = reachTable b fps.size := by
-    intro a b hab; congr 1; funext j i; exact hab j i
   have hMatEq :
       (Array.ofFn (n := fps.size) fun iFin =>
         let i := iFin.val
         let ti := (cleanupFootprints fps)[i]!
         let latestPe := (vLatestEngArrays fps).2[i]!
-        let latestNe := (vLatestEngArrays fps).1[i]!
         Array.ofFn (n := i) fun jFin =>
           let j := jFin.val
           let tj := (cleanupFootprints fps)[j]!
-          let poPe := ti.engine == .pe && latestPe == some j
-          let poNeComp := ti.engine == .ne && tj.engine == .ne && latestNe == some j && tj.isNeCompute && ti.isNeCompute
-          let w5 := tj.engine == .ne && (ti.sync.src1WaitNe5 || (ti.engine == .pe && ti.sync.src2WaitNe5))
-          let wPe := tj.engine == .pe && latestPe == some j && (ti.sync.src1WaitPe22 || (ti.engine == .pe && ti.sync.src2WaitPe22))
-          let depNonRaw :=
-            j + 1 == i && ti.sync.hasSrc1Dma &&
-            (ti.sync.src1DepKind == 1 || ti.sync.src1DepKind == 2) &&
-            ti.sync.src1DepDist == 0 &&
-            !vSrc1DramReadsFromWrite tj ti
-          poPe || poNeComp || w5 || wPe || depNonRaw) =
+          let w5 := tj.engine == .ne && ti.sync.src1WaitNe5
+          let wPe := tj.engine == .pe && latestPe == some j && ti.sync.src1WaitPe22
+          w5 || wPe) =
       (Array.ofFn (n := fps.size) fun iFin =>
         let i := iFin.val
         let ti := fps[i]!
         let latestPe := (vLatestEngArrays fps).2[i]!
-        let latestNe := (vLatestEngArrays fps).1[i]!
         Array.ofFn (n := i) fun jFin =>
           let j := jFin.val
           let tj := fps[j]!
-          let poPe := ti.engine == .pe && latestPe == some j
-          let poNeComp := ti.engine == .ne && tj.engine == .ne && latestNe == some j && tj.isNeCompute && ti.isNeCompute
-          let w5 := tj.engine == .ne && (ti.sync.src1WaitNe5 || (ti.engine == .pe && ti.sync.src2WaitNe5))
-          let wPe := tj.engine == .pe && latestPe == some j && (ti.sync.src1WaitPe22 || (ti.engine == .pe && ti.sync.src2WaitPe22))
-          let depNonRaw :=
-            j + 1 == i && ti.sync.hasSrc1Dma &&
-            (ti.sync.src1DepKind == 1 || ti.sync.src1DepKind == 2) &&
-            ti.sync.src1DepDist == 0 &&
-            !vSrc1DramReadsFromWrite tj ti
-          poPe || poNeComp || w5 || wPe || depNonRaw) := by
+          let w5 := tj.engine == .ne && ti.sync.src1WaitNe5
+          let wPe := tj.engine == .pe && latestPe == some j && ti.sync.src1WaitPe22
+          w5 || wPe) := by
     apply Array.ext_getElem?
     intro i
     by_cases hi : i < fps.size
@@ -513,7 +494,7 @@ theorem cleanupFootprints_preserves_buildHBReachTables (fps : Array VerifiedTask
         rw [getElem!_pos (cleanupFootprints fps) j (hSz ▸ hjSz),
             getElem!_pos (cleanupFootprints fps) i (hSz ▸ hi),
             getElem!_pos fps j hjSz, getElem!_pos fps i hi]
-        simp [cleanupFootprints, cleanupRedundantHandoffs, vSrc1DramReadsFromWrite]
+        simp [cleanupFootprints, cleanupRedundantHandoffs]
       · simp [hj]
     · simp [hi]
   dsimp only
@@ -523,52 +504,38 @@ theorem cleanupFootprints_preserves_buildHBReachTables (fps : Array VerifiedTask
         let i := iFin.val
         let ti := (cleanupFootprints fps)[i]!
         let latestNe := (vLatestEngArrays fps).1[i]!
+        let latestPe := (vLatestEngArrays fps).2[i]!
         let hbRow := (Array.ofFn (n := fps.size) fun iFin =>
           let i := iFin.val
           let ti := fps[i]!
           let latestPe := (vLatestEngArrays fps).2[i]!
-          let latestNe := (vLatestEngArrays fps).1[i]!
           Array.ofFn (n := i) fun jFin =>
             let j := jFin.val
             let tj := fps[j]!
-            let poPe := ti.engine == .pe && latestPe == some j
-            let poNeComp := ti.engine == .ne && tj.engine == .ne && latestNe == some j && tj.isNeCompute && ti.isNeCompute
-            let w5 := tj.engine == .ne && (ti.sync.src1WaitNe5 || (ti.engine == .pe && ti.sync.src2WaitNe5))
-            let wPe := tj.engine == .pe && latestPe == some j && (ti.sync.src1WaitPe22 || (ti.engine == .pe && ti.sync.src2WaitPe22))
-            let depNonRaw :=
-              j + 1 == i && ti.sync.hasSrc1Dma &&
-              (ti.sync.src1DepKind == 1 || ti.sync.src1DepKind == 2) &&
-              ti.sync.src1DepDist == 0 &&
-              !vSrc1DramReadsFromWrite tj ti
-            poPe || poNeComp || w5 || wPe || depNonRaw)[i]!
+            let w5 := tj.engine == .ne && ti.sync.src1WaitNe5
+            let wPe := tj.engine == .pe && latestPe == some j && ti.sync.src1WaitPe22
+            w5 || wPe)[i]!
         Array.ofFn (n := i) fun jFin =>
           let j := jFin.val
-          hbRow[j]! || (ti.engine == .ne && latestNe == some j)) =
+          hbRow[j]! || (ti.engine == .ne && latestNe == some j) || (ti.engine == .pe && latestPe == some j)) =
       (Array.ofFn (n := fps.size) fun iFin =>
         let i := iFin.val
         let ti := fps[i]!
         let latestNe := (vLatestEngArrays fps).1[i]!
+        let latestPe := (vLatestEngArrays fps).2[i]!
         let hbRow := (Array.ofFn (n := fps.size) fun iFin =>
           let i := iFin.val
           let ti := fps[i]!
           let latestPe := (vLatestEngArrays fps).2[i]!
-          let latestNe := (vLatestEngArrays fps).1[i]!
           Array.ofFn (n := i) fun jFin =>
             let j := jFin.val
             let tj := fps[j]!
-            let poPe := ti.engine == .pe && latestPe == some j
-            let poNeComp := ti.engine == .ne && tj.engine == .ne && latestNe == some j && tj.isNeCompute && ti.isNeCompute
-            let w5 := tj.engine == .ne && (ti.sync.src1WaitNe5 || (ti.engine == .pe && ti.sync.src2WaitNe5))
-            let wPe := tj.engine == .pe && latestPe == some j && (ti.sync.src1WaitPe22 || (ti.engine == .pe && ti.sync.src2WaitPe22))
-            let depNonRaw :=
-              j + 1 == i && ti.sync.hasSrc1Dma &&
-              (ti.sync.src1DepKind == 1 || ti.sync.src1DepKind == 2) &&
-              ti.sync.src1DepDist == 0 &&
-              !vSrc1DramReadsFromWrite tj ti
-            poPe || poNeComp || w5 || wPe || depNonRaw)[i]!
+            let w5 := tj.engine == .ne && ti.sync.src1WaitNe5
+            let wPe := tj.engine == .pe && latestPe == some j && ti.sync.src1WaitPe22
+            w5 || wPe)[i]!
         Array.ofFn (n := i) fun jFin =>
           let j := jFin.val
-          hbRow[j]! || (ti.engine == .ne && latestNe == some j)) := by
+          hbRow[j]! || (ti.engine == .ne && latestNe == some j) || (ti.engine == .pe && latestPe == some j)) := by
     apply Array.ext_getElem?
     intro i
     by_cases hi : i < fps.size
@@ -645,16 +612,19 @@ theorem syncDramPairSatisfied_implies_vDramPairOrdered
         rw [(engine_beq_iff _ _).mpr hNeS1.1, (dramPort_beq_iff _ _).mpr hNeS1.2]; rfl
       simp only [hCond, ↓reduceIte] at hSat ⊢
       obtain ⟨hAW, hDma⟩ := hNeSrc1 hNeS1.1 hNeS1.2
-      simp only [Bool.and_eq_true, beq_iff_eq] at hSat
-      have hDk := syncDramWantDepKind_one_or_two pre fps[i]! i b
-      have hDk12 : (fps[i]!.sync.src1DepKind == 1 || fps[i]!.sync.src1DepKind == 2) = true := by
-        rw [hSat.1.1]
-        rcases hDk with h1 | h1 <;> simp [h1]
-      rw [hAW]; simp only [Bool.true_and]
-      unfold vDramRawKind
-      dsimp only
-      rw [hDma, hDk12, hSat.1.2]
-      simpa using hSat.2
+      simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hSat
+      rw [hAW]; simp only [Bool.true_and, Bool.or_eq_true]
+      rcases hSat.2 with hHb | ⟨⟨⟨hDkEq, hDist0⟩, hRaw⟩, hHbEq⟩
+      · exact Or.inl hHb
+      · right
+        have hDk := syncDramWantDepKind_one_or_two pre fps[i]! i b
+        have hDk12 : (fps[i]!.sync.src1DepKind == 1 || fps[i]!.sync.src1DepKind == 2) = true := by
+          rw [hDkEq]
+          rcases hDk with h1 | h1 <;> simp [h1]
+        unfold vDramRawKind
+        dsimp only
+        rw [hDma, hDk12, hDist0, hRaw]
+        simpa using hHbEq
     · have hCondF : (fps[i]!.engine == .ne && b.port == .src1Dma) = false := by
         cases h1 : (fps[i]!.engine == .ne) with
         | false => rfl
@@ -804,6 +774,94 @@ theorem syncStateConverged_s3_s4_l2_ordered
   simp only [and_self, ↓reduceIte] at hibOk
   exact hibOk
 
+private theorem anyLt_mono (p q : Nat → Bool) (h : ∀ j, p j = true → q j = true) :
+    ∀ m, anyLt p m = true → anyLt q m = true := by
+  intro m
+  induction m with
+  | zero => intro hf; cases hf
+  | succ r ih =>
+    intro hr
+    simp only [anyLt, Bool.or_eq_true] at hr ⊢
+    rcases hr with h1 | h2
+    · exact Or.inl (ih h1)
+    · exact Or.inr (h r h2)
+
+private theorem reachTableAux_size_local (step : Nat → Nat → Bool) (n : Nat) :
+    ∀ m, (reachTableAux step n m).size = m := by
+  intro m
+  induction m with
+  | zero => rfl
+  | succ r ih => simp [reachTableAux, ih]
+
+private theorem reachTableAux_mono (step1 step2 : Nat → Nat → Bool) (n : Nat)
+    (hMono : ∀ a b, step1 a b = true → step2 a b = true) :
+    ∀ m i k, reachB (reachTableAux step1 n m) k i = true →
+      reachB (reachTableAux step2 n m) k i = true := by
+  intro m
+  induction m with
+  | zero => intro i k h; simp [reachTableAux, reachB] at h
+  | succ r ih =>
+    intro i k h
+    unfold reachTableAux at h ⊢
+    unfold reachB at h ⊢
+    have hSz1 : (reachTableAux step1 n r).size = r := reachTableAux_size_local step1 n r
+    have hSz2 : (reachTableAux step2 n r).size = r := reachTableAux_size_local step2 n r
+    by_cases hir : i < r
+    · have h1 : i < (reachTableAux step1 n r).size := by omega
+      have h2 : i < (reachTableAux step2 n r).size := by omega
+      rw [Array.getElem?_push_lt h1] at h
+      rw [Array.getElem?_push_lt h2]
+      have h' : reachB (reachTableAux step1 n r) k i = true := by
+        unfold reachB
+        rw [Array.getElem?_eq_getElem h1]
+        exact h
+      have hres := ih i k h'
+      unfold reachB at hres
+      rw [Array.getElem?_eq_getElem h2] at hres
+      exact hres
+    · by_cases hiEq : i = r
+      · subst hiEq
+        simp only [Array.getElem?_push, hSz1, hSz2, ↓reduceIte] at h ⊢
+        by_cases hkn : k < n
+        · simp only [Array.getD_eq_getD_getElem?, Array.getElem?_ofFn, hkn, ↓reduceDIte,
+                     Option.getD_some, Bool.or_eq_true] at h ⊢
+          rcases h with h1 | h2
+          · exact Or.inl (hMono k i h1)
+          · right
+            refine anyLt_mono _ _ (fun j hj => ?_) i h2
+            simp only [Bool.and_eq_true] at hj ⊢
+            refine ⟨hMono j i hj.1, ?_⟩
+            simpa [reachB, Array.getD_eq_getD_getElem?] using
+              ih j k (by simpa [reachB, Array.getD_eq_getD_getElem?] using hj.2)
+        · simp only [Array.getD_eq_getD_getElem?, Array.getElem?_ofFn, hkn, ↓reduceDIte,
+                     Option.getD_none] at h
+          cases h
+      · have hNe : i ≠ (reachTableAux step1 n r).size := by omega
+        have hGe : (reachTableAux step1 n r).size ≤ i := by omega
+        simp only [Array.getElem?_push, hNe, ↓reduceIte, Array.getElem?_eq_none hGe] at h
+        cases h
+
+/-- Monotonicity of `buildHBReachTables`: whole-task `HB` reachability implies L2 `HBL` reachability. -/
+theorem buildHBReachTables_hb_imp_hbl (fps : Array VerifiedTaskFootprint) (k i : Nat)
+    (h : reachB (buildHBReachTables fps).1 k i = true) :
+    reachB (buildHBReachTables fps).2 k i = true := by
+  unfold buildHBReachTables at h ⊢
+  dsimp only at h ⊢
+  refine reachTableAux_mono _ _ fps.size (fun a b hab => ?_) fps.size i k h
+  by_cases hlt : a < b ∧ b < fps.size
+  · have hcond : (decide (a < b) && decide (b < fps.size)) = true := by simp [hlt.1, hlt.2]
+    simp only [hcond, ↓reduceIte] at hab ⊢
+    rw [getElem!_pos _ b (by rw [Array.size_ofFn]; exact hlt.2), Array.getElem_ofFn,
+        getElem!_pos _ a (by rw [Array.size_ofFn]; exact hlt.1), Array.getElem_ofFn]
+    simp only [Bool.or_eq_true]
+    exact Or.inl (Or.inl hab)
+  · have hcond : (decide (a < b) && decide (b < fps.size)) = false := by
+      simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
+      by_cases h1 : a < b
+      · right; intro h2; exact hlt ⟨h1, h2⟩
+      · left; exact h1
+    simp [hcond] at hab
+
 /-- S3/S4 rolling cascade L2 slot-reuse WAR/WAW happens-before directly from `syncStateConverged`:
     whenever task `i` writes an L2-resident slot (`b.role = .resL2`, `b.isWrite = true`)
     overlapping an earlier task `k`'s L2 access `a`, `reachB (buildHBReachTables fps).2 k i = true`! -/
@@ -833,7 +891,15 @@ theorem syncStateConverged_s3_s4_l2_slot_reuse_hbl
   have hF4 : (L2AccessRole.resL2 == L2AccessRole.src1L2) = false := rfl
   simp only [hF1, hF2, hF3, hF4, Bool.or_self, Bool.and_false, Bool.false_and,
              Bool.false_eq_true, ↓reduceIte, Bool.or_false] at hOrd
-  exact hOrd
+  cases hARes : ((buildSyncFootprints pre syncs)[k]!.l2Accesses[ia]!.role == L2AccessRole.resStage) with
+  | true =>
+    rw [hARes] at hOrd
+    simp only [↓reduceIte] at hOrd
+    exact buildHBReachTables_hb_imp_hbl _ k i hOrd
+  | false =>
+    rw [hARes] at hOrd
+    simp only [Bool.false_eq_true, ↓reduceIte] at hOrd
+    exact hOrd
 
 /-- Donation barrier soundness directly from `syncStateConverged`: EVERY active `BufferDonation`
     in `donations` satisfies `reachB (buildHBReachTables fps).1 d.lastReadTask d.firstWriteTask = true`! -/

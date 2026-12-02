@@ -392,7 +392,19 @@ def runM4Tests (parallel : Bool := true) : IO (Array TestResult) := do
     let fDep ← findTaskRegFileOffset base2DramConv.hwx base2DramConv.info 1 regSrc1Dep
     let origCode := (← readU32LE base2DramConv.hwx fDep) &&& 0xff
     let wNoDep ← mkSrcDepWord "src1Dep" origCode 1 0 0
-    tamperTaskRegAndVerify base2DramConv.hwx base2DramConv.info 1 regSrc1Dep wNoDep
+    let fCfg ← findTaskRegFileOffset base2DramConv.hwx base2DramConv.info 1 regSrc1Cfg
+    let origCfg ← readU32LE base2DramConv.hwx fCfg
+    let fS1 ← findTaskRegFileOffset base2DramConv.hwx base2DramConv.info 1 regSrc1Base
+    let fRes ← findTaskRegFileOffset base2DramConv.hwx base2DramConv.info 1 regResBase
+    let s1Base ← readU32LE base2DramConv.hwx fS1
+    let rBase ← readU32LE base2DramConv.hwx fRes
+    let h1 ← putU32LE base2DramConv.hwx fDep wNoDep
+    let h2 ← putU32LE h1 fCfg (origCfg &&& (~~~cfgBitWaitNe5))
+    let h3 ← putU32LE h2 fS1 (s1Base + 0x40000)
+    let h4 ← putU32LE h3 fRes (rBase + 0x40000)
+    let badInfo ← validateHwx h4
+    let _ ← verifyHwxTasks h4 badInfo (requireKnownTask := true)
+    pure ()
   ) "srcReadNE")
 
   -- Neg #2: Non-zero depDist = 1 on 0x4d00 without intervening HB
@@ -400,7 +412,19 @@ def runM4Tests (parallel : Bool := true) : IO (Array TestResult) := do
     let fDep ← findTaskRegFileOffset base3DramConv.hwx base3DramConv.info 2 regSrc1Dep
     let origCode := (← readU32LE base3DramConv.hwx fDep) &&& 0xff
     let wBad ← mkSrcDepWord "src1Dep" origCode 2 1 2
-    tamperTaskRegAndVerify base3DramConv.hwx base3DramConv.info 2 regSrc1Dep wBad
+    let fCfg ← findTaskRegFileOffset base3DramConv.hwx base3DramConv.info 2 regSrc1Cfg
+    let origCfg ← readU32LE base3DramConv.hwx fCfg
+    let fS1 ← findTaskRegFileOffset base3DramConv.hwx base3DramConv.info 2 regSrc1Base
+    let fRes ← findTaskRegFileOffset base3DramConv.hwx base3DramConv.info 2 regResBase
+    let s1Base ← readU32LE base3DramConv.hwx fS1
+    let rBase ← readU32LE base3DramConv.hwx fRes
+    let h1 ← putU32LE base3DramConv.hwx fDep wBad
+    let h2 ← putU32LE h1 fCfg (origCfg &&& (~~~cfgBitWaitNe5))
+    let h3 ← putU32LE h2 fS1 (s1Base + 0x40000)
+    let h4 ← putU32LE h3 fRes (rBase + 0x40000)
+    let badInfo ← validateHwx h4
+    let _ ← verifyHwxTasks h4 badInfo (requireKnownTask := true)
+    pure ()
   ) "srcReadNE")
 
   -- Neg #3: Missing bit 5 on PE task reading NE's DRAM scratch / overlapping NE L2 ([XE] / DRAM RAW)
@@ -847,5 +871,183 @@ def runM4Tests (parallel : Bool := true) : IO (Array TestResult) := do
     let stripped := orig &&& (~~~cfgBitWaitNe5)
     tamperTaskRegAndVerify baseNeSrcStageAhead.hwx baseNeSrcStageAhead.info 1 regSrc1Cfg stripped
   ) "srcStageAhead")
+
+  -- =========================================================================
+  -- Tightened S5 Synchronization Rules (multitask-chaining.md Section 7.2-7.4)
+  -- =========================================================================
+
+  -- S5-Tight #1: Staged resStage WAW with non-RAW dk1=2/d0 and bit5=0 rejected
+  -- (NE conv -> PE abs where task 1 reads input x, writes overlapping resStage, dk1=2/d0, bit5=0)
+  tasks := tasks.push (fun () => checkErr "m4 s5-tight #1 neg: staged resStage WAW with dk1=2/d0, bit5=0 rejected" (do
+    let g ← Vane.Graph.compileGraph {
+      target := .h16, defaultPlacement := .dram
+      inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
+      nodes := #[
+        { id := "c0", inputs := #["x"], op := .conv1x1 16 16 (mkGraphW1x1 16 16 1) none .none },
+        { id := "p1", inputs := #["x"], op := .pe1 .abs },
+        { id := "add", inputs := #["c0", "p1"], op := .pe2 .add false }
+      ]
+    }
+    let _ ← verifyCompiledGraph g 3
+    -- Shift p1's src1Base away from c0's L2 so ONLY resStage overlaps c0's resStage;
+    -- set non-RAW 0x4d00 dk1=2/d0 on p1 and clear 0x4104 bit 5!
+    let fC0Res ← findTaskRegFileOffset g.hwx g.info 0 regResBase
+    let c0ResBase ← readU32LE g.hwx fC0Res
+    let fP1S1 ← findTaskRegFileOffset g.hwx g.info 1 regSrc1Base
+    let fP1Res ← findTaskRegFileOffset g.hwx g.info 1 regResBase
+    let fP1Cfg ← findTaskRegFileOffset g.hwx g.info 1 regSrc1Cfg
+    let origCfg ← readU32LE g.hwx fP1Cfg
+    let fP1Dep ← findTaskRegFileOffset g.hwx g.info 1 regSrc1Dep
+    let origCode := (← readU32LE g.hwx fP1Dep) &&& 0xff
+    let wDep ← mkSrcDepWord "src1Dep" origCode 1 0 2
+    let h1 ← putU32LE g.hwx fP1S1 (c0ResBase + 0x40000)
+    let h2 ← putU32LE h1 fP1Res c0ResBase
+    let h3 ← putU32LE h2 fP1Cfg (origCfg &&& (~~~cfgBitWaitNe5))
+    let h4 ← putU32LE h3 fP1Dep wDep
+    let badInfo ← validateHwx h4
+    let _ ← verifyHwxTasks h4 badInfo (requireKnownTask := true)
+    pure ()
+  ) "S5 L2 hazard")
+
+  -- S5-Tight #2: PE src2Dma with 0x4104 wait bit ONLY (0x4108 wait bit cleared) rejected
+  tasks := tasks.push (fun () => checkErr "m4 s5-tight #2 neg: PE src2Dma with 0x4104 bit 5 only (0x4108 cleared) rejected" (do
+    let g ← Vane.Graph.compileGraph {
+      target := .h17, defaultPlacement := .dram
+      inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
+      nodes := #[
+        { id := "c0", inputs := #["x"], op := .conv1x1 16 16 (mkGraphW1x1 16 16 1) none .none },
+        { id := "add", inputs := #["x", "c0"], op := .pe2 .add false }
+      ]
+    }
+    let _ ← verifyCompiledGraph g 2
+    let fCfg1 ← findTaskRegFileOffset g.hwx g.info 1 regSrc1Cfg
+    let fCfg2 ← findTaskRegFileOffset g.hwx g.info 1 regSrc2Cfg
+    let fS2Base ← findTaskRegFileOffset g.hwx g.info 1 regSrc2Base
+    let v1 ← readU32LE g.hwx fCfg1
+    let v2 ← readU32LE g.hwx fCfg2
+    let s2Base ← readU32LE g.hwx fS2Base
+    -- Keep 0x4104 bit 5 SET, clear 0x4108 bit 5, shift src2Stage disjoint from c0 L2 to isolate DRAM src2Dma!
+    let h1 ← putU32LE g.hwx fCfg1 (v1 ||| cfgBitWaitNe5)
+    let h2 ← putU32LE h1 fCfg2 (v2 &&& (~~~cfgBitWaitNe5))
+    let h3 ← putU32LE h2 fS2Base (s2Base + 0x40000)
+    let badInfo ← validateHwx h3
+    let _ ← verifyHwxTasks h3 badInfo (requireKnownTask := true)
+    pure ()
+  ) "src2AheadPE")
+
+  -- S5-Tight #3: PE src2Dma with dk1=2/d0 and dk2=0 (0x4108 cleared) rejected
+  tasks := tasks.push (fun () => checkErr "m4 s5-tight #3 neg: PE src2Dma with dk1=2/d0, dk2=0 (0x4108 cleared) rejected" (do
+    let g ← Vane.Graph.compileGraph {
+      target := .h17, defaultPlacement := .dram
+      inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
+      nodes := #[
+        { id := "p0", inputs := #["x"], op := .pe1 .abs },
+        { id := "add", inputs := #["p0", "p0"], op := .pe2 .add false }
+      ]
+    }
+    let _ ← verifyCompiledGraph g 2
+    let fCfg1 ← findTaskRegFileOffset g.hwx g.info 1 regSrc1Cfg
+    let fCfg2 ← findTaskRegFileOffset g.hwx g.info 1 regSrc2Cfg
+    let fDep1 ← findTaskRegFileOffset g.hwx g.info 1 regSrc1Dep
+    let fDep2 ← findTaskRegFileOffset g.hwx g.info 1 regSrc2Dep
+    let fS2Base ← findTaskRegFileOffset g.hwx g.info 1 regSrc2Base
+    let v1 ← readU32LE g.hwx fCfg1
+    let v2 ← readU32LE g.hwx fCfg2
+    let code1 := (← readU32LE g.hwx fDep1) &&& 0xff
+    let code2 := (← readU32LE g.hwx fDep2) &&& 0xff
+    let wDep1 ← mkSrcDepWord "src1Dep" code1 1 0 2
+    let wDep2Zero ← mkSrcDepWord "src2Dep" code2 1 0 0
+    let s2Base ← readU32LE g.hwx fS2Base
+    -- Keep 0x4104 bit 22 + 0x4d00 dk1=2/d0; clear 0x4108 wait bits + 0x4d04 dk2=0; shift src2Stage disjoint!
+    let h1 ← putU32LE g.hwx fCfg1 (v1 ||| cfgBitWaitPe22)
+    let h2 ← putU32LE h1 fCfg2 (v2 &&& (~~~(cfgBitWaitPe22 ||| cfgBitWaitNe5)))
+    let h3 ← putU32LE h2 fDep1 wDep1
+    let h4 ← putU32LE h3 fDep2 wDep2Zero
+    let h5 ← putU32LE h4 fS2Base (s2Base + 0x40000)
+    let badInfo ← validateHwx h5
+    let _ ← verifyHwxTasks h5 badInfo (requireKnownTask := true)
+    pure ()
+  ) "src2AheadPE")
+
+  -- S5-Tight #4: Non-RAW dk1=2/d0 DRAM WAW rejected
+  tasks := tasks.push (fun () => checkErr "m4 s5-tight #4 neg: non-RAW dk1=2/d0 DRAM WAW rejected" (do
+    let g ← Vane.Graph.compileGraph {
+      target := .h17, defaultPlacement := .dram
+      inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
+      nodes := #[
+        { id := "c0", inputs := #["x"], op := .conv1x1 16 16 (mkGraphW1x1 16 16 1) none .none },
+        { id := "p1", inputs := #["x"], op := .pe1 .abs },
+        { id := "add", inputs := #["c0", "p1"], op := .pe2 .add false }
+      ]
+    }
+    let _ ← verifyCompiledGraph g 3
+    let fC0ResLo ← findTaskRegFileOffset g.hwx g.info 0 regResBaseLo
+    let c0ResLo ← readU32LE g.hwx fC0ResLo
+    let fP1ResLo ← findTaskRegFileOffset g.hwx g.info 1 regResBaseLo
+    let fP1S1 ← findTaskRegFileOffset g.hwx g.info 1 regSrc1Base
+    let fP1Res ← findTaskRegFileOffset g.hwx g.info 1 regResBase
+    let fP1Cfg ← findTaskRegFileOffset g.hwx g.info 1 regSrc1Cfg
+    let fP1Dep ← findTaskRegFileOffset g.hwx g.info 1 regSrc1Dep
+    let p1S1 ← readU32LE g.hwx fP1S1
+    let p1Res ← readU32LE g.hwx fP1Res
+    let p1Cfg ← readU32LE g.hwx fP1Cfg
+    let p1Code := (← readU32LE g.hwx fP1Dep) &&& 0xff
+    let wDep ← mkSrcDepWord "src1Dep" p1Code 1 0 2
+    -- Force DRAM WAW between c0 and p1 at scratch offset c0ResLo, shift p1 L2 disjoint from c0,
+    -- clear 0x4104 bit 5, and set non-RAW 0x4d00 dk1=2/d0!
+    let h1 ← putU32LE g.hwx fP1ResLo c0ResLo
+    let h2 ← putU32LE h1 fP1S1 (p1S1 + 0x40000)
+    let h3 ← putU32LE h2 fP1Res (p1Res + 0x40000)
+    let h4 ← putU32LE h3 fP1Cfg (p1Cfg &&& (~~~cfgBitWaitNe5))
+    let h5 ← putU32LE h4 fP1Dep wDep
+    let badInfo ← validateHwx h5
+    let _ ← verifyHwxTasks h5 badInfo (requireKnownTask := true)
+    pure ()
+  ) "DRAM WAW")
+
+  -- S5-Tight #5: Transitive PE -> PE -> NE bit 22 chaining (positive + negative tamper)
+  let basePePeNe ← match Vane.Graph.compileGraph {
+      target := .h17, defaultPlacement := .dram
+      inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
+      nodes := #[
+        { id := "p0", inputs := #["x"], op := .pe1 .abs },
+        { id := "p1", inputs := #["x"], op := .pe1 .square },
+        { id := "c2", inputs := #["p0"], op := .conv1x1 16 16 (mkGraphW1x1 16 16 1) none .none },
+        { id := "add", inputs := #["c2", "p1"], op := .pe2 .add false }
+      ]
+    } with
+    | .ok g => pure g
+    | .error e => throw (IO.userError s!"basePePeNe setup failed: {e}")
+
+  tasks := tasks.push (fun () => checkOk "m4 s5-tight #5: transitive PE->PE->NE chains 0x4104 bit 22 on intermediate PE and NE skip-reader" (do
+    let _ ← verifyCompiledGraph basePePeNe 4
+    let wP1Cfg ← readU32LE basePePeNe.hwx (← findTaskRegFileOffset basePePeNe.hwx basePePeNe.info 1 regSrc1Cfg)
+    let wC2Cfg ← readU32LE basePePeNe.hwx (← findTaskRegFileOffset basePePeNe.hwx basePePeNe.info 2 regSrc1Cfg)
+    let wC2Dep ← readU32LE basePePeNe.hwx (← findTaskRegFileOffset basePePeNe.hwx basePePeNe.info 2 regSrc1Dep)
+    let dkC2 ← decodeFieldChecked (srcDepMultiLayout "src1Dep") wC2Dep "depKind"
+    if (wP1Cfg &&& cfgBitWaitPe22) == 0 then
+      throw s!"expected intermediate PE task 1 0x4104 bit 22 set, got {toHex wP1Cfg.toNat}"
+    if (wC2Cfg &&& cfgBitWaitPe22) == 0 then
+      throw s!"expected NE skip-reader task 2 0x4104 bit 22 set, got {toHex wC2Cfg.toNat}"
+    if dkC2 != 2 then
+      throw s!"expected NE skip-reader task 2 0x4d00 depKind=2, got {dkC2}"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkErr "m4 s5-tight #5 neg: clearing intermediate PE bit 22 breaks transitive PE->PE->NE HB" (do
+    let fP1Cfg ← findTaskRegFileOffset basePePeNe.hwx basePePeNe.info 1 regSrc1Cfg
+    let fP1S1 ← findTaskRegFileOffset basePePeNe.hwx basePePeNe.info 1 regSrc1Base
+    let fP1Res ← findTaskRegFileOffset basePePeNe.hwx basePePeNe.info 1 regResBase
+    let p1Cfg ← readU32LE basePePeNe.hwx fP1Cfg
+    let p1S1 ← readU32LE basePePeNe.hwx fP1S1
+    let p1Res ← readU32LE basePePeNe.hwx fP1Res
+    -- Shift p1 L2 disjoint from p0 and clear p1 0x4104 bit 22 so HB(0, 1) breaks -> HB(0, 2) breaks!
+    let h1 ← putU32LE basePePeNe.hwx fP1Cfg (p1Cfg &&& (~~~cfgBitWaitPe22))
+    let h2 ← putU32LE h1 fP1S1 (p1S1 + 0x40000)
+    let h3 ← putU32LE h2 fP1Res (p1Res + 0x40000)
+    let badInfo ← validateHwx h3
+    let _ ← verifyHwxTasks h3 badInfo (requireKnownTask := true)
+    pure ()
+  ) "S5")
 
   runTasks parallel tasks
