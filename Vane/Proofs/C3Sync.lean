@@ -684,7 +684,7 @@ theorem syncStateConverged_s1_s2_dram_ordered
   simp only [Bool.false_eq_true, ↓reduceIte] at hiOk
   have hkOk := ((syncAllLt_iff _ _).mp hiOk) k hk
   simp only [Bool.and_eq_true] at hkOk
-  have hiaOk := ((syncAllLt_iff _ _).mp hkOk.1) ia hia
+  have hiaOk := ((syncAllLt_iff _ _).mp hkOk.1.1) ia hia
   have hibOk := ((syncAllLt_iff _ _).mp hiaOk) ib hib
   have hResB : ((buildSyncFootprints pre syncs)[k]!.dramAccesses[ia]!.resource ==
                 (buildSyncFootprints pre syncs)[i]!.dramAccesses[ib]!.resource) = true := by
@@ -766,7 +766,7 @@ theorem syncStateConverged_s3_s4_l2_ordered
   simp only [Bool.false_eq_true, ↓reduceIte] at hiOk
   have hkOk := ((syncAllLt_iff _ _).mp hiOk) k hk
   simp only [Bool.and_eq_true] at hkOk
-  have hiaOk := ((syncAllLt_iff _ _).mp hkOk.2) ia hia
+  have hiaOk := ((syncAllLt_iff _ _).mp hkOk.1.2) ia hia
   have hibOk := ((syncAllLt_iff _ _).mp hiaOk) ib hib
   have hWb : ((buildSyncFootprints pre syncs)[k]!.l2Accesses[ia]!.isWrite ||
               (buildSyncFootprints pre syncs)[i]!.l2Accesses[ib]!.isWrite) = true := by
@@ -920,6 +920,33 @@ theorem syncStateConverged_donation_hb
   rw [getElem!_pos donations di hdi, hSz] at hDons
   simp only [hBound, hOrd, decide_true, and_self, ↓reduceIte, syncDonationSatisfied] at hDons
   exact hDons
+
+/-- All-pairs donation barrier soundness directly from `syncStateConverged`:
+    every `(k, i)` with `k < i < pre.size` and `syncDonationPairConflict donations fps[k]! fps[i]! = true`
+    satisfies `reachB (buildHBReachTables fps).1 k i = true` and `HB fps k i`! -/
+theorem syncStateConverged_donation_all_pairs_ordered
+    (pre : Array PreparedEmitTask) (donations : Array BufferDonation) (syncs : Array TaskSyncInfo)
+    (hConv : syncStateConverged pre donations syncs = true)
+    (i : Nat) (hi : i < pre.size) (k : Nat) (hk : k < i)
+    (hConf : syncDonationPairConflict donations
+      (buildSyncFootprints pre syncs)[k]! (buildSyncFootprints pre syncs)[i]! = true) :
+    let fps := buildSyncFootprints pre syncs
+    reachB (buildHBReachTables fps).1 k i = true ∧ HB fps k i := by
+  unfold syncStateConverged at hConv
+  dsimp only at hConv
+  simp only [Bool.and_eq_true] at hConv
+  have hTasks := (syncAllLt_iff _ _).mp hConv.1
+  have hSz : (buildSyncFootprints pre syncs).size = pre.size := by simp [buildSyncFootprints]
+  have hiOk := hTasks i (hSz ▸ hi)
+  have hiNe0 : (i == 0) = false := by simp; omega
+  rw [hiNe0] at hiOk
+  simp only [Bool.false_eq_true, ↓reduceIte] at hiOk
+  have hkOk := ((syncAllLt_iff _ _).mp hiOk) k hk
+  simp only [Bool.and_eq_true] at hkOk
+  have hDon := hkOk.2
+  rw [hConf] at hDon
+  simp only [↓reduceIte] at hDon
+  exact ⟨hDon, (Vane.Proofs.buildHBReachTables_hb_iff (buildSyncFootprints pre syncs) k i (hSz ▸ hi)).mp hDon⟩
 
 -- ============================================================================
 -- 3D. S5 BAR 3 Coverage, No Uninitialized Reads, liveL2Mask & Monotone Progress
@@ -2740,6 +2767,26 @@ private def syncDonationStep
     else st
   else st
 
+/-- Pure leaf transition for a single all-pairs `BufferDonation` conflict `(k, i)` in `syncStep`. -/
+private def syncDonationPairStep
+    (pre : Array PreparedEmitTask) (donations : Array BufferDonation)
+    (fps : Array VerifiedTaskFootprint)
+    (hbTbl : Array (Array Bool)) (latestPeArr : Array (Option Nat))
+    (i k : Nat) (st : Array TaskSyncInfo × Bool) :
+    Array TaskSyncInfo × Bool :=
+  let hbEq := fun x y => x == y || reachB hbTbl x y
+  if syncDonationPairConflict donations fps[k]! fps[i]! then
+    if !reachB hbTbl k i then
+      let eng := fps[k]!.engine
+      let p1 := syncSetSrc1Wait st.1[i]! eng
+      let st1 := if p1.2 then (st.1.set! i p1.1, true) else st
+      if eng == .pe then
+        let cRes := cascadePeChainLoop hbEq latestPeArr k st1.1 false latestPeArr[i]! (List.range' 0 pre.size 1)
+        if cRes.2.1 then (cRes.1, true) else st1
+      else st1
+    else st
+  else st
+
 private theorem syncDramPairStep_monoStep
     (pre : Array PreparedEmitTask) (donations : Array BufferDonation)
     (initSyncs : Array TaskSyncInfo) (hValid : SyncPreValid pre donations)
@@ -2869,6 +2916,29 @@ private theorem syncDonationStep_monoStep
         pre[d.lastReadTask]!.task.engine
     · simp only [hUnsat, Bool.false_eq_true, ↓reduceIte]; exact id_monoStep pre
   · simp only [hAct, Bool.false_eq_true, ↓reduceIte]; exact id_monoStep pre
+
+private theorem syncDonationPairStep_monoStep
+    (pre : Array PreparedEmitTask) (donations : Array BufferDonation) (initSyncs : Array TaskSyncInfo)
+    (i k : Nat) (hiLt : i < pre.size) :
+    let fps := buildSyncFootprints pre initSyncs
+    let hbTbl := (buildHBReachTables fps).1
+    let latestPeArr := (vLatestEngArrays fps).2
+    MonoStep (SyncLoopInv pre) (SyncStepMono pre) (syncProgressMeasure pre)
+      (syncDonationPairStep pre donations fps hbTbl latestPeArr i k) := by
+  intro fps hbTbl latestPeArr
+  have hFpsSz : fps.size = pre.size := buildSyncFootprints_size pre initSyncs
+  have hLatPe : ∀ t < pre.size, latestPeArr[t]! = vLatestEngBefore fps .pe t :=
+    fun t ht => (vLatestEngArrays_spec_local fps).2.2.2 t (hFpsSz ▸ ht)
+  let hbEq := fun x y => x == y || reachB hbTbl x y
+  unfold syncDonationPairStep
+  dsimp only
+  by_cases hConf : syncDonationPairConflict donations fps[k]! fps[i]! = true
+  · simp only [hConf, ↓reduceIte]
+    by_cases hUnsat : (!reachB hbTbl k i) = true
+    · simp only [hUnsat, ↓reduceIte]
+      exact src1WaitWithCascade_monoStep pre fps hbEq latestPeArr hLatPe k i hiLt fps[k]!.engine
+    · simp only [hUnsat, Bool.false_eq_true, ↓reduceIte]; exact id_monoStep pre
+  · simp only [hConf, Bool.false_eq_true, ↓reduceIte]; exact id_monoStep pre
 
 private theorem syncDramPairStep_progress
     (pre : Array PreparedEmitTask) (donations : Array BufferDonation)
@@ -3094,6 +3164,26 @@ private theorem syncDonationStep_progress
   rw [hEngEq]
   exact src1Wait_or_cascade_progress pre initSyncs hInv d.lastReadTask i hOrd hiLt hUnsat'
 
+private theorem syncDonationPairStep_progress
+    (pre : Array PreparedEmitTask) (donations : Array BufferDonation) (initSyncs : Array TaskSyncInfo)
+    (hInv : SyncLoopInv pre initSyncs)
+    (i k : Nat) (hki : k < i) (hiLt : i < pre.size)
+    (hConf : syncDonationPairConflict donations
+      (buildSyncFootprints pre initSyncs)[k]! (buildSyncFootprints pre initSyncs)[i]! = true)
+    (hUnsat : reachB (buildHBReachTables (buildSyncFootprints pre initSyncs)).1 k i = false) :
+    let fps := buildSyncFootprints pre initSyncs
+    (syncDonationPairStep pre donations fps (buildHBReachTables fps).1 (vLatestEngArrays fps).2 i k
+      (initSyncs, false)).2 = true := by
+  intro fps
+  unfold syncDonationPairStep
+  dsimp only
+  have hConf' : syncDonationPairConflict donations fps[k]! fps[i]! = true := hConf
+  have hUnsat' : reachB (buildHBReachTables fps).1 k i = false := hUnsat
+  rw [hConf', hUnsat']
+  simp only [Bool.not_false, ↓reduceIte]
+  exact src1Wait_or_cascade_progress pre initSyncs hInv k i hki hiLt hUnsat'
+
+set_option maxHeartbeats 400000 in
 /-- Core analysis of `syncStep`: simultaneously establishes monotonicity/invariant preservation AND
     extracts per-element witness equations when `changed = false`. -/
 private theorem syncStep_core
@@ -3115,7 +3205,8 @@ private theorem syncStep_core
         (∀ a ∈ fps[k]!.dramAccesses.toList, ∀ b ∈ fps[i]!.dramAccesses.toList,
           (syncDramPairStep pre fps tbls.1 lats.2 i k a b (initSyncs, false)).2 = false) ∧
         (∀ a ∈ fps[k]!.l2Accesses.toList, ∀ b ∈ fps[i]!.l2Accesses.toList,
-          (syncL2PairStep pre fps tbls.1 tbls.2 lats.1 lats.2 i k a b (initSyncs, false)).2 = false)) ∧
+          (syncL2PairStep pre fps tbls.1 tbls.2 lats.1 lats.2 i k a b (initSyncs, false)).2 = false) ∧
+        (syncDonationPairStep pre donations fps tbls.1 lats.2 i k (initSyncs, false)).2 = false) ∧
       (∀ i, 1 ≤ i → i < pre.size → ∀ d ∈ donations.toList,
         (syncDonationStep pre tbls.1 lats.2 i d (initSyncs, false)).2 = false)) := by
   let fps := buildSyncFootprints pre initSyncs
@@ -3141,7 +3232,8 @@ private theorem syncStep_core
       pure (ForInStep.yield (gL2B i k a st2)))
   let gK := fun i st =>
     forIn (m := Id) (List.range' 0 i 1) st (fun k st1 =>
-      pure (ForInStep.yield (gL2 i k (gDram i k st1))))
+      pure (ForInStep.yield
+        (syncDonationPairStep pre donations fps hbTbl latestPeArr i k (gL2 i k (gDram i k st1)))))
   let gDon := fun i st =>
     forIn (m := Id) donations.toList st (fun d st1 =>
       pure (ForInStep.yield (syncDonationStep pre hbTbl latestPeArr i d st1)))
@@ -3205,15 +3297,60 @@ private theorem syncStep_core
         (fun i st => pure (ForInStep.yield (gOuter i st))) := by
     unfold syncStep
     dsimp only [Id.run, bind, pure]
-    rw [Std.Legacy.Range.forIn_eq_forIn_range', range_1_toList, Prod.eta]
+    rw [Std.Legacy.Range.forIn_eq_forIn_range' (r := [1 : pre.size]), range_1_toList, Prod.eta]
     congr 1; funext i st
     dsimp only [gOuter, gK, gDon, gDram, gDramB, gL2, gL2B, bind, pure]
-    rw [Std.Legacy.Range.forIn_eq_forIn_range', range_0_toList]
+    rw [Std.Legacy.Range.forIn_eq_forIn_range' (r := [:i]), range_0_toList]
     simp only [← Array.forIn_toList, Prod.eta]
     congr 1
     congr 1
     · congr 1; funext k st1
-      congr 1
+      have hDonPairDoEq : ∀ (st2 : Array TaskSyncInfo × Bool),
+          (if syncDonationPairConflict donations (buildSyncFootprints pre initSyncs)[k]!
+              (buildSyncFootprints pre initSyncs)[i]! = true then
+            if (!reachB (buildHBReachTables (buildSyncFootprints pre initSyncs)).1 k i) = true then
+              let p := syncSetSrc1Wait st2.1[i]! (buildSyncFootprints pre initSyncs)[k]!.engine
+              if p.2 = true then
+                if ((buildSyncFootprints pre initSyncs)[k]!.engine == .pe) = true then
+                  let c := forIn (m := Id) [:pre.size] (st2.1.set! i p.1, false, latestPeArr[i]!) fun _ st =>
+                    match st.2.2 with
+                    | some cur =>
+                      if (decide (k < cur) && !hbEq k cur) = true then
+                        if (syncSetSrc1Wait st.1[cur]! .pe).2 = true then
+                          ForInStep.yield (st.1.set! cur (syncSetSrc1Wait st.1[cur]! .pe).1, true, latestPeArr[cur]!)
+                        else ForInStep.yield (st.1, st.2.1, latestPeArr[cur]!)
+                      else ForInStep.done st
+                    | none => ForInStep.done st
+                  if c.2.1 = true then ForInStep.yield (c.1, true) else ForInStep.yield (st2.1.set! i p.1, true)
+                else ForInStep.yield (st2.1.set! i p.1, true)
+              else
+                if ((buildSyncFootprints pre initSyncs)[k]!.engine == .pe) = true then
+                  let c := forIn (m := Id) [:pre.size] (st2.1, false, latestPeArr[i]!) fun _ st =>
+                    match st.2.2 with
+                    | some cur =>
+                      if (decide (k < cur) && !hbEq k cur) = true then
+                        if (syncSetSrc1Wait st.1[cur]! .pe).2 = true then
+                          ForInStep.yield (st.1.set! cur (syncSetSrc1Wait st.1[cur]! .pe).1, true, latestPeArr[cur]!)
+                        else ForInStep.yield (st.1, st.2.1, latestPeArr[cur]!)
+                      else ForInStep.done st
+                    | none => ForInStep.done st
+                  if c.2.1 = true then ForInStep.yield (c.1, true) else ForInStep.yield (st2.1, st2.2)
+                else ForInStep.yield (st2.1, st2.2)
+            else ForInStep.yield st2
+          else ForInStep.yield st2) =
+          ForInStep.yield (syncDonationPairStep pre donations fps hbTbl latestPeArr i k st2) := by
+        intro st2
+        dsimp only [syncDonationPairStep]
+        cases syncDonationPairConflict donations (buildSyncFootprints pre initSyncs)[k]!
+            (buildSyncFootprints pre initSyncs)[i]!
+        · rfl
+        · simp only [↓reduceIte]
+          cases (!reachB (buildHBReachTables (buildSyncFootprints pre initSyncs)).1 k i)
+          · rfl
+          · simp only [↓reduceIte]
+            exact hCascadeDoEq st2.1 st2.2 k i _ _
+      refine (hDonPairDoEq _).trans ?_
+      congr 1; congr 1
       congr 1
       · congr 1; funext a st2; congr 1; congr 1; funext b st3
         dsimp only [syncDramPairStep]
@@ -3341,7 +3478,8 @@ private theorem syncStep_core
           (∀ a ∈ fps[k]!.dramAccesses.toList, ∀ b ∈ fps[i]!.dramAccesses.toList,
             (syncDramPairStep pre fps hbTbl latestPeArr i k a b (s, false)).2 = false) ∧
           (∀ a ∈ fps[k]!.l2Accesses.toList, ∀ b ∈ fps[i]!.l2Accesses.toList,
-            (syncL2PairStep pre fps hbTbl hblTbl latestNeArr latestPeArr i k a b (s, false)).2 = false)) := by
+            (syncL2PairStep pre fps hbTbl hblTbl latestNeArr latestPeArr i k a b (s, false)).2 = false) ∧
+          (syncDonationPairStep pre donations fps hbTbl latestPeArr i k (s, false)).2 = false) := by
     intro i hi1 hiLt
     have hLoop := forIn_id_list_mono_step (SyncLoopInv pre) (SyncStepMono pre) (syncProgressMeasure pre)
       (SyncStepMono.refl pre) (fun _ _ _ => SyncStepMono.trans) _ _ (List.range' 0 i 1)
@@ -3349,13 +3487,19 @@ private theorem syncStep_core
       (fun k hk => by
         have hki : k < i := by rw [List.mem_range'] at hk; omega
         exact monoStep_comp (R := SyncStepMono pre) (fun _ _ _ => SyncStepMono.trans)
-          (hDramMono i hi1 hiLt k hki).1 (hL2Mono i hi1 hiLt k hki).1)
+          (monoStep_comp (R := SyncStepMono pre) (fun _ _ _ => SyncStepMono.trans)
+            (hDramMono i hi1 hiLt k hki).1 (hL2Mono i hi1 hiLt k hki).1)
+          (syncDonationPairStep_monoStep pre donations initSyncs i k hiLt))
     refine ⟨hLoop.1, fun s hs hF k hki => ?_⟩
     have hkMem : k ∈ List.range' 0 i 1 := by rw [List.mem_range']; exact ⟨k, hki, by omega⟩
-    have hBoth := hLoop.2 s hs hF k hkMem
+    have hAll3 := hLoop.2 s hs hF k hkMem
+    have hDL := monoStep_comp (R := SyncStepMono pre) (fun _ _ _ => SyncStepMono.trans)
+      (hDramMono i hi1 hiLt k hki).1 (hL2Mono i hi1 hiLt k hki).1
+    have ⟨hFDL, hFDP⟩ := monoStep_comp_false_imp hDL
+      (syncDonationPairStep_monoStep pre donations initSyncs i k hiLt) hs hAll3
     have ⟨hFD, hFL⟩ := monoStep_comp_false_imp (hDramMono i hi1 hiLt k hki).1
-      (hL2Mono i hi1 hiLt k hki).1 hs hBoth
-    exact ⟨(hDramMono i hi1 hiLt k hki).2 s hs hFD, (hL2Mono i hi1 hiLt k hki).2 s hs hFL⟩
+      (hL2Mono i hi1 hiLt k hki).1 hs hFDL
+    exact ⟨(hDramMono i hi1 hiLt k hki).2 s hs hFD, (hL2Mono i hi1 hiLt k hki).2 s hs hFL, hFDP⟩
   have hDonMono : ∀ i, 1 ≤ i → i < pre.size →
       MonoStep (SyncLoopInv pre) (SyncStepMono pre) (syncProgressMeasure pre) (gDon i) ∧
       (∀ s, SyncLoopInv pre s → (gDon i (s, false)).2 = false →
@@ -3460,7 +3604,7 @@ theorem syncStep_progress
       simp only [hiNe0, Bool.false_eq_true, ↓reduceIte] at hiF
       obtain ⟨k, hki, hkF⟩ := syncAllLt_false_exists _ i hiF
       simp only [Bool.and_eq_false_iff] at hkF
-      rcases hkF with hDramF | hL2F
+      rcases hkF with (hDramF | hL2F) | hDonPairF
       · obtain ⟨ia, hia, hiaF⟩ := syncAllLt_false_exists _ fps[k]!.dramAccesses.size hDramF
         obtain ⟨ib, hib, hibF⟩ := syncAllLt_false_exists _ fps[i]!.dramAccesses.size hiaF
         have hConf : (fps[k]!.dramAccesses[ia]!.resource == fps[i]!.dramAccesses[ib]!.resource &&
@@ -3501,7 +3645,16 @@ theorem syncStep_progress
           rw [getElem!_pos _ ib hib]; exact Array.getElem_mem_toList hib
         have hT := syncL2PairStep_progress pre initSyncs hInv i k hki hiLt
           fps[k]!.l2Accesses[ia]! fps[i]!.l2Accesses[ib]! hConf hibF
-        have hF := (hWitK i hiPos hiLt k hki).2 _ haMem _ hbMem
+        have hF := (hWitK i hiPos hiLt k hki).2.1 _ haMem _ hbMem
+        rw [hT] at hF; cases hF
+      · have hConf : syncDonationPairConflict donations fps[k]! fps[i]! = true := by
+          cases hC' : syncDonationPairConflict donations fps[k]! fps[i]! with
+          | true => rfl
+          | false => rw [hC'] at hDonPairF; cases hDonPairF
+        rw [hConf] at hDonPairF
+        simp only [↓reduceIte] at hDonPairF
+        have hT := syncDonationPairStep_progress pre donations initSyncs hInv i k hki hiLt hConf hDonPairF
+        have hF := (hWitK i hiPos hiLt k hki).2.2
         rw [hT] at hF; cases hF
     · obtain ⟨di, hdi, hdiF⟩ := syncAllLt_false_exists _ donations.size hDonsF
       have hCond : (decide (donations[di]!.firstWriteTask < fps.size) &&
@@ -3590,10 +3743,10 @@ theorem cleanupRedundantHandoffs_preserves_syncStateConverged
       simp only [Bool.and_eq_true] at hkOld ⊢
       rw [hCleanGet k hkFps, hCleanGet i hiFps]
       dsimp only
-      refine ⟨?_, ?_⟩
+      refine ⟨⟨?_, ?_⟩, ?_⟩
       · -- DRAM pairs: `syncDramPairSatisfied` is invariant under `cleanupRedundantHandoffs`
         rw [syncAllLt_iff]
-        have hiaOld := (syncAllLt_iff _ _).mp hkOld.1
+        have hiaOld := (syncAllLt_iff _ _).mp hkOld.1.1
         intro ia hia
         rw [syncAllLt_iff]
         have hibOld := (syncAllLt_iff _ _).mp (hiaOld ia hia)
@@ -3657,7 +3810,7 @@ theorem cleanupRedundantHandoffs_preserves_syncStateConverged
         · rfl
       · -- L2 pairs: cleared handoff bits are dominated by `src1WaitNe5` / `src1WaitPe22` → `HBL`
         rw [syncAllLt_iff]
-        have hiaOld := (syncAllLt_iff _ _).mp hkOld.2
+        have hiaOld := (syncAllLt_iff _ _).mp hkOld.1.2
         intro ia hia
         rw [syncAllLt_iff]
         have hibOld := (syncAllLt_iff _ _).mp (hiaOld ia hia)
@@ -3794,6 +3947,8 @@ theorem cleanupRedundantHandoffs_preserves_syncStateConverged
                         exact (Vane.Proofs.buildHBReachTables_hbl_iff fps k i hiFps).mpr hHblKI
           · contradiction
         · rfl
+      · -- All-pairs BufferDonation conflicts: `syncDonationPairConflict` and `hbTbl` are invariant
+        exact hkOld.2
   · simpa only [hCleanSz] using hConv.2
 
 -- ----------------------------------------------------------------------------
@@ -4433,7 +4588,7 @@ theorem computeSynchronization_verifyPairwiseHazards
               simp only [hiNe0, Bool.false_eq_true, ↓reduceIte] at hiOk
               have hkOk := ((syncAllLt_iff _ _).mp hiOk) k hki
               simp only [Bool.and_eq_true] at hkOk
-              have hiaOk := ((syncAllLt_iff _ _).mp hkOk.1) ia hia
+              have hiaOk := ((syncAllLt_iff _ _).mp hkOk.1.1) ia hia
               have hibOk := ((syncAllLt_iff _ _).mp hiaOk) ib hib
               have hConfB : (fps[k]!.dramAccesses[ia]!.resource == fps[i]!.dramAccesses[ib]!.resource &&
                   (fps[k]!.dramAccesses[ia]!.isWrite || fps[i]!.dramAccesses[ib]!.isWrite) &&

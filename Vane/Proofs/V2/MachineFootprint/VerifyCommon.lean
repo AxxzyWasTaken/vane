@@ -1,4 +1,5 @@
 import Vane.Proofs.V2.MachineFootprint.Common
+import Vane.Proofs.V2.BackendDag
 
 /-!
 # Verifier Extraction Helpers
@@ -1753,10 +1754,9 @@ private theorem dram_covered_surface {info : HwxInfo} {fp : VerifiedTaskFootprin
     (hTgt : tgt = .inputSurf s.sect.addr s.span.toNat ∨ tgt = .outputSurf s.sect.addr s.span.toNat)
     (hLo : off ≤ lo) (hHi : hi ≤ off + ext) :
     DramCovered info (mySurfRes info) fp t m isW tgt lo hi := by
-  refine ⟨_, hMem, hOp, ?_, ?_, hLo, hHi⟩
-  · have hf := resolveBarTarget_surface_find hRes
-    rcases hTgt with rfl | rfl <;> exact ⟨s, hf, rfl⟩
-  · cases isW <;> simp
+  refine ⟨_, hMem, hOp, ?_, rfl, hLo, hHi⟩
+  have hf := resolveBarTarget_surface_find hRes
+  rcases hTgt with rfl | rfl <;> exact ⟨s, hf, rfl⟩
 
 private theorem dram_covered_scratch {info : HwxInfo} {fp : VerifiedTaskFootprint}
     {t : Nat} {m : MicroOp} {isW : Bool} {p : DramAccessPort} {sz : Nat}
@@ -1767,8 +1767,7 @@ private theorem dram_covered_scratch {info : HwxInfo} {fp : VerifiedTaskFootprin
                                 lo := off, hi := off + ext, isWrite := isW, port := p, coverage := cov })
     (hLo : off ≤ lo) (hHi : hi ≤ off + ext) :
     DramCovered info (mySurfRes info) fp t m isW (.scratch sz) lo hi := by
-  refine ⟨_, hMem, hOp, rfl, ?_, hLo, hHi⟩
-  cases isW <;> simp
+  exact ⟨_, hMem, hOp, rfl, rfl, hLo, hHi⟩
 
 private theorem l2_covered_of_mem {fp : VerifiedTaskFootprint} {m : MicroOp} {isW : Bool}
     {role : L2AccessRole} {lo0 hi0 lo hi : Nat}

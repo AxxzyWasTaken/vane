@@ -489,7 +489,7 @@ theorem verifyNeActTaskMulti_footprint
   have hDram1 : ∃ (d1 : Array VerifiedDramAccess) (sy1 : TaskSyncInfo),
       (src.target ≠ .l2 →
         ∃ a ∈ d1.toList, (.s1 t) = dramAccessOp t a ∧ MemTargetRes info (mySurfRes info) src.target a.resource ∧
-          a.lo ≤ src.port.base ∧ src.port.base + src.port.extent wCin.value.toNat hU.toNat wU.toNat ≤ a.hi) ∧
+          a.isWrite = false ∧ a.lo ≤ src.port.base ∧ src.port.base + src.port.extent wCin.value.toNat hU.toNat wU.toNat ≤ a.hi) ∧
       jpD1 () d1 sy1 = Except.ok fp := by
     by_cases hMode : m1V = portModeL2
     · have hNone := hS1TgtL2 hMode; rw [hNone] at hVer6
@@ -507,7 +507,7 @@ theorem verifyNeActTaskMulti_footprint
         refine ⟨d0.push { resource := mySurfRes info s, lo := off, hi := off + ext, isWrite := false, port := .src1Dma },
           _, ?_, hVer6⟩
         intro _
-        refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩, ?_, ?_⟩
+        refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩, rfl, ?_, ?_⟩
         · dsimp only; rw [hB1]; exact Nat.le_refl _
         · dsimp only; rw [hB1]; omega
       | scratch sc =>
@@ -516,7 +516,7 @@ theorem verifyNeActTaskMulti_footprint
         refine ⟨d0.push { resource := .scratch, lo := off, hi := off + ext, isWrite := false, port := .src1Dma },
           _, ?_, hVer6⟩
         intro _
-        refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; rfl, ?_, ?_⟩
+        refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; rfl, rfl, ?_, ?_⟩
         · dsimp only; rw [hB1]; exact Nat.le_refl _
         · dsimp only; rw [hB1]; omega
       | kernel _ => exact False.elim hTgtMatch
@@ -611,14 +611,14 @@ theorem verifyNeActTaskMulti_footprint
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hEq; obtain ⟨a, ha, ht, hlo, hhi⟩ := hL2_1_res hEq
     exact ⟨a, hFpL2 ▸ hL2_12 _ ha, ht, Or.inl rfl, hlo, hhi⟩
-  · intro hNe; obtain ⟨a, ha, hop, hres, hlo, hhi⟩ := hD1Cov hNe
-    exact ⟨a, hFpD ▸ hD12 _ ha, hop, hres, Or.inl rfl, hlo, hhi⟩
+  · intro hNe; obtain ⟨a, ha, hop, hres, hw, hlo, hhi⟩ := hD1Cov hNe
+    exact ⟨a, hFpD ▸ hD12 _ ha, hop, hres, hw, hlo, hhi⟩
   · intro r hr; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_1_stg r hr
     exact ⟨a, hFpL2 ▸ hL2_12 _ ha, ht, Or.inr hw, hlo, hhi⟩
   · intro hEq; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_2_res hEq
     exact ⟨a, hFpL2 ▸ ha, ht, Or.inr hw, hlo, hhi⟩
   · intro hNe; obtain ⟨a, ha, hop, hres, hw, hlo, hhi⟩ := hD2Cov hNe
-    exact ⟨a, hFpD ▸ ha, hop, hres, Or.inr hw, hlo, hhi⟩
+    exact ⟨a, hFpD ▸ ha, hop, hres, hw, hlo, hhi⟩
   · intro r hr; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_2_stg r hr
     exact ⟨a, hFpL2 ▸ ha, ht, Or.inr hw, hlo, hhi⟩
 

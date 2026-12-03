@@ -542,10 +542,13 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
     }
     expectValidateRejected "non-fp16-output" "not a modelled fp16 PE/NE-Act/Conv/Pool/C-View DAG" gNeg aneF32Out
 
-    -- (k) Non-empty donations on in-scope `CoreDagGraph` rejected by `lowerCoreToAne`
+    -- (k) Non-empty donations on in-scope `CoreDagGraph` now pass through `lowerCoreToAne`
+    --     (BO aliasing safety is verified downstream by `MemoryPlan` and `validateDonationsHwx`)
     match lowerCoreToAne gNeg { donations := #[(0, 0)] } with
-    | .ok _ => throw "donations-in-scope: expected rejection, got .ok"
-    | .error msg => checkContains "donations-in-scope" msg "not a modelled fp16 PE/NE-Act/Conv/Pool/C-View DAG"
+    | .ok aneDon =>
+      if aneDon.donations != #[(0, 0)] then
+        throw s!"donations-in-scope: expected donations #[(0, 0)], got {repr aneDon.donations}"
+    | .error msg => throw s!"donations-in-scope: expected .ok, got error: {msg}"
   ))
 
   -- 8. Positive: live duplicate nodes, identical-lowering CoreOps, direct dead-before-live without dce,

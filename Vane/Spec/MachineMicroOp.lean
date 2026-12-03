@@ -565,6 +565,75 @@ def runProgramConcurrent (hwx : ByteArray) (info : HwxInfo) (inputs : Array (Sur
   pure (mst.prog.outputs.map Prod.snd)
 
 -- ============================================================================
+-- 2b. Aliased-BO Buffer-Donation Concurrent Machine Semantics
+-- ============================================================================
+
+/-- Concrete 4-micro-op machine state with BO-aliased buffer donations (`(inIdx, outIdx)`):
+    for every donated pair `(inIdx, outIdx)`, `inputs[inIdx]` and `outputs[outIdx]` alias the
+    exact same mutable `Surface UInt16` initialized to `inputs[inIdx]`. Writes (`r i`) to
+    `outputs[outIdx]` overwrite that shared buffer in place and are immediately visible to any
+    subsequent read of `inputs[inIdx]`. -/
+structure DonatedMicroState where
+  base : MicroProgState
+  donations : List (Nat × Nat)
+
+/-- Synchronize every donated input surface `inIdx` to mirror the current state of its aliased
+    mutable output surface `outIdx`. When `donations = []`, leaves `prog` unchanged. -/
+def syncDonatedInputs (donations : List (Nat × Nat)) (prog : ProgState) : ProgState :=
+  let newInputs := Array.ofFn (n := prog.inputs.size) fun ii =>
+    let orig := prog.inputs[ii]
+    match donations.find? (fun d => d.1 == ii.val && d.2 < prog.outputs.size) with
+    | some (_, outIdx) =>
+      if h : outIdx < prog.outputs.size then (orig.1, prog.outputs[outIdx].2) else orig
+    | none => orig
+  { prog with inputs := newInputs }
+
+/-- Single micro-op transition under aliased-BO buffer-donation semantics. -/
+def donatedMicroStep (ops : Array DecodedTaskOp) (m : MicroOp) (s : DonatedMicroState) :
+    Except String DonatedMicroState := do
+  let base' ← machineMicroStep ops m s.base
+  let prog' := match m with
+    | .r _ => syncDonatedInputs s.donations base'.prog
+    | _ => base'.prog
+  pure { s with base := { base' with prog := prog' } }
+
+/-- Execute a multi-task HWX program along an arbitrary concurrent micro-op trace `tr` under
+    aliased-BO buffer-donation semantics. For each donated pair `(inIdx, outIdx)` with
+    `inIdx < inputs.size` and `outIdx < outputs.size`, `inputs[inIdx]` and `outputs[outIdx]`
+    share a single mutable `Surface UInt16` initialized to `inputs[inIdx]`. When `donations = []`,
+    matches `runProgramConcurrent` identically. -/
+def runProgramConcurrentDonated (hwx : ByteArray) (info : HwxInfo)
+    (donations : List (Nat × Nat)) (inputs : Array (Machine.Surface UInt16))
+    (tr : List MicroOp) : Except String (Array (Machine.Surface UInt16)) := do
+  let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
+  let tasks ← decodeTaskStream info.target text
+  if tasks.size < 1 then .error "program has no task"
+  let ins := info.surfaces.filter (·.direction == .input)
+  let outs := info.surfaces.filter (·.direction == .output)
+  if !(ins.map (·.sect.addr)).toList.Nodup then .error "duplicate input surface VM address"
+  if !(outs.map (·.sect.addr)).toList.Nodup then .error "duplicate output surface VM address"
+  if inputs.size != ins.size then
+    .error s!"{inputs.size} input surfaces given, the program has {ins.size}"
+  if !(ins.zip inputs).all (fun p => p.2.size == p.1.span.toNat / 2) then
+    .error "an input surface does not have the cell count of its HWX surface"
+  let initOutputs := Array.ofFn (n := outs.size) fun oi =>
+    let s := outs[oi]
+    match donations.find? (fun d => d.2 == oi.val && d.1 < inputs.size) with
+    | some (inIdx, _) =>
+      if h : inIdx < inputs.size then (s, inputs[inIdx]) else (s, Array.replicate (s.span.toNat / 2) none)
+    | none => (s, Array.replicate (s.span.toNat / 2) none)
+  let st0 : ProgState := {
+    inputs := ins.zip inputs
+    outputs := initOutputs
+    l2 := #[]
+    scratch := #[]
+  }
+  let ops ← decodeProgramOps hwx info tasks
+  let d0 : DonatedMicroState := { base := initMicroProgState st0, donations := donations }
+  let dEnd ← evalMicroTrace (donatedMicroStep ops) tr d0
+  pure (dEnd.base.prog.outputs.map Prod.snd)
+
+-- ============================================================================
 -- 3. Frozen Concrete Concurrent Refinement Specifications
 -- ============================================================================
 
