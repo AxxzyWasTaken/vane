@@ -40,11 +40,11 @@ open Vane.Spec.Machine
 -- 1. `MemPort` Geometry & `writeRegion` Frame / Read-After-Write Lemmas
 -- ============================================================================
 
-private theorem alignUp64_ge (n : Nat) : n ≤ alignUp n 64 := by
+theorem alignUp64_ge (n : Nat) : n ≤ alignUp n 64 := by
   unfold alignUp; simp only [show (64 == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte]
   split <;> omega
 
-private theorem alignUp64_dvd (n : Nat) : alignUp n 64 % 64 = 0 := by
+theorem alignUp64_dvd (n : Nat) : alignUp n 64 % 64 = 0 := by
   unfold alignUp; simp only [show (64 == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte]
   split
   · next h => exact beq_iff_eq.mp h
@@ -120,7 +120,7 @@ private theorem memPort_offset_bounds {p : MemPort} {c h w ch y x : Nat}
     have h4 : (y + 1) * p.rowStride ≤ h * p.rowStride := Nat.mul_le_mul_right _ hy
     omega
 
-private theorem div_mod_linear {a b s : Nat} (hb : b < s) :
+theorem div_mod_linear {a b s : Nat} (hb : b < s) :
     (a * s + b) / s = a ∧ (a * s + b) % s = b := by
   have hs : 0 < s := Nat.lt_of_le_of_lt (Nat.zero_le _) hb
   have heq : a * s + b = b + s * a := by rw [Nat.mul_comm s a]; omega
@@ -207,19 +207,37 @@ private theorem read_writeRegion_same (buf : Surface UInt16) {p : MemPort} {c h 
   simp only [writeRegion, Array.getElem?_ofFn, hIdxLt, ↓reduceDIte, Option.getD_some, hMul,
     memPort_coordOf_offset hs hch hy hx]
 
+theorem memPort_inWrittenRow_false_of_disjoint (p : MemPort) (c h w ext b : Nat)
+    (hDisj : b < p.base ∨ p.base + ext ≤ b) :
+    p.inWrittenRow c h w ext b = false := by
+  unfold MemPort.inWrittenRow
+  cases p.layout <;> simp only [Bool.or_eq_true, decide_eq_true_eq]
+  · split
+    · rfl
+    · rename_i h; omega
+  · simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
+
+theorem read_writeRegion_outside_cell (buf : Surface UInt16) {p : MemPort} {c h w ext b : Nat}
+    (hbEv : b % 2 = 0)
+    (hCoord : p.coordOf c h w b = none)
+    (hRow : p.inWrittenRow c h w ext b = false)
+    (val : Nat → Nat → Nat → Option UInt16) :
+    (writeRegion buf p c h w ext val).getD (b / 2) none = buf.getD (b / 2) none := by
+  have hMul : 2 * (b / 2) = b := by omega
+  rw [Array.getD_eq_getD_getElem?]
+  by_cases hlt : b / 2 < max buf.size ((p.base + ext) / 2)
+  · simp only [writeRegion, Array.getElem?_ofFn, hlt, ↓reduceDIte, Option.getD_some, hMul,
+      hCoord, hRow, Bool.false_eq_true, ↓reduceIte]
+  · simp only [writeRegion, Array.getElem?_ofFn, hlt, ↓reduceDIte, Option.getD_none]
+    rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]; rfl
+
 private theorem read_writeRegion_disjoint (buf : Surface UInt16) {p : MemPort} {c h w b : Nat}
     (hs : memPortStridesOk p c h w) (hc0 : 0 < c) (hh0 : 0 < h) (hw0 : 0 < w)
     (hbEv : b % 2 = 0) (hDisj : b < p.base ∨ p.base + p.extent c h w ≤ b)
     (val : Nat → Nat → Nat → Option UInt16) :
-    (writeRegion buf p c h w (p.extent c h w) val).getD (b / 2) none = buf.getD (b / 2) none := by
-  have hMul : 2 * (b / 2) = b := by omega
-  have hNotIn : ¬(p.base ≤ b ∧ b < p.base + p.extent c h w) := by omega
-  rw [Array.getD_eq_getD_getElem?]
-  by_cases hlt : b / 2 < max buf.size ((p.base + p.extent c h w) / 2)
-  · simp only [writeRegion, Array.getElem?_ofFn, hlt, ↓reduceDIte, Option.getD_some, hMul,
-      memPort_coordOf_disjoint hs hc0 hh0 hw0 hDisj, hNotIn, ↓reduceIte]
-  · simp only [writeRegion, Array.getElem?_ofFn, hlt, ↓reduceDIte, Option.getD_none]
-    rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]; rfl
+    (writeRegion buf p c h w (p.extent c h w) val).getD (b / 2) none = buf.getD (b / 2) none :=
+  read_writeRegion_outside_cell buf hbEv (memPort_coordOf_disjoint hs hc0 hh0 hw0 hDisj)
+    (memPort_inWrittenRow_false_of_disjoint p c h w (p.extent c h w) b hDisj) val
 
 private theorem read_poisonRange_disjoint (buf : Surface UInt16) {p : MemPort} {c h w lo hi : Nat}
     (hs : memPortStridesOk p c h w)
@@ -290,10 +308,10 @@ private theorem binaryOp_ofWord_regValue_dag (op : PeBinOp) :
     Machine.BinaryOp.ofWord? op.regValue = some (peBinOpToMachine op) := by
   cases op <;> decide
 
-private theorem taskKind_eq_of_beq {a b : TaskKind} (h : (a == b) = true) : a = b := by
+theorem taskKind_eq_of_beq {a b : TaskKind} (h : (a == b) = true) : a = b := by
   cases a <;> cases b <;> first | rfl | exact absurd h (by decide)
 
-private theorem checkChainReg_sound_dag {ws : Array DecodedWrite} {addr : Nat}
+theorem checkChainReg_sound_dag {ws : Array DecodedWrite} {addr : Nat}
     {expected : Option UInt16} {name : String}
     (h : checkChainReg ws addr expected name = .ok ()) :
     Machine.chainConst (α := F16Exact) ws addr name =
@@ -422,7 +440,7 @@ private theorem lookupLoc_mem {loc : LiveLocMap} {v : ValueId} {reg : MemRegion}
     · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at h
       exact List.mem_cons_of_mem _ (ih h)
 
-private theorem checkDisjointAll_elim {dst : MemRegion} {d : TensorDims} {tid : Nat}
+theorem checkDisjointAll_elim {dst : MemRegion} {d : TensorDims} {tid : Nat}
     {loc : LiveLocMap} (h : checkDisjointAll dst d tid loc = .ok ()) :
     ∀ v reg dl, (v, reg, dl) ∈ loc → regionDisjointFromWrite dst d reg dl = true := by
   induction loc with
@@ -448,7 +466,7 @@ private theorem checkStagesDisjointRange_elim {liveRange : L2Range} {v : ValueId
     · exact guardOk_ok_dag h1
     · exact ih hrest r hm'
 
-private theorem checkStageDisjointAll_elim {stages : List L2Range} {tid : Nat} {loc : LiveLocMap}
+theorem checkStageDisjointAll_elim {stages : List L2Range} {tid : Nat} {loc : LiveLocMap}
     (h : checkStageDisjointAll stages tid loc = .ok ()) :
     ∀ v reg dl, (v, reg, dl) ∈ loc → reg.target = .l2 →
       ∀ r ∈ stages,
@@ -536,7 +554,7 @@ private theorem alignUp_ge_pos {n k : Nat} (hk : 0 < k) : n ≤ alignUp n k := b
   simp only [hne, Bool.false_eq_true, ↓reduceIte]
   split <;> omega
 
-private theorem convPhaseTapSlots_mem_lt {kh kw sy sx tp : Nat}
+theorem convPhaseTapSlots_mem_lt {kh kw sy sx tp : Nat}
     (hMem : some tp ∈ (convPhaseTapSlots kh kw sy sx).toList) :
     tp / kw < kh ∧ tp % kw < kw ∧ tp < kh * kw := by
   unfold convPhaseTapSlots at hMem
@@ -732,6 +750,17 @@ private theorem writeRegion_preserves_disjoint (buf : Surface UInt16)
   rw [read_writeRegion_disjoint buf hDstV.2.2.2 hDstV.1 hDstV.2.1 hDstV.2.2.1 hbEv hDisjB val]
   exact hMatch ch r col
 
+/-- Preservation of `inputs` and `outputs` outside the written region of a single task step. -/
+def OutputsPreservedOutside (out0 : ValidatedSurface) (dst : MemRegion) (d : TensorDims)
+    (st st' : ProgState) : Prop :=
+  st'.inputs = st.inputs ∧
+  ((∀ a sp, dst.target ≠ .outputSurf a sp) → st'.outputs = st.outputs) ∧
+  ∀ y y', st.outputs = #[(out0, y)] → st'.outputs = #[(out0, y')] →
+    ∀ b, b % 2 = 0 →
+      dst.port.coordOf d.c d.h d.w b = none →
+      dst.port.inWrittenRow d.c d.h d.w (dst.port.extent d.c d.h d.w) b = false →
+      y'.getD (b / 2) none = y.getD (b / 2) none
+
 private theorem writeBuf_step {st : ProgState} {out0 : ValidatedSurface}
     (hOuts : ∃ y, st.outputs = #[(out0, y)])
     {dst : MemRegion} {d : TensorDims}
@@ -743,6 +772,7 @@ private theorem writeBuf_step {st : ProgState} {out0 : ValidatedSurface}
     ∃ st', st.writeBuf dst.target dst.port d.c d.h d.w val = .ok st' ∧
       (∃ y', st'.outputs = #[(out0, y')]) ∧
       RegionMatches st' dst d t ∧
+      OutputsPreservedOutside out0 dst d st st' ∧
       (∀ liveReg liveD liveT, RegionValid liveReg liveD → RegionMatches st liveReg liveD liveT →
         regionDisjointFromWrite dst d liveReg liveD = true → RegionMatches st' liveReg liveD liveT) := by
   rcases hOuts with ⟨y0, hy0⟩
@@ -754,7 +784,13 @@ private theorem writeBuf_step {st : ProgState} {out0 : ValidatedSurface}
     let st' : ProgState := { st with outputs := #[(out0, y')] }
     refine ⟨st', by unfold ProgState.writeBuf; rw [hy0]; simp [st', y'], ⟨y', rfl⟩,
       ⟨y', by simp [ProgState.readBuf, ht, st'],
-        fun ch r col => by rw [read_writeRegion_same y0 hDstV.2.2.2 ch.isLt r.isLt col.isLt val, hVal]⟩, ?_⟩
+        fun ch r col => by rw [read_writeRegion_same y0 hDstV.2.2.2 ch.isLt r.isLt col.isLt val, hVal]⟩,
+      ⟨rfl, fun hne => absurd ht (hne _ _), fun y1 y2 hy1 hy2 b hbEv hCoord hRow => by
+        rw [hy0] at hy1
+        have hy1' : y0 = y1 := by simpa using hy1
+        have hy2' : y' = y2 := by simpa [st'] using hy2
+        rw [← hy1', ← hy2']
+        exact read_writeRegion_outside_cell y0 hbEv hCoord hRow val⟩, ?_⟩
     intro liveReg liveD liveT hLiveV ⟨buf, hRead, hMatch⟩ hDisj
     cases hlt : liveReg.target with
     | inputSurf _ _ | l2 | scratch _ =>
@@ -775,7 +811,12 @@ private theorem writeBuf_step {st : ProgState} {out0 : ValidatedSurface}
     let st' : ProgState := { st with l2 := l2' }
     refine ⟨st', by unfold ProgState.writeBuf; simp [st', l2'], ⟨y0, hy0⟩,
       ⟨l2', by simp [ProgState.readBuf, ht, st'],
-        fun ch r col => by rw [read_writeRegion_same st.l2 hDstV.2.2.2 ch.isLt r.isLt col.isLt val, hVal]⟩, ?_⟩
+        fun ch r col => by rw [read_writeRegion_same st.l2 hDstV.2.2.2 ch.isLt r.isLt col.isLt val, hVal]⟩,
+      ⟨rfl, fun _ => rfl, fun y1 y2 hy1 hy2 _ _ _ _ => by
+        have : y1 = y2 := by
+          have hEq : #[(out0, y1)] = #[(out0, y2)] := hy1.symm.trans hy2
+          simpa using hEq
+        subst this; rfl⟩, ?_⟩
     intro liveReg liveD liveT hLiveV ⟨buf, hRead, hMatch⟩ hDisj
     cases hlt : liveReg.target with
     | inputSurf _ _ | outputSurf _ _ | scratch _ =>
@@ -792,7 +833,12 @@ private theorem writeBuf_step {st : ProgState} {out0 : ValidatedSurface}
     let st' : ProgState := { st with scratch := sc' }
     refine ⟨st', by unfold ProgState.writeBuf; simp [st', sc'], ⟨y0, hy0⟩,
       ⟨sc', by simp [ProgState.readBuf, ht, st'],
-        fun ch r col => by rw [read_writeRegion_same st.scratch hDstV.2.2.2 ch.isLt r.isLt col.isLt val, hVal]⟩, ?_⟩
+        fun ch r col => by rw [read_writeRegion_same st.scratch hDstV.2.2.2 ch.isLt r.isLt col.isLt val, hVal]⟩,
+      ⟨rfl, fun _ => rfl, fun y1 y2 hy1 hy2 _ _ _ _ => by
+        have : y1 = y2 := by
+          have hEq : #[(out0, y1)] = #[(out0, y2)] := hy1.symm.trans hy2
+          simpa using hEq
+        subst this; rfl⟩, ?_⟩
     intro liveReg liveD liveT hLiveV ⟨buf, hRead, hMatch⟩ hDisj
     cases hlt : liveReg.target with
     | inputSurf _ _ | outputSurf _ _ | l2 =>
@@ -809,7 +855,7 @@ private theorem writeBuf_step {st : ProgState} {out0 : ValidatedSurface}
 -- 3. Single-Task & Multi-Task Step Soundness
 -- ============================================================================
 
-private theorem validateDagOneSrc_sound
+theorem validateDagOneSrc_sound
     {info : HwxInfo} {out0 : ValidatedSurface} {ws : Array DecodedWrite}
     {known : List Nat} {isNeAct : Bool} {d : TensorDims} {srcReg dst : MemRegion}
     {stages : List L2Range} {taskId : Nat}
@@ -822,6 +868,7 @@ private theorem validateDagOneSrc_sound
     ∃ st', Machine.stepOneSrc info ws known isNeAct f st = .ok st' ∧
       (∃ y', st'.outputs = #[(out0, y')]) ∧
       RegionMatches st' dst d (fun ch r col => f (t ch r col)) ∧
+      OutputsPreservedOutside out0 dst d st st' ∧
       (∀ liveReg liveD liveT, RegionValid liveReg liveD → RegionMatches st liveReg liveD liveT →
         regionDisjointFromWrite dst d liveReg liveD = true →
         (liveReg.target = .l2 →
@@ -855,7 +902,7 @@ private theorem validateDagOneSrc_sound
   have hAllRead : Machine.allCoords d.c d.h d.w
       (fun ch y x => (srcBuf.getD (src.port.offset ch y x / 2) none).isSome) = true :=
     allCoords_true_dag _ _ _ _ fun ch hch y hy x hx => by rw [hSrcElem ⟨ch, hch⟩ ⟨y, hy⟩ ⟨x, hx⟩]; rfl
-  obtain ⟨st', hWb, hOuts', hDstM, hFrame⟩ := writeBuf_step hOuts hDstV hNotIn hOutMatch
+  obtain ⟨st', hWb, hOuts', hDstM, hOutPres, hFrame⟩ := writeBuf_step hOuts hDstV hNotIn hOutMatch
     (fun ch r col => f (t ch r col))
     (fun ch y x => (srcBuf.getD (src.port.offset ch y x / 2) none).map f)
     (fun ch r col => by rw [hSrcElem ch r col]; rfl)
@@ -882,7 +929,7 @@ private theorem validateDagOneSrc_sound
       exact checkIntraTaskL2_append hL2Ok (List.mem_append_right _ (List.mem_singleton_self _))
         hDstMem (Or.inl rfl)
   refine ⟨hDstV, { st' with l2 := poisonRanges st'.l2 stages' }, ?_, hOuts',
-    regionMatches_poisonL2 hDstV hDstM hDstStageDisj, ?_⟩
+    regionMatches_poisonL2 hDstV hDstM hDstStageDisj, hOutPres, ?_⟩
   · unfold Machine.stepOneSrc
     cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
     | none =>
@@ -918,7 +965,7 @@ private theorem bcast_read_region {reg : MemRegion} {d dout : TensorDims} {t : T
     · next hne => have : d.w = dout.w := hb.2.2.2.2.2.resolve_left (by simpa using hne); omega
   exact hElem ⟨_, hcB⟩ ⟨_, hrB⟩ ⟨_, hwB⟩
 
-private theorem validateDagTwoSrc_sound
+theorem validateDagTwoSrc_sound
     {info : HwxInfo} {out0 : ValidatedSurface} {ws : Array DecodedWrite}
     {binOp : PeBinOp} {rev : Bool} {dx dz dout : TensorDims}
     {xReg zReg dst : MemRegion} {stages : List L2Range} {taskId : Nat}
@@ -937,6 +984,7 @@ private theorem validateDagTwoSrc_sound
     ∃ st', Machine.stepTwoSrc info ws st = .ok st' ∧
       (∃ y', st'.outputs = #[(out0, y')]) ∧
       RegionMatches st' dst dout outT ∧
+      OutputsPreservedOutside out0 dst dout st st' ∧
       (∀ liveReg liveD liveT, RegionValid liveReg liveD → RegionMatches st liveReg liveD liveT →
         regionDisjointFromWrite dst dout liveReg liveD = true →
         (liveReg.target = .l2 →
@@ -1009,7 +1057,7 @@ private theorem validateDagTwoSrc_sound
         (Machine.bcastIdx (if rev then dx else dz).w x) / 2) none).isSome) = true :=
     allCoords_true_dag _ _ _ _ fun ch hch y hy x hx => by
       have ⟨hr1, hr2⟩ := hR12 ⟨ch, hch⟩ ⟨y, hy⟩ ⟨x, hx⟩; rw [hr1, hr2]; rfl
-  obtain ⟨st', hWb, hOuts', hDstM, hFrame⟩ := writeBuf_step hOuts hDstV hNotIn hOutMatch outT
+  obtain ⟨st', hWb, hOuts', hDstM, hOutPres, hFrame⟩ := writeBuf_step hOuts hDstV hNotIn hOutMatch outT
     (fun ch y x =>
       (buf1.getD ((if rev then zReg else xReg).port.offset
         (Machine.bcastIdx (if rev then dz else dx).c ch)
@@ -1058,7 +1106,7 @@ private theorem validateDagTwoSrc_sound
           simp [pre, h2s]
     exact checkIntraTaskL2_append hL2Ok hPreMem hDstMem (Or.inl rfl)
   refine ⟨hDstV, { st' with l2 := poisonRanges st'.l2 stages' }, ?_, hOuts',
-    regionMatches_poisonL2 hDstV hDstM hDstStageDisj, ?_⟩
+    regionMatches_poisonL2 hDstV hDstM hDstStageDisj, hOutPres, ?_⟩
   · unfold Machine.stepTwoSrc
     simp only [hOpFind, hOpVal, binaryOp_ofWord_regValue_dag, hKnown, hDims, hTh, hBcastReg,
       hSrc1Dims, hSrc2Dims, hDec1, hDec2, hDecDst, hDisj1, hDisj2, hDecSt1, hDecSt2, hDecDstSt,
@@ -1067,7 +1115,7 @@ private theorem validateDagTwoSrc_sound
   · intro liveReg liveD liveT hLiveV hLiveM hDisj hStDisj
     exact regionMatches_poisonL2 hLiveV (hFrame liveReg liveD liveT hLiveV hLiveM hDisj) hStDisj
 
-private theorem validateDagNeConv_sound
+theorem validateDagNeConv_sound
     {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
     {totalTasks taskId : Nat} {ws : Array DecodedWrite}
     {inDims outDims : TensorDims} {kh kw sy sx pt pl : Nat} {isDw : Bool}
@@ -1101,6 +1149,7 @@ private theorem validateDagNeConv_sound
     ∃ st', Machine.stepNeConv hwx info totalTasks taskId ws st = .ok st' ∧
       (∃ y', st'.outputs = #[(out0, y')]) ∧
       RegionMatches st' dst outDims outT ∧
+      OutputsPreservedOutside out0 dst outDims st st' ∧
       (∀ liveReg liveD liveT, RegionValid liveReg liveD → RegionMatches st liveReg liveD liveT →
         regionDisjointFromWrite dst outDims liveReg liveD = true →
         (liveReg.target = .l2 →
@@ -1218,7 +1267,7 @@ private theorem validateDagNeConv_sound
       have hxFull : x < inDims.w := Nat.lt_of_lt_of_le hx hWinLe
       rw [hSrcElem ⟨_, hChLt⟩ ⟨y, hyFull⟩ ⟨x, hxFull⟩]
       simp [readIn, hChLt, hyFull, hxFull]
-  obtain ⟨st', hWb, hOuts', hDstM, hFrame⟩ := writeBuf_step hOuts hDstV hNotIn hOutMatch outT
+  obtain ⟨st', hWb, hOuts', hDstM, hOutPres, hFrame⟩ := writeBuf_step hOuts hDstV hNotIn hOutMatch outT
     (fun oc oy ox =>
       some (neConvPostOp kern.relu kern.pwl?
         (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw
@@ -1250,7 +1299,7 @@ private theorem validateDagNeConv_sound
       exact checkIntraTaskL2_append hL2Ok (List.mem_append_right _ (List.mem_singleton_self _))
         hDstMem (Or.inl rfl)
   refine ⟨hDstV, { st' with l2 := poisonRanges st'.l2 stages' }, ?_, hOuts',
-    regionMatches_poisonL2 hDstV hDstM hDstStageDisj, ?_⟩
+    regionMatches_poisonL2 hDstV hDstM hDstStageDisj, hOutPres, ?_⟩
   · unfold Machine.stepNeConv
     unfold checkDagNeConvDw at hDwCheck
     cases isDw with
@@ -1380,7 +1429,7 @@ private theorem validateDagStep_sound
       obtain ⟨_, hModeEq, hBody⟩ := except_bind_ok_dag hBody; have hModeEq := beq_iff_eq.mp (guardOk_ok_dag hModeEq)
       obtain ⟨_, hOpFind, hBody⟩ := except_bind_ok_dag hBody; have hOpFind := requireSome_ok_dag hOpFind
       obtain ⟨_, hOpVal, hOne⟩ := except_bind_ok_dag hBody; have hOpVal := beq_iff_eq.mp (guardOk_ok_dag hOpVal)
-      obtain ⟨hDstV, st', hStep, hOuts', hDstM, hFrame⟩ :=
+      obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
         validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne (peF16Unary .abs)
       refine ⟨_, st', hEval, ?_, hDomExt outId dims _,
         liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM hFrame hDisjAll hStageAll⟩
@@ -1396,7 +1445,7 @@ private theorem validateDagStep_sound
       obtain ⟨_, hModeEq, hBody⟩ := except_bind_ok_dag hBody; have hModeEq := beq_iff_eq.mp (guardOk_ok_dag hModeEq)
       obtain ⟨_, hOpFind, hBody⟩ := except_bind_ok_dag hBody; have hOpFind := requireSome_ok_dag hOpFind
       obtain ⟨_, hOpVal, hOne⟩ := except_bind_ok_dag hBody; have hOpVal := beq_iff_eq.mp (guardOk_ok_dag hOpVal)
-      obtain ⟨hDstV, st', hStep, hOuts', hDstM, hFrame⟩ :=
+      obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
         validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne (peF16Unary .square)
       refine ⟨_, st', hEval, ?_, hDomExt outId dims _,
         liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM hFrame hDisjAll hStageAll⟩
@@ -1424,7 +1473,7 @@ private theorem validateDagStep_sound
            (bias.map fun h => PeScalar.const (α := F16Exact) (f16ToF32Bits h)).isNone &&
            (scale.map fun h => PeScalar.const (α := F16Exact) (f16ToF32Bits h)).isNone) = false := by
         cases inScale <;> cases bias <;> cases scale <;> simp at hAnyC ⊢
-      obtain ⟨hDstV, st', hStep, hOuts', hDstM, hFrame⟩ :=
+      obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
         validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne
           (peF16Chain
             (inScale.map fun h => PeScalar.const (α := F16Exact) (f16ToF32Bits h))
@@ -1474,7 +1523,7 @@ private theorem validateDagStep_sound
         cases hop : actOp with
         | copy =>
           simp only [hop] at hReluEq
-          obtain ⟨hDstV, st', hStep, hOuts', hDstM, hFrame⟩ :=
+          obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
             validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne neNorm
           refine ⟨_, st', by simpa [hop, evalDagUnaryOp, NeActOpDesc.eval] using hEval, ?_, hDomExt outId dims _,
             liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM hFrame hDisjAll hStageAll⟩
@@ -1487,7 +1536,7 @@ private theorem validateDagStep_sound
               show ((0 : UInt32) == 1) = false from rfl, ↓reduceIte, bind, Except.bind]; exact hStep
         | relu =>
           simp only [hop] at hReluEq
-          obtain ⟨hDstV, st', hStep, hOuts', hDstM, hFrame⟩ :=
+          obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
             validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne neRelu
           refine ⟨_, st', by simpa [hop, evalDagUnaryOp, NeActOpDesc.eval] using hEval, ?_, hDomExt outId dims _,
             liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM hFrame hDisjAll hStageAll⟩
@@ -1509,7 +1558,7 @@ private theorem validateDagStep_sound
         obtain ⟨pwl, hLutTbl, hBody⟩ := except_bind_ok_dag hBody
         obtain ⟨_, hPwlEq, hOne⟩ := except_bind_ok_dag hBody
         have hPwlEq := beq_iff_eq.mp (guardOk_ok_dag hPwlEq); subst hPwlEq
-        obtain ⟨hDstV, st', hStep, hOuts', hDstM, hFrame⟩ :=
+        obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
           validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne pwl.eval
         have hFunEq : (fun ch r col => pwl.eval (t ch r col)) =
             (fun ch r col => evalDagUnaryOp (.neAct actOp) (t ch r col)) :=
@@ -1552,7 +1601,7 @@ private theorem validateDagStep_sound
       have hb : BcastValid xDims outDims ∧ BcastValid zDims outDims := ⟨hbx, hbz⟩
       dsimp only [evalDagNode]; rw [htxLookup, htzLookup]; dsimp only
       rw [dite_eq_left_of_eq_true (eq_true hcond), dite_eq_left_of_eq_true (eq_true hb)]
-    obtain ⟨hDstV, st', hStep, hOuts', hDstM, hFrame⟩ :=
+    obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
       validateDagTwoSrc_sound ⟨hc0, hh0, hw0⟩ hbx hbz hInv.1 hxM hzM hTwo
     refine ⟨_, st', hEval, ?_, hDomExt outId outDims outT,
       liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM hFrame hDisjAll hStageAll⟩
@@ -1570,7 +1619,7 @@ private theorem validateDagStep_sound
     obtain ⟨_, hCls, hConv⟩ := except_bind_ok_dag hBody2
     have hCls := taskKind_eq_of_beq (guardOk_ok_dag hCls)
     have ⟨_, t, htLookup, hSrcM⟩ := hInv.2 inId srcReg inDims (lookupLoc_mem hLocIn)
-    obtain ⟨hDstV, st', hStep, hOuts', hDstM, hFrame⟩ :=
+    obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
       validateDagNeConv_sound ⟨hc0, hh0, hw0⟩ hSy hSx hDwC hActV hInv.1 hSrcM hConv
     have hEval : evalDagNode vEnv (.neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act) =
         some ((outId, ⟨outDims, fun ch r col =>
@@ -1620,7 +1669,7 @@ private theorem inputSurfRegion_stridesOk (s : ValidatedSurface) (d : TensorDims
   have hp : surfPlane d % 64 = 0 := by unfold surfPlane; rw [Nat.mul_mod, hr]; simp
   exact ⟨rfl, hr, hp, alignUp64_ge _, Nat.le_refl _⟩
 
-private theorem surfaceOf_getD_inputPort (d : TensorDims) (t : Tensor UInt16 d)
+theorem surfaceOf_getD_inputPort (d : TensorDims) (t : Tensor UInt16 d)
     (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w) :
     (surfaceOf d t).getD
       (({ layout := .chw, base := 0, chanStride := surfPlane d, rowStride := surfRow d } : MemPort).offset
@@ -1659,7 +1708,7 @@ private theorem surfaceOf_getD_inputPort (d : TensorDims) (t : Tensor UInt16 d)
   simp only [surfaceOf, Array.getElem?_ofFn, hIdxLt, ↓reduceDIte, Option.getD_some, hMul,
     hdivP, hmodP, hdR, hmR, ch.isLt, r.isLt, show 2 * col.val / 2 = col.val by omega, col.isLt, and_self]
 
-private theorem find_zip_nodup {α β : Type} {f : α → UInt64} :
+theorem find_zip_nodup {α β : Type} {f : α → UInt64} :
     ∀ {xs : List α} {ys : List β} {a : α} {b : β},
       (xs.map f).Nodup → (a, b) ∈ xs.zip ys →
       (xs.zip ys).find? (fun p => f p.1 == f a) = some (a, b)
@@ -1696,7 +1745,7 @@ private theorem initDagLoc_props :
       · cases heq; exact ⟨s, List.mem_cons_self .., rfl⟩
       · obtain ⟨s', hm', hr'⟩ := hLocRest v reg d hm'; exact ⟨s', List.mem_cons_of_mem _ hm', hr'⟩
 
-private theorem mem_zip_ofFn_find {n : Nat} (ss : List ValidatedSurface)
+theorem mem_zip_ofFn_find {n : Nat} (ss : List ValidatedSurface)
     (f : Fin n → DagAneInput) (g : (i : Fin n) → Tensor UInt16 (f i).dims) (hlen : ss.length = n) :
     ∀ {s : ValidatedSurface} {v : ValueId} {d : TensorDims},
       (s, { id := v, dims := d : DagAneInput }) ∈ ss.zip (List.ofFn f) →
@@ -1722,7 +1771,7 @@ private theorem mem_zip_ofFn_find {n : Nat} (ss : List ValidatedSurface)
         · rw [List.ofFn_succ]; exact List.mem_cons_of_mem _ hSurf
         · rw [List.ofFn_succ]; exact List.mem_cons_of_mem _ hEnv
 
-private theorem lookupDagVal_of_mem_nodup :
+theorem lookupDagVal_of_mem_nodup :
     ∀ {env : DagEnv} {v : ValueId} {val : DagVal},
       (env.map Prod.fst).Nodup → (v, val) ∈ env → lookupDagVal env v = some val
   | [], _, _, _, hm => by cases hm
@@ -1889,23 +1938,27 @@ private theorem finalizeAneCompile_dag_sound
     (htot : cm.verifySummary.total = aneIn.graph.nodes.size) :
     validateDagHwx aneIn cm.hwx cm.info = .ok () := by
   unfold finalizeAneCompile at h
-  by_cases h2 : (c.verifySummary.total == aneIn.graph.nodes.size) = true
-  · by_cases h1 : (c.verifySummary.total == 1) = true <;>
-    · simp only [h1, h2, ↓reduceIte] at h
-      first
-        | (obtain ⟨_, _, hRest⟩ := except_bind_ok_dag h
-           obtain ⟨_, _, hRest2⟩ := except_bind_ok_dag hRest
-           obtain ⟨_, hVal, hPure⟩ := except_bind_ok_dag hRest2
-           cases hPure; exact hVal)
-        | (obtain ⟨_, hVal, hPure⟩ := except_bind_ok_dag h
-           cases hPure; exact hVal)
-  · by_cases h1 : (c.verifySummary.total == 1) = true <;>
-    · simp only [h1, h2, ↓reduceIte] at h
-      first
-        | (obtain ⟨_, _, hRest⟩ := except_bind_ok_dag h
-           obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hRest
-           cases hPure; simp [htot] at h2)
-        | (cases h; simp [htot] at h2)
+  by_cases h1 : (c.verifySummary.total == 1) = true
+  · simp only [h1, ↓reduceIte] at h
+    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+    by_cases h2 : (c.verifySummary.total == aneIn.graph.nodes.size) = true
+    · simp only [h2, ↓reduceIte] at h
+      obtain ⟨_, hVal, hPure⟩ := except_bind_ok_dag h
+      cases hPure; exact hVal
+    · simp only [h2, Bool.false_eq_true, ↓reduceIte] at h
+      split at h
+      · obtain ⟨_, _, hPure⟩ := except_bind_ok_dag h; cases hPure; simp [htot] at h2
+      · cases h; simp [htot] at h2
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
+    by_cases h2 : (c.verifySummary.total == aneIn.graph.nodes.size) = true
+    · simp only [h2, ↓reduceIte] at h
+      obtain ⟨_, hVal, hPure⟩ := except_bind_ok_dag h
+      cases hPure; exact hVal
+    · simp only [h2, Bool.false_eq_true, ↓reduceIte] at h
+      split at h
+      · obtain ⟨_, _, hPure⟩ := except_bind_ok_dag h; cases hPure; simp [htot] at h2
+      · cases h; simp [htot] at h2
 
 /-- Every unstripped `.ok (aneOut, cm)` returned by `compileAneProgram aneIn`
     (`cm.verifySummary.total = aneIn.graph.nodes.size`) has passed `validateDagHwx`. -/

@@ -1694,23 +1694,21 @@ private theorem syncAndEmit_verified (mp : Vane.Machine.MachineProgram) (cm : Co
 private theorem finalizeAneCompile_cm_eq {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
     (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm)) : cm = c := by
   unfold finalizeAneCompile at h
-  by_cases h2 : (c.verifySummary.total == aneIn.graph.nodes.size) = true
-  · by_cases h1 : (c.verifySummary.total == 1) = true <;>
-    · simp only [h1, h2, ↓reduceIte] at h
-      first
-        | (obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-           obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-           obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-           cases h; rfl)
-        | (obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-           cases h; rfl)
-  · by_cases h1 : (c.verifySummary.total == 1) = true <;>
-    · simp only [h1, h2, ↓reduceIte] at h
-      first
-        | (obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-           obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-           cases h; rfl)
-        | (cases h; rfl)
+  by_cases h1 : (c.verifySummary.total == 1) = true
+  · simp only [h1, ↓reduceIte] at h
+    obtain ⟨_, _, h⟩ := except_bind_ok_cs h
+    obtain ⟨_, _, h⟩ := except_bind_ok_cs h
+    split at h
+    · obtain ⟨_, _, h⟩ := except_bind_ok_cs h; cases h; rfl
+    · split at h
+      · obtain ⟨_, _, h⟩ := except_bind_ok_cs h; cases h; rfl
+      · cases h; rfl
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
+    split at h
+    · obtain ⟨_, _, h⟩ := except_bind_ok_cs h; cases h; rfl
+    · split at h
+      · obtain ⟨_, _, h⟩ := except_bind_ok_cs h; cases h; rfl
+      · cases h; rfl
 
 private theorem forIn_list_inv {α β : Type} (P : β → Prop)
     (f : α → β → Except String (ForInStep β))

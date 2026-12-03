@@ -42,6 +42,7 @@ import Vane.Backend.MemoryPlan
 import Vane.Backend.ValidatePe
 import Vane.Backend.ValidateNeAct
 import Vane.Backend.ValidateDag
+import Vane.Backend.ValidateStripDag
 import Vane.Backend.SyncAndEmit
 import Vane.Graph
 import Vane.IR.ToGraph
@@ -60,4 +61,5 @@ import Vane.Spec.FrozenBackendDag
 import Vane.Spec.FrozenCoreToHwx
 import Vane.Spec.ConcurrentMachine
 import Vane.Spec.MachineMicroOp
+import Vane.Spec.FrozenStripE2E
 import Vane.Proofs

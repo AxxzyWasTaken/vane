@@ -244,16 +244,27 @@ private theorem writeRegion_val_congr (buf : Surface UInt16) (p : MemPort) (c h 
       have ⟨hch, hy, hx⟩ := mf_port_coordOf_bounds hc
       exact hEq ch hch y hy x hx
 
+private theorem mf_port_inWrittenRow_false_of_disjoint (p : MemPort) (c h w ext b : Nat)
+    (hDisj : b < p.base ∨ p.base + ext ≤ b) :
+    p.inWrittenRow c h w ext b = false := by
+  unfold MemPort.inWrittenRow
+  cases p.layout <;> simp only [Bool.or_eq_true, decide_eq_true_eq]
+  · split
+    · rfl
+    · rename_i h; omega
+  · simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
+
 private theorem writeRegion_getD_outside (buf : Surface UInt16) {p : MemPort} {c h w i : Nat}
     (hs : mfPortStridesOk p c h w) (hc0 : 0 < c) (hh0 : 0 < h) (hw0 : 0 < w)
     (hDisj : 2 * i < p.base ∨ p.base + p.extent c h w ≤ 2 * i)
     (val : Nat → Nat → Nat → Option UInt16) :
     (writeRegion buf p c h w (p.extent c h w) val).getD i none = buf.getD i none := by
-  have hNotIn : ¬(p.base ≤ 2 * i ∧ 2 * i < p.base + p.extent c h w) := by omega
+  have hNotIn : p.inWrittenRow c h w (p.extent c h w) (2 * i) = false :=
+    mf_port_inWrittenRow_false_of_disjoint p c h w (p.extent c h w) (2 * i) hDisj
   rw [Array.getD_eq_getD_getElem?]
   by_cases hlt : i < max buf.size ((p.base + p.extent c h w) / 2)
   · simp only [writeRegion, Array.getElem?_ofFn, hlt, ↓reduceDIte, Option.getD_some,
-      mf_port_coordOf_disjoint hs hc0 hh0 hw0 hDisj, hNotIn, ↓reduceIte]
+      mf_port_coordOf_disjoint hs hc0 hh0 hw0 hDisj, hNotIn, Bool.false_eq_true, ↓reduceIte]
   · simp only [writeRegion, Array.getElem?_ofFn, hlt, ↓reduceDIte, Option.getD_none]
     rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]; rfl
 
@@ -334,8 +345,10 @@ private theorem writeRegion_poisonRange_comm (buf : Surface UInt16) {p : MemPort
       ↓reduceDIte, Option.getD_some]
     by_cases hInP : lo ≤ 2 * i ∧ 2 * i < hi
     · have hOutW : 2 * i < p.base ∨ p.base + p.extent c h w ≤ 2 * i := by omega
-      have hNotInW : ¬(p.base ≤ 2 * i ∧ 2 * i < p.base + p.extent c h w) := by omega
-      simp only [hInP, and_self, ↓reduceIte, mf_port_coordOf_disjoint hs hc0 hh0 hw0 hOutW, hNotInW]
+      have hNotInW : p.inWrittenRow c h w (p.extent c h w) (2 * i) = false :=
+        mf_port_inWrittenRow_false_of_disjoint p c h w (p.extent c h w) (2 * i) hOutW
+      simp only [hInP, and_self, ↓reduceIte, mf_port_coordOf_disjoint hs hc0 hh0 hw0 hOutW,
+        hNotInW, Bool.false_eq_true]
       by_cases hB : i < buf.size
       · simp [hB]
       · simp [hB]
@@ -343,9 +356,10 @@ private theorem writeRegion_poisonRange_comm (buf : Surface UInt16) {p : MemPort
       cases hco : p.coordOf c h w (2 * i) with
       | some coord => rfl
       | none =>
-        by_cases hInW : p.base ≤ 2 * i ∧ 2 * i < p.base + p.extent c h w
-        · simp [hInW]
-        · simp only [hInW, ↓reduceIte]
+        cases hInW : p.inWrittenRow c h w (p.extent c h w) (2 * i) with
+        | true => simp
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
           by_cases hB : i < buf.size
           · simp [hB]
           · simp [hB]
@@ -374,42 +388,48 @@ private theorem writeRegion_writeRegion_comm (buf : Surface UInt16)
     writeRegion (writeRegion buf p2 c2 h2 w2 (p2.extent c2 h2 w2) v2) p1 c1 h1 w1 (p1.extent c1 h1 w1) v1 := by
   have hev1 := mf_port_base_ext_even hs1
   have hev2 := mf_port_base_ext_even hs2
-  unfold writeRegion
   apply Array.ext
-  · simp only [Array.size_ofFn]; omega
+  · simp only [writeRegion, Array.size_ofFn]; omega
   · intro i hiL hiR
-    simp only [Array.getElem_ofFn]
+    have hL : (writeRegion (writeRegion buf p1 c1 h1 w1 (p1.extent c1 h1 w1) v1) p2 c2 h2 w2 (p2.extent c2 h2 w2) v2)[i] =
+        match p2.coordOf c2 h2 w2 (2 * i) with
+        | some (ch, y, x) => v2 ch y x
+        | none =>
+          if p2.inWrittenRow c2 h2 w2 (p2.extent c2 h2 w2) (2 * i) then none
+          else (writeRegion buf p1 c1 h1 w1 (p1.extent c1 h1 w1) v1).getD i none := by
+      simp [writeRegion]; rfl
+    have hR : (writeRegion (writeRegion buf p2 c2 h2 w2 (p2.extent c2 h2 w2) v2) p1 c1 h1 w1 (p1.extent c1 h1 w1) v1)[i] =
+        match p1.coordOf c1 h1 w1 (2 * i) with
+        | some (ch, y, x) => v1 ch y x
+        | none =>
+          if p1.inWrittenRow c1 h1 w1 (p1.extent c1 h1 w1) (2 * i) then none
+          else (writeRegion buf p2 c2 h2 w2 (p2.extent c2 h2 w2) v2).getD i none := by
+      simp [writeRegion]; rfl
+    rw [hL, hR]
     by_cases hIn1 : p1.base ≤ 2 * i ∧ 2 * i < p1.base + p1.extent c1 h1 w1
     · have hOut2 : 2 * i < p2.base ∨ p2.base + p2.extent c2 h2 w2 ≤ 2 * i := by omega
-      have hNotIn2 : ¬(p2.base ≤ 2 * i ∧ 2 * i < p2.base + p2.extent c2 h2 w2) := by omega
+      have hNotIn2 := mf_port_inWrittenRow_false_of_disjoint p2 c2 h2 w2 (p2.extent c2 h2 w2) (2 * i) hOut2
       have hlt1 : i < max buf.size ((p1.base + p1.extent c1 h1 w1) / 2) := by omega
-      simp only [mf_port_coordOf_disjoint hs2 hc2 hh2 hw2 hOut2, hNotIn2, ↓reduceIte,
-        Array.getD_eq_getD_getElem?, Array.getElem?_ofFn, hlt1, ↓reduceDIte, Option.getD_some,
-        hIn1.1, hIn1.2, and_self]
+      rw [mf_port_coordOf_disjoint hs2 hc2 hh2 hw2 hOut2, hNotIn2,
+        writeRegion_getD_outside buf hs2 hc2 hh2 hw2 hOut2 v2]
+      simp only [Bool.false_eq_true, ↓reduceIte, writeRegion, Array.getD_eq_getD_getElem?,
+        Array.getElem?_ofFn, hlt1, ↓reduceDIte, Option.getD_some]; rfl
     · by_cases hIn2 : p2.base ≤ 2 * i ∧ 2 * i < p2.base + p2.extent c2 h2 w2
       · have hOut1 : 2 * i < p1.base ∨ p1.base + p1.extent c1 h1 w1 ≤ 2 * i := by omega
+        have hNotIn1 := mf_port_inWrittenRow_false_of_disjoint p1 c1 h1 w1 (p1.extent c1 h1 w1) (2 * i) hOut1
         have hlt2 : i < max buf.size ((p2.base + p2.extent c2 h2 w2) / 2) := by omega
-        simp only [mf_port_coordOf_disjoint hs1 hc1 hh1 hw1 hOut1, hIn1, ↓reduceIte,
-          Array.getD_eq_getD_getElem?, Array.getElem?_ofFn, hlt2, ↓reduceDIte, Option.getD_some,
-          hIn2.1, hIn2.2, and_self]
+        rw [mf_port_coordOf_disjoint hs1 hc1 hh1 hw1 hOut1, hNotIn1,
+          writeRegion_getD_outside buf hs1 hc1 hh1 hw1 hOut1 v1]
+        simp only [Bool.false_eq_true, ↓reduceIte, writeRegion, Array.getD_eq_getD_getElem?,
+          Array.getElem?_ofFn, hlt2, ↓reduceDIte, Option.getD_some]; rfl
       · have hOut1 : 2 * i < p1.base ∨ p1.base + p1.extent c1 h1 w1 ≤ 2 * i := by omega
         have hOut2 : 2 * i < p2.base ∨ p2.base + p2.extent c2 h2 w2 ≤ 2 * i := by omega
-        simp only [mf_port_coordOf_disjoint hs1 hc1 hh1 hw1 hOut1,
-          mf_port_coordOf_disjoint hs2 hc2 hh2 hw2 hOut2, hIn1, hIn2, ↓reduceIte]
-        rw [Array.getD_eq_getD_getElem?, Array.getD_eq_getD_getElem?]
-        by_cases hB : i < buf.size
-        · have hlt1 : i < max buf.size ((p1.base + p1.extent c1 h1 w1) / 2) := by omega
-          have hlt2 : i < max buf.size ((p2.base + p2.extent c2 h2 w2) / 2) := by omega
-          simp only [Array.getElem?_ofFn, hlt1, hlt2, ↓reduceDIte, Option.getD_some,
-            mf_port_coordOf_disjoint hs1 hc1 hh1 hw1 hOut1,
-            mf_port_coordOf_disjoint hs2 hc2 hh2 hw2 hOut2, eq_false hIn1, eq_false hIn2, ↓reduceIte]
-        · have hBufNone : buf.getD i none = none := by
-            rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega : buf.size ≤ i)]; rfl
-          by_cases hlt1 : i < max buf.size ((p1.base + p1.extent c1 h1 w1) / 2) <;>
-          by_cases hlt2 : i < max buf.size ((p2.base + p2.extent c2 h2 w2) / 2) <;>
-          simp only [Array.getElem?_ofFn, hlt1, hlt2, ↓reduceDIte, Option.getD_some, Option.getD_none,
-            mf_port_coordOf_disjoint hs1 hc1 hh1 hw1 hOut1,
-            mf_port_coordOf_disjoint hs2 hc2 hh2 hw2 hOut2, eq_false hIn1, eq_false hIn2, ↓reduceIte, hBufNone]
+        have hNotIn1 := mf_port_inWrittenRow_false_of_disjoint p1 c1 h1 w1 (p1.extent c1 h1 w1) (2 * i) hOut1
+        have hNotIn2 := mf_port_inWrittenRow_false_of_disjoint p2 c2 h2 w2 (p2.extent c2 h2 w2) (2 * i) hOut2
+        rw [mf_port_coordOf_disjoint hs1 hc1 hh1 hw1 hOut1,
+          mf_port_coordOf_disjoint hs2 hc2 hh2 hw2 hOut2, hNotIn1, hNotIn2,
+          writeRegion_getD_outside buf hs1 hc1 hh1 hw1 hOut1 v1,
+          writeRegion_getD_outside buf hs2 hc2 hh2 hw2 hOut2 v2]
 
 private theorem list_all_congr {α : Type} {l : List α} {p q : α → Bool}
     (h : ∀ x ∈ l, p x = q x) : l.all p = l.all q := by

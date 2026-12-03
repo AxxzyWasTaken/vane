@@ -24,6 +24,7 @@ import Vane.Backend.MemoryPlan
 import Vane.Backend.ValidatePe
 import Vane.Backend.ValidateNeAct
 import Vane.Backend.ValidateDag
+import Vane.Backend.ValidateStripDag
 
 namespace Vane.Backend.SyncAndEmit
 
@@ -2046,8 +2047,9 @@ private def chooseAutoStripHeightExact
   return best?.map fun (h, _, _) => h
 
 /-- Finalize `compileAneProgram` by running the single-task PE / standalone NE activation
-    validators (`total == 1`) and the multi-task PE + NE Act DAG validator
-    (`total == aneIn.graph.nodes.size`) against the caller's input program `aneIn`. -/
+    validators (`total == 1`), the unstripped multi-task DAG validator (`total == nodes.size`),
+    and the spatially H-stripped multi-task DAG validator (`stripAxis == 2`, `stripCount > 1`,
+    `total == stripCount * nodes.size`) against the caller's input program `aneIn`. -/
 def finalizeAneCompile (aneIn aneOut : AneProgram) (cm : CompiledMachineProgram) :
     Except String (AneProgram × CompiledMachineProgram) := do
   if cm.verifySummary.total == 1 then
@@ -2055,6 +2057,9 @@ def finalizeAneCompile (aneIn aneOut : AneProgram) (cm : CompiledMachineProgram)
     Vane.Backend.ValidateNeAct.validateSingleNeActHwx aneIn cm.hwx cm.info
   if cm.verifySummary.total == aneIn.graph.nodes.size then
     Vane.Backend.ValidateDag.validateDagHwx aneIn cm.hwx cm.info
+  else if aneOut.stripAxis == 2 && aneOut.stripCount > 1 &&
+          cm.verifySummary.total == aneOut.stripCount * aneIn.graph.nodes.size then
+    Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn aneOut cm.hwx cm.info
   pure (aneOut, cm)
 
 /-- Run the complete L2 → L3 → L4 backend pipeline:

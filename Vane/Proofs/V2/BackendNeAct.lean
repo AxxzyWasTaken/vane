@@ -575,18 +575,20 @@ private theorem finalizeAneCompile_neact_sound
     validateSingleNeActHwx aneIn cm.hwx cm.info = .ok () := by
   unfold finalizeAneCompile at h
   by_cases h1 : (c.verifySummary.total == 1) = true
-  · by_cases h2 : (c.verifySummary.total == aneIn.graph.nodes.size) = true <;>
-    · simp only [h1, h2, ↓reduceIte] at h
-      obtain ⟨_, _, hRest⟩ := except_bind_ok' h
-      obtain ⟨_, hVal, hRest2⟩ := except_bind_ok' hRest
-      first
-        | (obtain ⟨_, _, hPure⟩ := except_bind_ok' hRest2; cases hPure; exact hVal)
-        | (cases hRest2; exact hVal)
-  · by_cases h2 : (c.verifySummary.total == aneIn.graph.nodes.size) = true <;>
-    · simp only [h1, h2, ↓reduceIte] at h
-      first
-        | (obtain ⟨_, _, hPure⟩ := except_bind_ok' h; cases hPure; simp [htot] at h1)
-        | (cases h; simp [htot] at h1)
+  · simp only [h1, ↓reduceIte] at h
+    obtain ⟨_, _, h⟩ := except_bind_ok' h
+    obtain ⟨_, hVal, h⟩ := except_bind_ok' h
+    split at h
+    · obtain ⟨_, _, hPure⟩ := except_bind_ok' h; cases hPure; exact hVal
+    · split at h
+      · obtain ⟨_, _, hPure⟩ := except_bind_ok' h; cases hPure; exact hVal
+      · cases h; exact hVal
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
+    split at h
+    · obtain ⟨_, _, hPure⟩ := except_bind_ok' h; cases hPure; simp [htot] at h1
+    · split at h
+      · obtain ⟨_, _, hPure⟩ := except_bind_ok' h; cases hPure; simp [htot] at h1
+      · cases h; simp [htot] at h1
 
 /-- Every single-task `.ok (aneOut, cm)` returned by `compileAneProgram aneIn` has passed
     `validateSingleNeActHwx` against the caller's input program `aneIn`. -/
