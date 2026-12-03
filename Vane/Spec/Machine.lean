@@ -935,16 +935,34 @@ structure ProgState where
   l2 : Surface UInt16
   scratch : Surface UInt16
 
+/-- `true` iff byte `b` lies within a 64B-aligned row written by a `c × h × w` write through `p`.
+    For `.chw`, only bytes in `[p.base, p.base + ext)` with `ch < c`, `y < h`, and `xb < alignUp (2 * w) 64`
+    are overwritten (preserving other strips' rows across channels when `p.chanStride > h * p.rowStride`).
+    For `.hcw`, coincides with `[p.base, p.base + ext)`. -/
+def MemPort.inWrittenRow (p : MemPort) (c h w ext b : Nat) : Bool :=
+  match p.layout with
+  | .chw =>
+    if b < p.base || b >= p.base + ext then false
+    else
+      let j := b - p.base
+      let ch := j / p.chanStride
+      let rem := j % p.chanStride
+      let y := rem / p.rowStride
+      let xb := rem % p.rowStride
+      ch < c && y < h && xb < alignUp (2 * w) 64
+  | .hcw =>
+    p.base <= b && b < p.base + ext
+
 /-- Write a `c × h × w` region through `p` into `buf`, clearing non-coordinate padding cells
-    inside `[p.base, p.base + ext)` to `none` (matching 64-byte hardware DMA line writes) and
-    preserving every cell outside `[p.base, p.base + ext)`. -/
+    inside written 64-byte rows (`p.inWrittenRow c h w ext`) to `none` (matching 64-byte hardware
+    DMA line writes) and preserving every cell outside written rows. -/
 def writeRegion (buf : Surface UInt16) (p : MemPort) (c h w ext : Nat)
     (val : Nat → Nat → Nat → Option UInt16) : Surface UInt16 :=
   Array.ofFn (n := max buf.size ((p.base + ext) / 2)) fun i =>
     match p.coordOf c h w (2 * i.val) with
     | some (ch, y, x) => val ch y x
     | none =>
-      if p.base ≤ 2 * i.val ∧ 2 * i.val < p.base + ext then none
+      if p.inWrittenRow c h w ext (2 * i.val) then none
       else buf.getD i.val none
 
 /-- Half-open byte range `[lo, hi)` inside ANE L2 SRAM. -/

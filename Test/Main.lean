@@ -18,6 +18,7 @@ import Test.Matrix
 import Test.V2BackendPe
 import Test.V2BackendNeAct
 import Test.V2BackendDag
+import Test.V2BackendStripDag
 import Test.V2CoreToHwx
 import Test.ConvNM
 
@@ -68,6 +69,7 @@ def main (args : List String) : IO UInt32 := do
     timedSuite "V2BackendPeTests.runV2BackendPeTests" (fun () => V2BackendPeTests.runV2BackendPeTests parallel),
     timedSuite "V2BackendNeActTests.runV2BackendNeActTests" (fun () => V2BackendNeActTests.runV2BackendNeActTests parallel),
     timedSuite "V2BackendDagTests.runV2BackendDagTests" (fun () => V2BackendDagTests.runV2BackendDagTests parallel),
+    timedSuite "V2BackendStripDagTests.runV2BackendStripDagTests" (fun () => V2BackendStripDagTests.runV2BackendStripDagTests parallel),
     timedSuite "V2CoreToHwxTests.runV2CoreToHwxTests" (fun () => V2CoreToHwxTests.runV2CoreToHwxTests parallel),
     timedSuite "ConvNMTests.runConvNMTests" (fun () => ConvNMTests.runConvNMTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)

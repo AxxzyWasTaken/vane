@@ -2589,9 +2589,9 @@ def verifyNeActTaskMulti
   else
     let wSrc1RowA ← requireDecodedWrite task.writes regSrc1RowBytesA "src1RowBytesA"
     let wSrc1RowB ← requireDecodedWrite task.writes regSrc1RowBytesB "src1RowBytesB"
-    let expRow := 2 * min (alignUp w 8) stripW
+    let expRow := 2 * min (alignUp w 8) (max stripW 32)
     if wSrc1Chs.value.toNat != expRow then
-      throw s!"{prefixMsg}: src1ChanStride {wSrc1Chs.value} != expected {expRow}"
+      throw s!"{prefixMsg}: src1ChanStride {wSrc1Chs.value} != expected {expRow} (64B DMA line floor)"
     let minU := c * expRow
     let src1Row := wSrc1Row.value.toNat
     if src1Row < minU || (src1Row - minU) % 16 != 0 then
@@ -5348,7 +5348,8 @@ def vSrc1DramReadsFromWrite (tj ti : VerifiedTaskFootprint) : Bool :=
       tj.dramAccesses.any fun a =>
         a.isWrite && a.resource == b.resource && vIntervalsOverlap a.lo a.hi b.lo b.hi
 
-/-- Direct whole-task happens-before edge `stepHB(j, i)` (`j < i`), strictly forward. -/
+/-- Direct whole-task happens-before edge `stepHB(j, i)` (`j < i`), strictly forward.
+    Whole-task DRAM-drain happens-before is established ONLY by explicit `0x4104` (`src1`) wait bits. -/
 def stepHB (fps : Array VerifiedTaskFootprint) (j i : Nat) : Bool :=
   if !(j < i && i < fps.size) then
     false
@@ -5356,22 +5357,11 @@ def stepHB (fps : Array VerifiedTaskFootprint) (j i : Nat) : Bool :=
     let tj := fps[j]!
     let ti := fps[i]!
     let latestPe := vLatestEngBefore fps .pe i
-    let latestNe := vLatestEngBefore fps .ne i
-    -- 1. programOrderPE
-    let poPe := ti.engine == .pe && latestPe == some j
-    -- 2. programOrderNEcompute (both j and i write 0x4900)
-    let poNeComp := ti.engine == .ne && tj.engine == .ne && latestNe == some j && tj.isNeCompute && ti.isNeCompute
-    -- 3. wait5 (whole-task wait for all earlier NE tasks)
-    let w5 := tj.engine == .ne && (ti.sync.src1WaitNe5 || (ti.engine == .pe && ti.sync.src2WaitNe5))
-    -- 4. waitPE (whole-task wait for latest earlier PE task via bit 22)
-    let wPe := tj.engine == .pe && latestPe == some j && (ti.sync.src1WaitPe22 || (ti.engine == .pe && ti.sync.src2WaitPe22))
-    -- 5. depKindNonRaw (0x4d00 depKind in {1, 2} at depDist == 0 when src1 does NOT read j's DRAM write)
-    let depNonRaw :=
-      j + 1 == i && ti.sync.hasSrc1Dma &&
-      (ti.sync.src1DepKind == 1 || ti.sync.src1DepKind == 2) &&
-      ti.sync.src1DepDist == 0 &&
-      !vSrc1DramReadsFromWrite tj ti
-    poPe || poNeComp || w5 || wPe || depNonRaw
+    -- 1. wait5 (whole-task wait for all earlier NE tasks via 0x4104 bit 5)
+    let w5 := tj.engine == .ne && ti.sync.src1WaitNe5
+    -- 2. waitPE (whole-task wait for latest earlier PE task via 0x4104 bit 22)
+    let wPe := tj.engine == .pe && latestPe == some j && ti.sync.src1WaitPe22
+    w5 || wPe
 
 /-- Direct L2-only happens-before edge `stepHBL(j, i)` (`j < i`), strictly forward. -/
 def stepHBL (fps : Array VerifiedTaskFootprint) (j i : Nat) : Bool :=
@@ -5379,7 +5369,8 @@ def stepHBL (fps : Array VerifiedTaskFootprint) (j i : Nat) : Bool :=
     false
   else
     stepHB fps j i ||
-      (fps[i]!.engine == .ne && vLatestEngBefore fps .ne i == some j)
+      (fps[i]!.engine == .ne && vLatestEngBefore fps .ne i == some j) ||
+      (fps[i]!.engine == .pe && vLatestEngBefore fps .pe i == some j)
 
 /-- Tail-recursive O(N) helper for `vLatestEngArrays`. -/
 def vLatestEngArraysAux (fps : Array VerifiedTaskFootprint) (n i : Nat)
@@ -5413,28 +5404,21 @@ def buildHBReachTables (fps : Array VerifiedTaskFootprint) : Array (Array Bool) 
     let i := iFin.val
     let ti := fps[i]!
     let latestPe := latestPeArr[i]!
-    let latestNe := latestNeArr[i]!
     Array.ofFn (n := i) fun jFin =>
       let j := jFin.val
       let tj := fps[j]!
-      let poPe := ti.engine == .pe && latestPe == some j
-      let poNeComp := ti.engine == .ne && tj.engine == .ne && latestNe == some j && tj.isNeCompute && ti.isNeCompute
-      let w5 := tj.engine == .ne && (ti.sync.src1WaitNe5 || (ti.engine == .pe && ti.sync.src2WaitNe5))
-      let wPe := tj.engine == .pe && latestPe == some j && (ti.sync.src1WaitPe22 || (ti.engine == .pe && ti.sync.src2WaitPe22))
-      let depNonRaw :=
-        j + 1 == i && ti.sync.hasSrc1Dma &&
-        (ti.sync.src1DepKind == 1 || ti.sync.src1DepKind == 2) &&
-        ti.sync.src1DepDist == 0 &&
-        !vSrc1DramReadsFromWrite tj ti
-      poPe || poNeComp || w5 || wPe || depNonRaw
+      let w5 := tj.engine == .ne && ti.sync.src1WaitNe5
+      let wPe := tj.engine == .pe && latestPe == some j && ti.sync.src1WaitPe22
+      w5 || wPe
   let hblMat : Array (Array Bool) := Array.ofFn (n := n) fun iFin =>
     let i := iFin.val
     let ti := fps[i]!
     let latestNe := latestNeArr[i]!
+    let latestPe := latestPeArr[i]!
     let hbRow := hbMat[i]!
     Array.ofFn (n := i) fun jFin =>
       let j := jFin.val
-      hbRow[j]! || (ti.engine == .ne && latestNe == some j)
+      hbRow[j]! || (ti.engine == .ne && latestNe == some j) || (ti.engine == .pe && latestPe == some j)
   let hbStep := fun j i => if j < i && i < n then (hbMat[i]!)[j]! else false
   let hblStep := fun j i => if j < i && i < n then (hblMat[i]!)[j]! else false
   (reachTable hbStep n, reachTable hblStep n)
@@ -5504,6 +5488,7 @@ def vDramRawKind (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Boo
   ti.sync.hasSrc1Dma &&
   (ti.sync.src1DepKind == 1 || ti.sync.src1DepKind == 2) &&
   ti.sync.src1DepDist == 0 &&
+  vSrc1DramReadsFromWrite fps[i - 1]! ti &&
   hbEq k (i - 1)
 
 /-- Access-level PE `src2Dma` `depKind` barrier predicate for task pair `(k, i)`. -/
@@ -5515,18 +5500,32 @@ def vSrc2Kind (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool) 
   ti.sync.src2DepDist == 0 &&
   hbEq k (i - 1)
 
-/-- Access-level PE wait-bit-22 barrier predicate for task pair `(k, i)`. -/
-def vSrc2Wait22 (ti : VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool) (latestPe : Option Nat) (k : Nat) : Bool :=
-  (ti.sync.src1WaitPe22 || ti.sync.src2WaitPe22) &&
+/-- Access-level `0x4104` (`src1`) PE wait-bit-22 barrier predicate for task pair `(k, i)`. -/
+def vSrc1Wait22 (ti : VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool) (latestPe : Option Nat) (k : Nat) : Bool :=
+  ti.sync.src1WaitPe22 &&
   match latestPe with
   | some j => hbEq k j
   | none => false
 
-/-- Access-level NE wait-bit-5 barrier predicate for task pair `(k, i)`. -/
+/-- Access-level `0x4104` (`src1`) NE wait-bit-5 barrier predicate for task pair `(k, i)`. -/
+def vSrc1Wait5 (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool) (k i : Nat) : Bool :=
+  let ti := fps[i]!
+  let tk := fps[k]!
+  ti.sync.src1WaitNe5 &&
+  (tk.engine == .ne || anyLt (fun j => fps[j]!.engine == .ne && hbEq k j) i)
+
+/-- Access-level `0x4108` (`src2`) PE wait-bit-22 barrier predicate for task pair `(k, i)`. -/
+def vSrc2Wait22 (ti : VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool) (latestPe : Option Nat) (k : Nat) : Bool :=
+  ti.sync.src2WaitPe22 &&
+  match latestPe with
+  | some j => hbEq k j
+  | none => false
+
+/-- Access-level `0x4108` (`src2`) NE wait-bit-5 barrier predicate for task pair `(k, i)`. -/
 def vSrc2Wait5 (fps : Array VerifiedTaskFootprint) (hbEq : Nat → Nat → Bool) (k i : Nat) : Bool :=
   let ti := fps[i]!
   let tk := fps[k]!
-  (ti.sync.src1WaitNe5 || ti.sync.src2WaitNe5) &&
+  ti.sync.src2WaitNe5 &&
   (tk.engine == .ne || anyLt (fun j => fps[j]!.engine == .ne && hbEq k j) i)
 
 /-- Ordering predicate for conflicting L2 access pair `(a, b)` on tasks `(k, i)`. -/
@@ -5534,18 +5533,19 @@ def vL2PairOrdered
     (fps : Array VerifiedTaskFootprint) (hbTbl hblTbl : Array (Array Bool))
     (latestNe latestPe : Option Nat) (k i : Nat) (a b : VerifiedL2Access) : Bool :=
   let ti := fps[i]!
-  let hbEq := fun x y => x == y || reachB hbTbl x y
+  let hb := fun x y => reachB hbTbl x y
+  let hbEq := fun x y => x == y || hb x y
   let hbl := fun x y => reachB hblTbl x y
   let hblEq := fun x y => x == y || hbl x y
   let handoff2 : Bool :=
-    a.isWrite &&
+    a.isWrite && a.role == .resL2 &&
     ((b.role == .src1L2 && ti.sync.src1HandoffNe) ||
      (b.role == .src2L2 && ti.sync.src2HandoffNe)) &&
     match latestNe with
     | some j => hblEq k j
     | none => false
   let handoff3 : Bool :=
-    a.isWrite &&
+    a.isWrite && a.role == .resL2 &&
     b.role == .src1L2 &&
     ti.sync.src1HandoffPe &&
     match latestPe with
@@ -5555,7 +5555,9 @@ def vL2PairOrdered
     vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i || vSrc2Kind fps hbEq k i ||
       (b.role == .src2L2 && handoff2)
   else if b.role == .src1Stage && a.role == .resStage then
-    vSrc2Wait5 fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k
+    vSrc1Wait5 fps hbEq k i || vSrc1Wait22 ti hbEq latestPe k
+  else if a.role == .resStage then
+    hb k i
   else
     hbl k i || handoff2 || handoff3
 
@@ -5571,9 +5573,9 @@ def vDramPairOrdered
       | some p => hbEq k p
       | none => false
   else if ti.engine == .ne && b.port == .src1Dma then
-    a.isWrite && vDramRawKind fps hbEq k i
+    a.isWrite && (hb k i || vDramRawKind fps hbEq k i)
   else if ti.engine == .pe && b.port == .src2Dma then
-    vSrc2Kind fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i || vDramRawKind fps hbEq k i
+    vSrc2Kind fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i
   else if a.isWrite && !b.isWrite then
     hb k i || vDramRawKind fps hbEq k i
   else
@@ -5729,11 +5731,11 @@ def verifyProgramHazards (fps : Array VerifiedTaskFootprint) : Except String Uni
 -- Unified Whole-Program Entry Points
 -- ============================================================================
 
-/-- Verify all recognized tasks decoded from a validated HWX binary (`neConv`, `neAct`, `peOp`)
-    against clauses S1–S5 and return per-kind counts.
+/-- Verify all recognized tasks decoded from a validated HWX binary against clauses S1–S5
+    and return both the per-kind summary counts and the decoded `VerifiedTaskFootprint` array.
     When `requireKnownTask` is `true`, rejects any `.unknown` task or empty verified count. -/
-def verifyHwxTasksSummary (hwxBytes : ByteArray) (info : HwxInfo) (requireKnownTask : Bool := true) :
-    Except String TaskVerifySummary := do
+def verifyHwxTasksWithFootprints (hwxBytes : ByteArray) (info : HwxInfo) (requireKnownTask : Bool := true) :
+    Except String (TaskVerifySummary × Array VerifiedTaskFootprint) := do
   let textBytes ← readSlice hwxBytes info.textSection.offset.toNat info.textSection.size.toNat
   let tasks ← decodeTaskStream info.target textBytes
   if tasks.size > vMaxTasks then
@@ -5806,9 +5808,17 @@ def verifyHwxTasksSummary (hwxBytes : ByteArray) (info : HwxInfo) (requireKnownT
   let total := nConv + nAct + nView + nMatmul + nPe + nPePool + nPeReduce + nNePool + nNeChanRed
   if requireKnownTask && total == 0 then
     throw "HWX contains no recognized tasks"
-  if footprints.size == tasks.size && footprints.size > 1 then
+  if requireKnownTask && (footprints.size != total || footprints.size != tasks.size) then
+    throw s!"internal error: footprint count {footprints.size} mismatches verified task count {total}/{tasks.size}"
+  if footprints.size == tasks.size && footprints.size > 0 then
     verifyProgramHazards footprints
-  pure {
+  checkRange 0 footprints.size fun i =>
+    match footprints[i]!.extProducerTask with
+    | some p =>
+      if p < i then .ok ()
+      else .error s!"task {i}: extended header producerTaskId={p} must be < {i}"
+    | none => .ok ()
+  pure ({
     total := total
     neConv := nConv
     neAct := nAct
@@ -5819,7 +5829,14 @@ def verifyHwxTasksSummary (hwxBytes : ByteArray) (info : HwxInfo) (requireKnownT
     neChannelReduce := nNeChanRed
     neView := nView
     neMatmul := nMatmul
-  }
+  }, footprints)
+
+/-- Verify all recognized tasks decoded from a validated HWX binary (`neConv`, `neAct`, `peOp`)
+    against clauses S1–S5 and return per-kind counts.
+    When `requireKnownTask` is `true`, rejects any `.unknown` task or empty verified count. -/
+def verifyHwxTasksSummary (hwxBytes : ByteArray) (info : HwxInfo) (requireKnownTask : Bool := true) :
+    Except String TaskVerifySummary :=
+  (verifyHwxTasksWithFootprints hwxBytes info (requireKnownTask := requireKnownTask)).map Prod.fst
 
 /-- Verify all recognized tasks (`neConv`, `neAct`, `peOp`) decoded from a validated HWX binary. -/
 def verifyHwxTasks (hwxBytes : ByteArray) (info : HwxInfo) (requireKnownTask : Bool := true) :

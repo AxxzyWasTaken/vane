@@ -1020,8 +1020,9 @@ def compileConv1x1Split
     if !isDirectConv target sh_i t_i then
       allDirect := false
 
-    -- Set bit 5 (waitNe5) whenever src1Stage [0, srcEnd) overlaps any earlier slice's resStage [rLo, rHi)
-    let haz := i > 0 && prevResRanges.any (fun (rLo, rHi) => rLo < srcEnd && 0 < rHi)
+    -- Set bit 5 (waitNe5) whenever src1Stage [0, srcEnd) or resStage [resLo, resHi) overlaps any earlier slice's resStage [rLo, rHi)
+    let haz := i > 0 && prevResRanges.any (fun (rLo, rHi) =>
+      (rLo < srcEnd && 0 < rHi) || (rLo < resHi && resLo < rHi))
     prevResRanges := prevResRanges.push (resLo, resHi)
 
     let outOff := c0 * outPlaneStride
@@ -1629,7 +1630,8 @@ def compileConv1x1Quant
     if !isDirectConv target sh_i t_i then
       allDirect := false
 
-    let haz := i > 0 && prevResRanges.any (fun (rLo, rHi) => rLo < srcEnd && 0 < rHi)
+    let haz := i > 0 && prevResRanges.any (fun (rLo, rHi) =>
+      (rLo < srcEnd && 0 < rHi) || (rLo < resHi && resLo < rHi))
     prevResRanges := prevResRanges.push (resLo, resHi)
 
     let outOff := c0 * outPlaneStride
