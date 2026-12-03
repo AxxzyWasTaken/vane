@@ -104,6 +104,7 @@ structure GraphSpec where
   stripMode : StripMode := .off
   outputs : Array String := #[]
   donations : Array (Nat × Nat) := #[]
+  strictVerified : Bool := false
   deriving BEq
 
 /-- Concrete storage location assigned to a graph tensor. -/
@@ -662,7 +663,7 @@ def compiledMachineToGraph
     verified HWX binary and its 4 host-built Linux LOAD sections. -/
 def compileGraph (spec : GraphSpec) : Except String CompiledGraph := do
   let aneProg ← graphSpecToAne spec
-  let (finalAne, cm) ← compileAneProgram aneProg spec.stripMode
+  let (finalAne, cm) ← compileAneProgram aneProg spec.stripMode true spec.strictVerified
   pure (compiledMachineToGraph cm (some finalAne))
 
 end Vane.Graph

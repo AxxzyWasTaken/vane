@@ -44,6 +44,7 @@ structure LayoutSelectOptions where
   allowViewOps : Bool := true
   outputNames : Array String := #[]
   donations : Array (Nat × Nat) := #[]
+  strictVerified : Bool := false
   deriving BEq, Inhabited
 
 /-- Compute right-aligned ONNX numpy-style broadcast shape of `a` and `b`. -/
@@ -1385,9 +1386,10 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
   }
 
 /-- Finalize `lowerCoreToAne` by running the Option A CoreIR → AneProgram translation validator. -/
-def finalizeLowerCoreToAne (g : SSAGraph CoreOp) (prog : AneProgram) :
+def finalizeLowerCoreToAne (g : SSAGraph CoreOp) (prog : AneProgram)
+    (strict : Bool := false) :
     Except String AneProgram := do
-  Vane.Backend.ValidateCoreToAne.validateCoreToAne g prog
+  Vane.Backend.ValidateCoreToAne.validateCoreToAne g prog strict
   pure prog
 
 /-- Lower a validated rank-N `SSAGraph CoreOp` into a 4D `[1, C, H, W]` value-semantic
@@ -1395,6 +1397,6 @@ def finalizeLowerCoreToAne (g : SSAGraph CoreOp) (prog : AneProgram) :
 def lowerCoreToAne (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     Except String AneProgram := do
   let prog ← lowerCoreToAneRaw g opts
-  finalizeLowerCoreToAne g prog
+  finalizeLowerCoreToAne g prog opts.strictVerified
 
 end Vane.Backend.LayoutSelect

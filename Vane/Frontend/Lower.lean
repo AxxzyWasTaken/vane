@@ -101,6 +101,8 @@ structure LowerOptions where
   allowViewOps : Bool := true
   /-- Optional post-training weight quantization format (`int8`, `int4`, `pal4`, `pal2`). -/
   quantize : Option QuantFormat := none
+  /-- Fail closed unless end-to-end formally verified CoreIR → AneIR → HWX validators succeed. -/
+  strictVerified : Bool := false
   deriving BEq, Inhabited
 
 /-- Summary statistics and diagnostics produced by `lowerOnnx`. -/
@@ -2014,6 +2016,7 @@ private def lowerOnnxInternal (model : OnnxModel) (opts : LowerOptions := {})
     placement := opts.placement
     allowViewOps := opts.allowViewOps
     outputNames := outNames
+    strictVerified := opts.strictVerified
   }
 
   -- Validate lowered output ONNX shapes against declared static output dimensions for ALL outputs.
@@ -2102,7 +2105,7 @@ def lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String Lo
     Supports both single-output and multi-output (`1..3` outputs) ONNX models natively! -/
 def compileOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String CompiledOnnx := do
   let lowered ← lowerOnnxInternal model opts false
-  let (finalAne, cm) ← compileAneProgram lowered.aneProgram opts.stripMode
+  let (finalAne, cm) ← compileAneProgram lowered.aneProgram opts.stripMode true opts.strictVerified
   let compiled := compiledMachineToGraph cm (some finalAne)
   pure {
     lowered := lowered

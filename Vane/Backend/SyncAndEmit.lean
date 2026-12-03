@@ -2047,19 +2047,34 @@ private def chooseAutoStripHeightExact
   return best?.map fun (h, _, _) => h
 
 /-- Finalize `compileAneProgram` by running the single-task PE / standalone NE activation
-    validators (`total == 1`), the unstripped multi-task DAG validator (`total == nodes.size`),
-    and the spatially H-stripped multi-task DAG validator (`stripAxis == 2`, `stripCount > 1`,
-    `total == stripCount * nodes.size`) against the caller's input program `aneIn`. -/
-def finalizeAneCompile (aneIn aneOut : AneProgram) (cm : CompiledMachineProgram) :
+    validators (`total == 1`), the unstripped multi-task DAG validator, and the spatially
+    H-stripped multi-task DAG validator (`stripAxis == 2`, `stripCount > 1`,
+    `total == stripCount * nodes.size`) against the caller's input program `aneIn`.
+    When `strictVerified = true`, compilation fails closed unless `aneIn.donations.isEmpty`
+    and either `validateDagHwx` (for `stripCount == 1`) or `validateStripDagHwx`
+    (for H-stripped cascades) succeeds with `strict = true`. -/
+def finalizeAneCompile (aneIn aneOut : AneProgram) (cm : CompiledMachineProgram)
+    (strictVerified : Bool := false) :
     Except String (AneProgram × CompiledMachineProgram) := do
   if cm.verifySummary.total == 1 then
     Vane.Backend.ValidatePe.validateSinglePeHwx aneIn cm.hwx cm.info
     Vane.Backend.ValidateNeAct.validateSingleNeActHwx aneIn cm.hwx cm.info
-  if cm.verifySummary.total == aneIn.graph.nodes.size then
-    Vane.Backend.ValidateDag.validateDagHwx aneIn cm.hwx cm.info
-  else if aneOut.stripAxis == 2 && aneOut.stripCount > 1 &&
-          cm.verifySummary.total == aneOut.stripCount * aneIn.graph.nodes.size then
-    Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn aneOut cm.hwx cm.info
+  if strictVerified then
+    if !aneIn.donations.isEmpty then
+      throw "strict-verified: buffer donations are not supported"
+    if aneOut.stripCount == 1 then
+      Vane.Backend.ValidateDag.validateDagHwx aneIn cm.hwx cm.info true
+    else if aneOut.stripAxis == 2 && aneOut.stripCount > 1 &&
+            cm.verifySummary.total == aneOut.stripCount * aneIn.graph.nodes.size then
+      Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn aneOut cm.hwx cm.info true
+    else
+      throw s!"strict-verified: unsupported strip/task configuration (stripAxis={aneOut.stripAxis}, stripCount={aneOut.stripCount}, total={cm.verifySummary.total}, nodes={aneIn.graph.nodes.size})"
+  else
+    if cm.verifySummary.total == aneIn.graph.nodes.size then
+      Vane.Backend.ValidateDag.validateDagHwx aneIn cm.hwx cm.info false
+    else if aneOut.stripAxis == 2 && aneOut.stripCount > 1 &&
+            cm.verifySummary.total == aneOut.stripCount * aneIn.graph.nodes.size then
+      Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn aneOut cm.hwx cm.info false
   pure (aneOut, cm)
 
 /-- Run the complete L2 → L3 → L4 backend pipeline:
@@ -2069,14 +2084,15 @@ def finalizeAneCompile (aneIn aneOut : AneProgram) (cm : CompiledMachineProgram)
 def compileAneProgram
     (aneIn : AneProgram)
     (stripMode : StripMode := .off)
-    (allowSequenceWStrip : Bool := true) : Except String (AneProgram × CompiledMachineProgram) := do
+    (allowSequenceWStrip : Bool := true)
+    (strictVerified : Bool := false) : Except String (AneProgram × CompiledMachineProgram) := do
   let aneSplit ← Vane.Backend.ChannelSplit.channelSplitPass aneIn
 
   match stripMode with
   | .off =>
     let mp ← Vane.Backend.MemoryPlan.planMemory aneSplit
     let cm ← syncAndEmit mp
-    finalizeAneCompile aneIn aneSplit cm
+    finalizeAneCompile aneIn aneSplit cm strictVerified
 
   | .fixed hOut =>
     let aneCasc ← Vane.Backend.Cascade.cascadePass aneSplit {
@@ -2085,7 +2101,7 @@ def compileAneProgram
     }
     let mp ← Vane.Backend.MemoryPlan.planMemory aneCasc
     let cm ← syncAndEmit mp
-    finalizeAneCompile aneIn aneCasc cm
+    finalizeAneCompile aneIn aneCasc cm strictVerified
 
   | .auto =>
     -- 1. If unstripped already fits 100% in L2 (0 B DRAM scratch), keep it unstripped.
@@ -2093,7 +2109,7 @@ def compileAneProgram
     if let .ok mp := unstrippedMpRes then
       if mp.scratchBytes == 0 then
         let cm ← syncAndEmit mp
-        return ← finalizeAneCompile aneIn aneSplit cm
+        return ← finalizeAneCompile aneIn aneSplit cm strictVerified
 
     -- 2. Try automatic spatial H-strip rolling L2 cascade if eligible.
     match Vane.Backend.Cascade.checkHStripEligible aneSplit with
@@ -2122,7 +2138,7 @@ def compileAneProgram
               else
                 throw msg
           if let some res := result? then
-            return ← finalizeAneCompile aneIn res.1 res.2
+            return ← finalizeAneCompile aneIn res.1 res.2 strictVerified
     | .error _ =>
       -- 3. Try W/sequence stripping for `H = 1, W = seq_len` blocks when enabled.
       if allowSequenceWStrip then
@@ -2132,11 +2148,11 @@ def compileAneProgram
           if wCasc.stripCount > 1 then
             if let .ok mp := Vane.Backend.MemoryPlan.planMemory wCasc then
               if let .ok cm := syncAndEmit mp then
-                return ← finalizeAneCompile aneIn wCasc cm
+                return ← finalizeAneCompile aneIn wCasc cm strictVerified
 
     -- 4. Fallback: emit unstripped with selective L2 <-> DRAM BAR 3 spilling!
     let mp ← unstrippedMpRes
     let cm ← syncAndEmit mp
-    finalizeAneCompile aneIn aneSplit cm
+    finalizeAneCompile aneIn aneSplit cm strictVerified
 
 end Vane.Backend.SyncAndEmit

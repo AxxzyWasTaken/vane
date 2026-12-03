@@ -489,7 +489,7 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
           { nd with outputs := #[(nd.outputs[0]!.1, mkTy 4 4 8)] }
       }
     }
-    expectValidateRejected "wrong-out-shape" "not a modelled fp16 PE/NE-Act DAG" gBcast aneBadOutShape
+    expectValidateRejected "wrong-out-shape" "not a modelled fp16 PE/NE-Act/Conv/Pool/C-View DAG" gBcast aneBadOutShape
 
     -- (g) Mismatched input count
     expectValidateRejected "input-count-mismatch" "input count mismatch" gSub aneNeg
@@ -520,7 +520,7 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
         nodes := aneNeg.graph.nodes.map fun nd => { nd with op := .neAct (.act (.lut .sigmoid)) none 1 }
       }
     }
-    expectValidateRejected "out-of-scope-op" "not a modelled fp16 PE/NE-Act DAG" gNeg aneOutOfScope
+    expectValidateRejected "out-of-scope-op" "not a modelled fp16 PE/NE-Act/Conv/Pool/C-View DAG" gNeg aneOutOfScope
 
     -- (j) Non-fp16 dtype injected on AneProgram input and on AneProgram node output
     let aneF32In : AneProgram := {
@@ -530,7 +530,7 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
         inputs := #[(0, "x", mkTy 4 3 8 .f32)]
       }
     }
-    expectValidateRejected "non-fp16-input" "not a modelled fp16 PE/NE-Act DAG" gNeg aneF32In
+    expectValidateRejected "non-fp16-input" "not a modelled fp16 PE/NE-Act/Conv/Pool/C-View DAG" gNeg aneF32In
 
     let aneF32Out : AneProgram := {
       aneNeg with
@@ -540,12 +540,12 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
           { nd with outputs := #[(nd.outputs[0]!.1, mkTy 4 3 8 .f32)] }
       }
     }
-    expectValidateRejected "non-fp16-output" "not a modelled fp16 PE/NE-Act DAG" gNeg aneF32Out
+    expectValidateRejected "non-fp16-output" "not a modelled fp16 PE/NE-Act/Conv/Pool/C-View DAG" gNeg aneF32Out
 
     -- (k) Non-empty donations on in-scope `CoreDagGraph` rejected by `lowerCoreToAne`
     match lowerCoreToAne gNeg { donations := #[(0, 0)] } with
     | .ok _ => throw "donations-in-scope: expected rejection, got .ok"
-    | .error msg => checkContains "donations-in-scope" msg "not a modelled fp16 PE/NE-Act DAG"
+    | .error msg => checkContains "donations-in-scope" msg "not a modelled fp16 PE/NE-Act/Conv/Pool/C-View DAG"
   ))
 
   -- 8. Positive: live duplicate nodes, identical-lowering CoreOps, direct dead-before-live without dce,

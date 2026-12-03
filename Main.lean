@@ -57,10 +57,10 @@ private def usage : String :=
   "                      --h <H> --w <W> --c <C> --axes <w|h|c|hw|cw|ch|chw> [--eps F] --out-dir <dir>\n" ++
   "  vane compile-view --target <h16|h17> --op <transpose|slice|concat|split|reshape> [op flags] --out-dir <dir>\n" ++
   "  vane compile-matmul --target <h16|h17> [--b <B>] --m <M> --k <K> --n <N> [--transpose-a] [--transpose-b] [--scale <F>] --out-dir <dir>\n" ++
-  "  vane compile-graph --spec <graph.json> [--strip-height <off|auto|N>] [--dump-ir[=ane|machine|all]] --out-dir <dir>\n" ++
+  "  vane compile-graph --spec <graph.json> [--strip-height <off|auto|N>] [--strict-verified] [--dump-ir[=ane|machine|all]] --out-dir <dir>\n" ++
   "  vane compile-onnx --target <h16|h17> --model <path> [--safetensors <path>] [--input-shape NAME=C,H,W]...\n" ++
   "                    [--placement auto|l2|dram] [--strip-height <off|auto|N>] [--no-fuse]\n" ++
-  "                    [--allow-view-ops=true|false] [--quantize <int8|int4|pal4|pal2>]\n" ++
+  "                    [--allow-view-ops=true|false] [--quantize <int8|int4|pal4|pal2>] [--strict-verified]\n" ++
   "                    [--dump-ir[=high|core|ane|machine|all]] [--emit-graph-dir <dir>] --out-dir <dir>\n" ++
   "  vane inspect-safetensors --file <path> [--export-dir <dir>] [--strict] [--json]\n" ++
   "  vane sim-hwx --hwx <program.hwx> --input <input.bin> [--input <input2.bin>] --out <out.bin>\n"
@@ -2670,6 +2670,7 @@ private def cmdCompileGraph (args : List String) : IO UInt32 := do
   let mut specPath : Option String := none
   let mut outDir : Option String := none
   let mut stripFlag : Option StripMode := none
+  let mut strictVerified : Bool := false
   let mut dumpIrMode : Option String := none
   let mut rest := args
   while !rest.isEmpty do
@@ -2689,6 +2690,8 @@ private def cmdCompileGraph (args : List String) : IO UInt32 := do
         | some m => stripFlag := some m; rest := tl'
         | none => IO.eprintln s!"error: invalid --strip-height '{v}' (expected off, auto, or positive integer)"; return 1
       | .error e => IO.eprintln s!"error: {e}"; return 1
+    | "--strict-verified" :: tl =>
+      strictVerified := true; rest := tl
     | "--dump-ir" :: tl =>
       dumpIrMode := some "all"; rest := tl
     | "--dump-ir=ane" :: tl =>
@@ -3189,6 +3192,7 @@ private def cmdCompileGraph (args : List String) : IO UInt32 := do
     defaultPlacement := defaultPlacement
     stripMode := stripMode
     outputs := graphOutputs
+    strictVerified := strictVerified
   }
 
   let compiled ← match compileGraph graphSpec with
@@ -3240,6 +3244,7 @@ private def cmdCompileOnnx (args : List String) : IO UInt32 := do
   let mut noFuse : Bool := false
   let mut allowViewOps : Bool := true
   let mut quantizeFmt : Option QuantFormat := none
+  let mut strictVerified : Bool := false
   let mut dumpIrMode : Option String := none
   let mut emitGraphDirPath : Option String := none
   let mut outDir : Option String := none
@@ -3282,6 +3287,8 @@ private def cmdCompileOnnx (args : List String) : IO UInt32 := do
       | .error e => IO.eprintln s!"error: {e}"; return 1
     | "--no-fuse" :: tl =>
       noFuse := true; rest := tl
+    | "--strict-verified" :: tl =>
+      strictVerified := true; rest := tl
     | "--quantize" :: tl =>
       match requireArgValue "--quantize" tl with
       | .ok (v, tl') =>
@@ -3376,6 +3383,7 @@ private def cmdCompileOnnx (args : List String) : IO UInt32 := do
       noFuse := noFuse
       allowViewOps := allowViewOps
       quantize := quantizeFmt
+      strictVerified := strictVerified
     } with
     | .ok r => pure r
     | .error e => IO.eprintln s!"error: compile-onnx failed: {e}"; return 1
