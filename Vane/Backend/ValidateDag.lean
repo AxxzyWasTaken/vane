@@ -46,14 +46,26 @@ open Vane.Spec.Machine
 open Vane.Backend.ValidatePe
 open Vane.Backend.ValidateNeAct
 
-/-- Symbolic live region map associating each live `ValueId` with its hardware `MemRegion` and dims. -/
-abbrev LiveLocMap := List (ValueId × Machine.MemRegion × TensorDims)
+/-- Symbolic live region map associating each live `ValueId` with its hardware `MemRegion`,
+    3D dimensions, and `isNormed` flag (`true` iff every element in the tensor is already a
+    fixed point of `neNorm`). -/
+abbrev LiveLocMap := List (ValueId × Machine.MemRegion × TensorDims × Bool)
 
-/-- Look up the live `MemRegion` and dimensions bound to `v`. -/
-def lookupLoc (loc : LiveLocMap) (v : ValueId) : Option (Machine.MemRegion × TensorDims) :=
+/-- Look up the live `MemRegion`, dimensions, and `isNormed` flag bound to `v`. -/
+def lookupLoc (loc : LiveLocMap) (v : ValueId) : Option (Machine.MemRegion × TensorDims × Bool) :=
   match loc with
   | [] => none
-  | (k, reg, d) :: rest => if k == v then some (reg, d) else lookupLoc rest v
+  | (k, reg, d, normed) :: rest => if k == v then some (reg, d, normed) else lookupLoc rest v
+
+/-- Two `MemRegion`s address identical element offsets across `d.c × d.h × d.w`:
+    matching `target`, `layout`, `base`, matching `rowStride` when `d.h > 1`, and
+    matching `chanStride` when `d.c > 1`. -/
+def memRegionEquiv (d : TensorDims) (a b : Machine.MemRegion) : Bool :=
+  a.target == b.target &&
+  a.port.layout == b.port.layout &&
+  a.port.base == b.port.base &&
+  (d.h == 1 || a.port.rowStride == b.port.rowStride) &&
+  (d.c == 1 || a.port.chanStride == b.port.chanStride)
 
 /-- Expected `MemRegion` for an input surface of shape `d`. -/
 def inputSurfRegion (s : ValidatedSurface) (d : TensorDims) : Machine.MemRegion := {
@@ -68,14 +80,14 @@ def outputSurfRegion (s : ValidatedSurface) (d : TensorDims) : Machine.MemRegion
 }
 
 /-- Build the initial `LiveLocMap` from validated HWX input surfaces and `desc.inputs`, verifying
-    exact surface spans along the way. -/
+    exact surface spans along the way (`isNormed = false` for raw graph inputs). -/
 def initDagLoc : List ValidatedSurface → List DagAneInput → Except String LiveLocMap
   | [], [] => .ok []
   | s :: ss, inp :: inps => do
     guardOk (s.span.toNat == surfSpan inp.dims)
       s!"DAG validator: input surface '{s.shortName}' span {s.span.toNat} != expected {surfSpan inp.dims}"
     let rest ← initDagLoc ss inps
-    pure ((inp.id, inputSurfRegion s inp.dims, inp.dims) :: rest)
+    pure ((inp.id, inputSurfRegion s inp.dims, inp.dims, false) :: rest)
   | _, _ => .error "DAG validator: input surface count mismatch"
 
 /-- Last task index that reads `v`, or `totalTasks` if `v == outId`. Used to prune dead bindings
@@ -113,7 +125,7 @@ def regionDisjointFromWrite (resReg : Machine.MemRegion) (resDims : TensorDims)
 def checkDisjointAll (resReg : Machine.MemRegion) (resDims : TensorDims) (taskId : Nat) :
     LiveLocMap → Except String Unit
   | [] => .ok ()
-  | (v, liveReg, liveDims) :: rest => do
+  | (v, liveReg, liveDims, _) :: rest => do
     guardOk (regionDisjointFromWrite resReg resDims liveReg liveDims)
       s!"DAG validator (task {taskId}): result region overlaps live value {v}"
     checkDisjointAll resReg resDims taskId rest
@@ -131,7 +143,7 @@ def checkStagesDisjointRange (liveRange : Machine.L2Range) (v : ValueId) (taskId
 def checkStageDisjointAll (stages : List Machine.L2Range) (taskId : Nat) :
     LiveLocMap → Except String Unit
   | [] => .ok ()
-  | (v, liveReg, liveDims) :: rest => do
+  | (v, liveReg, liveDims, _) :: rest => do
     match liveReg.target with
     | .l2 =>
       let liveRange : Machine.L2Range := {
@@ -159,7 +171,7 @@ def validateDagOneSrc (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array Dec
     regSrc1Base regSrc1ChanStride regSrc1RowStride
     regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
     c h w "source port"
-  guardOk (decide (src = expSrc))
+  guardOk (memRegionEquiv dims src expSrc)
     s!"DAG validator (task {taskId}): source port region mismatch"
   let dst ← Machine.decodeResMemPort info ws c h w "result port"
   guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
@@ -206,9 +218,9 @@ def validateDagTwoSrc (info : HwxInfo) (out0 : ValidatedSurface) (ws : Array Dec
     regSrc2Base regSrc2ChanStride regSrc2RowStride
     regSrc2Fmt regSrc2BaseLo regSrc2BaseHi regSrc2DmaRowStride regSrc2DmaPlaneStride
     c2 h2 w2 "source 2 port"
-  guardOk (decide (src1 = expReg1))
+  guardOk (memRegionEquiv hw1 src1 expReg1)
     s!"DAG validator (task {taskId}): source 1 port region mismatch"
-  guardOk (decide (src2 = expReg2))
+  guardOk (memRegionEquiv hw2 src2 expReg2)
     s!"DAG validator (task {taskId}): source 2 port region mismatch"
   let dst ← Machine.decodeResMemPort info ws c h w "result port"
   guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
@@ -310,7 +322,7 @@ def validateDagNeConv (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurfac
     regSrc1Base regSrc1ChanStride regSrc1RowStride
     regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
     cin hin win "source port"
-  guardOk (decide (src = expSrc))
+  guardOk (memRegionEquiv { c := cin, h := hin, w := win } src expSrc)
     s!"DAG validator (task {taskId}): NE conv source port region mismatch"
   guardOk (match src.target with | .l2 => hin == inDims.h && win == inDims.w | _ => true)
     s!"DAG validator (task {taskId}): L2-resident NE conv source cannot be cropped"
@@ -324,15 +336,146 @@ def validateDagNeConv (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurfac
   Machine.checkIntraTaskL2 (Machine.neConvL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
   pure (dst, srcStage?.toList ++ dstStage?.toList)
 
+/-- Validate a PE 2D window pooling task (`.pePool`). -/
+def validateDagPePool (info : HwxInfo) (out0 : ValidatedSurface) (taskId : Nat)
+    (ws : Array DecodedWrite) (inDims outDims : TensorDims)
+    (kh kw sy sx pt pl : Nat) (kind : Machine.PePoolKind) (expSrc : Machine.MemRegion) :
+    Except String (Machine.MemRegion × List Machine.L2Range) := do
+  requireNone (ws.find? (fun w => !Machine.pePoolRegs.contains w.byteAddr)) fun w =>
+    s!"DAG validator (task {taskId}): register {toHex w.byteAddr} outside allowed PE pool register set"
+  let (cin, hin, win, cout, hout, wout) ← Machine.decodePePoolDims ws
+  let expHin := min inDims.h ((outDims.h - 1) * sy + kh - pt)
+  let expWin := min inDims.w ((outDims.w - 1) * sx + kw - pl)
+  guardOk (cin == inDims.c && hin == expHin && win == expWin &&
+      cout == outDims.c && hout == outDims.h && wout == outDims.w)
+    s!"DAG validator (task {taskId}): PE pool dims ({cin}x{hin}x{win} -> {cout}x{hout}x{wout}) != expected ({inDims.c}x{expHin}x{expWin} -> {outDims.c}x{outDims.h}x{outDims.w})"
+  let tgtCfg ← Machine.reg ws regTargetCfg "targetCfg"
+  guardOk (tgtCfg == 0)
+    s!"DAG validator (task {taskId}): PE pool targetCfg != 0"
+  let peComW ← Machine.reg ws regPeCommon "peCommon"
+  let mode ← decodeFieldChecked peCommonLayout peComW "mode"
+  guardOk (mode == peCommonPoolValue)
+    s!"DAG validator (task {taskId}): PE pool peCommon mode != 0x10"
+  let (dkh, dkw, dsy, dsx, dpt, dpl) ← Machine.decodePoolConvCfg ws 5 5 "PE pool"
+  guardOk (dkh == kh && dkw == kw && dsy == sy && dsx == sx && dpt == pt && dpl == pl)
+    s!"DAG validator (task {taskId}): PE pool convCfg mismatch"
+  let th ← Machine.decodeTh ws hout
+  checkDisabledSrc2 ws
+  let dKind ← Machine.decodePePoolKind ws
+  guardOk (dKind == kind)
+    s!"DAG validator (task {taskId}): PE pool kind mismatch (got {repr dKind}, expected {repr kind})"
+  let src ← Machine.decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+    regSrc1Base regSrc1ChanStride regSrc1RowStride
+    regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+    cin hin win "source port"
+  guardOk (memRegionEquiv { c := cin, h := hin, w := win } src expSrc)
+    s!"DAG validator (task {taskId}): PE pool source port region mismatch"
+  guardOk (match src.target with | .l2 => hin == inDims.h && win == inDims.w | _ => true)
+    s!"DAG validator (task {taskId}): L2-resident PE pool source cannot be cropped"
+  let dst ← Machine.decodeResMemPort info ws cout hout wout "result port"
+  guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
+    s!"DAG validator (task {taskId}): PE pool result port targets unknown output surface"
+  Machine.checkSrcDstDisjoint src cin hin win dst cout hout wout "PE pool task"
+  let srcStage? ← Machine.decodePoolSrcStage ws false src hin kh sy pt hout th "source port"
+  let dstStage? ← Machine.decodeResStage ws false dst cout wout th "result port"
+  Machine.checkIntraTaskL2 (Machine.poolL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
+  pure (dst, srcStage?.toList ++ dstStage?.toList)
+
+/-- Validate a weightless NE 2D window pooling task (`.nePool`). -/
+def validateDagNePool (info : HwxInfo) (out0 : ValidatedSurface) (taskId : Nat)
+    (ws : Array DecodedWrite) (inDims outDims : TensorDims)
+    (kh kw sy sx pt pl : Nat) (kind : Machine.NePoolKind) (expSrc : Machine.MemRegion) :
+    Except String (Machine.MemRegion × List Machine.L2Range) := do
+  requireNone (ws.find? (fun w => !Machine.nePoolRegs.contains w.byteAddr)) fun w =>
+    s!"DAG validator (task {taskId}): register {toHex w.byteAddr} outside allowed NE pool register set"
+  let (cin, hin, win, cout, hout, wout) ← Machine.decodePePoolDims ws
+  let expHin := min inDims.h ((outDims.h - 1) * sy + kh - pt)
+  let expWin := min inDims.w ((outDims.w - 1) * sx + kw - pl)
+  guardOk (cin == inDims.c && hin == expHin && win == expWin &&
+      cout == outDims.c && hout == outDims.h && wout == outDims.w)
+    s!"DAG validator (task {taskId}): NE pool dims ({cin}x{hin}x{win} -> {cout}x{hout}x{wout}) != expected ({inDims.c}x{expHin}x{expWin} -> {outDims.c}x{outDims.h}x{outDims.w})"
+  let (dkh, dkw, dsy, dsx, dpt, dpl) ← Machine.decodePoolConvCfg ws 15 8 "NE pool"
+  guardOk (dkh == kh && dkw == kw && dsy == sy && dsx == sx && dpt == pt && dpl == pl)
+    s!"DAG validator (task {taskId}): NE pool convCfg mismatch"
+  let dwWord ← Machine.reg ws regDwGroups "dwGroups"
+  let pgi ← decodeFieldChecked dwGroupsLayout dwWord "perGroupIn"
+  guardOk (pgi == 1)
+    s!"DAG validator (task {taskId}): NE pool dwGroups perGroupIn != 1"
+  let neComWord ← Machine.reg ws regNeCommon "neCommon"
+  let nKind ← decodeFieldChecked neCommonLayout neComWord "kind"
+  let wide3x3 ← decodeFieldChecked neCommonLayout neComWord "wide3x3"
+  guardOk (nKind == 0 && wide3x3 == 0)
+    s!"DAG validator (task {taskId}): NE pool neCommon kind != 0 or wide3x3 != 0"
+  let neTileWord ← Machine.reg ws regNeTile "neTile"
+  let ocg ← decodeFieldChecked neTileLayout neTileWord "ocg"
+  guardOk (ocg == 3)
+    s!"DAG validator (task {taskId}): NE pool neTile ocg != 3"
+  let th ← Machine.decodeTh ws hout
+  checkDisabledSrc2 ws
+  let dKind ← Machine.decodeNePoolKind ws
+  guardOk (dKind == kind)
+    s!"DAG validator (task {taskId}): NE pool kind mismatch (got {repr dKind}, expected {repr kind})"
+  let src ← Machine.decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+    regSrc1Base regSrc1ChanStride regSrc1RowStride
+    regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+    cin hin win "source port"
+  guardOk (memRegionEquiv { c := cin, h := hin, w := win } src expSrc)
+    s!"DAG validator (task {taskId}): NE pool source port region mismatch"
+  guardOk (match src.target with | .l2 => hin == inDims.h && win == inDims.w | _ => true)
+    s!"DAG validator (task {taskId}): L2-resident NE pool source cannot be cropped"
+  let dst ← Machine.decodeResMemPort info ws cout hout wout "result port"
+  guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
+    s!"DAG validator (task {taskId}): NE pool result port targets unknown output surface"
+  Machine.checkSrcDstDisjoint src cin hin win dst cout hout wout "NE pool task"
+  let srcStage? ← Machine.decodePoolSrcStage ws true src hin kh sy pt hout th "source port"
+  let dstStage? ← Machine.decodeResStage ws true dst cout wout th "result port"
+  Machine.checkIntraTaskL2 (Machine.poolL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
+  pure (dst, srcStage?.toList ++ dstStage?.toList)
+
+/-- Validate a standalone `.neView` / `.neAct` plain copy task (applying `neNorm`) reading `expSrc`. -/
+def validateDagViewCopy (info : HwxInfo) (out0 : ValidatedSurface) (task : DecodedTask)
+    (dims : TensorDims) (expSrc : Machine.MemRegion) (taskId : Nat) :
+    Except String (Machine.MemRegion × List Machine.L2Range) := do
+  let ws := task.writes
+  guardOk (decide (ws.map (·.byteAddr)).toList.Nodup)
+    s!"DAG validator (task {taskId}): duplicate register write"
+  guardOk (classifyTask task == .neView || classifyTask task == .neAct)
+    s!"DAG validator (task {taskId}): expected NE view/copy task"
+  let dwWord ← Machine.reg ws regDwGroups "dwGroups"
+  let perGroupIn ← decodeFieldChecked dwGroupsLayout dwWord "perGroupIn"
+  guardOk (perGroupIn == 1)
+    s!"DAG validator (task {taskId}): expected dwGroups perGroupIn = 1"
+  let neComWord ← Machine.reg ws regNeCommon "neCommon"
+  let kind ← decodeFieldChecked neCommonLayout neComWord "kind"
+  let wide3x3 ← decodeFieldChecked neCommonLayout neComWord "wide3x3"
+  guardOk (kind == 0 && wide3x3 == 0)
+    s!"DAG validator (task {taskId}): expected neCommon kind=0, wide3x3=0"
+  let neTileWord ← Machine.reg ws regNeTile "neTile"
+  let ocg ← decodeFieldChecked neTileLayout neTileWord "ocg"
+  guardOk (ocg == 0)
+    s!"DAG validator (task {taskId}): expected neTile ocg = 0"
+  let neOpWord ← Machine.reg ws regNeOp "neOp"
+  let noShift ← decodeFieldChecked neActOpLayout neOpWord "noShift"
+  let relu ← decodeFieldChecked neActOpLayout neOpWord "relu"
+  let lut ← decodeFieldChecked neActOpLayout neOpWord "lut"
+  guardOk (noShift == 1 && lut == 0 && relu == 0)
+    s!"DAG validator (task {taskId}): expected plain NE view copy (noShift=1, lut=0, relu=0)"
+  let neScaleWord ← Machine.reg ws regNeScale "neScale"
+  let scaleVal ← decodeFieldChecked neScaleLayout neScaleWord "val"
+  guardOk (scaleVal == fp16OneBits)
+    s!"DAG validator (task {taskId}): expected neScale = 1.0"
+  validateDagOneSrc info out0 ws Machine.neActRegs true dims expSrc taskId
+
 /-- Validate the op, registers, ports, LUT/kernel (if any), and DMA L2 staging ranges of one
-    `(nd, task)` pair, returning the decoded result `MemRegion` and DMA staging ranges. -/
+    single-task `(nd, task)` pair (`.unary`, `.binary`, `.neConv`, `.pePool`, `.nePool`),
+    returning the decoded result `MemRegion` and DMA staging ranges. -/
 def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
     (totalTasks taskId : Nat) (nd : DagAneNode) (task : DecodedTask) (loc : LiveLocMap) :
     Except String (Machine.MemRegion × List Machine.L2Range) := do
   let ws := task.writes
   match nd with
   | .unary inId _ dims op =>
-    let (srcReg, srcDims) ← requireSome (lookupLoc loc inId)
+    let (srcReg, srcDims, _) ← requireSome (lookupLoc loc inId)
       s!"DAG validator (task {taskId}): input value {inId} is not live"
     guardOk (decide (srcDims = dims))
       s!"DAG validator (task {taskId}): input value {inId} dims mismatch"
@@ -419,9 +562,9 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
           s!"DAG validator (task {taskId}): decoded PWL LUT {repr pwl} != expected {repr expPwl}"
         validateDagOneSrc info out0 ws Machine.neActLutRegs true dims srcReg taskId
   | .binary xId zId _ xDims zDims outDims binOp rev =>
-    let (xReg, xD) ← requireSome (lookupLoc loc xId)
+    let (xReg, xD, _) ← requireSome (lookupLoc loc xId)
       s!"DAG validator (task {taskId}): input value {xId} is not live"
-    let (zReg, zD) ← requireSome (lookupLoc loc zId)
+    let (zReg, zD, _) ← requireSome (lookupLoc loc zId)
       s!"DAG validator (task {taskId}): input value {zId} is not live"
     guardOk (decide (xD = xDims ∧ zD = zDims))
       s!"DAG validator (task {taskId}): binary input dims mismatch"
@@ -433,7 +576,7 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
       s!"DAG validator (task {taskId}): expected two-source PE mode, got {toHex mode.toNat}"
     validateDagTwoSrc info out0 ws binOp rev xDims zDims outDims xReg zReg taskId
   | .neConv inId _ inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
-    let (srcReg, srcD) ← requireSome (lookupLoc loc inId)
+    let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
       s!"DAG validator (task {taskId}): input value {inId} is not live"
     guardOk (decide (srcD = inDims))
       s!"DAG validator (task {taskId}): NE conv input value {inId} dims mismatch"
@@ -441,43 +584,270 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
       s!"DAG validator (task {taskId}): expected NE conv task"
     validateDagNeConv hwx info out0 totalTasks taskId ws inDims outDims kh kw sy sx pt pl isDw
       weights bias? act srcReg
+  | .pePool inId _ inDims outDims kh kw sy sx pt pl kind =>
+    let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
+      s!"DAG validator (task {taskId}): PE pool input value {inId} is not live"
+    guardOk (decide (srcD = inDims))
+      s!"DAG validator (task {taskId}): PE pool input value {inId} dims mismatch"
+    guardOk (classifyTask task == .pePool)
+      s!"DAG validator (task {taskId}): expected PE pool task"
+    validateDagPePool info out0 taskId ws inDims outDims kh kw sy sx pt pl kind srcReg
+  | .nePool inId _ inDims outDims kh kw sy sx pt pl kind =>
+    let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
+      s!"DAG validator (task {taskId}): NE pool input value {inId} is not live"
+    guardOk (decide (srcD = inDims))
+      s!"DAG validator (task {taskId}): NE pool input value {inId} dims mismatch"
+    guardOk (classifyTask task == .nePool)
+      s!"DAG validator (task {taskId}): expected NE pool task"
+    validateDagNePool info out0 taskId ws inDims outDims kh kw sy sx pt pl kind srcReg
+  | .cSlice .. | .cConcat .. =>
+    .error s!"DAG validator (task {taskId}): internal error: cSlice/cConcat handled directly in validateDagSteps"
 
-/-- Validate one `(nd, task)` step at `taskId`, enforcing disjointness of both the result region
-    and all DMA L2 staging ranges against all currently live values (including sources whose
-    `lastUse == taskId`) before pruning dead bindings (`lastUse ≤ taskId`). -/
+/-- Validate one single-task `(nd, task)` step at `(nodeIdx, taskId)`, enforcing disjointness of
+    both the result region and all DMA L2 staging ranges against all currently live values before
+    pruning dead bindings (`lastUse ≤ nodeIdx`). Every computed single-task op outputs `isNormed = true`. -/
 def validateDagStep (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
     (totalTasks : Nat) (lastUse : ValueId → Nat)
-    (taskId : Nat) (nd : DagAneNode) (task : DecodedTask) (loc : LiveLocMap) :
+    (nodeIdx taskId : Nat) (nd : DagAneNode) (task : DecodedTask) (loc : LiveLocMap) :
     Except String LiveLocMap := do
   guardOk (decide (task.writes.map (·.byteAddr)).toList.Nodup)
     s!"DAG validator (task {taskId}): duplicate register write"
   let (dst, stages) ← validateDagNodeTask hwx info out0 totalTasks taskId nd task loc
   checkDisjointAll dst nd.outDims taskId loc
   checkStageDisjointAll stages taskId loc
-  let pruned := loc.filter fun e => lastUse e.1 > taskId
-  pure ((nd.outId, dst, nd.outDims) :: pruned)
+  let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+  pure ((nd.outId, dst, nd.outDims, true) :: pruned)
 
-/-- Validate a sequence of `(nd, task)` steps starting at `taskId`. -/
+/-- Build the canonical `.chw` subview `MemRegion` for a C-axis slice starting at `cStart`. -/
+def validateDagCSliceSubview (loc : LiveLocMap) (inId : ValueId)
+    (inDims _outDims : TensorDims) (cStart taskId : Nat) :
+    Except String (Machine.MemRegion × Bool) := do
+  let (srcReg, srcD, srcNorm) ← requireSome (lookupLoc loc inId)
+    s!"DAG validator (task {taskId}): cSlice input value {inId} is not live"
+  guardOk (decide (srcD = inDims))
+    s!"DAG validator (task {taskId}): cSlice input value {inId} dims mismatch"
+  guardOk (srcReg.port.layout == .chw)
+    s!"DAG validator (task {taskId}): cSlice source must have CHW layout"
+  guardOk (match srcReg.target with | .l2 => false | _ => true)
+    s!"DAG validator (task {taskId}): cSlice source cannot be L2-resident"
+  let canonSrc : Machine.MemRegion := {
+    target := srcReg.target
+    port := {
+      layout := .chw
+      base := srcReg.port.base
+      chanStride := surfPlane inDims
+      rowStride := surfRow inDims
+    }
+  }
+  guardOk (memRegionEquiv inDims srcReg canonSrc)
+    s!"DAG validator (task {taskId}): cSlice source strides do not match packed CHW layout"
+  let subReg : Machine.MemRegion := {
+    target := srcReg.target
+    port := {
+      layout := .chw
+      base := srcReg.port.base + cStart * surfPlane inDims
+      chanStride := surfPlane inDims
+      rowStride := surfRow inDims
+    }
+  }
+  pure (subReg, srcNorm)
+
+/-- Check that every `(v, d)` in `(inIds, inDims)` lives at contiguous `.chw` subviews
+    starting at `parentBase + cOff * surfPlane outDims` in `parentTgt ≠ .l2`, returning `allNormed`. -/
+def checkZeroCopyCConcatSlices (loc : LiveLocMap) (outDims : TensorDims)
+    (parentTgt : Machine.MemTarget) (parentBase : Nat) (taskId : Nat) :
+    Nat → List ValueId → List TensorDims → Except String Bool
+  | _, [], [] => .ok true
+  | cOff, v :: vs, d :: ds => do
+    let (reg, d', normed) ← requireSome (lookupLoc loc v)
+      s!"DAG validator (task {taskId}): zero-copy cConcat input value {v} is not live"
+    guardOk (decide (d' = d))
+      s!"DAG validator (task {taskId}): zero-copy cConcat input value {v} dims mismatch"
+    let expSub : Machine.MemRegion := {
+      target := parentTgt
+      port := {
+        layout := .chw
+        base := parentBase + cOff * surfPlane outDims
+        chanStride := surfPlane outDims
+        rowStride := surfRow outDims
+      }
+    }
+    guardOk (memRegionEquiv d reg expSub)
+      s!"DAG validator (task {taskId}): zero-copy cConcat input value {v} region mismatch"
+    let restNorm ← checkZeroCopyCConcatSlices loc outDims parentTgt parentBase taskId (cOff + d.c) vs ds
+    pure (normed && restNorm)
+  | _, _, _ => .error s!"DAG validator (task {taskId}): zero-copy cConcat input/dims length mismatch"
+
+/-- Validate a zero-copy `cConcat` (0 tasks), returning `(parentReg, allNormed)`. -/
+def validateDagZeroCopyCConcat (loc : LiveLocMap) (inIds : List ValueId)
+    (inDims : List TensorDims) (outDims : TensorDims) (taskId : Nat) :
+    Except String (Machine.MemRegion × Bool) := do
+  match inIds, inDims with
+  | v0 :: _, d0 :: _ =>
+    let (reg0, d0', _) ← requireSome (lookupLoc loc v0)
+      s!"DAG validator (task {taskId}): zero-copy cConcat input value {v0} is not live"
+    guardOk (decide (d0' = d0))
+      s!"DAG validator (task {taskId}): zero-copy cConcat first input dims mismatch"
+    guardOk (reg0.port.layout == .chw)
+      s!"DAG validator (task {taskId}): zero-copy cConcat parent must have CHW layout"
+    guardOk (match reg0.target with | .l2 => false | _ => true)
+      s!"DAG validator (task {taskId}): zero-copy cConcat parent cannot be L2-resident"
+    let allNorm ← checkZeroCopyCConcatSlices loc outDims reg0.target reg0.port.base taskId 0 inIds inDims
+    let parentReg : Machine.MemRegion := {
+      target := reg0.target
+      port := {
+        layout := .chw
+        base := reg0.port.base
+        chanStride := surfPlane outDims
+        rowStride := surfRow outDims
+      }
+    }
+    pure (parentReg, allNorm)
+  | _, _ => .error s!"DAG validator (task {taskId}): zero-copy cConcat requires >= 2 inputs"
+
+/-- Validate the remaining `.neView` copy tasks of a materialized `cConcat` starting at `(taskId, cOff)`. -/
+def validateDagMatCConcatRest (info : HwxInfo) (out0 : ValidatedSurface)
+    (loc : LiveLocMap) (outDims : TensorDims) (dstTgt : Machine.MemTarget) (dstBase : Nat) :
+    Nat → Nat → List ValueId → List TensorDims → List DecodedTask →
+    Except String (Nat × List DecodedTask)
+  | taskId, _, [], [], tasks => .ok (taskId, tasks)
+  | taskId, cOff, v :: vs, d :: ds, task :: tasks => do
+    let (srcReg, srcD, srcNorm) ← requireSome (lookupLoc loc v)
+      s!"DAG validator (task {taskId}): materialized cConcat input value {v} is not live"
+    guardOk (decide (srcD = d))
+      s!"DAG validator (task {taskId}): materialized cConcat input value {v} dims mismatch"
+    guardOk srcNorm
+      s!"DAG validator (task {taskId}): materialized cConcat requires neNorm-normalized input {v}"
+    let (dst, stages) ← validateDagViewCopy info out0 task d srcReg taskId
+    let expSubDst : Machine.MemRegion := {
+      target := dstTgt
+      port := {
+        layout := .chw
+        base := dstBase + cOff * surfPlane outDims
+        chanStride := surfPlane outDims
+        rowStride := surfRow outDims
+      }
+    }
+    guardOk (memRegionEquiv d dst expSubDst)
+      s!"DAG validator (task {taskId}): materialized cConcat slice destination mismatch"
+    checkDisjointAll dst d taskId loc
+    checkStageDisjointAll stages taskId loc
+    validateDagMatCConcatRest info out0 loc outDims dstTgt dstBase
+      (taskId + 1) (cOff + d.c) vs ds tasks
+  | taskId, _, _, _, _ =>
+    .error s!"DAG validator (task {taskId}): materialized cConcat task count mismatch"
+
+/-- Validate a materialized `cConcat` (`inIds.length` consecutive `.neView` copy tasks),
+    returning `(dstParentReg, nextTaskId, remainingTasks)`. -/
+def validateDagMatCConcat (info : HwxInfo) (out0 : ValidatedSurface)
+    (loc : LiveLocMap) (inIds : List ValueId) (inDims : List TensorDims) (outDims : TensorDims)
+    (taskId : Nat) (tasks : List DecodedTask) :
+    Except String (Machine.MemRegion × Nat × List DecodedTask) := do
+  match inIds, inDims, tasks with
+  | v0 :: vs, d0 :: ds, task0 :: tasks0 =>
+    let (srcReg0, srcD0, srcNorm0) ← requireSome (lookupLoc loc v0)
+      s!"DAG validator (task {taskId}): materialized cConcat input value {v0} is not live"
+    guardOk (decide (srcD0 = d0))
+      s!"DAG validator (task {taskId}): materialized cConcat first input dims mismatch"
+    guardOk srcNorm0
+      s!"DAG validator (task {taskId}): materialized cConcat requires neNorm-normalized input {v0}"
+    let (dst0, stages0) ← validateDagViewCopy info out0 task0 d0 srcReg0 taskId
+    guardOk (dst0.port.layout == .chw)
+      s!"DAG validator (task {taskId}): materialized cConcat destination must have CHW layout"
+    guardOk (match dst0.target with | .l2 => false | _ => true)
+      s!"DAG validator (task {taskId}): materialized cConcat destination cannot be L2-resident"
+    let parentReg : Machine.MemRegion := {
+      target := dst0.target
+      port := {
+        layout := .chw
+        base := dst0.port.base
+        chanStride := surfPlane outDims
+        rowStride := surfRow outDims
+      }
+    }
+    guardOk (memRegionEquiv d0 dst0 parentReg)
+      s!"DAG validator (task {taskId}): materialized cConcat first slice destination mismatch"
+    checkDisjointAll dst0 d0 taskId loc
+    checkStageDisjointAll stages0 taskId loc
+    let (nextTaskId, restTasks) ← validateDagMatCConcatRest info out0 loc outDims
+      dst0.target dst0.port.base (taskId + 1) d0.c vs ds tasks0
+    pure (parentReg, nextTaskId, restTasks)
+  | _, _, _ =>
+    .error s!"DAG validator (task {taskId}): materialized cConcat requires >= 2 inputs and matching tasks"
+
+/-- Validate a sequence of `DagAneNode`s against a decoded task stream (supporting variable task
+    counts for zero-copy and materialized `cSlice`/`cConcat`), tracking both `nodeIdx` (for
+    `lastUse` pruning) and `taskId` (consumed from `tasks`). -/
 def validateDagSteps (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
     (totalTasks : Nat) (lastUse : ValueId → Nat) :
-    Nat → List DagAneNode → List DecodedTask → LiveLocMap → Except String LiveLocMap
-  | _, [], [], loc => .ok loc
-  | taskId, nd :: nds, task :: tasks, loc => do
-    let loc' ← validateDagStep hwx info out0 totalTasks lastUse taskId nd task loc
-    validateDagSteps hwx info out0 totalTasks lastUse (taskId + 1) nds tasks loc'
-  | _, _, _, _ => .error "DAG validator: task/node list length mismatch"
+    Nat → Nat → List DagAneNode → List DecodedTask → LiveLocMap → Except String LiveLocMap
+  | _, _, [], [], loc => .ok loc
+  | _, taskId, [], _ :: _, _ =>
+    .error s!"DAG validator (task {taskId}): trailing tasks after final DAG node"
+  | nodeIdx, taskId, nd :: nds, tasks, loc =>
+    match nd with
+    | .cSlice inId outId inDims outDims cStart =>
+      let matRes : Except String LiveLocMap := do
+        let (subReg, srcNorm) ← validateDagCSliceSubview loc inId inDims outDims cStart taskId
+        guardOk srcNorm
+          s!"DAG validator (task {taskId}): materialized cSlice requires neNorm-normalized input {inId}"
+        match tasks with
+        | task :: restTasks =>
+          let (dst, stages) ← validateDagViewCopy info out0 task outDims subReg taskId
+          checkDisjointAll dst outDims taskId loc
+          checkStageDisjointAll stages taskId loc
+          let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+          validateDagSteps hwx info out0 totalTasks lastUse (nodeIdx + 1) (taskId + 1) nds restTasks
+            ((outId, dst, outDims, true) :: pruned)
+        | [] => .error s!"DAG validator (task {taskId}): missing task for materialized cSlice"
+      match matRes with
+      | .ok locF => .ok locF
+      | .error _ => do
+        let (subReg, srcNorm) ← validateDagCSliceSubview loc inId inDims outDims cStart taskId
+        let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+        validateDagSteps hwx info out0 totalTasks lastUse (nodeIdx + 1) taskId nds tasks
+          ((outId, subReg, outDims, srcNorm) :: pruned)
+    | .cConcat inIds outId inDims outDims =>
+      let zcRes : Except String LiveLocMap := do
+        let (parentReg, allNorm) ← validateDagZeroCopyCConcat loc inIds inDims outDims taskId
+        let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+        validateDagSteps hwx info out0 totalTasks lastUse (nodeIdx + 1) taskId nds tasks
+          ((outId, parentReg, outDims, allNorm) :: pruned)
+      match zcRes with
+      | .ok locF => .ok locF
+      | .error _ => do
+        let (parentReg, nextTaskId, restTasks) ←
+          validateDagMatCConcat info out0 loc inIds inDims outDims taskId tasks
+        let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+        validateDagSteps hwx info out0 totalTasks lastUse (nodeIdx + 1) nextTaskId nds restTasks
+          ((outId, parentReg, outDims, true) :: pruned)
+    | _ =>
+      match tasks with
+      | task :: restTasks => do
+        let loc' ← validateDagStep hwx info out0 totalTasks lastUse nodeIdx taskId nd task loc
+        validateDagSteps hwx info out0 totalTasks lastUse (nodeIdx + 1) (taskId + 1) nds restTasks loc'
+      | [] => .error s!"DAG validator (task {taskId}): ran out of decoded tasks at node {nodeIdx}"
 
-/-- Validate that `(hwx, info)` implements the multi-task PE + NE Act DAG `AneProgram` `prog`.
-    Returns `.ok ()` without checking when `prog` is outside the modelled DAG fragment. -/
-def validateDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo) : Except String Unit :=
+/-- Validate that `(hwx, info)` implements the multi-task DAG `AneProgram` `prog`.
+    When `strict = false`, returns `.ok ()` without checking when `prog` is outside the modelled
+    DAG fragment. When `strict = true`, fails closed whenever `extractDagAne? prog = none`. -/
+def validateDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
+    (strict : Bool := false) : Except String Unit :=
   match extractDagAne? prog with
-  | none => .ok ()
+  | none =>
+    if strict then
+      .error "DAG validator (strict): AneProgram is outside the formally verified fp16 DAG subset"
+    else
+      .ok ()
   | some desc => do
     let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
     let tasks ← decodeTaskStream info.target text
     guardOk (tasks.size >= 1) "DAG validator: program has no tasks"
-    guardOk (tasks.size == desc.nodes.size)
-      s!"DAG validator: expected {desc.nodes.size} tasks, got {tasks.size}"
+    let hasVarTaskNode := desc.nodes.any fun nd =>
+      match nd with | .cSlice .. | .cConcat .. => true | _ => false
+    if !hasVarTaskNode then
+      guardOk (tasks.size == desc.nodes.size)
+        s!"DAG validator: expected {desc.nodes.size} tasks, got {tasks.size}"
     let ins := info.surfaces.filter (·.direction == .input)
     let outs := info.surfaces.filter (·.direction == .output)
     guardOk (ins.size == desc.inputs.size)
@@ -490,14 +860,14 @@ def validateDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo) : Exce
       "DAG validator: duplicate output surface VM address"
     let out0 ← requireSome outs[0]? "DAG validator: missing output surface 0"
     let loc0 ← initDagLoc ins.toList desc.inputs.toList
-    let lastUse := lastUseOf desc.nodes.toList desc.outId tasks.size
-    let locFinal ← validateDagSteps hwx info out0 tasks.size lastUse 0
+    let lastUse := lastUseOf desc.nodes.toList desc.outId desc.nodes.size
+    let locFinal ← validateDagSteps hwx info out0 tasks.size lastUse 0 0
       desc.nodes.toList tasks.toList loc0
-    let (outReg, outDims) ← requireSome (lookupLoc locFinal desc.outId)
+    let (outReg, outDims, _) ← requireSome (lookupLoc locFinal desc.outId)
       s!"DAG validator: output value {desc.outId} missing from final live map"
     guardOk (decide (outDims = desc.outDims))
       s!"DAG validator: final output dims {repr outDims} != expected {repr desc.outDims}"
-    guardOk (decide (outReg = outputSurfRegion out0 desc.outDims))
+    guardOk (memRegionEquiv desc.outDims outReg (outputSurfRegion out0 desc.outDims))
       "DAG validator: final output region does not match output surface 0"
     guardOk (out0.span.toNat == surfSpan desc.outDims)
       s!"DAG validator: output surface span {out0.span.toNat} != expected {surfSpan desc.outDims}"

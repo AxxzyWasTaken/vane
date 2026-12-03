@@ -412,6 +412,18 @@ def F16Exact.round11 (v : F16Exact) : F16Exact :=
     let r : F16Exact := ⟨v.neg, scaleRna v.mag (10 - (l : Int)), v.exp + l - 10⟩
     if F16Exact.top.le { r with neg := false } then { F16Exact.top with neg := v.neg } else r
 
+/-- Pure exact 11-bit reciprocal `1 / n` (no `Float`), rounded to nearest 11-bit significand. -/
+def F16Exact.inv11 (n : Nat) : F16Exact :=
+  if n == 0 then ⟨false, 0, 0⟩
+  else
+    let b := Nat.log2 n
+    if n == 2 ^ b then ⟨false, 1024, -(b : Int) - 10⟩
+    else
+      let num := 2 ^ (b + 11)
+      let q := (2 * num + n) / (2 * n)
+      if q == 2048 then ⟨false, 1024, -(b : Int) - 10⟩
+      else ⟨false, q, -(b : Int) - 11⟩
+
 /-- Value of a chain constant whose register word is non-finite (the widening of the fp16
     infinity or NaN pattern `h`): `+top` or `-top` by the sign bit; every NaN pattern behaves as
     the infinity of its sign (device probe of 2026-11-29, H16 and H17). -/
@@ -661,7 +673,9 @@ def q15OverflowLimit : Nat := 2147483648
 def q15MaxVal : Int := 2147483647
 def q15MinVal : Int := -2147483648
 
-/-- Exact fp16 input × weight product converted to signed Q15.16 (`macProd`). -/
+/-- Exact fp16 input × weight product converted to signed Q15.16 (`macProd`).
+When `expSum < -16` (i.e. right-shift > 20), hardware flushes the product to 0 before
+mantissa shift/rounding (verified across H16 and H17). -/
 def macProd (x w : UInt16) : MacAcc :=
   if (x &&& 0x7fff) == 0 || (w &&& 0x7fff) == 0 then
     { val := 0, posInf := false, negInf := false }
@@ -677,17 +691,20 @@ def macProd (x w : UInt16) : MacAcc :=
     let mw : Nat := if ewRaw == 0 then fw else 1024 + fw
     let m : Nat := mx * mw
     let expSum : Int := ex + ew
-    let q : Nat :=
-      if expSum ≥ 4 then
-        m <<< (expSum - 4).toNat
-      else
-        let shift := (4 - expSum).toNat
-        (m + ((1 : Nat) <<< (shift - 1))) >>> shift
-    if q ≥ q15OverflowLimit then
-      if neg then { val := 0, posInf := false, negInf := true }
-      else { val := 0, posInf := true, negInf := false }
+    if expSum < -16 then
+      { val := 0, posInf := false, negInf := false }
     else
-      { val := if neg then -(q : Int) else (q : Int), posInf := false, negInf := false }
+      let q : Nat :=
+        if expSum ≥ 4 then
+          m <<< (expSum - 4).toNat
+        else
+          let shift := (4 - expSum).toNat
+          (m + ((1 : Nat) <<< (shift - 1))) >>> shift
+      if q ≥ q15OverflowLimit then
+        if neg then { val := 0, posInf := false, negInf := true }
+        else { val := 0, posInf := true, negInf := false }
+      else
+        { val := if neg then -(q : Int) else (q : Int), posInf := false, negInf := false }
 
 /-- Exact fp16 bias conversion to signed Q15.16 (`biasToQ15`). -/
 def biasToQ15 (b : UInt16) : MacAcc :=
@@ -1143,8 +1160,16 @@ def decodeDmaMemPort (info : HwxInfo) (ws : Array DecodedWrite)
   let some wHi := ws.find? (·.byteAddr == hiAddr) | .error s!"{label}: missing base high register"
   let some slot := wLo.barSlot | .error s!"{label}: base register carries no BAR slot"
   if wHi.barSlot != some slot then .error s!"{label}: base low/high BAR slot mismatch"
-  let row := (← reg ws dmaRowAddr s!"{label} row stride").toNat
-  let plane := (← reg ws dmaPlaneAddr s!"{label} plane stride").toNat
+  let row ← match ws.find? (·.byteAddr == dmaRowAddr) with
+    | some wr => pure wr.value.toNat
+    | none =>
+      if h == 1 then pure (alignUp (2 * w) 64)
+      else .error s!"missing register {label} row stride ({toHex dmaRowAddr})"
+  let plane ← match ws.find? (·.byteAddr == dmaPlaneAddr) with
+    | some wp => pure wp.value.toNat
+    | none =>
+      if c == 1 then pure (h * row)
+      else .error s!"missing register {label} plane stride ({toHex dmaPlaneAddr})"
   let port : MemPort := {
     layout := .chw
     base := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
@@ -1776,7 +1801,370 @@ def stepNeConv (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
       (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
   pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }
 
-/-- Execute one decoded PE, standalone NE activation, or fp16 NE convolution task on `ProgState`. -/
+/-! ### Bit-Exact fp16 PE Window Pooling (`.pePool`) & Weightless NE Window Pooling (`.nePool`) -/
+
+/-- Every register a PE window pooling task (`0x003c = 0x10`) may write. -/
+def pePoolRegs : List Nat := [
+  regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
+  regConvCfg, regTH, regPeCommon, regPeTile, regTargetCfg,
+  regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+  regSrc1RowBytesA, regSrc1RowBytesB, regSrc1Dep, regSrc1DmaCfg,
+  regSrc1BaseLo, regSrc1BaseHi, regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1Fmt,
+  regSrc2Cfg,
+  regResCfg, regResBase, regResChanStride, regResRowStride,
+  regResRowBytesA, regResRowBytesB, regResDep,
+  regResBaseLo, regResBaseHi, regResDmaRowStride, regResDmaPlaneStride, regResFmt,
+  regPeOp, regCmpFlags, regKernelStage,
+  regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
+
+/-- Every register a weightless NE window pooling task may write. -/
+def nePoolRegs : List Nat := [
+  regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
+  regConvCfg, regDwGroups, regTH, regNeCommon, regNeTile, regTargetCfg,
+  regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+  regSrc1RowBytesA, regSrc1RowBytesB, regSrc1Dep, regSrc1DmaCfg,
+  regSrc1BaseLo, regSrc1BaseHi, regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1Fmt,
+  regSrc2Cfg,
+  regResCfg, regResBase, regResChanStride, regResRowStride,
+  regResRowBytesA, regResRowBytesB, regResDep,
+  regResBaseLo, regResBaseHi, regResDmaRowStride, regResDmaPlaneStride, regResFmt,
+  regNeOp, regNeScale, regCmpFlags, regNeActShiftEn, regKernelStage,
+  regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
+
+/-- PE window pooling operation kind decoded from `regPeOp` and `regCmpFlags`. -/
+inductive PePoolKind where
+  | max
+  | avg (excludePad : Bool)
+  deriving Repr, BEq, DecidableEq
+
+/-- Weightless NE window pooling operation kind decoded from `regNeOp`, `regNeScale`,
+    `regCmpFlags`, and `regNeActShiftEn`. -/
+inductive NePoolKind where
+  | max
+  | avg (scaleBits : UInt16)
+  deriving Repr, BEq, DecidableEq
+
+/-- 11-bit rounded PE addition used by PE avg pooling reduction trees. -/
+def peAdd11 (a b : F16Exact) : F16Exact :=
+  F16Exact.round11 (F16Exact.add a b)
+
+/-- Fixed `k`-lane PE pooling sum reduction tree (`1 ≤ k ≤ 5`). -/
+def pePoolSumAxis (k : Nat) (lane : Nat → F16Exact) : F16Exact :=
+  match k with
+  | 1 => lane 0
+  | 2 => peAdd11 (lane 0) (lane 1)
+  | 3 => peAdd11 (peAdd11 (lane 0) (lane 1)) (lane 2)
+  | 4 => peAdd11 (peAdd11 (peAdd11 (lane 0) (lane 1)) (lane 2)) (lane 3)
+  | 5 => peAdd11 (peAdd11 (peAdd11 (lane 0) (lane 1)) (lane 2)) (peAdd11 (lane 3) (lane 4))
+  | _ => ⟨false, 0, 0⟩
+
+/-- Bit-exact fp16 PE window pooling pixel evaluator for `(ch, oy, ox)`. -/
+def evalPePoolPixel
+    (hin win kh kw sy sx pt pl : Nat)
+    (kind : PePoolKind)
+    (readIn : Nat → Nat → Nat → UInt16)
+    (ch oy ox : Nat) : UInt16 :=
+  match kind with
+  | .max =>
+    let best? : Option F16Exact :=
+      (List.range kh).foldl (fun accY (ky : Nat) =>
+        let iyInt : Int := (oy * sy + ky : Nat) - (pt : Int)
+        if 0 ≤ iyInt ∧ iyInt < (hin : Int) then
+          let iy := iyInt.toNat
+          (List.range kw).foldl (fun accX (kx : Nat) =>
+            let ixInt : Int := (ox * sx + kx : Nat) - (pl : Int)
+            if 0 ≤ ixInt ∧ ixInt < (win : Int) then
+              let v := F16Exact.ofBits (readIn ch iy ixInt.toNat)
+              match accX with
+              | none => some v
+              | some cur => some (if cur.le v then v else cur)
+            else accX
+          ) accY
+        else accY
+      ) none
+    match best? with
+    | none => 0x0000
+    | some best => F16Exact.round16 best
+  | .avg excludePad =>
+    let rowSum (ky : Nat) : F16Exact :=
+      let iyInt : Int := (oy * sy + ky : Nat) - (pt : Int)
+      if 0 ≤ iyInt ∧ iyInt < (hin : Int) then
+        let iy := iyInt.toNat
+        pePoolSumAxis kw fun kx =>
+          let ixInt : Int := (ox * sx + kx : Nat) - (pl : Int)
+          if 0 ≤ ixInt ∧ ixInt < (win : Int) then
+            F16Exact.ofBits (readIn ch iy ixInt.toNat)
+          else ⟨false, 0, 0⟩
+      else ⟨false, 0, 0⟩
+    let totalSum := pePoolSumAxis kh rowSum
+    let cnt : Nat :=
+      if excludePad then
+        let inBoundsYCount := (List.range kh).foldl (fun c (ky : Nat) =>
+          let iyInt : Int := (oy * sy + ky : Nat) - (pt : Int)
+          if 0 ≤ iyInt ∧ iyInt < (hin : Int) then c + 1 else c) 0
+        let inBoundsXCount := (List.range kw).foldl (fun c (kx : Nat) =>
+          let ixInt : Int := (ox * sx + kx : Nat) - (pl : Int)
+          if 0 ≤ ixInt ∧ ixInt < (win : Int) then c + 1 else c) 0
+        inBoundsYCount * inBoundsXCount
+      else
+        kh * kw
+    if cnt == 0 then 0x0000
+    else F16Exact.round16 (PeScalar.mul totalSum (F16Exact.inv11 cnt))
+
+/-- Post-sum fp16 scale multiply for weightless NE avg pooling (ties-away-from-zero RNA). -/
+def nePoolScaleMul (f16Sum scaleBits : UInt16) : UInt16 :=
+  if (f16Sum &&& 0x7c00) == 0x7c00 then
+    if (scaleBits &&& 0x7fff) == 0 then 0x0000
+    else (((f16Sum ^^^ scaleBits) &&& 0x8000) ||| 0x7c00)
+  else
+    F16Exact.round16 (PeScalar.mul (F16Exact.ofBits f16Sum) (F16Exact.ofBits scaleBits))
+
+/-- Bit-exact fp16 weightless NE window pooling pixel evaluator for `(ch, oy, ox)`. -/
+def evalNePoolPixel
+    (hin win kh kw sy sx pt pl : Nat)
+    (kind : NePoolKind)
+    (readIn : Nat → Nat → Nat → UInt16)
+    (ch oy ox : Nat) : UInt16 :=
+  match kind with
+  | .max =>
+    let best? : Option UInt16 :=
+      (List.range kh).foldl (fun accY (ky : Nat) =>
+        let iyInt : Int := (oy * sy + ky : Nat) - (pt : Int)
+        if 0 ≤ iyInt ∧ iyInt < (hin : Int) then
+          let iy := iyInt.toNat
+          (List.range kw).foldl (fun accX (kx : Nat) =>
+            let ixInt : Int := (ox * sx + kx : Nat) - (pl : Int)
+            if 0 ≤ ixInt ∧ ixInt < (win : Int) then
+              let v := neNorm (readIn ch iy ixInt.toNat)
+              match accX with
+              | none => some v
+              | some cur => some (if f16Ord v ≥ f16Ord cur then v else cur)
+            else accX
+          ) accY
+        else accY
+      ) none
+    best?.getD 0x0000
+  | .avg scaleBits =>
+    let acc0 : MacAcc := { val := 0, posInf := false, negInf := false }
+    let acc :=
+      (List.range kh).foldl (fun accY (ky : Nat) =>
+        let iyInt : Int := (oy * sy + ky : Nat) - (pt : Int)
+        if 0 ≤ iyInt ∧ iyInt < (hin : Int) then
+          let iy := iyInt.toNat
+          (List.range kw).foldl (fun accX (kx : Nat) =>
+            let ixInt : Int := (ox * sx + kx : Nat) - (pl : Int)
+            if 0 ≤ ixInt ∧ ixInt < (win : Int) then
+              macAdd accX (macProd (readIn ch iy ixInt.toNat) 0x3c00)
+            else accX
+          ) accY
+        else accY
+      ) acc0
+    nePoolScaleMul (q15ToFp16 acc) scaleBits
+
+/-- Input rows buffered for output row tile `i` of a 2D pooling task (kernel-reducible). -/
+def poolTileRows (usedH kh sh pt oh th : Nat) (isNe : Bool) (i : Nat) : Nat :=
+  let o0 := i * th
+  let o1 := min oh (o0 + th)
+  if o1 <= o0 then 0
+  else
+    let ke := if isNe then alignUp kh sh else max kh sh
+    let lo := o0 * sh - pt
+    let hi := min usedH ((o1 - 1) * sh + ke - pt)
+    hi - lo
+
+/-- Recursive maximum of `poolTileRows` over tiles `0 .. n - 1` (kernel-reducible). -/
+def poolInRowsAux (usedH kh sh pt oh th : Nat) (isNe : Bool) : Nat → Nat
+  | 0 => 0
+  | n + 1 => max (poolInRowsAux usedH kh sh pt oh th isNe n)
+                 (poolTileRows usedH kh sh pt oh th isNe n)
+
+/-- Maximum input rows buffered in L2 per output row tile of height `th` for 2D pooling. -/
+def poolInRows (usedH kh sh pt oh th : Nat) (isNe : Bool) : Nat :=
+  if th == 0 || oh == 0 then 0
+  else poolInRowsAux usedH kh sh pt oh th isNe (convCeilDiv oh th)
+
+/-- Decode the 6 pooling dimension registers `(Cin, Hin, Win, Cout, Hout, Wout)` requiring all `> 0`,
+    `Cout == Cin`, and optional `BatchN == 1`. -/
+def decodePePoolDims (ws : Array DecodedWrite) :
+    Except String (Nat × Nat × Nat × Nat × Nat × Nat) := do
+  let win := (← decodeFieldChecked (dim16Layout "Win") (← reg ws regWin "Win") "val").toNat
+  let hin := (← decodeFieldChecked (dim16Layout "Hin") (← reg ws regHin "Hin") "val").toNat
+  let cin := (← reg ws regCin "Cin").toNat
+  let wout := (← decodeFieldChecked (dim16Layout "Wout") (← reg ws regWout "Wout") "val").toNat
+  let hout := (← decodeFieldChecked (dim16Layout "Hout") (← reg ws regHout "Hout") "val").toNat
+  let cout := (← reg ws regCout "Cout").toNat
+  if win == 0 || hin == 0 || cin == 0 || wout == 0 || hout == 0 || cout == 0 then
+    .error s!"pool: empty dims ({cin}x{hin}x{win} -> {cout}x{hout}x{wout})"
+  if cout != cin then
+    .error s!"pool: Cout={cout} != Cin={cin}"
+  if let some b := ws.find? (·.byteAddr == regBatchN) then
+    if b.value != 1 then unsupported s!"pool batch N = {b.value}"
+  pure (cin, hin, win, cout, hout, wout)
+
+/-- Decode `regConvCfg` (`0x0028`) for pooling into `(kh, kw, sy, sx, pt, pl)` with bounds
+    `1 ≤ kh ≤ maxKh`, `1 ≤ kw ≤ maxKw`, `sy, sx ∈ {1, 2}`, `hx = vy = 1`, `pt < kh`, `pl < kw`. -/
+def decodePoolConvCfg (ws : Array DecodedWrite) (maxKh maxKw : Nat) (label : String) :
+    Except String (Nat × Nat × Nat × Nat × Nat × Nat) := do
+  let wCfg ← reg ws regConvCfg "convCfg"
+  let kw := (← decodeFieldChecked convCfgLayout wCfg "kw").toNat
+  let kh := (← decodeFieldChecked convCfgLayout wCfg "kh").toNat
+  let sx := (← decodeFieldChecked convCfgLayout wCfg "sx").toNat
+  let sy := (← decodeFieldChecked convCfgLayout wCfg "sy").toNat
+  let pl := (← decodeFieldChecked convCfgLayout wCfg "pl").toNat
+  let pt := (← decodeFieldChecked convCfgLayout wCfg "pt").toNat
+  let hx := (← decodeFieldChecked convCfgLayout wCfg "hx").toNat
+  let vy := (← decodeFieldChecked convCfgLayout wCfg "vy").toNat
+  if kh == 0 || kh > maxKh || kw == 0 || kw > maxKw then
+    unsupported s!"{label} kernel size {kh}x{kw} outside 1..{maxKh} x 1..{maxKw}"
+  if (sx != 1 && sx != 2) || (sy != 1 && sy != 2) then
+    unsupported s!"{label} strides ({sy},{sx}) must each be 1 or 2"
+  if hx != 1 || vy != 1 then
+    unsupported s!"{label} dilation ({vy},{hx}) != (1,1)"
+  if pt >= kh || pl >= kw then
+    .error s!"{label} padding (pt={pt}, pl={pl}) >= kernel ({kh}x{kw})"
+  pure (kh, kw, sy, sx, pt, pl)
+
+/-- Decode `PePoolKind` from `regPeOp` (defaulting to `0`) and `regCmpFlags`. -/
+def decodePePoolKind (ws : Array DecodedWrite) : Except String PePoolKind := do
+  let peOpVal : UInt32 := match ws.find? (·.byteAddr == regPeOp) with
+    | some w => w.value
+    | none => 0
+  if peOpVal == 0x2 then
+    match ws.find? (·.byteAddr == regCmpFlags) with
+    | none => .error "PE max_pool (0x4500=0x2) requires cmpFlags (0x4100=0x4)"
+    | some wc =>
+      if wc.value != cmpFlagMaxValue then
+        unsupported s!"PE max_pool cmpFlags {toHex wc.value.toNat} != 0x4"
+      else pure .max
+  else if peOpVal == 0x0 then
+    if (ws.find? (·.byteAddr == regCmpFlags)).isSome then
+      .error "PE avg_pool (0x4500=0x0) must omit cmpFlags (0x4100)"
+    else pure (.avg true)
+  else if peOpVal == 0x1 then
+    if (ws.find? (·.byteAddr == regCmpFlags)).isSome then
+      .error "PE avg_pool (0x4500=0x1) must omit cmpFlags (0x4100)"
+    else pure (.avg false)
+  else
+    unsupported s!"PE pool peOp {toHex peOpVal.toNat}"
+
+/-- Decode `NePoolKind` from `regNeOp`, `regNeScale`, `regCmpFlags`, and `regNeActShiftEn`. -/
+def decodeNePoolKind (ws : Array DecodedWrite) : Except String NePoolKind := do
+  let neOpVal ← reg ws regNeOp "neOp"
+  let neScaleVal ← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val"
+  if neOpVal == nePoolMaxOpValue then
+    match ws.find? (·.byteAddr == regCmpFlags) with
+    | none => .error "NE max_pool requires cmpFlags (0x4100=0x4)"
+    | some wc =>
+      if wc.value != cmpFlagMaxValue then
+        unsupported s!"NE max_pool cmpFlags {toHex wc.value.toNat} != 0x4"
+      else if (ws.find? (·.byteAddr == regNeActShiftEn)).isSome then
+        .error "NE max_pool must omit neActShiftEn (0x0050)"
+      else if neScaleVal != fp16OneBits then
+        unsupported s!"NE max_pool neScale {toHex neScaleVal.toNat} != 1.0"
+      else pure .max
+  else if neOpVal == nePoolSumOpValue then
+    if (ws.find? (·.byteAddr == regCmpFlags)).isSome then
+      .error "NE avg_pool must omit cmpFlags (0x4100)"
+    else
+      let en ← decodeFieldChecked neActShiftEnLayout (← reg ws regNeActShiftEn "neActShiftEn") "enable"
+      if en != 1 then
+        unsupported "NE avg_pool neActShiftEn enable != 1"
+      else pure (.avg neScaleVal.toUInt16)
+  else
+    unsupported s!"NE pool neOp {toHex neOpVal.toNat}"
+
+/-- Decode DMA L2 staging range for a 2D pooling source port (`none` if L2-resident). -/
+def decodePoolSrcStage (ws : Array DecodedWrite) (isNe : Bool) (src : MemRegion)
+    (hin kh sy pt hout th : Nat) (label : String) : Except String (Option L2Range) :=
+  match src.target with
+  | .l2 => pure none
+  | _ => do
+    let lo := (← reg ws regSrc1Base s!"{label} L2 staging base").toNat
+    let row := (← reg ws regSrc1RowStride s!"{label} L2 staging row stride").toNat
+    let size := poolInRows hin kh sy pt hout th isNe * row
+    some <$> checkStageRange lo size label
+
+/-- Collect intra-task L2 accesses for a 2D pooling task (resident ports + DMA staging writes). -/
+def poolL2Accesses (src : MemRegion) (cin hin win : Nat)
+    (dst : MemRegion) (cout hout wout : Nat)
+    (srcStage? dstStage? : Option L2Range) : List L2Access :=
+  (l2AccessOfRegion src cin hin win false).toList ++
+  (srcStage?.map fun r => { range := r, isWrite := true : L2Access }).toList ++
+  (l2AccessOfRegion dst cout hout wout true).toList ++
+  (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList
+
+/-- Step an fp16 PE window pooling task (`.pePool`) on `ProgState`. -/
+def stepPePool (info : HwxInfo) (ws : Array DecodedWrite) (st : ProgState) :
+    Except String ProgState := do
+  if let some w := ws.find? (fun w => !pePoolRegs.contains w.byteAddr) then
+    unsupported s!"register {toHex w.byteAddr} outside the PE pool register set"
+  let (cin, hin, win, cout, hout, wout) ← decodePePoolDims ws
+  if (← reg ws regTargetCfg "targetCfg") != 0 then
+    unsupported "PE pool targetCfg != 0"
+  if (← decodeFieldChecked peCommonLayout (← reg ws regPeCommon "peCommon") "mode") != peCommonPoolValue then
+    unsupported "PE pool peCommon mode != 0x10"
+  let (kh, kw, sy, sx, pt, pl) ← decodePoolConvCfg ws 5 5 "PE pool"
+  let th ← decodeTh ws hout
+  if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
+    if s2.value != src2CfgValue then unsupported "enabled second source port"
+  let kind ← decodePePoolKind ws
+  let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+    regSrc1Base regSrc1ChanStride regSrc1RowStride
+    regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+    cin hin win "source port"
+  let dst ← decodeResMemPort info ws cout hout wout "result port"
+  checkSrcDstDisjoint src cin hin win dst cout hout wout "PE pool task"
+  let srcStage? ← decodePoolSrcStage ws false src hin kh sy pt hout th "source port"
+  let dstStage? ← decodeResStage ws false dst cout wout th "result port"
+  checkIntraTaskL2 (poolL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
+  let srcBuf ← st.readBuf src.target
+  let readOpt (ch y x : Nat) : Option UInt16 := srcBuf.getD (src.port.offset ch y x / 2) none
+  if !allCoords cin hin win (fun ch y x => (readOpt ch y x).isSome) then
+    .error "input element read by the task holds no value"
+  let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
+  let st' ← st.writeBuf dst.target dst.port cout hout wout fun ch oy ox =>
+    some (evalPePoolPixel hin win kh kw sy sx pt pl kind readIn ch oy ox)
+  pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }
+
+/-- Step a weightless fp16 NE window pooling task (`.nePool`) on `ProgState`. -/
+def stepNePool (info : HwxInfo) (ws : Array DecodedWrite) (st : ProgState) :
+    Except String ProgState := do
+  if let some w := ws.find? (fun w => !nePoolRegs.contains w.byteAddr) then
+    unsupported s!"register {toHex w.byteAddr} outside the NE pool register set"
+  let (cin, hin, win, cout, hout, wout) ← decodePePoolDims ws
+  let (kh, kw, sy, sx, pt, pl) ← decodePoolConvCfg ws 15 8 "NE pool"
+  if (← decodeFieldChecked dwGroupsLayout (← reg ws regDwGroups "dwGroups") "perGroupIn") != 1 then
+    unsupported "NE pool dwGroups perGroupIn != 1"
+  let neCom ← reg ws regNeCommon "neCommon"
+  if (← decodeFieldChecked neCommonLayout neCom "kind") != 0 ||
+     (← decodeFieldChecked neCommonLayout neCom "wide3x3") != 0 then
+    unsupported "NE pool neCommon kind != 0 or wide3x3 != 0"
+  if (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "ocg") != 3 then
+    unsupported "NE pool neTile ocg != 3"
+  let th ← decodeTh ws hout
+  if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
+    if s2.value != src2CfgValue then unsupported "enabled second source port"
+  let kind ← decodeNePoolKind ws
+  let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+    regSrc1Base regSrc1ChanStride regSrc1RowStride
+    regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+    cin hin win "source port"
+  let dst ← decodeResMemPort info ws cout hout wout "result port"
+  checkSrcDstDisjoint src cin hin win dst cout hout wout "NE pool task"
+  let srcStage? ← decodePoolSrcStage ws true src hin kh sy pt hout th "source port"
+  let dstStage? ← decodeResStage ws true dst cout wout th "result port"
+  checkIntraTaskL2 (poolL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
+  let srcBuf ← st.readBuf src.target
+  let readOpt (ch y x : Nat) : Option UInt16 := srcBuf.getD (src.port.offset ch y x / 2) none
+  if !allCoords cin hin win (fun ch y x => (readOpt ch y x).isSome) then
+    .error "input element read by the task holds no value"
+  let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
+  let st' ← st.writeBuf dst.target dst.port cout hout wout fun ch oy ox =>
+    some (evalNePoolPixel hin win kh kw sy sx pt pl kind readIn ch oy ox)
+  pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }
+
+/-- Execute one decoded PE, standalone NE activation, fp16 NE convolution, or PE/NE pooling task
+    on `ProgState`. -/
 def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
     (task : DecodedTask) (st : ProgState) : Except String ProgState := do
   let ws := task.writes
@@ -1827,7 +2215,11 @@ def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
       unsupported "NE activation neOp mode"
   | .neConv =>
     stepNeConv hwx info totalTasks taskId ws st
-  | _ => unsupported "task is not a PE elementwise, standalone NE activation, or fp16 NE conv task"
+  | .pePool =>
+    stepPePool info ws st
+  | .nePool =>
+    stepNePool info ws st
+  | _ => unsupported "task is not a PE elementwise, standalone NE activation, fp16 NE conv, or PE/NE pool task"
 
 /-- Execute a list of decoded tasks sequentially starting at `taskId`. -/
 def runTasksFrom (hwx : ByteArray) (info : HwxInfo) (totalTasks : Nat) :

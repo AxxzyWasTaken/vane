@@ -1691,24 +1691,53 @@ private theorem syncAndEmit_verified (mp : Vane.Machine.MachineProgram) (cm : Co
     · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
     · cases h; exact hVer
 
-private theorem finalizeAneCompile_cm_eq {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
-    (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm)) : cm = c := by
+private theorem finalizeAneCompile_cm_eq
+    {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram} {strict : Bool}
+    (h : finalizeAneCompile aneIn a c strict = .ok (aneOut, cm)) : cm = c := by
   unfold finalizeAneCompile at h
-  by_cases h1 : (c.verifySummary.total == 1) = true
-  · simp only [h1, ↓reduceIte] at h
-    obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-    split at h
-    · obtain ⟨_, _, h⟩ := except_bind_ok_cs h; cases h; rfl
-    · split at h
-      · obtain ⟨_, _, h⟩ := except_bind_ok_cs h; cases h; rfl
-      · cases h; rfl
-  · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
-    split at h
-    · obtain ⟨_, _, h⟩ := except_bind_ok_cs h; cases h; rfl
-    · split at h
-      · obtain ⟨_, _, h⟩ := except_bind_ok_cs h; cases h; rfl
-      · cases h; rfl
+  have hAfter :
+      (do
+        if strict then
+          if !aneIn.donations.isEmpty then
+            throw "strict-verified: buffer donations are not supported"
+          if a.stripCount == 1 then
+            Vane.Backend.ValidateDag.validateDagHwx aneIn c.hwx c.info true
+          else if a.stripAxis == 2 && a.stripCount > 1 &&
+                  c.verifySummary.total == a.stripCount * aneIn.graph.nodes.size then
+            Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn a c.hwx c.info true
+          else
+            throw s!"strict-verified: unsupported strip/task configuration (stripAxis={a.stripAxis}, stripCount={a.stripCount}, total={c.verifySummary.total}, nodes={aneIn.graph.nodes.size})"
+        else
+          if c.verifySummary.total == aneIn.graph.nodes.size then
+            Vane.Backend.ValidateDag.validateDagHwx aneIn c.hwx c.info false
+          else if a.stripAxis == 2 && a.stripCount > 1 &&
+                  c.verifySummary.total == a.stripCount * aneIn.graph.nodes.size then
+            Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn a c.hwx c.info false
+        pure (a, c)) = .ok (aneOut, cm) := by
+    by_cases h1 : (c.verifySummary.total == 1) = true
+    · simp only [h1, ↓reduceIte] at h
+      obtain ⟨_, _, h⟩ := except_bind_ok_cs h
+      obtain ⟨_, _, h⟩ := except_bind_ok_cs h
+      exact h
+    · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
+      exact h
+  cases strict with
+  | true =>
+    simp only [↓reduceIte] at hAfter
+    split at hAfter
+    · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hAfter
+    · split at hAfter
+      · obtain ⟨_, _, hAfter⟩ := except_bind_ok_cs hAfter; cases hAfter; rfl
+      · split at hAfter
+        · obtain ⟨_, _, hAfter⟩ := except_bind_ok_cs hAfter; cases hAfter; rfl
+        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hAfter
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte] at hAfter
+    split at hAfter
+    · obtain ⟨_, _, hAfter⟩ := except_bind_ok_cs hAfter; cases hAfter; rfl
+    · split at hAfter
+      · obtain ⟨_, _, hAfter⟩ := except_bind_ok_cs hAfter; cases hAfter; rfl
+      · cases hAfter; rfl
 
 private theorem forIn_list_inv {α β : Type} (P : β → Prop)
     (f : α → β → Except String (ForInStep β))
@@ -1734,7 +1763,8 @@ private theorem forIn_range_inv {β : Type} (P : β → Prop)
 private theorem compileAneProgram_verified
     (aneProg : AneProgram) (stripMode : StripMode) (allowW : Bool)
     (aneOut : AneProgram) (cm : CompiledMachineProgram)
-    (h : compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm)) :
+    (strictVerified : Bool := false)
+    (h : compileAneProgram aneProg stripMode allowW strictVerified = .ok (aneOut, cm)) :
     verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
   unfold compileAneProgram at h
   obtain ⟨aneSplit, _, h⟩ := except_bind_ok_cs h
@@ -1754,7 +1784,7 @@ private theorem compileAneProgram_verified
         (do
           let mp ← unstrippedMpRes
           let c ← syncAndEmit mp
-          finalizeAneCompile aneProg aneSplit c) = .ok (aneOut, cm) →
+          finalizeAneCompile aneProg aneSplit c strictVerified) = .ok (aneOut, cm) →
         verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
       intro _ hf
       obtain ⟨mp, _, hf⟩ := except_bind_ok_cs hf
@@ -1887,14 +1917,15 @@ private theorem compileAneProgram_verified
 theorem compileAneProgram_verifyFootprints
     (aneProg : AneProgram) (stripMode : StripMode) (allowW : Bool)
     (aneOut : AneProgram) (cm : CompiledMachineProgram)
-    (h : compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm)) :
+    (strictVerified : Bool := false)
+    (h : compileAneProgram aneProg stripMode allowW strictVerified = .ok (aneOut, cm)) :
     ∃ (summary : TaskVerifySummary) (fps : Array VerifiedTaskFootprint),
       verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
       fps.size = cm.verifySummary.total ∧
       ExtProducersValid fps ∧
       (fps.size > 1 → verifyProgramHazards fps = .ok ()) ∧
       verifyProgramHazards fps = .ok () := by
-  have hSum := compileAneProgram_verified aneProg stripMode allowW aneOut cm h
+  have hSum := compileAneProgram_verified aneProg stripMode allowW aneOut cm strictVerified h
   unfold verifyHwxTasksSummary at hSum
   cases hFp : verifyHwxTasksWithFootprints cm.hwx cm.info true with
   | error e => simp [hFp, Except.map] at hSum
@@ -1917,7 +1948,7 @@ theorem e2e_core_to_hwx_concurrent_sound : S_e2e_core_to_hwx_concurrent := by
   refine ⟨?_, ?_⟩
   · exact e2e_core_to_hwx_sound g0 fuel opts stripMode allowW aneProg aneOut cm hwf0 hCore hLower hComp hTot
   · obtain ⟨summary, fps, hFp, hSz, hExt, _, hHaz⟩ :=
-      compileAneProgram_verifyFootprints aneProg stripMode allowW aneOut cm hComp
+      compileAneProgram_verifyFootprints aneProg stripMode allowW aneOut cm false hComp
     have hNoStale : NoStaleScratchRead fps :=
       (concurrent_race_free fps hHaz hExt [] initConcState (ConcTrace.nil initConcState)).2.2
     refine ⟨summary, fps, hFp, hSz, hNoStale, ?_, ?_⟩

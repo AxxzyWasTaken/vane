@@ -1,0 +1,664 @@
+import Test.Harness
+import Vane.IR.Ops
+import Vane.IR.Graph
+import Vane.IR.Validate
+import Vane.IR.Semantics
+import Vane.IR.Passes.DCE
+import Vane.IR.Passes.ViewSimplify
+import Vane.IR.Passes.CoreFuse
+import Vane.Ane.Types
+import Vane.Float16
+import Vane.Backend.LayoutSelect
+import Vane.Backend.ValidateCoreToAne
+import Vane.Backend.ValidateDag
+import Vane.Backend.ValidateStripDag
+import Vane.Backend.SyncAndEmit
+import Vane.Spec.Machine
+import Vane.Spec.DagAneDesc
+import Vane.Spec.CoreFp16Sem
+import Vane.Spec.FrozenStripE2E
+
+open Vane.Binary
+open Vane.Float16
+open Vane.TaskStream
+open Vane.Hwx
+open Vane.Pe
+open Vane.Lut
+open Vane.Pool
+open Vane.IR
+open Vane.Ane
+open Vane.Backend.LayoutSelect
+open Vane.Backend.ValidateCoreToAne
+open Vane.Backend.ValidateDag
+open Vane.Backend.ValidateStripDag
+open Vane.Backend.SyncAndEmit
+open Vane.Spec
+open Vane.Spec.Machine
+
+/-!
+# Stage 2 Strict Verified Tests — Pool/View Parity, Fail-Closed `--strict-verified`, & Real CNNs
+
+Exercises:
+1. Pure `Nat`-based `invF16 n == floatToF16CanonicalZero (1.0 / Float.ofNat n)` for all `1 ≤ n ≤ 120`.
+2. `pePool` (`max`/`avg`, `excludePad = true/false`, `2x2..5x5`), `nePool` (`max`/`avg`, `6x6`/`7x7`),
+   and C-axis `cSlice`/`cConcat` (zero-copy & materialized, including `c = 1` / `h = 1`) under
+   `strictVerified = true`, verified bit-exact against `coreFp16Sem` and `Machine.runProgram`.
+3. Negative fail-closed rejection tests under `strictVerified = true`: `matmul`, `transpose`,
+   unmodeled LUT (`gelu`, `sigmoid`), W-strip, multi-output, and buffer donations.
+4. Positive real CNN end-to-end tests under `strictVerified = true`:
+   - DnCNN-20 (20-layer `3x3` conv + residual skip with `StripMode.auto`)
+   - ResNet block (`7x7` `s=2` stem + `3x3` `max_pool` `s=2` + `3x3` residual skip + `add` + `relu`)
+   - MobileNet block (`3x3` depthwise + `1x1` pointwise `relu6` + `avg_pool`)
+   - U-Net block (`3x3` conv + `2x2` `max_pool` + `cSlice` + `cConcat` skip merge + `1x1` conv)
+-/
+
+namespace V2StrictVerifiedTests
+
+private def palette : Array UInt16 := #[
+  0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x83ff,
+  0x0400, 0x8400, 0x3400, 0xb400, 0x3800, 0xb800, 0x3c00, 0xbc00,
+  0x3e00, 0xbe00, 0x4000, 0xc000, 0x4200, 0xc200, 0x4600, 0xc600,
+  0x5640, 0xd640, 0x7bff, 0xfbff
+]
+
+private def mkTy (c h w : Nat) (dt : DType := .fp16) : TensorType :=
+  { shape := #[1, c, h, w], dtype := dt }
+
+private def mkF16Bytes (count seed : Nat) : ByteArray :=
+  let pal : Array UInt16 := #[
+    0x3400, 0xb400, 0x3800, 0xb800, 0x3c00, 0xbc00,
+    0x3000, 0xb000, 0x0000, 0x2c00, 0xac00, 0x3600
+  ]
+  Id.run do
+    let mut out := ByteArray.emptyWithCapacity (2 * count)
+    for i in [:count] do
+      let w := pal.getD ((i * 7 + seed * 5 + 3) % pal.size) 0x3400
+      out := out.push (w &&& 0xff).toUInt8
+      out := out.push ((w >>> 8) &&& 0xff).toUInt8
+    return out
+
+private def mkTensor (d : TensorDims) (seed : Nat) : Tensor UInt16 d :=
+  fun ch r col =>
+    let idx := (ch.val * 37 + r.val * 13 + col.val * 5 + seed) % palette.size
+    palette.getD idx 0x3c00
+
+private def mkCoreEnv (g : SSAGraph CoreOp) (seed : Nat) : Except String (Env UInt16) := do
+  let mut env : Env UInt16 := Env.empty
+  for h : i in [:g.inputs.size] do
+    let (vid, _, ty) := g.inputs[i]
+    let some d := parseDims4D? ty.shape
+      | throw s!"mkCoreEnv: input %{vid} does not have positive 4D shape {ty.shape.toList}"
+    env := Env.set env vid (tensorToTensorVal d (mkTensor d (seed + i * 17)))
+  pure env
+
+/-- Materialize a `TensorVal UInt16` closure into a flat `Array UInt16` so deep graphs evaluate in
+    O(depth) rather than re-evaluating exponential nested closures while remaining 100%
+    extensionally identical to `coreFp16Sem`. -/
+private def materializeTensorVal (tv : TensorVal UInt16) : TensorVal UInt16 :=
+  let arr := Array.ofFn tv.data
+  { tv with data := fun i => arr[i.val]! }
+
+/-- Memoizing evaluator for `coreFp16Sem`: calls `coreFp16Sem.evalOp` node-by-node and
+    materializes each output `TensorVal` into an `Array UInt16`. -/
+private def evalGraphOutputsMemo (g : SSAGraph CoreOp) (env : Env UInt16) :
+    Option (List (TensorVal UInt16)) := do
+  if !inputShapesMatch env g.inputs.toList then
+    none
+  let mut curEnv := env
+  for (vid, _, _) in g.inputs do
+    match curEnv vid with
+    | some tv => curEnv := Env.set curEnv vid (materializeTensorVal tv)
+    | none => none
+  for nd in g.nodes do
+    let inVals ← lookupAll curEnv nd.inputs.toList
+    let outTys := nd.outputs.toList.map Prod.snd
+    let outVals ← coreFp16Sem.evalOp nd.op inVals outTys
+    if !shapesMatch nd.outputs.toList outVals then
+      none
+    let memoVals := outVals.map materializeTensorVal
+    curEnv := bindOutputs curEnv nd.outputs.toList memoVals
+  lookupAll curEnv g.outputs.toList
+
+/-- Compile `g0` through the full strict-verified pipeline (`validateGraph → dce → viewSimplify →
+    fuseSiluCore → lowerCoreToAne { strictVerified := true } → compileAneProgram ... true`)
+    and optionally cross-check `Machine.runProgram` + `Machine.runBytes` bit-for-bit against
+    `evalGraphOutputsMemo` (and, on shallow tests where `checkUnmemo = true`, verify
+    `evalGraphOutputsMemo == evalGraphOutputs coreFp16Sem`). -/
+private def checkStrictE2E (label : String) (g0 : SSAGraph CoreOp) (seed : Nat)
+    (stripMode : StripMode := .off) (allowW : Bool := true)
+    (fuel : Nat := 2) (checkRun : Bool := true) (checkUnmemo : Bool := true) :
+    Except String (AneProgram × AneProgram × CompiledMachineProgram) := do
+  validateGraph g0
+  let g2 := fuseSiluCore (viewSimplify (dce g0) fuel)
+  let aneProg ← lowerCoreToAne g2 { strictVerified := true }
+  let (aneOut, cm) ← compileAneProgram aneProg stripMode allowW true
+  if checkRun then
+    if hCore : CoreDagGraph g2 then
+      let env ← mkCoreEnv g0 seed
+      let some [yCore] := evalGraphOutputsMemo g0 env
+        | throw s!"{label}: evalGraphOutputsMemo g0 failed"
+      if checkUnmemo then
+        let some [yUnmemo] := evalGraphOutputs coreFp16Sem g0 env
+          | throw s!"{label}: evalGraphOutputs coreFp16Sem g0 failed"
+        if hShEq : yUnmemo.shape = yCore.shape then
+          for hIdx : i in [:shapeProd yCore.shape] do
+            let vMemo := yCore.data ⟨i, hIdx.upper⟩
+            let vOrig := yUnmemo.data ⟨i, hShEq ▸ hIdx.upper⟩
+            if vMemo != vOrig then
+              throw s!"{label}: evalGraphOutputsMemo mismatch vs evalGraphOutputs at flat idx {i}: memo={vMemo}, orig={vOrig}"
+        else
+          throw s!"{label}: evalGraphOutputsMemo shape {yCore.shape} != evalGraphOutputs shape {yUnmemo.shape}"
+      let some inSurfs := coreInputSurfaces g2 hCore env
+        | throw s!"{label}: coreInputSurfaces g2 failed"
+      let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
+      if outSurfs.size != 1 then
+        throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
+      let yHwx := outSurfs[0]!
+      let d := coreDagOutDims g2 hCore
+      if hsh : yCore.shape = [1, d.c, d.h, d.w] then
+        for ch in [:d.c] do
+          for r in [:d.h] do
+            for col in [:d.w] do
+              if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
+                let chF : Fin d.c := ⟨ch, hc.1⟩
+                let rF : Fin d.h := ⟨r, hc.2.1⟩
+                let colF : Fin d.w := ⟨col, hc.2.2⟩
+                let got := elem d yHwx chF rF colF
+                let want := yCore.data ⟨flatIdx4D d ch r col, hsh ▸ flatIdx4D_lt d chF rF colF⟩
+                if got != some want then
+                  throw s!"{label}: runProgram mismatch at ({ch},{r},{col}): got={repr got}, want={repr (some want)}"
+        let inBytes := inSurfs.map bytesOfSurface
+        let outBytesArr ← Machine.runBytes cm.hwx inBytes
+        if outBytesArr.size != 1 then
+          throw s!"{label}: Machine.runBytes returned {outBytesArr.size} buffers, expected 1"
+        let wantBytes := bytesOfSurface (surfaceOf d (tensorValToTensor d yCore hsh))
+        if outBytesArr[0]! != wantBytes then
+          throw s!"{label}: Machine.runBytes mismatch vs coreFp16Sem"
+      else
+        throw s!"{label}: yCore shape {yCore.shape} != [1, {d.c}, {d.h}, {d.w}]"
+    else
+      throw s!"{label}: post-pass graph g2 failed CoreDagGraph despite strictVerified=true"
+  pure (aneProg, aneOut, cm)
+
+private def expectStrictRejected (label : String) (g0 : SSAGraph CoreOp)
+    (stripMode : StripMode := .off) (allowW : Bool := true) : Except String Unit := do
+  let res : Except String Unit := do
+    let aneProg ← lowerCoreToAne g0 { strictVerified := true }
+    let _ ← compileAneProgram aneProg stripMode allowW true
+    pure ()
+  match res with
+  | .ok () => throw s!"{label}: expected strictVerified=true rejection, but compilation succeeded"
+  | .error _ => pure ()
+
+/-- Build a 20-layer DnCNN-20 CoreIR graph (`3x3` conv × 20 with ReLU on layers 1..19 + residual skip `x - noise`). -/
+private def mkDnCNN20 (tgt : Target) (cMid h w : Nat) : SSAGraph CoreOp := Id.run do
+  let tyIn := mkTy 1 h w
+  let tyMid := mkTy cMid h w
+  let mut nodes : Array (IRNode CoreOp) := #[]
+  let mut nextId : ValueId := 1
+  let mut prevId : ValueId := 0
+  -- Layer 0: 1 -> cMid, 3x3 conv + relu
+  let w0Id := nextId; nextId := nextId + 1
+  let b0Id := nextId; nextId := nextId + 1
+  let y0Id := nextId; nextId := nextId + 1
+  nodes := nodes.push {
+    name := "w0", op := .const (.fp16 (mkF16Bytes (cMid * 1 * 9) 1)),
+    inputs := #[], outputs := #[(w0Id, { shape := #[cMid, 1, 3, 3], dtype := .fp16 })]
+  }
+  nodes := nodes.push {
+    name := "b0", op := .const (.fp16 (mkF16Bytes cMid 2)),
+    inputs := #[], outputs := #[(b0Id, { shape := #[cMid], dtype := .fp16 })]
+  }
+  nodes := nodes.push {
+    name := "conv0", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 true .relu,
+    inputs := #[prevId, w0Id, b0Id], outputs := #[(y0Id, tyMid)]
+  }
+  prevId := y0Id
+  -- Layers 1..18: cMid -> cMid, 3x3 conv + relu
+  for l in [1:19] do
+    let wId := nextId; nextId := nextId + 1
+    let bId := nextId; nextId := nextId + 1
+    let yId := nextId; nextId := nextId + 1
+    nodes := nodes.push {
+      name := s!"w{l}", op := .const (.fp16 (mkF16Bytes (cMid * cMid * 9) (l * 3 + 1))),
+      inputs := #[], outputs := #[(wId, { shape := #[cMid, cMid, 3, 3], dtype := .fp16 })]
+    }
+    nodes := nodes.push {
+      name := s!"b{l}", op := .const (.fp16 (mkF16Bytes cMid (l * 3 + 2))),
+      inputs := #[], outputs := #[(bId, { shape := #[cMid], dtype := .fp16 })]
+    }
+    nodes := nodes.push {
+      name := s!"conv{l}", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 true .relu,
+      inputs := #[prevId, wId, bId], outputs := #[(yId, tyMid)]
+    }
+    prevId := yId
+  -- Layer 19: cMid -> 1, 3x3 conv (linear)
+  let w19Id := nextId; nextId := nextId + 1
+  let b19Id := nextId; nextId := nextId + 1
+  let y19Id := nextId; nextId := nextId + 1
+  nodes := nodes.push {
+    name := "w19", op := .const (.fp16 (mkF16Bytes (1 * cMid * 9) 91)),
+    inputs := #[], outputs := #[(w19Id, { shape := #[1, cMid, 3, 3], dtype := .fp16 })]
+  }
+  nodes := nodes.push {
+    name := "b19", op := .const (.fp16 (mkF16Bytes 1 92)),
+    inputs := #[], outputs := #[(b19Id, { shape := #[1], dtype := .fp16 })]
+  }
+  nodes := nodes.push {
+    name := "conv19", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 true .none,
+    inputs := #[prevId, w19Id, b19Id], outputs := #[(y19Id, tyIn)]
+  }
+  -- Residual skip: out = x - y19
+  let outId := nextId
+  nodes := nodes.push {
+    name := "res_sub", op := .elemBinary .sub,
+    inputs := #[0, y19Id], outputs := #[(outId, tyIn)]
+  }
+  return { target := tgt, inputs := #[(0, "x", tyIn)], nodes := nodes, outputs := #[outId] }
+
+def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestResult) := do
+  let mut tasks : Array (Unit → TestResult) := #[]
+
+  -- 1. Pure Nat-based `invF16 n == floatToF16CanonicalZero (1.0 / Float.ofNat n)` for all 1 ≤ n ≤ 120
+  tasks := tasks.push (fun () => checkOk "v2-strict: invF16 matches floatToF16CanonicalZero (1.0 / n) for all 1 <= n <= 120" (do
+    for n in [1:121] do
+      let got := invF16 n
+      let want := floatToF16CanonicalZero (1.0 / Float.ofNat n)
+      if got != want then
+        throw s!"invF16 {n}: got {toHex got.toNat}, want {toHex want.toNat}"
+    pure ()
+  ))
+
+  -- 2. pePool (max/avg, excludePad=true/false, 2x2..5x5) & nePool (max/avg, 6x6/7x7) under strictVerified=true
+  tasks := tasks.push (fun () => checkOk "v2-strict positive: pePool (2x2..5x5, max/avg, excl=true/false) and nePool (6x6, 7x7) bit-exact vs coreFp16Sem on H16 & H17" (do
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    for tgt in #[Target.h16, Target.h17] do
+      -- pePool cases: (label, kind, kh, kw, sh, sw, pad, excl, c, h, w, oh, ow)
+      let peCases : Array (String × PoolKind × Nat × Nat × Nat × Nat × PoolPad × Bool × Nat × Nat × Nat × Nat × Nat) := #[
+        ("pe-max-2x2-s2",   .max, 2, 2, 2, 2, .custom 0 0 0 0, true,  4, 8, 8, 4, 4),
+        ("pe-avg-3x3-exT",  .avg, 3, 3, 1, 1, .custom 1 1 1 1, true,  4, 6, 8, 6, 8),
+        ("pe-avg-3x3-exF",  .avg, 3, 3, 2, 2, .custom 1 1 1 1, false, 4, 7, 9, 4, 5),
+        ("pe-max-5x5-s1",   .max, 5, 5, 1, 1, .custom 2 2 2 2, true,  4, 7, 8, 7, 8),
+        ("pe-avg-4x4-s2",   .avg, 4, 4, 2, 2, .custom 0 0 0 0, false, 4, 8, 8, 3, 3)
+      ]
+      for (lbl, kind, kh, kw, sh, sw, pad, excl, c, h, w, oh, ow) in peCases do
+        checks := checks.push fun () => do
+          let g : SSAGraph CoreOp := {
+            target := tgt
+            inputs := #[(0, "x", mkTy c h w)]
+            nodes := #[
+              { name := "p", op := .pool kind kh kw sh sw pad excl, inputs := #[0], outputs := #[(1, mkTy c oh ow)] }
+            ]
+            outputs := #[1]
+          }
+          let _ ← checkStrictE2E s!"{tgt.name}/{lbl}" g (kh * 7 + kw)
+          pure ()
+      -- nePool cases: 6x6 & 7x7 max and avg (pad=0)
+      let neCases : Array (String × PoolKind × Nat × Nat × Nat × Nat × PoolPad × Bool × Nat × Nat × Nat × Nat × Nat) := #[
+        ("ne-max-6x6-s2",   .max, 6, 6, 2, 2, .custom 0 0 0 0, true,  4, 12, 12, 4, 4),
+        ("ne-avg-6x6-s1",   .avg, 6, 6, 1, 1, .custom 0 0 0 0, false, 4, 8, 10, 3, 5),
+        ("ne-max-7x7-s2",   .max, 7, 7, 2, 2, .custom 1 1 1 1, true,  4, 11, 11, 4, 4),
+        ("ne-avg-7x7-exT0", .avg, 7, 7, 1, 1, .custom 0 0 0 0, true,  4, 9, 9, 3, 3)
+      ]
+      for (lbl, kind, kh, kw, sh, sw, pad, excl, c, h, w, oh, ow) in neCases do
+        checks := checks.push fun () => do
+          let g : SSAGraph CoreOp := {
+            target := tgt
+            inputs := #[(0, "x", mkTy c h w)]
+            nodes := #[
+              { name := "np", op := .pool kind kh kw sh sw pad excl, inputs := #[0], outputs := #[(1, mkTy c oh ow)] }
+            ]
+            outputs := #[1]
+          }
+          let _ ← checkStrictE2E s!"{tgt.name}/{lbl}" g (kh * 11 + kw)
+          pure ()
+    runChecks parallel checks
+  ))
+
+  -- 3. C-axis cSlice & cConcat (zero-copy & materialized, including c=1 and h=1) under strictVerified=true
+  tasks := tasks.push (fun () => checkOk "v2-strict positive: cSlice and cConcat (zero-copy & materialized, incl. c=1 and h=1) bit-exact vs coreFp16Sem on H16 & H17" (do
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    for tgt in #[Target.h16, Target.h17] do
+      -- 3a. Zero-copy cSlice from graph input -> 1x1 conv (0 tasks for slice, 1 task total)
+      checks := checks.push fun () => do
+        let g : SSAGraph CoreOp := {
+          target := tgt
+          inputs := #[(0, "x", mkTy 8 4 8)]
+          nodes := #[
+            { name := "sl", op := .slice #[0, 2, 0, 0] #[1, 6, 4, 8] #[1, 1, 1, 1],
+              inputs := #[0], outputs := #[(1, mkTy 4 4 8)] },
+            { name := "w", op := .const (.fp16 (mkF16Bytes (4 * 4 * 1) 11)),
+              inputs := #[], outputs := #[(2, { shape := #[4, 4, 1, 1], dtype := .fp16 })] },
+            { name := "c", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .relu,
+              inputs := #[1, 2], outputs := #[(3, mkTy 4 4 8)] }
+          ]
+          outputs := #[3]
+        }
+        let (_, _, cm) ← checkStrictE2E s!"{tgt.name}/cslice-zerocopy" g 11
+        if cm.verifySummary.total != 1 then
+          throw s!"{tgt.name}/cslice-zerocopy: expected 1 task (zero-copy cSlice), got {cm.verifySummary.total}"
+        pure ()
+      -- 3b. Materialized cSlice: relu -> slice (graph output)
+      checks := checks.push fun () => do
+        let g : SSAGraph CoreOp := {
+          target := tgt
+          inputs := #[(0, "x", mkTy 6 4 8)]
+          nodes := #[
+            { name := "r", op := .lut .relu, inputs := #[0], outputs := #[(1, mkTy 6 4 8)] },
+            { name := "sl", op := .slice #[0, 1, 0, 0] #[1, 4, 4, 8] #[1, 1, 1, 1],
+              inputs := #[1], outputs := #[(2, mkTy 3 4 8)] }
+          ]
+          outputs := #[2]
+        }
+        let _ ← checkStrictE2E s!"{tgt.name}/cslice-materialized" g 13
+        pure ()
+      -- 3c. cSlice with c=1 and h=1 (both zero-copy and materialized)
+      checks := checks.push fun () => do
+        let g : SSAGraph CoreOp := {
+          target := tgt
+          inputs := #[(0, "x", mkTy 4 1 8)]
+          nodes := #[
+            { name := "r0", op := .lut .relu, inputs := #[0], outputs := #[(1, mkTy 4 1 8)] },
+            { name := "sl1", op := .slice #[0, 1, 0, 0] #[1, 2, 1, 8] #[1, 1, 1, 1],
+              inputs := #[1], outputs := #[(2, mkTy 1 1 8)] }
+          ]
+          outputs := #[2]
+        }
+        let _ ← checkStrictE2E s!"{tgt.name}/cslice-c1-h1" g 17
+        pure ()
+      -- 3d. cConcat of two computed branches -> relu (and directly as graph output)
+      checks := checks.push fun () => do
+        let g : SSAGraph CoreOp := {
+          target := tgt
+          inputs := #[(0, "x", mkTy 4 4 8)]
+          nodes := #[
+            { name := "b0", op := .lut .relu, inputs := #[0], outputs := #[(1, mkTy 4 4 8)] },
+            { name := "b1", op := .elemUnary .abs, inputs := #[0], outputs := #[(2, mkTy 4 4 8)] },
+            { name := "cat", op := .concat 1, inputs := #[1, 2], outputs := #[(3, mkTy 8 4 8)] },
+            { name := "out", op := .elemUnary .neg, inputs := #[3], outputs := #[(4, mkTy 8 4 8)] }
+          ]
+          outputs := #[4]
+        }
+        let _ ← checkStrictE2E s!"{tgt.name}/cconcat-2branch" g 19
+        pure ()
+      -- 3e. Materialized cConcat with c=1, h=1 slices + shared branch (forces materialized copy)
+      checks := checks.push fun () => do
+        let g : SSAGraph CoreOp := {
+          target := tgt
+          inputs := #[(0, "x", mkTy 1 1 8)]
+          nodes := #[
+            { name := "b0", op := .lut .relu, inputs := #[0], outputs := #[(1, mkTy 1 1 8)] },
+            { name := "cat", op := .concat 1, inputs := #[1, 1], outputs := #[(2, mkTy 2 1 8)] }
+          ]
+          outputs := #[2]
+        }
+        let _ ← checkStrictE2E s!"{tgt.name}/cconcat-c1-h1-mat" g 23
+        pure ()
+      -- 3f. Zero-copy cSlice -> independent 1x1 convs -> zero-copy cConcat (2 tasks total)
+      checks := checks.push fun () => do
+        let g : SSAGraph CoreOp := {
+          target := tgt
+          inputs := #[(0, "x", mkTy 6 4 8)]
+          nodes := #[
+            { name := "s0", op := .slice #[0, 0, 0, 0] #[1, 2, 4, 8] #[1, 1, 1, 1],
+              inputs := #[0], outputs := #[(1, mkTy 2 4 8)] },
+            { name := "s1", op := .slice #[0, 2, 0, 0] #[1, 6, 4, 8] #[1, 1, 1, 1],
+              inputs := #[0], outputs := #[(2, mkTy 4 4 8)] },
+            { name := "w0", op := .const (.fp16 (mkF16Bytes (2 * 2 * 1) 29)),
+              inputs := #[], outputs := #[(3, { shape := #[2, 2, 1, 1], dtype := .fp16 })] },
+            { name := "w1", op := .const (.fp16 (mkF16Bytes (4 * 4 * 1) 31)),
+              inputs := #[], outputs := #[(4, { shape := #[4, 4, 1, 1], dtype := .fp16 })] },
+            { name := "c0", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .relu,
+              inputs := #[1, 3], outputs := #[(5, mkTy 2 4 8)] },
+            { name := "c1", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none,
+              inputs := #[2, 4], outputs := #[(6, mkTy 4 4 8)] },
+            { name := "cat", op := .concat 1, inputs := #[5, 6], outputs := #[(7, mkTy 6 4 8)] }
+          ]
+          outputs := #[7]
+        }
+        let (_, _, cm) ← checkStrictE2E s!"{tgt.name}/slice-conv1x1-concat-zerocopy" g 29
+        if cm.verifySummary.total != 2 then
+          throw s!"{tgt.name}/slice-conv1x1-concat-zerocopy: expected 2 tasks (zero-copy slice+concat), got {cm.verifySummary.total}"
+        pure ()
+      -- 3g. Materialized cSlice (from computed relu) -> independent ops -> materialized cConcat
+      checks := checks.push fun () => do
+        let g : SSAGraph CoreOp := {
+          target := tgt
+          inputs := #[(0, "x", mkTy 6 4 8)]
+          nodes := #[
+            { name := "r0", op := .lut .relu, inputs := #[0], outputs := #[(1, mkTy 6 4 8)] },
+            { name := "s0", op := .slice #[0, 0, 0, 0] #[1, 2, 4, 8] #[1, 1, 1, 1],
+              inputs := #[1], outputs := #[(2, mkTy 2 4 8)] },
+            { name := "s1", op := .slice #[0, 2, 0, 0] #[1, 6, 4, 8] #[1, 1, 1, 1],
+              inputs := #[1], outputs := #[(3, mkTy 4 4 8)] },
+            { name := "a0", op := .lut .relu, inputs := #[2], outputs := #[(4, mkTy 2 4 8)] },
+            { name := "a1", op := .elemUnary .abs, inputs := #[3], outputs := #[(5, mkTy 4 4 8)] },
+            { name := "cat", op := .concat 1, inputs := #[4, 5], outputs := #[(6, mkTy 6 4 8)] }
+          ]
+          outputs := #[6]
+        }
+        let _ ← checkStrictE2E s!"{tgt.name}/slice-op-concat-mat" g 33
+        pure ()
+    runChecks parallel checks
+  ))
+
+  -- 4. Negative fail-closed strictVerified=true rejection tests
+  tasks := tasks.push (fun () => checkOk "v2-strict negative: strictVerified=true fails closed on matmul, transpose, gelu/sigmoid LUT, W-strip, multi-output, and donations" (do
+    -- 4a. matmul
+    let gMatmul : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "a", mkTy 1 4 8), (1, "b", mkTy 1 8 4)]
+      nodes := #[{ name := "mm", op := .matmul false false 0x3c00, inputs := #[0, 1], outputs := #[(2, mkTy 1 4 4)] }]
+      outputs := #[2]
+    }
+    expectStrictRejected "strict-reject-matmul" gMatmul
+
+    -- 4b. non-trivial transpose
+    let gTr : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 4 8)]
+      nodes := #[{ name := "tr", op := .transpose #[0, 1, 3, 2], inputs := #[0], outputs := #[(1, mkTy 4 8 4)] }]
+      outputs := #[1]
+    }
+    expectStrictRejected "strict-reject-transpose" gTr
+
+    -- 4c. unmodeled LUT (gelu, sigmoid)
+    let gGelu : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 4 8)]
+      nodes := #[{ name := "g", op := .lut (.lut .gelu), inputs := #[0], outputs := #[(1, mkTy 4 4 8)] }]
+      outputs := #[1]
+    }
+    expectStrictRejected "strict-reject-gelu" gGelu
+    let gSig : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 4 8)]
+      nodes := #[{ name := "s", op := .lut (.lut .sigmoid), inputs := #[0], outputs := #[(1, mkTy 4 4 8)] }]
+      outputs := #[1]
+    }
+    expectStrictRejected "strict-reject-sigmoid" gSig
+
+    -- 4d. multi-output graph
+    let gMulti : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 4 8)]
+      nodes := #[
+        { name := "a", op := .lut .relu, inputs := #[0], outputs := #[(1, mkTy 4 4 8)] },
+        { name := "b", op := .elemUnary .abs, inputs := #[0], outputs := #[(2, mkTy 4 4 8)] }
+      ]
+      outputs := #[1, 2]
+    }
+    expectStrictRejected "strict-reject-multi-output" gMulti
+
+    -- 4e. W-strip (H=1, C=256, W=2048 -> 1 MiB/tensor, 3 live = 3 MiB > 2 MiB L2 => triggers W-strip)
+    let tyW := mkTy 256 1 2048
+    let gWStrip : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", tyW)]
+      nodes := #[
+        { name := "b0", op := .elemUnary .abs, inputs := #[0], outputs := #[(1, tyW)] },
+        { name := "b1", op := .elemUnary .square, inputs := #[0], outputs := #[(2, tyW)] },
+        { name := "b2", op := .lut .relu, inputs := #[0], outputs := #[(3, tyW)] },
+        { name := "m0", op := .elemBinary .add, inputs := #[1, 2], outputs := #[(4, tyW)] },
+        { name := "m1", op := .elemBinary .add, inputs := #[4, 3], outputs := #[(5, tyW)] },
+        { name := "out", op := .elemBinary .add, inputs := #[5, 0], outputs := #[(6, tyW)] }
+      ]
+      outputs := #[6]
+    }
+    -- Confirm non-strict DOES trigger W-strip (stripAxis=3, stripCount>1), while strict rejects it
+    let aneWBase ← lowerCoreToAne gWStrip { strictVerified := true }
+    let (aneWNonStrict, _) ← compileAneProgram aneWBase .auto true false
+    if aneWNonStrict.stripAxis != 3 || aneWNonStrict.stripCount <= 1 then
+      throw s!"strict-reject-w-strip setup: expected non-strict W-strip (axis=3, count>1), got axis={aneWNonStrict.stripAxis}, count={aneWNonStrict.stripCount}"
+    expectStrictRejected "strict-reject-w-strip" gWStrip .auto true
+
+    -- 4f. Donations rejected by compileAneProgram strictVerified=true
+    let gSimple : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 4 8)]
+      nodes := #[{ name := "r", op := .lut .relu, inputs := #[0], outputs := #[(1, mkTy 4 4 8)] }]
+      outputs := #[1]
+    }
+    let aneBase ← lowerCoreToAne gSimple { strictVerified := true }
+    let aneDon := { aneBase with donations := #[(0, 1)] }
+    match compileAneProgram aneDon .off true true with
+    | .ok _ => throw "strict-reject-donations: expected rejection for non-empty donations"
+    | .error _ => pure ()
+  ))
+
+  -- 5. Positive real CNN end-to-end tests under strictVerified=true
+  tasks := tasks.push (fun () => checkOk "v2-strict positive CNN: DnCNN-20 (20-layer 3x3 conv + residual skip) with StripMode.auto & bit-exact verification" (do
+    -- 5a. Small DnCNN-20 verified bit-exact with both StripMode.auto (single strip) and StripMode.fixed 4 (multi-strip)
+    let gSmall := mkDnCNN20 .h16 4 8 8
+    let _ ← checkStrictE2E "h16/dncnn20-small-auto" gSmall 101 .auto true 2 true false
+    let (_, aneFixed, _) ← checkStrictE2E "h16/dncnn20-small-fixed4" gSmall 102 (.fixed 4) true 2 true false
+    if aneFixed.stripAxis != 2 || aneFixed.stripCount <= 1 then
+      throw s!"h16/dncnn20-small-fixed4: expected H-strip (axis=2, count>1), got axis={aneFixed.stripAxis}, count={aneFixed.stripCount}"
+    -- 5b. Larger DnCNN-20 (H16, C=16, H=144, W=256 -> 1.125 MiB/tensor, 2 live = 2.25 MiB > 2 MiB L2) triggering StripMode.auto H-strip cascade under strictVerified=true!
+    let gAuto := mkDnCNN20 .h16 16 144 256
+    let (_, aneAuto, _) ← checkStrictE2E "h16/dncnn20-auto-hstrip" gAuto 103 .auto true 2 false false
+    if aneAuto.stripAxis != 2 || aneAuto.stripCount <= 1 then
+      throw s!"h16/dncnn20-auto-hstrip: expected StripMode.auto to trigger H-strip, got axis={aneAuto.stripAxis}, count={aneAuto.stripCount}"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v2-strict positive CNN: ResNet, MobileNet, and U-Net blocks bit-exact vs coreFp16Sem under strictVerified=true on H16 & H17" (do
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    for tgt in #[Target.h16, Target.h17] do
+      -- 5c. ResNet block: 7x7 s=2 stem -> 3x3 max_pool s=2 -> two 3x3 conv residual branch + skip add + relu
+      checks := checks.push fun () => do
+        let gResNet : SSAGraph CoreOp := {
+          target := tgt
+          inputs := #[(0, "x", mkTy 3 16 16)]
+          nodes := #[
+            -- 7x7 s=2 stem: [1,3,16,16] -> [1,8,8,8]
+            { name := "w_stem", op := .const (.fp16 (mkF16Bytes (8 * 3 * 49) 201)),
+              inputs := #[], outputs := #[(1, { shape := #[8, 3, 7, 7], dtype := .fp16 })] },
+            { name := "b_stem", op := .const (.fp16 (mkF16Bytes 8 202)),
+              inputs := #[], outputs := #[(2, { shape := #[8], dtype := .fp16 })] },
+            { name := "stem", op := .conv 7 7 2 2 #[3, 3, 3, 3] 1 true .relu,
+              inputs := #[0, 1, 2], outputs := #[(3, mkTy 8 8 8)] },
+            -- 3x3 max_pool s=2 pad=1: [1,8,8,8] -> [1,8,4,4]
+            { name := "mp", op := .pool .max 3 3 2 2 (.custom 1 1 1 1) true,
+              inputs := #[3], outputs := #[(4, mkTy 8 4 4)] },
+            -- Res block conv1 (3x3 + relu)
+            { name := "w1", op := .const (.fp16 (mkF16Bytes (8 * 8 * 9) 203)),
+              inputs := #[], outputs := #[(5, { shape := #[8, 8, 3, 3], dtype := .fp16 })] },
+            { name := "b1", op := .const (.fp16 (mkF16Bytes 8 204)),
+              inputs := #[], outputs := #[(6, { shape := #[8], dtype := .fp16 })] },
+            { name := "c1", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 true .relu,
+              inputs := #[4, 5, 6], outputs := #[(7, mkTy 8 4 4)] },
+            -- Res block conv2 (3x3 linear)
+            { name := "w2", op := .const (.fp16 (mkF16Bytes (8 * 8 * 9) 205)),
+              inputs := #[], outputs := #[(8, { shape := #[8, 8, 3, 3], dtype := .fp16 })] },
+            { name := "b2", op := .const (.fp16 (mkF16Bytes 8 206)),
+              inputs := #[], outputs := #[(9, { shape := #[8], dtype := .fp16 })] },
+            { name := "c2", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 true .none,
+              inputs := #[7, 8, 9], outputs := #[(10, mkTy 8 4 4)] },
+            -- Residual add + relu
+            { name := "add", op := .elemBinary .add, inputs := #[10, 4], outputs := #[(11, mkTy 8 4 4)] },
+            { name := "out", op := .lut .relu, inputs := #[11], outputs := #[(12, mkTy 8 4 4)] }
+          ]
+          outputs := #[12]
+        }
+        let _ ← checkStrictE2E s!"{tgt.name}/resnet-block" gResNet 211 (checkUnmemo := false)
+        pure ()
+
+      -- 5d. MobileNet block: 3x3 depthwise + 1x1 pointwise + relu6 + 4x4 avg_pool
+      checks := checks.push fun () => do
+        let gMobile : SSAGraph CoreOp := {
+          target := tgt
+          inputs := #[(0, "x", mkTy 8 8 8)]
+          nodes := #[
+            -- 3x3 depthwise conv (groups=8)
+            { name := "w_dw", op := .const (.fp16 (mkF16Bytes (8 * 1 * 9) 301)),
+              inputs := #[], outputs := #[(1, { shape := #[8, 1, 3, 3], dtype := .fp16 })] },
+            { name := "b_dw", op := .const (.fp16 (mkF16Bytes 8 302)),
+              inputs := #[], outputs := #[(2, { shape := #[8], dtype := .fp16 })] },
+            { name := "dw", op := .conv 3 3 1 1 #[1, 1, 1, 1] 8 true .relu,
+              inputs := #[0, 1, 2], outputs := #[(3, mkTy 8 8 8)] },
+            -- 1x1 pointwise conv + relu6
+            { name := "w_pw", op := .const (.fp16 (mkF16Bytes (12 * 8 * 1) 303)),
+              inputs := #[], outputs := #[(4, { shape := #[12, 8, 1, 1], dtype := .fp16 })] },
+            { name := "b_pw", op := .const (.fp16 (mkF16Bytes 12 304)),
+              inputs := #[], outputs := #[(5, { shape := #[12], dtype := .fp16 })] },
+            { name := "pw", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 true .none,
+              inputs := #[3, 4, 5], outputs := #[(6, mkTy 12 8 8)] },
+            { name := "r6", op := .lut (.lut .relu6), inputs := #[6], outputs := #[(7, mkTy 12 8 8)] },
+            -- 4x4 avg_pool s=2: [1,12,8,8] -> [1,12,3,3]
+            { name := "ap", op := .pool .avg 4 4 2 2 (.custom 0 0 0 0) false,
+              inputs := #[7], outputs := #[(8, mkTy 12 3 3)] }
+          ]
+          outputs := #[8]
+        }
+        let _ ← checkStrictE2E s!"{tgt.name}/mobilenet-block" gMobile 311 (checkUnmemo := false)
+        pure ()
+
+      -- 5e. U-Net block: 3x3 conv -> 2x2 max_pool s=2 -> cSlice + cConcat skip merge -> 1x1 conv
+      checks := checks.push fun () => do
+        let gUNet : SSAGraph CoreOp := {
+          target := tgt
+          inputs := #[(0, "x", mkTy 8 8 8)]
+          nodes := #[
+            -- Encoder 3x3 conv + relu: [1,8,8,8] -> [1,8,8,8]
+            { name := "w_enc", op := .const (.fp16 (mkF16Bytes (8 * 8 * 9) 401)),
+              inputs := #[], outputs := #[(1, { shape := #[8, 8, 3, 3], dtype := .fp16 })] },
+            { name := "b_enc", op := .const (.fp16 (mkF16Bytes 8 402)),
+              inputs := #[], outputs := #[(2, { shape := #[8], dtype := .fp16 })] },
+            { name := "enc", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 true .relu,
+              inputs := #[0, 1, 2], outputs := #[(3, mkTy 8 8 8)] },
+            -- Downsample 2x2 max_pool s=2: [1,8,8,8] -> [1,8,4,4]
+            { name := "down", op := .pool .max 2 2 2 2 (.custom 0 0 0 0) true,
+              inputs := #[3], outputs := #[(4, mkTy 8 4 4)] },
+            -- Split channels via cSlice: [1,8,4,4] -> [1,4,4,4] + [1,4,4,4]
+            { name := "sl_a", op := .slice #[0, 0, 0, 0] #[1, 4, 4, 4] #[1, 1, 1, 1],
+              inputs := #[4], outputs := #[(5, mkTy 4 4 4)] },
+            { name := "sl_b", op := .slice #[0, 4, 0, 0] #[1, 8, 4, 4] #[1, 1, 1, 1],
+              inputs := #[4], outputs := #[(6, mkTy 4 4 4)] },
+            -- Bottleneck 3x3 conv on branch b
+            { name := "w_bot", op := .const (.fp16 (mkF16Bytes (4 * 4 * 9) 403)),
+              inputs := #[], outputs := #[(7, { shape := #[4, 4, 3, 3], dtype := .fp16 })] },
+            { name := "b_bot", op := .const (.fp16 (mkF16Bytes 4 404)),
+              inputs := #[], outputs := #[(8, { shape := #[4], dtype := .fp16 })] },
+            { name := "bot", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 true .relu,
+              inputs := #[6, 7, 8], outputs := #[(9, mkTy 4 4 4)] },
+            -- Skip merge via cConcat: [1,4,4,4] ++ [1,4,4,4] -> [1,8,4,4]
+            { name := "merge", op := .concat 1, inputs := #[5, 9], outputs := #[(10, mkTy 8 4 4)] },
+            -- Output 1x1 conv
+            { name := "w_out", op := .const (.fp16 (mkF16Bytes (4 * 8 * 1) 405)),
+              inputs := #[], outputs := #[(11, { shape := #[4, 8, 1, 1], dtype := .fp16 })] },
+            { name := "b_out", op := .const (.fp16 (mkF16Bytes 4 406)),
+              inputs := #[], outputs := #[(12, { shape := #[4], dtype := .fp16 })] },
+            { name := "out_conv", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 true .relu,
+              inputs := #[10, 11, 12], outputs := #[(13, mkTy 4 4 4)] }
+          ]
+          outputs := #[13]
+        }
+        let _ ← checkStrictE2E s!"{tgt.name}/unet-block" gUNet 411 (checkUnmemo := false)
+        pure ()
+    runChecks parallel checks
+  ))
+
+  runTasks parallel tasks
+
+end V2StrictVerifiedTests

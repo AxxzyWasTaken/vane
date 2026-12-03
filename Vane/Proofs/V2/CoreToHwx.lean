@@ -209,6 +209,16 @@ private def CoreConstEnvTyped (constEnv : CoreConstEnv) (cEnv : Env UInt16) : Pr
     ∃ t, cEnv v = some t ∧ t.shape = sh ∧
       ∀ (idx : Fin (shapeProd t.shape)), t.data idx = ws.getD idx.val 0x0000
 
+private def CoreConcatInputs (cEnv : Env UInt16) :
+    List ValueId → List TensorDims → List ((d : TensorDims) × Tensor UInt16 d) → Prop
+  | [], [], [] => True
+  | v :: vs, d :: ds, ⟨d', t⟩ :: ts =>
+    d' = d ∧
+    (∃ (tVal : TensorVal UInt16) (hsh : tVal.shape = [1, d'.c, d'.h, d'.w]),
+      cEnv v = some tVal ∧ ∀ ch r col, t ch r col = tensorValToTensor d' tVal hsh ch r col) ∧
+    CoreConcatInputs cEnv vs ds ts
+  | _, _, _ => False
+
 private def CoreNodeSatisfied (cEnvFinal : Env UInt16) : DagAneNode → Prop
   | .unary cIn cOut dims dagOp =>
     ∃ (txVal tyVal : TensorVal UInt16)
@@ -258,6 +268,173 @@ private def CoreNodeSatisfied (cEnvFinal : Env UInt16) : DagAneNode → Prop
         tensorValToTensor outDims tyVal hy ch r col =
           act.eval (evalNeConvPixel inDims.h inDims.w cinW kh kw sy sx pt pl isDw
             readIn weightAt biasAt ch.val r.val col.val)
+  | .pePool cIn cOut inDims outDims kh kw sy sx pt pl kind =>
+    ∃ (txVal tyVal : TensorVal UInt16)
+      (hx : txVal.shape = [1, inDims.c, inDims.h, inDims.w])
+      (hy : tyVal.shape = [1, outDims.c, outDims.h, outDims.w]),
+      cEnvFinal cIn = some txVal ∧
+      cEnvFinal cOut = some tyVal ∧
+      ∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
+        let tx := tensorValToTensor inDims txVal hx
+        let readIn (c y x : Nat) : UInt16 :=
+          if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+            tx ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+          else 0x0000
+        tensorValToTensor outDims tyVal hy ch r col =
+          evalPePoolPixel inDims.h inDims.w kh kw sy sx pt pl kind readIn ch.val r.val col.val
+  | .nePool cIn cOut inDims outDims kh kw sy sx pt pl kind =>
+    ∃ (txVal tyVal : TensorVal UInt16)
+      (hx : txVal.shape = [1, inDims.c, inDims.h, inDims.w])
+      (hy : tyVal.shape = [1, outDims.c, outDims.h, outDims.w]),
+      cEnvFinal cIn = some txVal ∧
+      cEnvFinal cOut = some tyVal ∧
+      ∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
+        let tx := tensorValToTensor inDims txVal hx
+        let readIn (c y x : Nat) : UInt16 :=
+          if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+            tx ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+          else 0x0000
+        tensorValToTensor outDims tyVal hy ch r col =
+          evalNePoolPixel inDims.h inDims.w kh kw sy sx pt pl kind readIn ch.val r.val col.val
+  | .cSlice cIn cOut inDims outDims cStart =>
+    ∃ (hH : outDims.h = inDims.h) (hW : outDims.w = inDims.w) (hCB : cStart + outDims.c ≤ inDims.c)
+      (txVal tyVal : TensorVal UInt16)
+      (hx : txVal.shape = [1, inDims.c, inDims.h, inDims.w])
+      (hy : tyVal.shape = [1, outDims.c, outDims.h, outDims.w]),
+      cEnvFinal cIn = some txVal ∧
+      cEnvFinal cOut = some tyVal ∧
+      ∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
+        tensorValToTensor outDims tyVal hy ch r col =
+          tensorValToTensor inDims txVal hx ⟨cStart + ch.val, by omega⟩
+            ⟨r.val, by omega⟩ ⟨col.val, by omega⟩
+  | .cConcat cInIds cOut cInDims outDims =>
+    ∃ (tyVal : TensorVal UInt16)
+      (hy : tyVal.shape = [1, outDims.c, outDims.h, outDims.w])
+      (ts : List ((d : TensorDims) × Tensor UInt16 d)),
+      cEnvFinal cOut = some tyVal ∧
+      CoreConcatInputs cEnvFinal cInIds cInDims ts ∧
+      ∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
+        tensorValToTensor outDims tyVal hy ch r col =
+          evalConcatPixel outDims.h outDims.w ts ch.val r col
+
+private theorem flatIndex_4d (d : TensorDims) (ch r col : Nat) :
+    flatIndex [1, d.c, d.h, d.w] [0, ch, r, col] = flatIdx4D d ch r col := by
+  simp only [flatIndex, shapeProd, flatIdx4D, Nat.mul_one, Nat.zero_mul, Nat.zero_add, Nat.add_zero]
+  rw [Nat.add_assoc]
+
+private theorem unflatten_flatIdx4D (d : TensorDims) (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w) :
+    unflatten [1, d.c, d.h, d.w] (flatIdx4D d ch.val r.val col.val) = [0, ch.val, r.val, col.val] := by
+  have hwPos : 0 < d.w := Nat.lt_of_le_of_lt (Nat.zero_le _) col.isLt
+  have hhwPos : 0 < d.h * d.w := Nat.mul_pos (Nat.lt_of_le_of_lt (Nat.zero_le _) r.isLt) hwPos
+  have hidxLt : flatIdx4D d ch.val r.val col.val < d.c * (d.h * d.w) := by
+    have := flatIdx4D_lt d ch r col
+    simpa [shapeProd, Nat.one_mul, Nat.mul_one] using this
+  have hremLt : r.val * d.w + col.val < d.h * d.w := by
+    have h1 : r.val * d.w + col.val < (r.val + 1) * d.w := by
+      rw [Nat.add_mul, Nat.one_mul]; omega
+    exact Nat.lt_of_lt_of_le h1 (Nat.mul_le_mul_right d.w r.isLt)
+  have hflatEq : flatIdx4D d ch.val r.val col.val = (r.val * d.w + col.val) + ch.val * (d.h * d.w) := by
+    unfold flatIdx4D; rw [Nat.add_assoc, Nat.add_comm]
+  have hdiv0 : flatIdx4D d ch.val r.val col.val / (d.c * (d.h * d.w)) = 0 := Nat.div_eq_of_lt hidxLt
+  have hmod0 : flatIdx4D d ch.val r.val col.val % (d.c * (d.h * d.w)) = flatIdx4D d ch.val r.val col.val :=
+    Nat.mod_eq_of_lt hidxLt
+  have hdiv1 : flatIdx4D d ch.val r.val col.val / (d.h * d.w) = ch.val := by
+    rw [hflatEq, Nat.add_mul_div_right _ _ hhwPos, Nat.div_eq_of_lt hremLt, Nat.zero_add]
+  have hmod1 : flatIdx4D d ch.val r.val col.val % (d.h * d.w) = r.val * d.w + col.val := by
+    rw [hflatEq, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hremLt]
+  have hdiv2 : (r.val * d.w + col.val) / d.w = r.val := by
+    rw [Nat.add_comm, Nat.add_mul_div_right _ _ hwPos, Nat.div_eq_of_lt col.isLt, Nat.zero_add]
+  have hmod2 : (r.val * d.w + col.val) % d.w = col.val := by
+    rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt col.isLt]
+  simp only [unflatten, shapeProd, Nat.mul_one, hdiv0, hmod0, hdiv1, hmod1, hdiv2, hmod2,
+    Nat.div_one]
+
+private theorem lookupShapeList_props {sEnv : List (ValueId × TensorDims)} {cEnv : Env UInt16}
+    (htyped : CoreEnvTyped sEnv cEnv) :
+    ∀ {vs : List ValueId} {ds : List TensorDims},
+      lookupShapeList sEnv vs = some ds →
+      (∀ v ∈ vs, (lookupShape sEnv v).isSome = true) ∧
+      ∃ (vals : List (TensorVal UInt16)) (ts : List ((d : TensorDims) × Tensor UInt16 d)),
+        lookupAll cEnv vs = some vals ∧
+        CoreConcatInputs cEnv vs ds ts ∧
+        (vals.length = ds.length ∧
+         ∀ (i : Nat) (hi1 : i < vals.length) (hi2 : i < ds.length),
+           vals[i].shape = [1, ds[i].c, ds[i].h, ds[i].w]) ∧
+        ∀ (hOut wOut ch : Nat) (r : Fin hOut) (col : Fin wOut),
+          (∀ d ∈ ds, d.h = hOut ∧ d.w = wOut) →
+          ch < cConcatSumC ds →
+          ∃ (srcT : TensorVal UInt16) (localAx : Nat) (hlt : flatIndex srcT.shape [0, localAx, r.val, col.val] < shapeProd srcT.shape),
+            concatLookup 1 vals ch = some (srcT, localAx) ∧
+            srcT.data ⟨flatIndex srcT.shape [0, localAx, r.val, col.val], hlt⟩ =
+              evalConcatPixel hOut wOut ts ch r col
+  | [], ds, hl => by
+    cases hl
+    refine ⟨(fun _ hm => by cases hm), [], [], rfl, trivial, ⟨rfl, fun _ h1 _ => by cases h1⟩, ?_⟩
+    intro _ _ _ _ _ _ hch; simp [cConcatSumC] at hch
+  | v :: vs, ds, hl => by
+    unfold lookupShapeList at hl
+    cases hv : lookupShape sEnv v with
+    | none => simp [hv] at hl
+    | some d0 =>
+      cases hrest : lookupShapeList sEnv vs with
+      | none => simp [hv, hrest] at hl
+      | some dsRest =>
+        simp only [hv, hrest, Option.some.injEq] at hl
+        subst hl
+        obtain ⟨tVal0, htEnv0, htSh0⟩ := htyped v d0 hv
+        obtain ⟨hMemRest, valsRest, tsRest, hLuRest, hCciRest, ⟨hLenRest, hShRest⟩, hCatRest⟩ :=
+          lookupShapeList_props htyped hrest
+        refine ⟨?_, tVal0 :: valsRest, ⟨d0, tensorValToTensor d0 tVal0 htSh0⟩ :: tsRest,
+          by simp [lookupAll, htEnv0, hLuRest],
+          ⟨rfl, ⟨tVal0, htSh0, htEnv0, fun _ _ _ => rfl⟩, hCciRest⟩,
+          ⟨by simp [hLenRest], fun i hi1 hi2 => by
+            cases i with
+            | zero => exact htSh0
+            | succ k => exact hShRest k (Nat.lt_of_succ_lt_succ hi1) (Nat.lt_of_succ_lt_succ hi2)⟩,
+          ?_⟩
+        · intro x hx
+          rcases List.mem_cons.mp hx with rfl | hx'
+          · simp [hv]
+          · exact hMemRest x hx'
+        · intro hOut wOut ch r col hAllHW hch
+          have ⟨hh0, hw0⟩ := hAllHW d0 (List.mem_cons_self ..)
+          unfold concatLookup
+          simp only [htSh0, List.getD, List.getElem?_cons_succ, List.getElem?_cons_zero, Option.getD_some]
+          by_cases hlt0 : ch < d0.c
+          · simp only [hlt0, ↓reduceIte]
+            have hFlatEq : flatIndex [1, d0.c, d0.h, d0.w] [0, ch, r.val, col.val] =
+                flatIdx4D d0 ch r.val col.val := flatIndex_4d d0 ch r.val col.val
+            have hFlt : flatIndex tVal0.shape [0, ch, r.val, col.val] < shapeProd tVal0.shape := by
+              rw [htSh0, hFlatEq]
+              exact flatIdx4D_lt d0 ⟨ch, hlt0⟩ ⟨r.val, hh0.symm ▸ r.isLt⟩ ⟨col.val, hw0.symm ▸ col.isLt⟩
+            refine ⟨tVal0, ch, hFlt, rfl, ?_⟩
+            unfold evalConcatPixel
+            have hc : ch < d0.c ∧ d0.h = hOut ∧ d0.w = wOut := ⟨hlt0, hh0, hw0⟩
+            rw [dite_eq_left_of_eq_true (eq_true hc)]
+            dsimp only [tensorValToTensor]
+            congr 1; apply Fin.ext; dsimp only; rw [htSh0, hFlatEq]
+          · simp only [hlt0, ↓reduceIte]
+            have hch' : ch - d0.c < cConcatSumC dsRest := by simp [cConcatSumC] at hch; omega
+            obtain ⟨srcT, localAx, hlt, hCL, hEq⟩ :=
+              hCatRest hOut wOut (ch - d0.c) r col (fun d hd => hAllHW d (List.mem_cons_of_mem _ hd)) hch'
+            refine ⟨srcT, localAx, hlt, hCL, ?_⟩
+            rw [hEq]
+            have hc : ¬(ch < d0.c ∧ d0.h = hOut ∧ d0.w = wOut) := fun h => hlt0 h.1
+            change _ = if h : ch < d0.c ∧ d0.h = hOut ∧ d0.w = wOut then
+              tensorValToTensor d0 tVal0 htSh0 ⟨ch, h.1⟩ ⟨r.val, h.2.1.symm ▸ r.isLt⟩ ⟨col.val, h.2.2.symm ▸ col.isLt⟩
+              else evalConcatPixel hOut wOut tsRest (ch - d0.c) r col
+            rw [dite_eq_right_of_eq_false (eq_false hc)]
+
+private theorem coreConcatInputs_of_agree {cEnv1 cEnv2 : Env UInt16} :
+    ∀ {vs : List ValueId} {ds : List TensorDims} {ts : List ((d : TensorDims) × Tensor UInt16 d)},
+      CoreConcatInputs cEnv1 vs ds ts →
+      (∀ v ∈ vs, cEnv2 v = cEnv1 v) →
+      CoreConcatInputs cEnv2 vs ds ts
+  | [], [], [], _, _ => trivial
+  | v :: _, _ :: _, ⟨_, _⟩ :: _, ⟨hd, ⟨tVal, hsh, h1, hEq⟩, hRest⟩, hAgree =>
+    ⟨hd, ⟨tVal, hsh, (hAgree v (List.mem_cons_self ..)).trans h1, hEq⟩,
+      coreConcatInputs_of_agree hRest (fun x hx => hAgree x (List.mem_cons_of_mem _ hx))⟩
+  | [], _ :: _, _, h, _ | [], [], _ :: _, h, _ | _ :: _, [], _, h, _ | _ :: _, _ :: _, [], h, _ => False.elim h
 
 private theorem shapeProd_4d_eq (a b c d : Nat) :
     shapeProd [a, b, c, d] = a * (b * (c * d)) := by
@@ -797,8 +974,375 @@ private theorem extractCoreDagNode_step
                                           · have hwBneT : (wShape != [outDims.c, if isDw then 1 else inDims.c, kh, kw]) = true := by
                                               simp [bne, hwShEq]
                                             simp [hwBneT] at hext
-                  | dequantize _ | matmul _ _ _ | pool _ _ _ _ _ _ _ | reduce _ _ _ _
-                  | reshape _ | transpose _ | slice _ _ _ | concat _ =>
+                  | pool kind kh kw sh sw pad excl =>
+                    simp only [hOp] at hext hopEval
+                    split at hext
+                    · cases hext
+                    · rename_i hdtype
+                      have hfp16 : outTy.dtype = .fp16 := by
+                        cases hd0 : outTy.dtype <;> first | rfl | (rw [hd0] at hdtype; simp [bne, BEq.beq, instBEqDType.beq] at hdtype)
+                      have hBneFp16 : (outTy.dtype != .fp16) = false := by rw [hfp16]; rfl
+                      cases hdims : parseDims4D? outTy.shape with
+                      | none => simp [hdims] at hext
+                      | some outDims =>
+                        simp only [hdims] at hext
+                        have ⟨houtSh, houtPos⟩ := parseDims4D_props hdims
+                        have htySh : tyVal.shape = [1, outDims.c, outDims.h, outDims.w] := htyShRaw.trans houtSh
+                        have hTyped' : CoreEnvTyped ((outId, outDims) :: sEnv) (Env.set cEnv outId tyVal) := by
+                          intro v d hlv; unfold lookupShape at hlv
+                          by_cases heq : outId == v
+                          · simp only [heq, ↓reduceIte, Option.some.injEq] at hlv; subst hlv
+                            have hveq := (beq_iff_eq.mp heq).symm; subst hveq
+                            exact ⟨tyVal, by simp [Env.set], htySh⟩
+                          · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+                            rw [hPresS v d hlv]; exact htyped v d hlv
+                        have hCTyped' : CoreConstEnvTyped constEnv (Env.set cEnv outId tyVal) := fun v sh ws hlv => by
+                          rw [hPresC v sh ws hlv]; exact hctyped v sh ws hlv
+                        have hall' : ∀ p ∈ (outId, outDims) :: sEnv, 0 < p.2.c ∧ 0 < p.2.h ∧ 0 < p.2.w := by
+                          intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                          · exact houtPos
+                          · exact hall p hm'
+                        cases hInList : nd.inputs.toList with
+                        | nil => simp [hInList] at hext
+                        | cons inId inRest =>
+                          cases inRest with
+                          | cons _ _ => simp [hInList] at hext
+                          | nil =>
+                            simp only [hInList] at hext hlu
+                            cases hinSh : lookupShape sEnv inId with
+                            | none => simp [hinSh] at hext
+                            | some inDims =>
+                              simp only [hinSh] at hext
+                              obtain ⟨txVal, htxEnv, htxSh⟩ := htyped inId inDims hinSh
+                              simp only [lookupAll, htxEnv] at hlu; cases hlu
+                              have hinPos := lookupShape_pos hall hinSh
+                              have hpX : parseDims4DList? [1, inDims.c, inDims.h, inDims.w] = some inDims :=
+                                parseDims4DList_of_pos hinPos
+                              cases hRes : Vane.Pool.resolvePoolBackend
+                                { target := .h16, op := kind, dims := inDims,
+                                  kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl } with
+                              | error _ => rw [hRes] at hext; cases hext
+                              | ok triple =>
+                                rcases triple with ⟨backend, gh, gw⟩
+                                rw [hRes] at hext; dsimp only at hext
+                                split at hext
+                                · rename_i hOutOk
+                                  change coreFp16EvalCompute (.pool kind kh kw sh sw pad excl) [txVal] [outTy] = some [tyVal] at hopEval
+                                  simp only [coreFp16EvalCompute, evalCorePoolVal, hBneFp16,
+                                    Bool.false_eq_true, ↓reduceIte, htxSh, hpX, hdims, ↓reduceDIte,
+                                    hRes, hOutOk] at hopEval
+                                  cases backend with
+                                  | peReduceGlobal => cases hext
+                                  | pePool =>
+                                    simp only at hext hopEval
+                                    split at hext
+                                    · rename_i hPeOk
+                                      simp only [Option.some.injEq, Prod.mk.injEq] at hext
+                                      rcases hext with ⟨rfl, rfl, rfl⟩
+                                      simp only [hPeOk, ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true] at hopEval
+                                      refine ⟨hall', hTyped', hCTyped', hPresS, hPresC, rfl, rfl, hfreshS, ?_, ?_⟩
+                                      · refine ⟨txVal, tyVal, htxSh, htySh, ?_, ?_, fun ch r col => ?_⟩
+                                        · rw [hcEnv'Eq, hPresS inId inDims hinSh]; exact htxEnv
+                                        · simp [bindOutputs, Env.set]
+                                        · subst hopEval; exact tensorToTensorVal_data_flatIdx4D outDims _ ch r col
+                                      · intro v hv; simp only [DagAneNode.inIds, List.mem_singleton] at hv
+                                        subst hv; simp [hinSh]
+                                    · cases hext
+                                  | nePool =>
+                                    cases kind <;> dsimp only at hext hopEval
+                                    all_goals
+                                      split at hext
+                                      · rename_i hNeOk
+                                        simp only [Option.some.injEq, Prod.mk.injEq] at hext
+                                        rcases hext with ⟨rfl, rfl, rfl⟩
+                                        simp only [hNeOk, ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true] at hopEval
+                                        refine ⟨hall', hTyped', hCTyped', hPresS, hPresC, rfl, rfl, hfreshS, ?_, ?_⟩
+                                        · refine ⟨txVal, tyVal, htxSh, htySh, ?_, ?_, fun ch r col => ?_⟩
+                                          · rw [hcEnv'Eq, hPresS inId inDims hinSh]; exact htxEnv
+                                          · simp [bindOutputs, Env.set]
+                                          · subst hopEval; exact tensorToTensorVal_data_flatIdx4D outDims _ ch r col
+                                        · intro v hv; simp only [DagAneNode.inIds, List.mem_singleton] at hv
+                                          subst hv; simp [hinSh]
+                                      · cases hext
+                                · cases hext
+                  | slice beg en st =>
+                    simp only [hOp] at hext hopEval
+                    split at hext
+                    · cases hext
+                    · cases hdims : parseDims4D? outTy.shape with
+                      | none => simp [hdims] at hext
+                      | some outDims =>
+                        simp only [hdims] at hext
+                        have ⟨houtSh, houtPos⟩ := parseDims4D_props hdims
+                        have htySh : tyVal.shape = [1, outDims.c, outDims.h, outDims.w] := htyShRaw.trans houtSh
+                        have hTyped' : CoreEnvTyped ((outId, outDims) :: sEnv) (Env.set cEnv outId tyVal) := by
+                          intro v d hlv; unfold lookupShape at hlv
+                          by_cases heq : outId == v
+                          · simp only [heq, ↓reduceIte, Option.some.injEq] at hlv; subst hlv
+                            have hveq := (beq_iff_eq.mp heq).symm; subst hveq
+                            exact ⟨tyVal, by simp [Env.set], htySh⟩
+                          · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+                            rw [hPresS v d hlv]; exact htyped v d hlv
+                        have hCTyped' : CoreConstEnvTyped constEnv (Env.set cEnv outId tyVal) := fun v sh ws hlv => by
+                          rw [hPresC v sh ws hlv]; exact hctyped v sh ws hlv
+                        have hall' : ∀ p ∈ (outId, outDims) :: sEnv, 0 < p.2.c ∧ 0 < p.2.h ∧ 0 < p.2.w := by
+                          intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                          · exact houtPos
+                          · exact hall p hm'
+                        cases hInList : nd.inputs.toList with
+                        | nil => simp [hInList] at hext
+                        | cons inId inRest =>
+                          cases inRest with
+                          | cons _ _ => simp [hInList] at hext
+                          | nil =>
+                            simp only [hInList] at hext hlu
+                            cases hinSh : lookupShape sEnv inId with
+                            | none => simp [hinSh] at hext
+                            | some inDims =>
+                              simp only [hinSh] at hext
+                              cases hBeg : beg.toList with
+                              | nil => simp [hBeg] at hext
+                              | cons b0 br1 =>
+                                cases b0 with
+                                | succ _ => simp [hBeg] at hext
+                                | zero =>
+                                  cases br1 with
+                                  | nil => simp [hBeg] at hext
+                                  | cons c0 br2 =>
+                                    cases br2 with
+                                    | nil => simp [hBeg] at hext
+                                    | cons b2 br3 =>
+                                      cases b2 with
+                                      | succ _ => simp [hBeg] at hext
+                                      | zero =>
+                                        cases br3 with
+                                        | nil => simp [hBeg] at hext
+                                        | cons b3 br4 =>
+                                          cases b3 with
+                                          | succ _ => simp [hBeg] at hext
+                                          | zero =>
+                                            cases br4 with
+                                            | cons _ _ => simp [hBeg] at hext
+                                            | nil =>
+                                              cases hEn : en.toList with
+                                              | nil => simp [hBeg, hEn] at hext
+                                              | cons e0 er1 =>
+                                                cases e0 with
+                                                | zero => simp [hBeg, hEn] at hext
+                                                | succ e0' =>
+                                                  cases e0' with
+                                                  | succ _ => simp [hBeg, hEn] at hext
+                                                  | zero =>
+                                                    cases er1 with
+                                                    | nil => simp [hBeg, hEn] at hext
+                                                    | cons c1 er2 =>
+                                                      cases er2 with
+                                                      | nil => simp [hBeg, hEn] at hext
+                                                      | cons h1 er3 =>
+                                                        cases er3 with
+                                                        | nil => simp [hBeg, hEn] at hext
+                                                        | cons w1 er4 =>
+                                                          cases er4 with
+                                                          | cons _ _ => simp [hBeg, hEn] at hext
+                                                          | nil =>
+                                                            cases hSt : st.toList with
+                                                            | nil => simp [hBeg, hEn, hSt] at hext
+                                                            | cons s0 sr1 =>
+                                                              cases s0 with
+                                                              | zero => simp [hBeg, hEn, hSt] at hext
+                                                              | succ s0' =>
+                                                                cases s0' with
+                                                                | succ _ => simp [hBeg, hEn, hSt] at hext
+                                                                | zero =>
+                                                                  cases sr1 with
+                                                                  | nil => simp [hBeg, hEn, hSt] at hext
+                                                                  | cons s1 sr2 =>
+                                                                    cases s1 with
+                                                                    | zero => simp [hBeg, hEn, hSt] at hext
+                                                                    | succ s1' =>
+                                                                      cases s1' with
+                                                                      | succ _ => simp [hBeg, hEn, hSt] at hext
+                                                                      | zero =>
+                                                                        cases sr2 with
+                                                                        | nil => simp [hBeg, hEn, hSt] at hext
+                                                                        | cons s2 sr3 =>
+                                                                          cases s2 with
+                                                                          | zero => simp [hBeg, hEn, hSt] at hext
+                                                                          | succ s2' =>
+                                                                            cases s2' with
+                                                                            | succ _ => simp [hBeg, hEn, hSt] at hext
+                                                                            | zero =>
+                                                                              cases sr3 with
+                                                                              | nil => simp [hBeg, hEn, hSt] at hext
+                                                                              | cons s3 sr4 =>
+                                                                                cases s3 with
+                                                                                | zero => simp [hBeg, hEn, hSt] at hext
+                                                                                | succ s3' =>
+                                                                                  cases s3' with
+                                                                                  | succ _ => simp [hBeg, hEn, hSt] at hext
+                                                                                  | zero =>
+                                                                                    cases sr4 with
+                                                                                    | cons _ _ => simp [hBeg, hEn, hSt] at hext
+                                                                                    | nil =>
+                                                                                      simp only [hBeg, hEn, hSt] at hext
+                                                                                      split at hext
+                                                                                      · rename_i hSlCond
+                                                                                        simp only [Option.some.injEq, Prod.mk.injEq] at hext
+                                                                                        rcases hext with ⟨rfl, rfl, rfl⟩
+                                                                                        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hSlCond
+                                                                                        rcases hSlCond with ⟨⟨⟨⟨⟨⟨hh1, hw1⟩, hc01⟩, hc1Le⟩, hoc⟩, hoh⟩, how⟩
+                                                                                        obtain ⟨txVal, htxEnv, htxSh⟩ := htyped inId inDims hinSh
+                                                                                        simp only [lookupAll, htxEnv] at hlu; cases hlu
+                                                                                        have hSlLaw := coreFp16Sem_viewLaw.slice_law (.slice beg en st) beg en st txVal outTy rfl
+                                                                                        rw [hSlLaw] at hopEval
+                                                                                        cases hEvSl : evalSlice beg en st txVal with
+                                                                                        | none => simp [hEvSl] at hopEval
+                                                                                        | some slVal =>
+                                                                                          simp only [hEvSl, Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hopEval
+                                                                                          subst hopEval
+                                                                                          have hBegArr : beg = #[0, c0, 0, 0] := Array.toList_inj.mp hBeg
+                                                                                          have hStArr : st = #[1, 1, 1, 1] := Array.toList_inj.mp hSt
+                                                                                          unfold evalSlice at hEvSl
+                                                                                          split at hEvSl
+                                                                                          · dsimp only at hEvSl
+                                                                                            split at hEvSl
+                                                                                            · simp only [Option.some.injEq] at hEvSl
+                                                                                              refine ⟨hall', hTyped', hCTyped', hPresS, hPresC, rfl, rfl, hfreshS, ?_, ?_⟩
+                                                                                              · refine ⟨hoh, how, by omega, txVal, slVal, htxSh, htySh, ?_, ?_, fun ch r col => ?_⟩
+                                                                                                · rw [hcEnv'Eq, hPresS inId inDims hinSh]; exact htxEnv
+                                                                                                · simp [bindOutputs, Env.set]
+                                                                                                · subst hEvSl
+                                                                                                  have hOutShSl : sliceShape txVal.shape beg en st = [1, outDims.c, outDims.h, outDims.w] := htySh
+                                                                                                  dsimp only [tensorValToTensor]
+                                                                                                  have hUnf : unflatten (sliceShape txVal.shape beg en st)
+                                                                                                      (flatIdx4D outDims ch.val r.val col.val) = [0, ch.val, r.val, col.val] := by
+                                                                                                    rw [hOutShSl]; exact unflatten_flatIdx4D outDims ch r col
+                                                                                                  have hInCoords : (List.range txVal.shape.length).map
+                                                                                                      (fun i => beg.getD i 0 + (unflatten (sliceShape txVal.shape beg en st)
+                                                                                                        (flatIdx4D outDims ch.val r.val col.val)).getD i 0 * st.getD i 0) =
+                                                                                                      [0, c0 + ch.val, r.val, col.val] := by
+                                                                                                    rw [hUnf, htxSh, hBegArr, hStArr]
+                                                                                                    simp [List.range, List.range.loop]
+                                                                                                  have hFlat : flatIndex txVal.shape [0, c0 + ch.val, r.val, col.val] =
+                                                                                                      flatIdx4D inDims (c0 + ch.val) r.val col.val := by
+                                                                                                    rw [htxSh]; exact flatIndex_4d inDims (c0 + ch.val) r.val col.val
+                                                                                                  have hFlt : flatIndex txVal.shape [0, c0 + ch.val, r.val, col.val] < shapeProd txVal.shape := by
+                                                                                                    rw [hFlat, htxSh]
+                                                                                                    exact flatIdx4D_lt inDims ⟨c0 + ch.val, by omega⟩ ⟨r.val, by omega⟩ ⟨col.val, by omega⟩
+                                                                                                  simp only [hInCoords, hFlt, ↓reduceDIte]
+                                                                                                  congr 1; apply Fin.ext; exact hFlat
+                                                                                              · intro v hv; simp only [DagAneNode.inIds, List.mem_singleton] at hv
+                                                                                                subst hv; simp [hinSh]
+                                                                                            · cases hEvSl
+                                                                                          · cases hEvSl
+                                                                                      · cases hext
+                  | concat axis =>
+                    simp only [hOp] at hext hopEval
+                    split at hext
+                    · cases hext
+                    · cases hdims : parseDims4D? outTy.shape with
+                      | none => simp [hdims] at hext
+                      | some outDims =>
+                        simp only [hdims] at hext
+                        have ⟨houtSh, houtPos⟩ := parseDims4D_props hdims
+                        have htySh : tyVal.shape = [1, outDims.c, outDims.h, outDims.w] := htyShRaw.trans houtSh
+                        have hTyped' : CoreEnvTyped ((outId, outDims) :: sEnv) (Env.set cEnv outId tyVal) := by
+                          intro v d hlv; unfold lookupShape at hlv
+                          by_cases heq : outId == v
+                          · simp only [heq, ↓reduceIte, Option.some.injEq] at hlv; subst hlv
+                            have hveq := (beq_iff_eq.mp heq).symm; subst hveq
+                            exact ⟨tyVal, by simp [Env.set], htySh⟩
+                          · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+                            rw [hPresS v d hlv]; exact htyped v d hlv
+                        have hCTyped' : CoreConstEnvTyped constEnv (Env.set cEnv outId tyVal) := fun v sh ws hlv => by
+                          rw [hPresC v sh ws hlv]; exact hctyped v sh ws hlv
+                        have hall' : ∀ p ∈ (outId, outDims) :: sEnv, 0 < p.2.c ∧ 0 < p.2.h ∧ 0 < p.2.w := by
+                          intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                          · exact houtPos
+                          · exact hall p hm'
+                        split at hext
+                        · rename_i hAxSz
+                          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hAxSz
+                          rcases hAxSz with ⟨rfl, hSzGe2⟩
+                          cases hInDs : lookupShapeList sEnv nd.inputs.toList with
+                          | none => simp [hInDs] at hext
+                          | some inDims =>
+                            simp only [hInDs] at hext
+                            split at hext
+                            · rename_i hCatCond
+                              simp only [Option.some.injEq, Prod.mk.injEq] at hext
+                              rcases hext with ⟨rfl, rfl, rfl⟩
+                              simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at hCatCond
+                              rcases hCatCond with ⟨hAllHW, hSumC⟩
+                              obtain ⟨hMemIn, vals, ts, hLuVals, hCci, ⟨hLenV, hShV⟩, hCatLookup⟩ :=
+                                lookupShapeList_props htyped hInDs
+                              have hValsEq : inVals = vals := Option.some.inj (hlu.symm.trans hLuVals)
+                              subst hValsEq
+                              have hCatLaw := coreFp16Sem_viewLaw.concat_law (.concat 1) 1 inVals outTy rfl
+                              rw [hCatLaw] at hopEval
+                              cases hEvCat : evalConcat 1 inVals with
+                              | none => simp [hEvCat] at hopEval
+                              | some catVal =>
+                                simp only [hEvCat, Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hopEval
+                                subst hopEval
+                                unfold evalConcat at hEvCat
+                                cases hInValsCons : inVals with
+                                | nil => simp [hInValsCons] at hEvCat
+                                | cons v0 vsRest =>
+                                  simp only [hInValsCons] at hEvCat
+                                  split at hEvCat
+                                  · cases hEvCat
+                                  · split at hEvCat
+                                    · cases hEvCat
+                                    · split at hEvCat
+                                      · simp only [Option.some.injEq] at hEvCat
+                                        have hv0ShLen : v0.shape.length = 4 := by
+                                          have h0 : 0 < inVals.length := by rw [hInValsCons]; simp
+                                          have := hShV 0 h0 (by omega)
+                                          simp only [hInValsCons, List.getElem_cons_zero] at this
+                                          rw [this]; rfl
+                                        refine ⟨hall', hTyped', hCTyped', hPresS, hPresC, rfl, rfl, hfreshS, ?_, ?_⟩
+                                        · refine ⟨catVal, htySh, ts, by simp [bindOutputs, Env.set], ?_, fun ch r col => ?_⟩
+                                          · exact coreConcatInputs_of_agree hCci fun v hv => by
+                                              have hsome := hMemIn v hv
+                                              cases hlv : lookupShape sEnv v with
+                                              | none => simp [hlv] at hsome
+                                              | some dv => rw [hcEnv'Eq]; exact hPresS v dv hlv
+                                          · subst hEvCat
+                                            have hOutShCat : ((List.range v0.shape.length).map fun i =>
+                                                if i == 1 then (v0 :: vsRest).foldl (fun acc t => acc + t.shape.getD 1 0) 0
+                                                else v0.shape.getD i 0) = [1, outDims.c, outDims.h, outDims.w] := by
+                                              simpa [hInValsCons] using htySh
+                                            dsimp only [tensorValToTensor]
+                                            have hUnf : unflatten ((List.range v0.shape.length).map fun i =>
+                                                if i == 1 then (v0 :: vsRest).foldl (fun acc t => acc + t.shape.getD 1 0) 0
+                                                else v0.shape.getD i 0)
+                                                (flatIdx4D outDims ch.val r.val col.val) = [0, ch.val, r.val, col.val] := by
+                                              rw [hOutShCat]; exact unflatten_flatIdx4D outDims ch r col
+                                            obtain ⟨srcT, localAx, hFlt, hCL, hEqPix⟩ :=
+                                              hCatLookup outDims.h outDims.w ch.val r col hAllHW (by rw [hSumC]; exact ch.isLt)
+                                            rw [hInValsCons] at hCL
+                                            have hInCoords : (List.range v0.shape.length).map
+                                                (fun i => if i == 1 then localAx
+                                                  else (unflatten ((List.range v0.shape.length).map fun i =>
+                                                    if i == 1 then (v0 :: vsRest).foldl (fun acc t => acc + t.shape.getD 1 0) 0
+                                                    else v0.shape.getD i 0)
+                                                    (flatIdx4D outDims ch.val r.val col.val)).getD i 0) =
+                                                [0, localAx, r.val, col.val] := by
+                                              rw [hUnf, hv0ShLen]; rfl
+                                            have hAxCoord : (unflatten ((List.range v0.shape.length).map fun i =>
+                                                if i == 1 then (v0 :: vsRest).foldl (fun acc t => acc + t.shape.getD 1 0) 0
+                                                else v0.shape.getD i 0)
+                                                (flatIdx4D outDims ch.val r.val col.val)).getD 1 0 = ch.val := by
+                                              rw [hUnf]; rfl
+                                            simp only [hAxCoord, hCL, hInCoords, hFlt, ↓reduceDIte]
+                                            exact hEqPix
+                                        · intro v hv; exact hMemIn v hv
+                                      · cases hEvCat
+                            · cases hext
+                        · cases hext
+                  | dequantize _ | matmul _ _ _ | reduce _ _ _ _
+                  | reshape _ | transpose _ =>
                     simp only [hOp] at hext
                     split at hext
                     · cases hext
@@ -830,6 +1374,28 @@ private theorem coreNodeSatisfied_of_agree {cEnv1 cEnv2 : Env UInt16} {cn : DagA
     refine ⟨txVal, tyVal, hx, hy, ?_, ?_, heq⟩
     · rw [hIn cIn (by simp [DagAneNode.inIds])]; exact h1
     · rw [hOut]; exact h2
+  | pePool cIn cOut inDims outDims kh kw sy sx pt pl kind =>
+    rcases hsat with ⟨txVal, tyVal, hx, hy, h1, h2, heq⟩
+    simp only [DagAneNode.outId] at hOut
+    refine ⟨txVal, tyVal, hx, hy, ?_, ?_, heq⟩
+    · rw [hIn cIn (by simp [DagAneNode.inIds])]; exact h1
+    · rw [hOut]; exact h2
+  | nePool cIn cOut inDims outDims kh kw sy sx pt pl kind =>
+    rcases hsat with ⟨txVal, tyVal, hx, hy, h1, h2, heq⟩
+    simp only [DagAneNode.outId] at hOut
+    refine ⟨txVal, tyVal, hx, hy, ?_, ?_, heq⟩
+    · rw [hIn cIn (by simp [DagAneNode.inIds])]; exact h1
+    · rw [hOut]; exact h2
+  | cSlice cIn cOut inDims outDims cStart =>
+    rcases hsat with ⟨hh, hw, hcb, txVal, tyVal, hx, hy, h1, h2, heq⟩
+    simp only [DagAneNode.outId] at hOut
+    refine ⟨hh, hw, hcb, txVal, tyVal, hx, hy, ?_, ?_, heq⟩
+    · rw [hIn cIn (by simp [DagAneNode.inIds])]; exact h1
+    · rw [hOut]; exact h2
+  | cConcat cInIds cOut cInDims outDims =>
+    rcases hsat with ⟨tyVal, hy, ts, hOut1, hCci, heq⟩
+    simp only [DagAneNode.outId] at hOut
+    refine ⟨tyVal, hy, ts, by rw [hOut]; exact hOut1, coreConcatInputs_of_agree hCci (fun v hv => hIn v hv), heq⟩
 
 private theorem evalCoreNodes_satisfies :
     ∀ {sEnv sEnvFinal : List (ValueId × TensorDims)} {constEnv constEnvFinal : CoreConstEnv}
@@ -1007,19 +1573,42 @@ private theorem convActDesc_eq_of_beq {a b : ConvActDesc} (h : (a == b) = true) 
     | lut op2 => exact congrArg ConvActDesc.lut (neActOpDesc_eq_of_beq (show (op1 == op2) = true from h))
     | _ => cases h
 
+private theorem pePoolKind_eq_of_beq_c2a {a b : PePoolKind} (h : (a == b) = true) : a = b := by
+  cases a with
+  | max => cases b <;> first | rfl | cases h
+  | avg e1 =>
+    cases b with
+    | avg e2 => simp only [BEq.beq, instBEqPePoolKind.beq] at h; rw [beq_iff_eq.mp (show (e1 == e2) = true from h)]
+    | _ => cases h
+
+private theorem nePoolKind_eq_of_beq_c2a {a b : NePoolKind} (h : (a == b) = true) : a = b := by
+  cases a with
+  | max => cases b <;> first | rfl | cases h
+  | avg s1 =>
+    cases b with
+    | avg s2 => simp only [BEq.beq, instBEqNePoolKind.beq] at h; rw [beq_iff_eq.mp (show (s1 == s2) = true from h)]
+    | _ => cases h
+
+private theorem list_tensorDims_eq_of_beq : ∀ {a b : List TensorDims}, (a == b) = true → a = b
+  | [], [], _ => rfl
+  | x :: xs, y :: ys, h => by
+    have h1 : (x == y) = true ∧ (xs == ys) = true := by
+      simpa [BEq.beq, List.beq, Bool.and_eq_true] using h
+    rw [tensorDims_eq_of_beq h1.1, list_tensorDims_eq_of_beq h1.2]
+  | [], _ :: _, h | _ :: _, [], h => by cases h
+
 private theorem matchesCoreUnary_spec {rel : List (ValueId × ValueId)} {aIn : ValueId}
     {aDims : TensorDims} {aOp : DagNodeOp} {cn : DagAneNode}
     (h : matchesCoreUnary rel aIn aDims aOp cn = true) :
     ∃ cIn, isRelated rel aIn cIn = true ∧ cn = .unary cIn cn.outId aDims aOp := by
   cases cn with
-  | binary => simp [matchesCoreUnary] at h
-  | neConv => simp [matchesCoreUnary] at h
   | unary cIn' cOut cDims cOp =>
     simp only [matchesCoreUnary, Bool.and_eq_true] at h
     have h2 : cDims = aDims := tensorDims_eq_of_beq h.1.2
     have h3 : cOp = aOp := dagNodeOp_eq_of_beq h.2
     subst h2; subst h3
     exact ⟨cIn', h.1.1, rfl⟩
+  | _ => simp [matchesCoreUnary] at h
 
 private theorem matchesCoreBinary_spec {rel : List (ValueId × ValueId)} {aX aZ : ValueId}
     {aXDims aZDims aOutDims : TensorDims} {aOp : PeBinOp} {cn : DagAneNode}
@@ -1027,8 +1616,6 @@ private theorem matchesCoreBinary_spec {rel : List (ValueId × ValueId)} {aX aZ 
     ∃ cX cZ, isRelated rel aX cX = true ∧ isRelated rel aZ cZ = true ∧
       cn = .binary cX cZ cn.outId aXDims aZDims aOutDims aOp false := by
   cases cn with
-  | unary => simp [matchesCoreBinary] at h
-  | neConv => simp [matchesCoreBinary] at h
   | binary cX' cZ' cOut cXDims cZDims cOutDims cOp cRev =>
     simp only [matchesCoreBinary, Bool.and_eq_true, Bool.not_eq_true'] at h
     rcases h with ⟨⟨⟨⟨⟨⟨hrev, hx⟩, hz⟩, hxd⟩, hzd⟩, hod⟩, hop⟩
@@ -1038,6 +1625,7 @@ private theorem matchesCoreBinary_spec {rel : List (ValueId × ValueId)} {aX aZ 
     have h6 : cOp = aOp := peBinOp_eq_of_beq hop
     subst hrev; subst h3; subst h4; subst h5; subst h6
     exact ⟨cX', cZ', hx, hz, rfl⟩
+  | _ => simp [matchesCoreBinary] at h
 
 private theorem matchesCoreNeConv_spec {rel : List (ValueId × ValueId)} {aIn : ValueId}
     {aInDims aOutDims : TensorDims} {aKh aKw aSy aSx aPt aPl : Nat} {aIsDw : Bool}
@@ -1049,8 +1637,6 @@ private theorem matchesCoreNeConv_spec {rel : List (ValueId × ValueId)} {aIn : 
       cn = .neConv cIn cn.outId aInDims aOutDims aKh aKw aSy aSx aPt aPl aIsDw
         aWeights aBias? aAct := by
   cases cn with
-  | unary => simp [matchesCoreNeConv] at h
-  | binary => simp [matchesCoreNeConv] at h
   | neConv cIn' cOut cInDims cOutDims cKh cKw cSy cSx cPt cPl cIsDw cWeights cBias? cAct =>
     simp only [matchesCoreNeConv, Bool.and_eq_true] at h
     rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hInRel, hid⟩, hod⟩, hkh⟩, hkw⟩, hsy⟩, hsx⟩, hpt⟩, hpl⟩, hdw⟩, hw⟩, hb⟩, hact⟩
@@ -1068,6 +1654,187 @@ private theorem matchesCoreNeConv_spec {rel : List (ValueId × ValueId)} {aIn : 
     have h12 := convActDesc_eq_of_beq hact
     subst h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12
     exact ⟨cIn', hInRel, rfl⟩
+  | _ => simp [matchesCoreNeConv] at h
+
+private theorem matchesCorePePool_spec {rel : List (ValueId × ValueId)} {aIn : ValueId}
+    {aInDims aOutDims : TensorDims} {aKh aKw aSy aSx aPt aPl : Nat} {aKind : PePoolKind}
+    {cn : DagAneNode}
+    (h : matchesCorePePool rel aIn aInDims aOutDims aKh aKw aSy aSx aPt aPl aKind cn = true) :
+    ∃ cIn, isRelated rel aIn cIn = true ∧
+      cn = .pePool cIn cn.outId aInDims aOutDims aKh aKw aSy aSx aPt aPl aKind := by
+  cases cn with
+  | pePool cIn' cOut cInDims cOutDims cKh cKw cSy cSx cPt cPl cKind =>
+    simp only [matchesCorePePool, Bool.and_eq_true] at h
+    rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hInRel, hid⟩, hod⟩, hkh⟩, hkw⟩, hsy⟩, hsx⟩, hpt⟩, hpl⟩, hk⟩
+    have h1 := tensorDims_eq_of_beq hid; have h2 := tensorDims_eq_of_beq hod
+    have h3 := beq_iff_eq.mp hkh; have h4 := beq_iff_eq.mp hkw
+    have h5 := beq_iff_eq.mp hsy; have h6 := beq_iff_eq.mp hsx
+    have h7 := beq_iff_eq.mp hpt; have h8 := beq_iff_eq.mp hpl
+    have h9 := pePoolKind_eq_of_beq_c2a hk
+    subst h1 h2 h3 h4 h5 h6 h7 h8 h9
+    exact ⟨cIn', hInRel, rfl⟩
+  | _ => simp [matchesCorePePool] at h
+
+private theorem matchesCoreNePool_spec {rel : List (ValueId × ValueId)} {aIn : ValueId}
+    {aInDims aOutDims : TensorDims} {aKh aKw aSy aSx aPt aPl : Nat} {aKind : NePoolKind}
+    {cn : DagAneNode}
+    (h : matchesCoreNePool rel aIn aInDims aOutDims aKh aKw aSy aSx aPt aPl aKind cn = true) :
+    ∃ cIn, isRelated rel aIn cIn = true ∧
+      cn = .nePool cIn cn.outId aInDims aOutDims aKh aKw aSy aSx aPt aPl aKind := by
+  cases cn with
+  | nePool cIn' cOut cInDims cOutDims cKh cKw cSy cSx cPt cPl cKind =>
+    simp only [matchesCoreNePool, Bool.and_eq_true] at h
+    rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hInRel, hid⟩, hod⟩, hkh⟩, hkw⟩, hsy⟩, hsx⟩, hpt⟩, hpl⟩, hk⟩
+    have h1 := tensorDims_eq_of_beq hid; have h2 := tensorDims_eq_of_beq hod
+    have h3 := beq_iff_eq.mp hkh; have h4 := beq_iff_eq.mp hkw
+    have h5 := beq_iff_eq.mp hsy; have h6 := beq_iff_eq.mp hsx
+    have h7 := beq_iff_eq.mp hpt; have h8 := beq_iff_eq.mp hpl
+    have h9 := nePoolKind_eq_of_beq_c2a hk
+    subst h1 h2 h3 h4 h5 h6 h7 h8 h9
+    exact ⟨cIn', hInRel, rfl⟩
+  | _ => simp [matchesCoreNePool] at h
+
+private theorem matchesCoreCSlice_spec {rel : List (ValueId × ValueId)} {aIn : ValueId}
+    {aInDims aOutDims : TensorDims} {aCStart : Nat} {cn : DagAneNode}
+    (h : matchesCoreCSlice rel aIn aInDims aOutDims aCStart cn = true) :
+    ∃ cIn, isRelated rel aIn cIn = true ∧
+      cn = .cSlice cIn cn.outId aInDims aOutDims aCStart := by
+  cases cn with
+  | cSlice cIn' cOut cInDims cOutDims cCStart =>
+    simp only [matchesCoreCSlice, Bool.and_eq_true] at h
+    rcases h with ⟨⟨⟨hInRel, hid⟩, hod⟩, hcs⟩
+    have h1 := tensorDims_eq_of_beq hid; have h2 := tensorDims_eq_of_beq hod
+    have h3 := beq_iff_eq.mp hcs
+    subst h1 h2 h3
+    exact ⟨cIn', hInRel, rfl⟩
+  | _ => simp [matchesCoreCSlice] at h
+
+private theorem matchesCoreCConcat_spec {rel : List (ValueId × ValueId)} {aInIds : List ValueId}
+    {aInDims : List TensorDims} {aOutDims : TensorDims} {cn : DagAneNode}
+    (h : matchesCoreCConcat rel aInIds aInDims aOutDims cn = true) :
+    ∃ cInIds, allRelated rel aInIds cInIds = true ∧
+      cn = .cConcat cInIds cn.outId aInDims aOutDims := by
+  cases cn with
+  | cConcat cInIds cOut cInDims cOutDims =>
+    simp only [matchesCoreCConcat, Bool.and_eq_true] at h
+    rcases h with ⟨⟨hRel, hds⟩, hod⟩
+    have h1 := list_tensorDims_eq_of_beq hds
+    have h2 := tensorDims_eq_of_beq hod
+    subst h1 h2
+    exact ⟨cInIds, hRel, rfl⟩
+  | _ => simp [matchesCoreCConcat] at h
+
+private theorem closeIdentitySlices_sound
+    {sEnv : List (ValueId × TensorDims)} {vEnv : DagEnv} {cEnvFinal : Env UInt16} :
+    ∀ {cnodes : List DagAneNode} {rel : List (ValueId × ValueId)},
+      (∀ cn ∈ cnodes, CoreNodeSatisfied cEnvFinal cn) →
+      RelDomainIn sEnv rel →
+      RelMatchesCore rel vEnv cEnvFinal →
+      RelDomainIn sEnv (closeIdentitySlices cnodes rel) ∧
+      RelMatchesCore (closeIdentitySlices cnodes rel) vEnv cEnvFinal
+  | [], rel, _, hDom, hRel => ⟨hDom, hRel⟩
+  | cn :: rest, rel, hSat, hDom, hRel => by
+    have hSatRest : ∀ x ∈ rest, CoreNodeSatisfied cEnvFinal x := fun x hx => hSat x (List.mem_cons_of_mem _ hx)
+    cases cn with
+    | cSlice cIn cOut cInD cOutD cStart =>
+      unfold closeIdentitySlices
+      dsimp only
+      by_cases hId : (cStart == 0 && cOutD == cInD) = true
+      · simp only [hId, ↓reduceIte]
+        simp only [Bool.and_eq_true] at hId
+        have hc0 : cStart = 0 := beq_iff_eq.mp hId.1
+        have hdEq : cOutD = cInD := tensorDims_eq_of_beq hId.2
+        have hCnSat := hSat (.cSlice cIn cOut cInD cOutD cStart) (List.mem_cons_self ..)
+        rcases hCnSat with ⟨_, _, _, txVal, tyVal, hxSh, hySh, hTxEnv, hTyEnv, hPix⟩
+        apply closeIdentitySlices_sound hSatRest
+        · intro p hp
+          rcases List.mem_append.mp hp with hpNew | hpOld
+          · rw [List.mem_map] at hpNew
+            rcases hpNew with ⟨q, hqFilt, rfl⟩
+            exact hDom q (List.mem_filter.mp hqFilt).1
+          · exact hDom p hpOld
+        · intro aVid cVid hIsRel d t hlv
+          rw [isRelated_iff] at hIsRel
+          rcases List.mem_append.mp hIsRel with hNew | hOld
+          · rw [List.mem_map] at hNew
+            rcases hNew with ⟨q, hqFilt, hPair⟩
+            rcases q with ⟨qa, qc⟩
+            dsimp only at hPair
+            injection hPair with hA hC
+            subst hA; subst hC
+            have ⟨hqMem, hqEq⟩ := List.mem_filter.mp hqFilt
+            have hqCIn : qc = cIn := beq_iff_eq.mp hqEq
+            have hRelQ := hRel qa cIn (isRelated_iff.mpr (hqCIn ▸ hqMem)) d t hlv
+            rcases hRelQ with ⟨cValIn, hInSh, hInEnv, hInEq⟩
+            have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv)
+            subst hTxEq
+            have hDInEq : d = cInD := by
+              have hShEq := hInSh.symm.trans hxSh
+              cases d; cases cInD; simp only [List.cons.injEq] at hShEq
+              rcases hShEq with ⟨_, hc, hh, hw, _⟩; subst hc hh hw; rfl
+            subst hDInEq; subst hdEq; subst hc0
+            refine ⟨tyVal, hySh, hTyEnv, fun ch r col => ?_⟩
+            rw [hInEq ch r col, hPix ch r col]
+            congr 1; apply Fin.ext; simp
+          · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
+      · simp only [hId, Bool.false_eq_true, ↓reduceIte]
+        exact closeIdentitySlices_sound hSatRest hDom hRel
+    | unary _ _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
+    | binary _ _ _ _ _ _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
+    | neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
+    | pePool _ _ _ _ _ _ _ _ _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
+    | nePool _ _ _ _ _ _ _ _ _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
+    | cConcat _ _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
+
+private theorem evalConcatPixel_of_allRelated
+    {rel : List (ValueId × ValueId)} {vEnv : DagEnv} {cEnvFinal : Env UInt16}
+    (hRel : RelMatchesCore rel vEnv cEnvFinal) :
+    ∀ {hOut wOut : Nat} {aInIds cInIds : List ValueId} {inDims : List TensorDims}
+      {tsA tsC : List ((d : TensorDims) × Tensor UInt16 d)},
+      allRelated rel aInIds cInIds = true →
+      lookupDagConcatInputs vEnv hOut wOut aInIds inDims = some tsA →
+      CoreConcatInputs cEnvFinal cInIds inDims tsC →
+      ∀ ch (r : Fin hOut) (col : Fin wOut),
+        evalConcatPixel hOut wOut tsA ch r col = evalConcatPixel hOut wOut tsC ch r col
+  | _, _, [], [], [], [], [], _, _, _, _, _, _ => rfl
+  | hOut, wOut, a :: as, c :: cs, d :: ds, tsA, tsC, hAllR, hLuA, hCci, ch, r, col => by
+    simp only [allRelated, Bool.and_eq_true] at hAllR
+    unfold lookupDagConcatInputs at hLuA
+    cases hLu0 : lookupDagVal vEnv a with
+    | none => simp [hLu0] at hLuA
+    | some val0 =>
+      rcases val0 with ⟨dA0, tA0⟩
+      cases hLuRest : lookupDagConcatInputs vEnv hOut wOut as ds with
+      | none => simp [hLu0, hLuRest] at hLuA
+      | some tsARest =>
+        simp only [hLu0, hLuRest] at hLuA
+        split at hLuA
+        · rename_i hCond0
+          rcases hCond0 with ⟨rfl, hh0, hw0⟩
+          cases hLuA
+          cases tsC with
+          | nil => exact False.elim hCci
+          | cons elemC tsCRest =>
+            rcases elemC with ⟨dC0, tC0⟩
+            rcases hCci with ⟨rfl, ⟨cVal0, hsh0, hcEnv0, htC0Eq⟩, hCciRest⟩
+            obtain ⟨cVal0', hsh0', hcEnv0', htA0Eq⟩ := hRel a c hAllR.1 dC0 tA0 hLu0
+            have hValEq : cVal0' = cVal0 := Option.some.inj (hcEnv0'.symm.trans hcEnv0)
+            subst hValEq
+            unfold evalConcatPixel
+            by_cases hc : ch < dC0.c ∧ dC0.h = hOut ∧ dC0.w = wOut
+            · rw [dite_eq_left_of_eq_true (eq_true hc), dite_eq_left_of_eq_true (eq_true hc)]
+              dsimp only
+              rw [htA0Eq ⟨ch, hc.1⟩ ⟨r.val, hc.2.1.symm ▸ r.isLt⟩ ⟨col.val, hc.2.2.symm ▸ col.isLt⟩,
+                htC0Eq ⟨ch, hc.1⟩ ⟨r.val, hc.2.1.symm ▸ r.isLt⟩ ⟨col.val, hc.2.2.symm ▸ col.isLt⟩]
+            · rw [dite_eq_right_of_eq_false (eq_false hc), dite_eq_right_of_eq_false (eq_false hc)]
+              exact evalConcatPixel_of_allRelated hRel hAllR.2 hLuRest hCciRest (ch - dC0.c) r col
+        · cases hLuA
+  | _, _, [], _ :: _, _, _, _, hAllR, _, _, _, _, _ | _, _, _ :: _, [], _, _, _, hAllR, _, _, _, _, _ => by
+    cases hAllR
+  | _, _, _ :: _, _ :: _, [], _, _, _, hLuA, _, _, _, _ => by cases hLuA
+  | _, _, [], [], _ :: _, _, _, _, hLuA, _, _, _, _ => by cases hLuA
+  | _, _, [], [], [], _ :: _, _, _, hLuA, _, _, _, _ => by cases hLuA
+  | _, _, [], [], [], [], _ :: _, _, _, hCci, _, _, _ => False.elim hCci
 
 private theorem validateDagNodes_sound :
     ∀ {cnodes : List DagAneNode} {anodes : List DagAneNode}
@@ -1096,6 +1863,10 @@ private theorem validateDagNodes_sound :
         | unary _ _ _ _ => exact hndV.2.2.2.1
         | binary _ _ _ _ _ _ _ _ => exact hndV.2.2.2.1
         | neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ => exact hndV.2.2.2.1
+        | pePool _ _ _ _ _ _ _ _ _ _ _ => exact hndV.2.2.2.1
+        | nePool _ _ _ _ _ _ _ _ _ _ _ => exact hndV.2.2.2.1
+        | cSlice _ _ _ _ _ => exact hndV.2.2.2.1
+        | cConcat _ _ _ _ => exact hndV.2.2.2.1
       have hNotInRel : ∀ cVid, (an.outId, cVid) ∉ rel := by
         intro cVid hmem
         have hsome := hDom (an.outId, cVid) hmem
@@ -1303,7 +2074,165 @@ private theorem validateDagNodes_sound :
                     subst hAOutEq; simp at heq
                   · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
               · cases hEv1
-      exact validateDagNodes_sound hSat hrestV hDom' hRel' hValRest hEv
+        | pePool aIn aOut aInDims aOutDims aKh aKw aSy aSx aPt aPl aKind =>
+          unfold findMatchingCoreNodes at hFind; dsimp only at hFind
+          split at hFind
+          · cases hFind
+          · cases hFind
+            unfold evalDagNode at hEv1
+            cases hluV : lookupDagVal vEnv aIn with
+            | none => simp [hluV] at hEv1
+            | some val =>
+              rcases val with ⟨dIn, tIn⟩
+              simp only [hluV] at hEv1
+              split at hEv1
+              · rename_i hdEq; subst hdEq; cases hEv1
+                intro aVid cVid hIsRel d t hlv
+                rw [isRelated_iff] at hIsRel; unfold lookupDagVal at hlv
+                by_cases heq : aOut == aVid
+                · have hAVidEq : aVid = aOut := (beq_iff_eq.mp heq).symm; subst hAVidEq
+                  simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlv; cases hlv
+                  rcases List.mem_append.mp hIsRel with hNew | hOld
+                  · rw [List.mem_map] at hNew; rcases hNew with ⟨cOut, hcOutMem, hPair⟩
+                    injection hPair with _ hCOutEq; subst hCOutEq
+                    rw [List.mem_map] at hcOutMem; rcases hcOutMem with ⟨cn, hcnFilt, hcnOut⟩
+                    rw [List.mem_filter] at hcnFilt; rcases hcnFilt with ⟨hcnMem, hcnPred⟩
+                    obtain ⟨cIn, hInRel, hCnEq⟩ := matchesCorePePool_spec hcnPred
+                    have hCnSat := hSat cn hcnMem; rw [hCnEq] at hCnSat
+                    rcases hCnSat with ⟨txVal, tyVal, hxSh, hySh, hTxEnv, hTyEnv, hCoreEq⟩
+                    obtain ⟨cValIn, hInSh, hInEnv, hInEq⟩ := hRel aIn cIn hInRel dIn tIn hluV
+                    have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv); subst hTxEq
+                    refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
+                    rw [hCoreEq ch r col]
+                    exact evalPePoolPixel_congr (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl) fun y hy x hx => by
+                      by_cases hch : ch.val < dIn.c
+                      · simp only [hch, hy, hx, and_self, ↓reduceDIte]; exact hInEq ⟨ch.val, hch⟩ ⟨y, hy⟩ ⟨x, hx⟩
+                      · simp [hch]
+                  · exact absurd hOld (hNotInRel cVid)
+                · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+                  rcases List.mem_append.mp hIsRel with hNew | hOld
+                  · rw [List.mem_map] at hNew; rcases hNew with ⟨_, _, hPair⟩
+                    injection hPair with hAOutEq _; dsimp only [DagAneNode.outId] at hAOutEq
+                    subst hAOutEq; simp at heq
+                  · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
+              · cases hEv1
+        | nePool aIn aOut aInDims aOutDims aKh aKw aSy aSx aPt aPl aKind =>
+          unfold findMatchingCoreNodes at hFind; dsimp only at hFind
+          split at hFind
+          · cases hFind
+          · cases hFind
+            unfold evalDagNode at hEv1
+            cases hluV : lookupDagVal vEnv aIn with
+            | none => simp [hluV] at hEv1
+            | some val =>
+              rcases val with ⟨dIn, tIn⟩
+              simp only [hluV] at hEv1
+              split at hEv1
+              · rename_i hdEq; subst hdEq; cases hEv1
+                intro aVid cVid hIsRel d t hlv
+                rw [isRelated_iff] at hIsRel; unfold lookupDagVal at hlv
+                by_cases heq : aOut == aVid
+                · have hAVidEq : aVid = aOut := (beq_iff_eq.mp heq).symm; subst hAVidEq
+                  simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlv; cases hlv
+                  rcases List.mem_append.mp hIsRel with hNew | hOld
+                  · rw [List.mem_map] at hNew; rcases hNew with ⟨cOut, hcOutMem, hPair⟩
+                    injection hPair with _ hCOutEq; subst hCOutEq
+                    rw [List.mem_map] at hcOutMem; rcases hcOutMem with ⟨cn, hcnFilt, hcnOut⟩
+                    rw [List.mem_filter] at hcnFilt; rcases hcnFilt with ⟨hcnMem, hcnPred⟩
+                    obtain ⟨cIn, hInRel, hCnEq⟩ := matchesCoreNePool_spec hcnPred
+                    have hCnSat := hSat cn hcnMem; rw [hCnEq] at hCnSat
+                    rcases hCnSat with ⟨txVal, tyVal, hxSh, hySh, hTxEnv, hTyEnv, hCoreEq⟩
+                    obtain ⟨cValIn, hInSh, hInEnv, hInEq⟩ := hRel aIn cIn hInRel dIn tIn hluV
+                    have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv); subst hTxEq
+                    refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
+                    rw [hCoreEq ch r col]
+                    exact evalNePoolPixel_congr (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl) fun y hy x hx => by
+                      by_cases hch : ch.val < dIn.c
+                      · simp only [hch, hy, hx, and_self, ↓reduceDIte]; exact hInEq ⟨ch.val, hch⟩ ⟨y, hy⟩ ⟨x, hx⟩
+                      · simp [hch]
+                  · exact absurd hOld (hNotInRel cVid)
+                · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+                  rcases List.mem_append.mp hIsRel with hNew | hOld
+                  · rw [List.mem_map] at hNew; rcases hNew with ⟨_, _, hPair⟩
+                    injection hPair with hAOutEq _; dsimp only [DagAneNode.outId] at hAOutEq
+                    subst hAOutEq; simp at heq
+                  · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
+              · cases hEv1
+        | cSlice aIn aOut aInDims aOutDims aCStart =>
+          unfold findMatchingCoreNodes at hFind; dsimp only at hFind
+          split at hFind
+          · cases hFind
+          · cases hFind
+            unfold evalDagNode at hEv1
+            cases hluV : lookupDagVal vEnv aIn with
+            | none => simp [hluV] at hEv1
+            | some val =>
+              rcases val with ⟨dIn, tIn⟩
+              simp only [hluV] at hEv1
+              split at hEv1
+              · rename_i hCond; rcases hCond with ⟨rfl, hh, hw, hcb⟩; cases hEv1
+                intro aVid cVid hIsRel d t hlv
+                rw [isRelated_iff] at hIsRel; unfold lookupDagVal at hlv
+                by_cases heq : aOut == aVid
+                · have hAVidEq : aVid = aOut := (beq_iff_eq.mp heq).symm; subst hAVidEq
+                  simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlv; cases hlv
+                  rcases List.mem_append.mp hIsRel with hNew | hOld
+                  · rw [List.mem_map] at hNew; rcases hNew with ⟨cOut, hcOutMem, hPair⟩
+                    injection hPair with _ hCOutEq; subst hCOutEq
+                    rw [List.mem_map] at hcOutMem; rcases hcOutMem with ⟨cn, hcnFilt, hcnOut⟩
+                    rw [List.mem_filter] at hcnFilt; rcases hcnFilt with ⟨hcnMem, hcnPred⟩
+                    obtain ⟨cIn, hInRel, hCnEq⟩ := matchesCoreCSlice_spec hcnPred
+                    have hCnSat := hSat cn hcnMem; rw [hCnEq] at hCnSat
+                    rcases hCnSat with ⟨_, _, _, txVal, tyVal, hxSh, hySh, hTxEnv, hTyEnv, hCoreEq⟩
+                    obtain ⟨cValIn, hInSh, hInEnv, hInEq⟩ := hRel aIn cIn hInRel dIn tIn hluV
+                    have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv); subst hTxEq
+                    refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
+                    rw [hCoreEq ch r col]
+                    exact hInEq ⟨aCStart + ch.val, by omega⟩ ⟨r.val, by omega⟩ ⟨col.val, by omega⟩
+                  · exact absurd hOld (hNotInRel cVid)
+                · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+                  rcases List.mem_append.mp hIsRel with hNew | hOld
+                  · rw [List.mem_map] at hNew; rcases hNew with ⟨_, _, hPair⟩
+                    injection hPair with hAOutEq _; dsimp only [DagAneNode.outId] at hAOutEq
+                    subst hAOutEq; simp at heq
+                  · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
+              · cases hEv1
+        | cConcat aInIds aOut aInDims aOutDims =>
+          unfold findMatchingCoreNodes at hFind; dsimp only at hFind
+          split at hFind
+          · cases hFind
+          · cases hFind
+            unfold evalDagNode at hEv1
+            cases hluC : lookupDagConcatInputs vEnv aOutDims.h aOutDims.w aInIds aInDims with
+            | none => simp [hluC] at hEv1
+            | some tsA =>
+              simp only [hluC, Option.some.injEq] at hEv1
+              subst hEv1
+              intro aVid cVid hIsRel d t hlv
+              rw [isRelated_iff] at hIsRel; unfold lookupDagVal at hlv
+              by_cases heq : aOut == aVid
+              · have hAVidEq : aVid = aOut := (beq_iff_eq.mp heq).symm; subst hAVidEq
+                simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlv; cases hlv
+                rcases List.mem_append.mp hIsRel with hNew | hOld
+                · rw [List.mem_map] at hNew; rcases hNew with ⟨cOut, hcOutMem, hPair⟩
+                  injection hPair with _ hCOutEq; subst hCOutEq
+                  rw [List.mem_map] at hcOutMem; rcases hcOutMem with ⟨cn, hcnFilt, hcnOut⟩
+                  rw [List.mem_filter] at hcnFilt; rcases hcnFilt with ⟨hcnMem, hcnPred⟩
+                  obtain ⟨cInIds, hAllR, hCnEq⟩ := matchesCoreCConcat_spec hcnPred
+                  have hCnSat := hSat cn hcnMem; rw [hCnEq] at hCnSat
+                  rcases hCnSat with ⟨tyVal, hySh, tsC, hTyEnv, hCci, hCoreEq⟩
+                  refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
+                  rw [hCoreEq ch r col]
+                  exact evalConcatPixel_of_allRelated hRel hAllR hluC hCci ch.val r col
+                · exact absurd hOld (hNotInRel cVid)
+              · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+                rcases List.mem_append.mp hIsRel with hNew | hOld
+                · rw [List.mem_map] at hNew; rcases hNew with ⟨_, _, hPair⟩
+                  injection hPair with hAOutEq _; dsimp only [DagAneNode.outId] at hAOutEq
+                  subst hAOutEq; simp at heq
+                · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
+      have ⟨hDom'', hRel''⟩ := closeIdentitySlices_sound hSat hDom' hRel'
+      exact validateDagNodes_sound hSat hrestV hDom'' hRel'' hValRest hEv
 
 private theorem relMatchesCore_init_aux :
     ∀ {n : Nat} (fA fC : Fin n → DagAneInput)
@@ -1382,7 +2311,8 @@ private theorem lookupShape_dagInputShapeEnv_of_nodup :
 theorem validateCoreToAne_sound
     (g : SSAGraph CoreOp) (aneProg : AneProgram)
     (hCore : CoreDagGraph g)
-    (hVal : validateCoreToAne g aneProg = .ok ()) :
+    {strict : Bool}
+    (hVal : validateCoreToAne g aneProg strict = .ok ()) :
     ∃ (hDag : DagAneProgram aneProg)
       (hDim : dagAneOutDims aneProg hDag = coreDagOutDims g hCore),
       ∀ (env : Env UInt16) (yCore : TensorVal UInt16),
@@ -1585,10 +2515,12 @@ theorem validateCoreToAne_sound
                               evalDagNodes_valid (initDagEnv_shapesMatch (dagAneDesc aneProg hDag) xs) hNodesV
                             obtain ⟨tOut, htOut⟩ := hShapesOut (dagAneDesc aneProg hDag).outId
                               (dagAneDesc aneProg hDag).outDims hOutAne
+                            have ⟨hDom0', hRel0'⟩ := closeIdentitySlices_sound
+                              (fun cn hm => hSatCore cn (hCdescNodes ▸ hm)) hDom0 hRel0
                             have hRelFinal : RelMatchesCore relFinal vEnvFinal cEnvFinal :=
                               validateDagNodes_sound
                                 (fun cn hm => hSatCore cn (hCdescNodes ▸ hm))
-                                hNodesV hDom0 hRel0 hValNodes hEvDag
+                                hNodesV hDom0' hRel0' hValNodes hEvDag
                             obtain ⟨cOutVal, hOutSh, hOutEnv, hOutEq⟩ :=
                               hRelFinal (dagAneDesc aneProg hDag).outId cdesc.outId hOutRel
                                 (dagAneDesc aneProg hDag).outDims tOut htOut
@@ -1643,16 +2575,30 @@ theorem validateCoreToAne_sound
 -- 5. `lowerCoreToAne` Gate & End-to-End `S_e2e_core_to_hwx`
 -- ============================================================================
 
-/-- Every `.ok prog` returned by `lowerCoreToAne g opts` has passed `validateCoreToAne g prog`. -/
+/-- Every `.ok prog` returned by `lowerCoreToAne g opts` has passed `validateCoreToAne g prog opts.strictVerified`. -/
 theorem lowerCoreToAne_validated (g : SSAGraph CoreOp) (opts : LayoutSelectOptions)
     (prog : AneProgram) (h : lowerCoreToAne g opts = .ok prog) :
-    validateCoreToAne g prog = .ok () := by
+    validateCoreToAne g prog opts.strictVerified = .ok () := by
   unfold lowerCoreToAne at h
   obtain ⟨p, _, hFin⟩ := except_bind_ok_c2a h
   unfold finalizeLowerCoreToAne at hFin
   obtain ⟨_, hVal, hPure⟩ := except_bind_ok_c2a hFin
   cases hPure
   exact hVal
+
+/-- Fail-closed gate: whenever `lowerCoreToAne g opts = .ok prog` with `opts.strictVerified = true`,
+    `g` is guaranteed to lie inside the modelled `CoreDagGraph` subset. -/
+theorem lowerCoreToAne_strict_coreDag (g : SSAGraph CoreOp) (opts : LayoutSelectOptions)
+    (prog : AneProgram) (hStrict : opts.strictVerified = true)
+    (h : lowerCoreToAne g opts = .ok prog) :
+    CoreDagGraph g := by
+  have hVal := lowerCoreToAne_validated g opts prog h
+  rw [hStrict] at hVal
+  unfold validateCoreToAne at hVal
+  unfold CoreDagGraph
+  cases hext : extractCoreDag? g with
+  | none => simp [hext] at hVal
+  | some _ => rfl
 
 /-- Single-stage soundness of `Vane.Backend.LayoutSelect.lowerCoreToAne`. -/
 theorem lowerCoreToAne_sound : Vane.Spec.S_lowerCoreToAne := by

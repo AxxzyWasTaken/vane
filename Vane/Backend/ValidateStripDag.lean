@@ -58,7 +58,7 @@ abbrev StripLiveLocMap := List (ValueId × Machine.MemRegion × TensorDims × Na
 
 /-- Project `StripLiveLocMap` to `ValidateDag.LiveLocMap` for disjointness checks. -/
 def stripLocToLiveLoc (loc : StripLiveLocMap) : LiveLocMap :=
-  loc.map fun (v, reg, d, _, _) => (v, reg, d)
+  loc.map fun (v, reg, d, _, _) => (v, reg, d, false)
 
 /-- Look up a graph input in `inMap`. -/
 def lookupStripInput (inMap : StripInputMap) (v : ValueId) :
@@ -135,6 +135,10 @@ def dagNodeStripRadius (hFull wFull : Nat) (nd : DagAneNode) : Except String Nat
       pure 1
     else
       .error s!"strip DAG validator: neConv {kh}x{kw} pad=({pt},{pl}) ineligible for H-strip"
+  | .pePool .. => .error "strip DAG validator: pePool is not eligible for H-strip"
+  | .nePool .. => .error "strip DAG validator: nePool is not eligible for H-strip"
+  | .cSlice .. => .error "strip DAG validator: cSlice is not eligible for H-strip"
+  | .cConcat .. => .error "strip DAG validator: cConcat is not eligible for H-strip"
 
 /-- Check H-strip eligibility across all nodes in `desc.nodes` and collect their halo radii. -/
 def collectStripRadii (hFull wFull : Nat) (nodes : Array DagAneNode) : Except String (Array Nat) := do
@@ -347,6 +351,10 @@ def validateStripNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSu
       s!"strip DAG validator (task {taskId}): expected NE conv task"
     validateDagNeConv hwx info out0 totalTasks taskId ws stripInDims stripOutDims
       kh kw 1 1 stripPt pl isDw weights bias? act srcReg
+  | .pePool .. => .error s!"strip DAG validator (task {taskId}): pePool is not eligible for H-strip"
+  | .nePool .. => .error s!"strip DAG validator (task {taskId}): nePool is not eligible for H-strip"
+  | .cSlice .. => .error s!"strip DAG validator (task {taskId}): cSlice is not eligible for H-strip"
+  | .cConcat .. => .error s!"strip DAG validator (task {taskId}): cConcat is not eligible for H-strip"
 
 /-- Validate one stripped `(nd, task)` step at global `taskId` and local node index `localIdx`,
     enforcing:
@@ -432,12 +440,17 @@ def validateStripLoop (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurfac
 termination_by sCount - s
 
 /-- Validate that `(hwx, info)` implements the H-stripped (`stripAxis = 2`, `stripCount > 1`)
-    compilation of `DagAneProgram` `aneIn`. Returns `.ok ()` without checking when `aneIn` is
-    outside the modelled DAG fragment (matching `validateDagHwx`). -/
-def validateStripDagHwx (aneIn aneOut : AneProgram) (hwx : ByteArray) (info : HwxInfo) :
+    compilation of `DagAneProgram` `aneIn`. When `strict = false`, returns `.ok ()` without
+    checking when `aneIn` is outside the modelled DAG fragment; when `strict = true`, fails closed. -/
+def validateStripDagHwx (aneIn aneOut : AneProgram) (hwx : ByteArray) (info : HwxInfo)
+    (strict : Bool := false) :
     Except String Unit :=
   match extractDagAne? aneIn with
-  | none => .ok ()
+  | none =>
+    if strict then
+      .error "strip DAG validator (strict): AneProgram is outside the formally verified fp16 DAG subset"
+    else
+      .ok ()
   | some desc => do
     guardOk (aneOut.stripAxis == 2)
       s!"strip DAG validator: expected stripAxis=2, got {aneOut.stripAxis}"

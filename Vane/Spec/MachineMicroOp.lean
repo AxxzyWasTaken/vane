@@ -38,7 +38,8 @@ open Vane.Spec.ConcurrentMachine
 -- ============================================================================
 
 /-- Statically decoded multi-task machine operation corresponding 1:1 to
-    `Machine.stepOneSrc`, `Machine.stepTwoSrc`, and `Machine.stepNeConv`. -/
+    `Machine.stepOneSrc`, `Machine.stepTwoSrc`, `Machine.stepNeConv`,
+    `Machine.stepPePool`, and `Machine.stepNePool`. -/
 inductive DecodedTaskOp where
   | oneSrc (c h w : Nat) (src dst : MemRegion) (srcStage? dstStage? : Option L2Range)
       (f : UInt16 → UInt16)
@@ -46,6 +47,10 @@ inductive DecodedTaskOp where
       (src1Stage? src2Stage? dstStage? : Option L2Range) (op : BinaryOp)
   | neConv (cin hin win cout hout wout kh kw sy sx pt pl : Nat) (isDw : Bool)
       (kern : DecodedNeConvKernel) (src dst : MemRegion) (srcStage? dstStage? : Option L2Range)
+  | pePool (cin hin win cout hout wout kh kw sy sx pt pl : Nat) (kind : PePoolKind)
+      (src dst : MemRegion) (srcStage? dstStage? : Option L2Range)
+  | nePool (cin hin win cout hout wout kh kw sy sx pt pl : Nat) (kind : NePoolKind)
+      (src dst : MemRegion) (srcStage? dstStage? : Option L2Range)
 
 /-- Statically decode a one-source task (PE unary/chain or standalone NE activation),
     performing the exact register/port/disjointness/staging checks of `Machine.stepOneSrc`. -/
@@ -146,8 +151,64 @@ def decodeNeConvOp (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
   checkIntraTaskL2 (neConvL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
   pure (.neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage?)
 
-/-- Statically decode one PE, standalone NE activation, or fp16 NE convolution task,
-    performing the exact dispatch and validation of `Machine.stepTask`. -/
+/-- Statically decode a PE window pooling task (`.pePool`), performing the exact
+    register/port/disjointness/staging checks of `Machine.stepPePool`. -/
+def decodePePoolOp (info : HwxInfo) (ws : Array DecodedWrite) : Except String DecodedTaskOp := do
+  if let some w := ws.find? (fun w => !pePoolRegs.contains w.byteAddr) then
+    unsupported s!"register {toHex w.byteAddr} outside the PE pool register set"
+  let (cin, hin, win, cout, hout, wout) ← decodePePoolDims ws
+  if (← reg ws regTargetCfg "targetCfg") != 0 then
+    unsupported "PE pool targetCfg != 0"
+  if (← decodeFieldChecked peCommonLayout (← reg ws regPeCommon "peCommon") "mode") != peCommonPoolValue then
+    unsupported "PE pool peCommon mode != 0x10"
+  let (kh, kw, sy, sx, pt, pl) ← decodePoolConvCfg ws 5 5 "PE pool"
+  let th ← decodeTh ws hout
+  if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
+    if s2.value != src2CfgValue then unsupported "enabled second source port"
+  let kind ← decodePePoolKind ws
+  let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+    regSrc1Base regSrc1ChanStride regSrc1RowStride
+    regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+    cin hin win "source port"
+  let dst ← decodeResMemPort info ws cout hout wout "result port"
+  checkSrcDstDisjoint src cin hin win dst cout hout wout "PE pool task"
+  let srcStage? ← decodePoolSrcStage ws false src hin kh sy pt hout th "source port"
+  let dstStage? ← decodeResStage ws false dst cout wout th "result port"
+  checkIntraTaskL2 (poolL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
+  pure (.pePool cin hin win cout hout wout kh kw sy sx pt pl kind src dst srcStage? dstStage?)
+
+/-- Statically decode a weightless NE window pooling task (`.nePool`), performing the exact
+    register/port/disjointness/staging checks of `Machine.stepNePool`. -/
+def decodeNePoolOp (info : HwxInfo) (ws : Array DecodedWrite) : Except String DecodedTaskOp := do
+  if let some w := ws.find? (fun w => !nePoolRegs.contains w.byteAddr) then
+    unsupported s!"register {toHex w.byteAddr} outside the NE pool register set"
+  let (cin, hin, win, cout, hout, wout) ← decodePePoolDims ws
+  let (kh, kw, sy, sx, pt, pl) ← decodePoolConvCfg ws 15 8 "NE pool"
+  if (← decodeFieldChecked dwGroupsLayout (← reg ws regDwGroups "dwGroups") "perGroupIn") != 1 then
+    unsupported "NE pool dwGroups perGroupIn != 1"
+  let neCom ← reg ws regNeCommon "neCommon"
+  if (← decodeFieldChecked neCommonLayout neCom "kind") != 0 ||
+     (← decodeFieldChecked neCommonLayout neCom "wide3x3") != 0 then
+    unsupported "NE pool neCommon kind != 0 or wide3x3 != 0"
+  if (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "ocg") != 3 then
+    unsupported "NE pool neTile ocg != 3"
+  let th ← decodeTh ws hout
+  if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
+    if s2.value != src2CfgValue then unsupported "enabled second source port"
+  let kind ← decodeNePoolKind ws
+  let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+    regSrc1Base regSrc1ChanStride regSrc1RowStride
+    regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+    cin hin win "source port"
+  let dst ← decodeResMemPort info ws cout hout wout "result port"
+  checkSrcDstDisjoint src cin hin win dst cout hout wout "NE pool task"
+  let srcStage? ← decodePoolSrcStage ws true src hin kh sy pt hout th "source port"
+  let dstStage? ← decodeResStage ws true dst cout wout th "result port"
+  checkIntraTaskL2 (poolL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
+  pure (.nePool cin hin win cout hout wout kh kw sy sx pt pl kind src dst srcStage? dstStage?)
+
+/-- Statically decode one PE, standalone NE activation, fp16 NE convolution, or PE/NE pooling
+    task, performing the exact dispatch and validation of `Machine.stepTask`. -/
 def decodeTaskOp (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
     (task : DecodedTask) : Except String DecodedTaskOp := do
   let ws := task.writes
@@ -198,7 +259,11 @@ def decodeTaskOp (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
       unsupported "NE activation neOp mode"
   | .neConv =>
     decodeNeConvOp hwx info totalTasks taskId ws
-  | _ => unsupported "task is not a PE elementwise, standalone NE activation, or fp16 NE conv task"
+  | .pePool =>
+    decodePePoolOp info ws
+  | .nePool =>
+    decodeNePoolOp info ws
+  | _ => unsupported "task is not a PE elementwise, standalone NE activation, fp16 NE conv, or PE/NE pool task"
 
 /-- Recursively decode a task list starting at `taskId`. -/
 def decodeProgramOpsFrom (hwx : ByteArray) (info : HwxInfo) (totalTasks : Nat) :
@@ -378,6 +443,92 @@ def machineMicroStep (ops : Array DecodedTaskOp) (m : MicroOp) (s : MicroProgSta
             prog := { s.prog with l2 := poisonRanges s.prog.l2 dstStage?.toList }
             resBuf := fun k => if k == t then some outVal else s.resBuf k }
     | .r t, .neConv _ _ _ cout hout wout _ _ _ _ _ _ _ _ _ dst _ _ =>
+      match dst.target with
+      | .l2 => .ok s
+      | tgt =>
+        match s.resBuf t with
+        | none => .error microOpErr
+        | some outVal =>
+          match s.prog.writeBuf tgt dst.port cout hout wout outVal with
+          | .error _ => .error microOpErr
+          | .ok prog' => .ok { s with prog := prog' }
+    | .s1 t, .pePool cin hin win _ _ _ _ _ _ _ _ _ _ src _ srcStage? _ =>
+      match s.prog.readBuf src.target with
+      | .error _ => .error microOpErr
+      | .ok srcBuf =>
+        let readOpt (ch y x : Nat) : Option UInt16 :=
+          if ch < cin ∧ y < hin ∧ x < win then
+            srcBuf.getD (src.port.offset ch y x / 2) none
+          else none
+        if !allCoords cin hin win (fun ch y x => (readOpt ch y x).isSome) then
+          .error microOpErr
+        else
+          .ok { s with
+            prog := { s.prog with l2 := poisonRanges s.prog.l2 srcStage?.toList }
+            src1Buf := fun k => if k == t then some readOpt else s.src1Buf k }
+    | .s2 _, .pePool _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+      .ok s
+    | .c t, .pePool _ hin win cout hout wout kh kw sy sx pt pl kind _ dst _ dstStage? =>
+      match s.src1Buf t with
+      | none => .error microOpErr
+      | some readOpt =>
+        let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
+        let outVal (ch oy ox : Nat) : Option UInt16 :=
+          if ch < cout ∧ oy < hout ∧ ox < wout then
+            some (evalPePoolPixel hin win kh kw sy sx pt pl kind readIn ch oy ox)
+          else none
+        match dst.target with
+        | .l2 =>
+          .ok { s with
+            prog := { s.prog with l2 := writeRegion s.prog.l2 dst.port cout hout wout (dst.port.extent cout hout wout) outVal } }
+        | _ =>
+          .ok { s with
+            prog := { s.prog with l2 := poisonRanges s.prog.l2 dstStage?.toList }
+            resBuf := fun k => if k == t then some outVal else s.resBuf k }
+    | .r t, .pePool _ _ _ cout hout wout _ _ _ _ _ _ _ _ dst _ _ =>
+      match dst.target with
+      | .l2 => .ok s
+      | tgt =>
+        match s.resBuf t with
+        | none => .error microOpErr
+        | some outVal =>
+          match s.prog.writeBuf tgt dst.port cout hout wout outVal with
+          | .error _ => .error microOpErr
+          | .ok prog' => .ok { s with prog := prog' }
+    | .s1 t, .nePool cin hin win _ _ _ _ _ _ _ _ _ _ src _ srcStage? _ =>
+      match s.prog.readBuf src.target with
+      | .error _ => .error microOpErr
+      | .ok srcBuf =>
+        let readOpt (ch y x : Nat) : Option UInt16 :=
+          if ch < cin ∧ y < hin ∧ x < win then
+            srcBuf.getD (src.port.offset ch y x / 2) none
+          else none
+        if !allCoords cin hin win (fun ch y x => (readOpt ch y x).isSome) then
+          .error microOpErr
+        else
+          .ok { s with
+            prog := { s.prog with l2 := poisonRanges s.prog.l2 srcStage?.toList }
+            src1Buf := fun k => if k == t then some readOpt else s.src1Buf k }
+    | .s2 _, .nePool _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+      .ok s
+    | .c t, .nePool _ hin win cout hout wout kh kw sy sx pt pl kind _ dst _ dstStage? =>
+      match s.src1Buf t with
+      | none => .error microOpErr
+      | some readOpt =>
+        let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
+        let outVal (ch oy ox : Nat) : Option UInt16 :=
+          if ch < cout ∧ oy < hout ∧ ox < wout then
+            some (evalNePoolPixel hin win kh kw sy sx pt pl kind readIn ch oy ox)
+          else none
+        match dst.target with
+        | .l2 =>
+          .ok { s with
+            prog := { s.prog with l2 := writeRegion s.prog.l2 dst.port cout hout wout (dst.port.extent cout hout wout) outVal } }
+        | _ =>
+          .ok { s with
+            prog := { s.prog with l2 := poisonRanges s.prog.l2 dstStage?.toList }
+            resBuf := fun k => if k == t then some outVal else s.resBuf k }
+    | .r t, .nePool _ _ _ cout hout wout _ _ _ _ _ _ _ _ dst _ _ =>
       match dst.target with
       | .l2 => .ok s
       | tgt =>

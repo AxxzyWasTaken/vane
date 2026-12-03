@@ -19,11 +19,22 @@ namespace Vane.Spec
 open Vane.Float16
 open Vane.Pe
 open Vane.Lut
+open Vane.Pool
 open Vane.Tiling
 open Vane.Conv
 open Vane.IR
 open Vane.Ane
 open Vane.Spec.Machine
+
+/-- Pure exact fp16 reciprocal `1 / n` (zero `Float`), matching
+    `floatToF16CanonicalZero (1.0 / Float.ofNat n)` for all `1 ≤ n ≤ 120`. -/
+def invF16 (n : Nat) : UInt16 :=
+  F16Exact.round16 (F16Exact.inv11 n)
+
+/-- Total channel count of a list of input tensor dimensions for C-axis concatenation. -/
+def cConcatSumC : List TensorDims → Nat
+  | [] => 0
+  | d :: ds => d.c + cConcatSumC ds
 
 /-- Unpack a little-endian fp16 `ByteArray` into an `Array UInt16` of length `bs.size / 2`. -/
 def f16BytesToWords (bs : ByteArray) : Array UInt16 :=
@@ -89,7 +100,7 @@ structure DagAneInput where
   dims : TensorDims
   deriving Repr, BEq, DecidableEq
 
-/-- Spec-owned descriptor of one node in a multi-task PE + NE Act + NE Conv DAG. -/
+/-- Spec-owned descriptor of one node in a multi-task PE + NE Act + NE Conv + Pool + C-View DAG. -/
 inductive DagAneNode where
   | unary (inId outId : ValueId) (dims : TensorDims) (op : DagNodeOp)
   | binary (xId zId outId : ValueId) (xDims zDims outDims : TensorDims) (op : PeBinOp) (rev : Bool)
@@ -101,6 +112,25 @@ inductive DagAneNode where
       (weights : Array UInt16)
       (bias? : Option (Array UInt16))
       (act : ConvActDesc)
+  | pePool
+      (inId outId : ValueId)
+      (inDims outDims : TensorDims)
+      (kh kw sy sx pt pl : Nat)
+      (kind : PePoolKind)
+  | nePool
+      (inId outId : ValueId)
+      (inDims outDims : TensorDims)
+      (kh kw sy sx pt pl : Nat)
+      (kind : NePoolKind)
+  | cSlice
+      (inId outId : ValueId)
+      (inDims outDims : TensorDims)
+      (cStart : Nat)
+  | cConcat
+      (inIds : List ValueId)
+      (outId : ValueId)
+      (inDims : List TensorDims)
+      (outDims : TensorDims)
   deriving Repr, BEq, DecidableEq
 
 /-- Output `ValueId` defined by a `DagAneNode`. -/
@@ -108,18 +138,30 @@ def DagAneNode.outId : DagAneNode → ValueId
   | .unary _ outId _ _ => outId
   | .binary _ _ outId _ _ _ _ _ => outId
   | .neConv _ outId _ _ _ _ _ _ _ _ _ _ _ _ => outId
+  | .pePool _ outId _ _ _ _ _ _ _ _ _ => outId
+  | .nePool _ outId _ _ _ _ _ _ _ _ _ => outId
+  | .cSlice _ outId _ _ _ => outId
+  | .cConcat _ outId _ _ => outId
 
 /-- Output 3D dimensions of a `DagAneNode`. -/
 def DagAneNode.outDims : DagAneNode → TensorDims
   | .unary _ _ dims _ => dims
   | .binary _ _ _ _ _ outDims _ _ => outDims
   | .neConv _ _ _ outDims _ _ _ _ _ _ _ _ _ _ => outDims
+  | .pePool _ _ _ outDims _ _ _ _ _ _ _ => outDims
+  | .nePool _ _ _ outDims _ _ _ _ _ _ _ => outDims
+  | .cSlice _ _ _ outDims _ => outDims
+  | .cConcat _ _ _ outDims => outDims
 
 /-- Input `ValueId`s read by a `DagAneNode`. -/
 def DagAneNode.inIds : DagAneNode → List ValueId
   | .unary inId _ _ _ => [inId]
   | .binary xId zId _ _ _ _ _ _ => [xId, zId]
   | .neConv inId _ _ _ _ _ _ _ _ _ _ _ _ _ => [inId]
+  | .pePool inId _ _ _ _ _ _ _ _ _ _ => [inId]
+  | .nePool inId _ _ _ _ _ _ _ _ _ _ => [inId]
+  | .cSlice inId _ _ _ _ => [inId]
+  | .cConcat inIds _ _ _ => inIds
 
 /-- Spec-owned descriptor of an unstripped multi-task (`N ≥ 1`) PE + NE Act + NE Conv `AneProgram` DAG. -/
 structure DagAneDesc where
@@ -139,6 +181,14 @@ def lookupShape (env : List (ValueId × TensorDims)) (v : ValueId) : Option Tens
 def dagInputShapeEnv : List DagAneInput → List (ValueId × TensorDims)
   | [] => []
   | inp :: rest => (inp.id, inp.dims) :: dagInputShapeEnv rest
+
+/-- Look up a list of `ValueId`s in a shape environment. -/
+def lookupShapeList (env : List (ValueId × TensorDims)) : List ValueId → Option (List TensorDims)
+  | [] => some []
+  | v :: vs =>
+    match lookupShape env v, lookupShapeList env vs with
+    | some d, some ds => some (d :: ds)
+    | _, _ => none
 
 /-- Well-formedness of one `DagAneNode` relative to the shape environment of prior definitions. -/
 def DagAneNode.Valid (env : List (ValueId × TensorDims)) : DagAneNode → Prop
@@ -168,6 +218,40 @@ def DagAneNode.Valid (env : List (ValueId × TensorDims)) : DagAneNode → Prop
     weights.size = outDims.c * (if isDw then 1 else inDims.c) * (kh * kw) ∧
     (∀ b, bias? = some b → b.size = outDims.c) ∧
     act.Valid
+  | .pePool inId outId inDims outDims kh kw sy sx pt pl _ =>
+    0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w ∧
+    lookupShape env outId = none ∧
+    lookupShape env inId = some inDims ∧
+    0 < inDims.c ∧ 0 < inDims.h ∧ 0 < inDims.w ∧
+    outDims.c = inDims.c ∧
+    1 ≤ kh ∧ kh ≤ 5 ∧ 1 ≤ kw ∧ kw ≤ 5 ∧
+    (sy = 1 ∨ sy = 2) ∧ (sx = 1 ∨ sx = 2) ∧
+    pt < kh ∧ pl < kw
+  | .nePool inId outId inDims outDims kh kw sy sx pt pl _ =>
+    0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w ∧
+    lookupShape env outId = none ∧
+    lookupShape env inId = some inDims ∧
+    0 < inDims.c ∧ 0 < inDims.h ∧ 0 < inDims.w ∧
+    outDims.c = inDims.c ∧
+    1 ≤ kh ∧ kh ≤ 15 ∧ 1 ≤ kw ∧ kw ≤ 8 ∧
+    (sy = 1 ∨ sy = 2) ∧ (sx = 1 ∨ sx = 2) ∧
+    pt < kh ∧ pl < kw
+  | .cSlice inId outId inDims outDims cStart =>
+    0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w ∧
+    lookupShape env outId = none ∧
+    lookupShape env inId = some inDims ∧
+    0 < inDims.c ∧ 0 < inDims.h ∧ 0 < inDims.w ∧
+    outDims.h = inDims.h ∧ outDims.w = inDims.w ∧
+    cStart + outDims.c ≤ inDims.c
+  | .cConcat inIds outId inDims outDims =>
+    0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w ∧
+    lookupShape env outId = none ∧
+    inIds.length ≥ 2 ∧
+    inIds.length = inDims.length ∧
+    (∀ p ∈ inIds.zip inDims,
+      lookupShape env p.1 = some p.2 ∧
+      0 < p.2.c ∧ p.2.h = outDims.h ∧ p.2.w = outDims.w) ∧
+    cConcatSumC inDims = outDims.c
 
 /-- Structural well-formedness of a topological node list, threading `env` to `envOut`. -/
 def DagNodesValid : List (ValueId × TensorDims) → List DagAneNode → List (ValueId × TensorDims) → Prop
@@ -314,6 +398,88 @@ def extractDagNode (env : List (ValueId × TensorDims)) (nd : IRNode AneOp) :
               else none
             | _, _, _ => none
           | _ => none
+        | .pe (.pool op kh kw sh sw pad excl) _ =>
+          match nd.inputs.toList with
+          | [inId] =>
+            match lookupShape env inId with
+            | some inDims =>
+              match poolAxisGeom inDims.h kh sh pad true, poolAxisGeom inDims.w kw sw pad false with
+              | .ok gh, .ok gw =>
+                if 1 <= kh && kh <= 5 && 1 <= kw && kw <= 5 &&
+                   (gh.sEff == 1 || gh.sEff == 2) && (gw.sEff == 1 || gw.sEff == 2) &&
+                   gh.padBefore < kh && gw.padBefore < kw &&
+                   outDims.c == inDims.c && outDims.h == gh.out && outDims.w == gw.out then
+                  let kind : PePoolKind := match op with | .max => .max | .avg => .avg excl
+                  some (.pePool inId outId inDims outDims kh kw gh.sEff gw.sEff gh.padBefore gw.padBefore kind,
+                    (outId, outDims) :: env)
+                else none
+              | _, _ => none
+            | none => none
+          | _ => none
+        | .neAct (.nePool op kh kw sh sw pad excl) _ _ =>
+          match nd.inputs.toList with
+          | [inId] =>
+            match lookupShape env inId with
+            | some inDims =>
+              match poolAxisGeom inDims.h kh sh pad true, poolAxisGeom inDims.w kw sw pad false with
+              | .ok gh, .ok gw =>
+                let avgPadOk : Bool := match op with
+                  | .max => true
+                  | .avg => !excl || (gh.padBefore == 0 && gh.padAfter == 0 &&
+                                      gw.padBefore == 0 && gw.padAfter == 0)
+                if 1 <= kh && kh <= 15 && 1 <= kw && kw <= 8 &&
+                   (gh.sEff == 1 || gh.sEff == 2) && (gw.sEff == 1 || gw.sEff == 2) &&
+                   gh.padBefore < kh && gw.padBefore < kw &&
+                   outDims.c == inDims.c && outDims.h == gh.out && outDims.w == gw.out &&
+                   avgPadOk then
+                  let kind : NePoolKind := match op with
+                    | .max => .max
+                    | .avg => .avg (invF16 (kh * kw))
+                  some (.nePool inId outId inDims outDims kh kw gh.sEff gw.sEff gh.padBefore gw.padBefore kind,
+                    (outId, outDims) :: env)
+                else none
+              | _, _ => none
+            | none => none
+          | _ => none
+        | .dmaView desc lbl =>
+          if lbl == "concat" && desc.concatAxis? == some 1 && nd.inputs.size >= 2 && !desc.transposeCW && desc.batchN == 1 then
+            match lookupShapeList env nd.inputs.toList with
+            | some inDims =>
+              if desc.concatInShapes.size == nd.inputs.size &&
+                 (desc.concatInShapes.toList.zip inDims).all
+                   (fun p => p.1.n == 1 && p.1.c == p.2.c && p.1.h == p.2.h && p.1.w == p.2.w) &&
+                 desc.outShape == { n := 1, c := outDims.c, h := outDims.h, w := outDims.w } &&
+                 inDims.all (fun d => d.h == outDims.h && d.w == outDims.w) &&
+                 cConcatSumC inDims == outDims.c then
+                some (.cConcat nd.inputs.toList outId inDims outDims, (outId, outDims) :: env)
+              else none
+            | none => none
+          else if lbl == "slice" && desc.concatAxis? == none && nd.inputs.size == 1 && !desc.transposeCW &&
+                  desc.batchN == 1 && desc.d == 1 &&
+                  desc.inShape.n == 1 && desc.outShape.n == 1 &&
+                  desc.inShape.h == desc.outShape.h && desc.inShape.w == desc.outShape.w &&
+                  desc.outShape.c <= desc.inShape.c && desc.dstBaseOff == 0 then
+            match nd.inputs.toList with
+            | [inId] =>
+              match lookupShape env inId with
+              | some inDims =>
+                let srcRow := desc.srcStrides.getD 2 0
+                let srcPlane := desc.srcStrides.getD 1 0
+                let plane := surfPlane inDims
+                let rowOk := (outDims.h == 1 && srcRow == 0) || srcRow == surfRow inDims
+                let planeOk := (outDims.c == 1 && srcPlane == 0) || srcPlane == plane
+                if desc.inShape == { n := 1, c := inDims.c, h := inDims.h, w := inDims.w } &&
+                   desc.outShape == { n := 1, c := outDims.c, h := outDims.h, w := outDims.w } &&
+                   inDims.h == outDims.h && inDims.w == outDims.w &&
+                   rowOk && planeOk && plane > 0 && desc.srcBaseOff % plane == 0 then
+                  let cStart := desc.srcBaseOff / plane
+                  if cStart + outDims.c <= inDims.c then
+                    some (.cSlice inId outId inDims outDims cStart, (outId, outDims) :: env)
+                  else none
+                else none
+              | none => none
+            | _ => none
+          else none
         | _ => none
   | _ => none
 
@@ -407,6 +573,29 @@ def evalDagUnaryOp : DagNodeOp → UInt16 → UInt16
       u
   | .neAct op, u => op.eval u
 
+/-- Look up all input tensors for a C-axis concatenation node, checking shape agreement. -/
+def lookupDagConcatInputs (env : DagEnv) (hOut wOut : Nat) :
+    List ValueId → List TensorDims → Option (List (Σ d : TensorDims, Tensor UInt16 d))
+  | [], [] => some []
+  | v :: vs, d :: ds =>
+    match lookupDagVal env v, lookupDagConcatInputs env hOut wOut vs ds with
+    | some ⟨d', t⟩, some rest =>
+      if h : d' = d ∧ d.h = hOut ∧ d.w = wOut then
+        some (⟨d, h.1 ▸ t⟩ :: rest)
+      else none
+    | _, _ => none
+  | _, _ => none
+
+/-- Look up channel `ch` across a list of C-axis concatenated tensors of uniform `(hOut, wOut)`. -/
+def evalConcatPixel (hOut wOut : Nat) :
+    List (Σ d : TensorDims, Tensor UInt16 d) → Nat → Fin hOut → Fin wOut → UInt16
+  | [], _, _, _ => 0x0000
+  | ⟨d, t⟩ :: rest, ch, r, col =>
+    if h : ch < d.c ∧ d.h = hOut ∧ d.w = wOut then
+      t ⟨ch, h.1⟩ ⟨r.val, h.2.1.symm ▸ r.isLt⟩ ⟨col.val, h.2.2.symm ▸ col.isLt⟩
+    else
+      evalConcatPixel hOut wOut rest (ch - d.c) r col
+
 /-- Evaluate one `DagAneNode` in the pure mathematical value environment. -/
 def evalDagNode (env : DagEnv) : DagAneNode → Option DagEnv
   | .unary inId outId dims op =>
@@ -455,6 +644,51 @@ def evalDagNode (env : DagEnv) : DagAneNode → Option DagEnv
             readIn weightAt biasAt ch.val r.val col.val)
         some ((outId, ⟨outDims, outT⟩) :: env)
       else none
+    | none => none
+  | .pePool inId outId inDims outDims kh kw sy sx pt pl kind =>
+    match lookupDagVal env inId with
+    | some ⟨d, t⟩ =>
+      if h : d = inDims then
+        let t' : Tensor UInt16 inDims := h ▸ t
+        let readIn (ch y x : Nat) : UInt16 :=
+          if hc : ch < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+            t' ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+          else 0x0000
+        let outT : Tensor UInt16 outDims := fun ch r col =>
+          evalPePoolPixel inDims.h inDims.w kh kw sy sx pt pl kind readIn ch.val r.val col.val
+        some ((outId, ⟨outDims, outT⟩) :: env)
+      else none
+    | none => none
+  | .nePool inId outId inDims outDims kh kw sy sx pt pl kind =>
+    match lookupDagVal env inId with
+    | some ⟨d, t⟩ =>
+      if h : d = inDims then
+        let t' : Tensor UInt16 inDims := h ▸ t
+        let readIn (ch y x : Nat) : UInt16 :=
+          if hc : ch < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+            t' ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+          else 0x0000
+        let outT : Tensor UInt16 outDims := fun ch r col =>
+          evalNePoolPixel inDims.h inDims.w kh kw sy sx pt pl kind readIn ch.val r.val col.val
+        some ((outId, ⟨outDims, outT⟩) :: env)
+      else none
+    | none => none
+  | .cSlice inId outId inDims outDims cStart =>
+    match lookupDagVal env inId with
+    | some ⟨d, t⟩ =>
+      if h : d = inDims ∧ outDims.h = inDims.h ∧ outDims.w = inDims.w ∧ cStart + outDims.c ≤ inDims.c then
+        let t' : Tensor UInt16 inDims := h.1 ▸ t
+        let outT : Tensor UInt16 outDims := fun ch r col =>
+          t' ⟨cStart + ch.val, by omega⟩ ⟨r.val, h.2.1 ▸ r.isLt⟩ ⟨col.val, h.2.2.1 ▸ col.isLt⟩
+        some ((outId, ⟨outDims, outT⟩) :: env)
+      else none
+    | none => none
+  | .cConcat inIds outId inDims outDims =>
+    match lookupDagConcatInputs env outDims.h outDims.w inIds inDims with
+    | some ts =>
+      let outT : Tensor UInt16 outDims := fun ch r col =>
+        evalConcatPixel outDims.h outDims.w ts ch.val r col
+      some ((outId, ⟨outDims, outT⟩) :: env)
     | none => none
 
 /-- Evaluate a list of `DagAneNode`s sequentially in `env`. -/
@@ -634,6 +868,29 @@ private theorem extractConvAct_valid_dag {act : ConvActivation} {desc : ConvActD
 private theorem f16BytesToWords_size (bs : ByteArray) :
     (f16BytesToWords bs).size = bs.size / 2 := by
   simp [f16BytesToWords]
+
+private theorem lookupShapeList_props {env : List (ValueId × TensorDims)}
+    (hall : ∀ p ∈ env, 0 < p.2.c ∧ 0 < p.2.h ∧ 0 < p.2.w) :
+    ∀ {vs : List ValueId} {ds : List TensorDims},
+      lookupShapeList env vs = some ds →
+      vs.length = ds.length ∧
+      (∀ p ∈ vs.zip ds, lookupShape env p.1 = some p.2 ∧ 0 < p.2.c ∧ 0 < p.2.h ∧ 0 < p.2.w)
+  | [], _, h => by cases h; exact ⟨rfl, fun _ hm => by cases hm⟩
+  | v :: vs, _, h => by
+    unfold lookupShapeList at h
+    cases hv : lookupShape env v with
+    | none => simp [hv] at h
+    | some d =>
+      cases hr : lookupShapeList env vs with
+      | none => simp [hv, hr] at h
+      | some ds' =>
+        simp only [hv, hr, Option.some.injEq] at h
+        subst h
+        have ⟨hlen, hrest⟩ := lookupShapeList_props hall hr
+        refine ⟨by simp [hlen], fun p hm => ?_⟩
+        rcases List.mem_cons.mp hm with rfl | hm'
+        · exact ⟨hv, lookupShape_pos_of_all hall hv⟩
+        · exact hrest p hm'
 
 private theorem extractDagNode_valid {env : List (ValueId × TensorDims)} {nd : IRNode AneOp}
     {dNode : DagAneNode} {env' : List (ValueId × TensorDims)}
@@ -822,6 +1079,123 @@ private theorem extractDagNode_valid {env : List (ValueId × TensorDims)} {nd : 
                 · cases h
               · cases h
             · cases h
+          · -- pePool
+            rename_i op kh kw sh sw pad excl _ _
+            split at h
+            · rename_i inId _
+              split at h
+              · rename_i inDims hin
+                split at h
+                · rename_i gh gw _ _
+                  split at h
+                  · rename_i hcond
+                    cases h
+                    have hinPos := lookupShape_pos_of_all hall hin
+                    simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
+                    rcases hcond with
+                      ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hkh1, hkh5⟩, hkw1⟩, hkw5⟩, hsy⟩, hsx⟩, hpt⟩, hpl⟩, hoc⟩, _⟩, _⟩
+                    refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin,
+                      hinPos.1, hinPos.2.1, hinPos.2.2, hoc,
+                      hkh1, hkh5, hkw1, hkw5, hsy, hsx, hpt, hpl⟩, rfl, ?_⟩
+                    intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                    · exact houtPos
+                    · exact hall p hm'
+                  · cases h
+                · cases h
+              · cases h
+            · cases h
+          · -- nePool
+            rename_i op kh kw sh sw pad excl _ _ _
+            split at h
+            · rename_i inId _
+              split at h
+              · rename_i inDims hin
+                split at h
+                · rename_i gh gw _ _
+                  cases op <;> dsimp only at h <;> split at h
+                  · rename_i hcond
+                    cases h
+                    have hinPos := lookupShape_pos_of_all hall hin
+                    simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
+                    rcases hcond with
+                      ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hkh1, hkh15⟩, hkw1⟩, hkw8⟩, hsy⟩, hsx⟩, hpt⟩, hpl⟩, hoc⟩, _⟩, _⟩, _⟩
+                    refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin,
+                      hinPos.1, hinPos.2.1, hinPos.2.2, hoc,
+                      hkh1, hkh15, hkw1, hkw8, hsy, hsx, hpt, hpl⟩, rfl, ?_⟩
+                    intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                    · exact houtPos
+                    · exact hall p hm'
+                  · cases h
+                  · rename_i hcond
+                    cases h
+                    have hinPos := lookupShape_pos_of_all hall hin
+                    simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
+                    rcases hcond with
+                      ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hkh1, hkh15⟩, hkw1⟩, hkw8⟩, hsy⟩, hsx⟩, hpt⟩, hpl⟩, hoc⟩, _⟩, _⟩, _⟩
+                    refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin,
+                      hinPos.1, hinPos.2.1, hinPos.2.2, hoc,
+                      hkh1, hkh15, hkw1, hkw8, hsy, hsx, hpt, hpl⟩, rfl, ?_⟩
+                    intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                    · exact houtPos
+                    · exact hall p hm'
+                  · cases h
+                · cases h
+              · cases h
+            · cases h
+          · -- dmaView (cConcat or cSlice)
+            rename_i desc lbl _
+            split at h
+            · rename_i hcatCond
+              simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hcatCond
+              rcases hcatCond with ⟨⟨⟨⟨_, _⟩, hsz⟩, _⟩, _⟩
+              split at h
+              · rename_i inDims hluList
+                split at h
+                · rename_i hcatOk
+                  cases h
+                  simp only [Bool.and_eq_true, beq_iff_eq] at hcatOk
+                  rcases hcatOk with ⟨⟨⟨⟨_, _⟩, _⟩, hallHW⟩, hsumC⟩
+                  have ⟨hlen, hzip⟩ := lookupShapeList_props hall hluList
+                  have hhw : ∀ d ∈ inDims, d.h = outDims.h ∧ d.w = outDims.w := by
+                    intro d hd
+                    have h1 := List.all_eq_true.mp hallHW d hd
+                    simp only [Bool.and_eq_true, beq_iff_eq] at h1
+                    exact h1
+                  refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone,
+                    by simpa using hsz, hlen, ?_, hsumC⟩, rfl, ?_⟩
+                  · intro p hp
+                    have ⟨hlu, hc, _, _⟩ := hzip p hp
+                    have ⟨hh, hw⟩ := hhw p.2 (List.of_mem_zip hp).2
+                    exact ⟨hlu, hc, hh, hw⟩
+                  · intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                    · exact houtPos
+                    · exact hall p hm'
+                · cases h
+              · cases h
+            · split at h
+              · split at h
+                · rename_i inId _
+                  split at h
+                  · rename_i inDims hin
+                    dsimp only at h
+                    split at h
+                    · rename_i hslCond
+                      split at h
+                      · rename_i hcBound
+                        cases h
+                        have hinPos := lookupShape_pos_of_all hall hin
+                        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hslCond
+                        refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin,
+                          hinPos.1, hinPos.2.1, hinPos.2.2,
+                          hslCond.1.1.1.1.1.2.symm, hslCond.1.1.1.1.2.symm, hcBound⟩, rfl, ?_⟩
+                        intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                        · exact houtPos
+                        · exact hall p hm'
+                      · cases h
+                    · cases h
+                  · cases h
+                · cases h
+              · cases h
           · cases h
   · cases h
 
@@ -934,6 +1308,28 @@ theorem initDagEnv_shapesMatch (desc : DagAneDesc) (xs : desc.Inputs) :
   rw [array_toList_eq_ofFn desc.inputs] at hl
   exact lookupDagVal_ofFn (fun i : Fin desc.inputs.size => desc.inputs[i]) xs v d hl
 
+private theorem lookupDagConcatInputs_valid {sEnv : List (ValueId × TensorDims)} {vEnv : DagEnv}
+    {hOut wOut : Nat} (hm : EnvShapesMatch sEnv vEnv) :
+    ∀ {inIds : List ValueId} {inDims : List TensorDims},
+      inIds.length = inDims.length →
+      (∀ p ∈ inIds.zip inDims,
+        lookupShape sEnv p.1 = some p.2 ∧ 0 < p.2.c ∧ p.2.h = hOut ∧ p.2.w = wOut) →
+      ∃ ts, lookupDagConcatInputs vEnv hOut wOut inIds inDims = some ts
+  | [], [], _, _ => ⟨[], rfl⟩
+  | [], _ :: _, hlen, _ => by cases hlen
+  | _ :: _, [], hlen, _ => by cases hlen
+  | v :: vs, d :: ds, hlen, hall => by
+    have ⟨hl, _, hh, hw⟩ : lookupShape sEnv v = some d ∧ 0 < d.c ∧ d.h = hOut ∧ d.w = wOut :=
+      hall (v, d) (List.mem_cons_self ..)
+    obtain ⟨t, ht⟩ := hm v d hl
+    obtain ⟨rest, hrest⟩ := lookupDagConcatInputs_valid hm (by simpa using hlen)
+      (fun p hp => hall p (List.mem_cons_of_mem _ hp))
+    refine ⟨⟨d, t⟩ :: rest, ?_⟩
+    unfold lookupDagConcatInputs
+    rw [ht, hrest]
+    have hCond : d.h = hOut ∧ d.w = wOut := ⟨hh, hw⟩
+    simp [hCond]
+
 theorem evalDagNode_valid {sEnv : List (ValueId × TensorDims)} {vEnv : DagEnv} {nd : DagAneNode}
     (hm : EnvShapesMatch sEnv vEnv) (hv : nd.Valid sEnv) :
     ∃ vEnv', evalDagNode vEnv nd = some vEnv' ∧
@@ -1008,6 +1404,81 @@ theorem evalDagNode_valid {sEnv : List (ValueId × TensorDims)} {vEnv : DagEnv} 
       · simp only [hEq, ↓reduceIte, Option.some.injEq] at hl ⊢
         subst hl
         exact ⟨outT, rfl⟩
+      · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl ⊢
+        exact hm v d hl
+  | pePool inId outId inDims outDims kh kw sy sx pt pl kind =>
+    rcases hv with ⟨_, _, _, _, hin, _⟩
+    obtain ⟨t, ht⟩ := hm inId inDims hin
+    let readIn (ch y x : Nat) : UInt16 :=
+      if hc : ch < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+        t ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+      else 0x0000
+    let outT : Tensor UInt16 outDims := fun ch r col =>
+      evalPePoolPixel inDims.h inDims.w kh kw sy sx pt pl kind readIn ch.val r.val col.val
+    refine ⟨(outId, ⟨outDims, outT⟩) :: vEnv, ?_, ?_⟩
+    · simp only [evalDagNode, ht, ↓reduceDIte]; rfl
+    · intro v d hl
+      dsimp only [DagAneNode.outId, DagAneNode.outDims] at hl
+      unfold lookupShape at hl
+      unfold lookupDagVal
+      by_cases hEq : outId == v
+      · simp only [hEq, ↓reduceIte, Option.some.injEq] at hl ⊢
+        subst hl; exact ⟨outT, rfl⟩
+      · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl ⊢
+        exact hm v d hl
+  | nePool inId outId inDims outDims kh kw sy sx pt pl kind =>
+    rcases hv with ⟨_, _, _, _, hin, _⟩
+    obtain ⟨t, ht⟩ := hm inId inDims hin
+    let readIn (ch y x : Nat) : UInt16 :=
+      if hc : ch < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+        t ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+      else 0x0000
+    let outT : Tensor UInt16 outDims := fun ch r col =>
+      evalNePoolPixel inDims.h inDims.w kh kw sy sx pt pl kind readIn ch.val r.val col.val
+    refine ⟨(outId, ⟨outDims, outT⟩) :: vEnv, ?_, ?_⟩
+    · simp only [evalDagNode, ht, ↓reduceDIte]; rfl
+    · intro v d hl
+      dsimp only [DagAneNode.outId, DagAneNode.outDims] at hl
+      unfold lookupShape at hl
+      unfold lookupDagVal
+      by_cases hEq : outId == v
+      · simp only [hEq, ↓reduceIte, Option.some.injEq] at hl ⊢
+        subst hl; exact ⟨outT, rfl⟩
+      · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl ⊢
+        exact hm v d hl
+  | cSlice inId outId inDims outDims cStart =>
+    rcases hv with ⟨_, _, _, _, hin, _, _, _, hh, hw, hcb⟩
+    obtain ⟨t, ht⟩ := hm inId inDims hin
+    let outT : Tensor UInt16 outDims := fun ch r col =>
+      t ⟨cStart + ch.val, by omega⟩ ⟨r.val, hh ▸ r.isLt⟩ ⟨col.val, hw ▸ col.isLt⟩
+    have hcond : inDims = inDims ∧ outDims.h = inDims.h ∧ outDims.w = inDims.w ∧ cStart + outDims.c ≤ inDims.c :=
+      ⟨rfl, hh, hw, hcb⟩
+    refine ⟨(outId, ⟨outDims, outT⟩) :: vEnv, ?_, ?_⟩
+    · dsimp only [evalDagNode]; rw [ht]; dsimp only
+      rw [dite_eq_left_of_eq_true (eq_true hcond)]
+    · intro v d hl
+      dsimp only [DagAneNode.outId, DagAneNode.outDims] at hl
+      unfold lookupShape at hl
+      unfold lookupDagVal
+      by_cases hEq : outId == v
+      · simp only [hEq, ↓reduceIte, Option.some.injEq] at hl ⊢
+        subst hl; exact ⟨outT, rfl⟩
+      · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl ⊢
+        exact hm v d hl
+  | cConcat inIds outId inDims outDims =>
+    rcases hv with ⟨_, _, _, _, _, hlen, hall, _⟩
+    obtain ⟨ts, hts⟩ := lookupDagConcatInputs_valid hm hlen hall
+    let outT : Tensor UInt16 outDims := fun ch r col =>
+      evalConcatPixel outDims.h outDims.w ts ch.val r col
+    refine ⟨(outId, ⟨outDims, outT⟩) :: vEnv, ?_, ?_⟩
+    · simp only [evalDagNode, hts]; rfl
+    · intro v d hl
+      dsimp only [DagAneNode.outId, DagAneNode.outDims] at hl
+      unfold lookupShape at hl
+      unfold lookupDagVal
+      by_cases hEq : outId == v
+      · simp only [hEq, ↓reduceIte, Option.some.injEq] at hl ⊢
+        subst hl; exact ⟨outT, rfl⟩
       · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl ⊢
         exact hm v d hl
 

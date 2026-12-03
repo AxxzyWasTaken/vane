@@ -1293,6 +1293,19 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
     expectU16 "q15ToFp16 posInf" (q15ToFp16 { val := 0, posInf := true, negInf := false }) 0x7c00
     expectU16 "q15ToFp16 negInf" (q15ToFp16 { val := 0, posInf := false, negInf := true }) 0xfc00
     expectU16 "q15ToFp16 posInf && negInf" (q15ToFp16 { val := 0, posInf := true, negInf := true }) 0x0000
+    -- (d) Barrel-shifter expSum < -16 flush vs expSum >= -16 ties-away-from-zero rounding
+    expectAcc "macProd 0x8400 0xb000 (expSum = -17, 0.5 LSB flushed)"
+      (macProd 0x8400 0xb000) { val := 0, posInf := false, negInf := false }
+    expectAcc "macProd 0x07ff 0x33ff (expSum = -17, ~1.998 LSB flushed)"
+      (macProd 0x07ff 0x33ff) { val := 0, posInf := false, negInf := false }
+    expectAcc "macProd 0x87ff 0x33ff (expSum = -17, negative ~1.998 LSB flushed)"
+      (macProd 0x87ff 0x33ff) { val := 0, posInf := false, negInf := false }
+    expectAcc "macProd 0x0800 0x33ff (expSum = -16, kept and rounded to +2)"
+      (macProd 0x0800 0x33ff) { val := 2, posInf := false, negInf := false }
+    expectAcc "macProd 0x0200 0x3400 (expSum = -16, subnormal 0.5 LSB rounded to +1)"
+      (macProd 0x0200 0x3400) { val := 1, posInf := false, negInf := false }
+    expectAcc "macProd 0x0001 0x5800 (expSum = -7, tiny subnormal 0.5 LSB rounded to +1)"
+      (macProd 0x0001 0x5800) { val := 1, posInf := false, negInf := false }
   ))
 
   runTasks parallel tasks

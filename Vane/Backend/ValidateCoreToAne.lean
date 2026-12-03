@@ -70,6 +70,62 @@ def matchesCoreNeConv (rel : List (ValueId × ValueId)) (aIn : ValueId)
     cWeights == aWeights && cBias? == aBias? && cAct == aAct
   | _ => false
 
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` PE pool node under `rel`. -/
+def matchesCorePePool (rel : List (ValueId × ValueId)) (aIn : ValueId)
+    (aInDims aOutDims : TensorDims) (aKh aKw aSy aSx aPt aPl : Nat) (aKind : Machine.PePoolKind) :
+    DagAneNode → Bool
+  | .pePool cIn' _ cInDims cOutDims cKh cKw cSy cSx cPt cPl cKind =>
+    isRelated rel aIn cIn' &&
+    cInDims == aInDims && cOutDims == aOutDims &&
+    cKh == aKh && cKw == aKw && cSy == aSy && cSx == aSx &&
+    cPt == aPt && cPl == aPl && cKind == aKind
+  | _ => false
+
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` NE pool node under `rel`. -/
+def matchesCoreNePool (rel : List (ValueId × ValueId)) (aIn : ValueId)
+    (aInDims aOutDims : TensorDims) (aKh aKw aSy aSx aPt aPl : Nat) (aKind : Machine.NePoolKind) :
+    DagAneNode → Bool
+  | .nePool cIn' _ cInDims cOutDims cKh cKw cSy cSx cPt cPl cKind =>
+    isRelated rel aIn cIn' &&
+    cInDims == aInDims && cOutDims == aOutDims &&
+    cKh == aKh && cKw == aKw && cSy == aSy && cSx == aSx &&
+    cPt == aPt && cPl == aPl && cKind == aKind
+  | _ => false
+
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` C-axis slice node under `rel`. -/
+def matchesCoreCSlice (rel : List (ValueId × ValueId)) (aIn : ValueId)
+    (aInDims aOutDims : TensorDims) (aCStart : Nat) : DagAneNode → Bool
+  | .cSlice cIn' _ cInDims cOutDims cCStart =>
+    isRelated rel aIn cIn' &&
+    cInDims == aInDims && cOutDims == aOutDims && cCStart == aCStart
+  | _ => false
+
+/-- Check whether two `ValueId` lists are pointwise related under `rel`. -/
+def allRelated (rel : List (ValueId × ValueId)) : List ValueId → List ValueId → Bool
+  | [], [] => true
+  | a :: as, c :: cs => isRelated rel a c && allRelated rel as cs
+  | _, _ => false
+
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` C-axis concat node under `rel`. -/
+def matchesCoreCConcat (rel : List (ValueId × ValueId)) (aInIds : List ValueId)
+    (aInDims : List TensorDims) (aOutDims : TensorDims) : DagAneNode → Bool
+  | .cConcat cInIds _ cInDims cOutDims =>
+    allRelated rel aInIds cInIds && cInDims == aInDims && cOutDims == aOutDims
+  | _ => false
+
+/-- Propagate `rel` forward through CoreIR identity C-axis slices (`cStart = 0`, `outDims = inDims`)
+    which `LayoutSelect` elides as zero-copy no-ops. -/
+def closeIdentitySlices : List DagAneNode → List (ValueId × ValueId) → List (ValueId × ValueId)
+  | [], rel => rel
+  | .cSlice cIn cOut cInD cOutD cStart :: rest, rel =>
+    let rel' :=
+      if cStart == 0 && cOutD == cInD then
+        let added := (rel.filter (fun p => p.2 == cIn)).map (fun p => (p.1, cOut))
+        added ++ rel
+      else rel
+    closeIdentitySlices rest rel'
+  | _ :: rest, rel => closeIdentitySlices rest rel
+
 /-- Find every matching CoreIR node for one lowered `DagAneNode` and return all matching CoreIR
     output `ValueId`s (failing if no match exists or if a binary node has `rev = true`). -/
 def findMatchingCoreNodes (cnodes : List DagAneNode) (an : DagAneNode)
@@ -99,6 +155,36 @@ def findMatchingCoreNodes (cnodes : List DagAneNode) (an : DagAneNode)
       .error s!"validateCoreToAne: no matching CoreIR neConv node ({aKh}x{aKw}, s={aSy}x{aSx}, p={aPt},{aPl}, dw={aIsDw}) dims={repr aOutDims} aneInput=%{aIn}"
     else
       .ok cOutIds
+  | .pePool aIn _ aInDims aOutDims aKh aKw aSy aSx aPt aPl aKind =>
+    let cOutIds :=
+      (cnodes.filter (matchesCorePePool rel aIn aInDims aOutDims aKh aKw aSy aSx aPt aPl aKind)).map
+        DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR pePool node ({aKh}x{aKw}, s={aSy}x{aSx}, p={aPt},{aPl}, kind={repr aKind}) dims={repr aOutDims} aneInput=%{aIn}"
+    else
+      .ok cOutIds
+  | .nePool aIn _ aInDims aOutDims aKh aKw aSy aSx aPt aPl aKind =>
+    let cOutIds :=
+      (cnodes.filter (matchesCoreNePool rel aIn aInDims aOutDims aKh aKw aSy aSx aPt aPl aKind)).map
+        DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR nePool node ({aKh}x{aKw}, s={aSy}x{aSx}, p={aPt},{aPl}, kind={repr aKind}) dims={repr aOutDims} aneInput=%{aIn}"
+    else
+      .ok cOutIds
+  | .cSlice aIn _ aInDims aOutDims aCStart =>
+    let cOutIds :=
+      (cnodes.filter (matchesCoreCSlice rel aIn aInDims aOutDims aCStart)).map DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR cSlice node (cStart={aCStart}) dims={repr aOutDims} aneInput=%{aIn}"
+    else
+      .ok cOutIds
+  | .cConcat aInIds _ aInDims aOutDims =>
+    let cOutIds :=
+      (cnodes.filter (matchesCoreCConcat rel aInIds aInDims aOutDims)).map DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR cConcat node dims={repr aOutDims} aneInputs={aInIds}"
+    else
+      .ok cOutIds
 
 /-- Validate every lowered `DagAneNode` in topological order, extending the equivalence relation
     with `(an.outId, cOut)` for every matching CoreIR node `cn`. -/
@@ -108,19 +194,27 @@ def validateDagNodes (cnodes : List DagAneNode) (rel : List (ValueId × ValueId)
   | an :: rest =>
     findMatchingCoreNodes cnodes an rel >>= fun cOutIds =>
     let newPairs := cOutIds.map fun cOut => (an.outId, cOut)
-    validateDagNodes cnodes (newPairs ++ rel) rest
+    let rel' := closeIdentitySlices cnodes (newPairs ++ rel)
+    validateDagNodes cnodes rel' rest
 
 /-- Option A translation validator checking `lowerCoreToAne g opts = .ok ane` against `g`.
-    Passes through (`.ok ()`) whenever `extractCoreDag? g = none`. -/
-def validateCoreToAne (g : SSAGraph CoreOp) (ane : AneProgram) : Except String Unit :=
+    When `strict = false`, passes through (`.ok ()`) whenever `extractCoreDag? g = none`.
+    When `strict = true`, fails closed whenever `extractCoreDag? g = none`. -/
+def validateCoreToAne (g : SSAGraph CoreOp) (ane : AneProgram) (strict : Bool := false) :
+    Except String Unit :=
   match extractCoreDag? g with
-  | none => .ok ()
+  | none =>
+    if strict then
+      .error "validateCoreToAne (strict): CoreIR graph is outside the formally verified fp16 DAG subset"
+    else
+      .ok ()
   | some cdesc =>
     match extractDagAne? ane with
-    | none => .error "validateCoreToAne: lowered AneProgram is not a modelled fp16 PE/NE-Act DAG"
+    | none => .error "validateCoreToAne: lowered AneProgram is not a modelled fp16 PE/NE-Act/Conv/Pool/C-View DAG"
     | some adesc =>
       matchInputs adesc.inputs.toList cdesc.inputs.toList >>= fun rel0 =>
-      validateDagNodes cdesc.nodes.toList rel0 adesc.nodes.toList >>= fun relFinal =>
+      let rel0' := closeIdentitySlices cdesc.nodes.toList rel0
+      validateDagNodes cdesc.nodes.toList rel0' adesc.nodes.toList >>= fun relFinal =>
       if !isRelated relFinal adesc.outId cdesc.outId then
         let mapped := (relFinal.filter (fun p => p.1 == adesc.outId)).map Prod.snd
         .error s!"validateCoreToAne: output ValueId mismatch (ane=%{adesc.outId} mapped to core={mapped}, expected core=%{cdesc.outId})"

@@ -24,6 +24,7 @@ namespace Vane.Spec
 open Vane.Float16
 open Vane.Pe
 open Vane.Lut
+open Vane.Pool
 open Vane.Conv
 open Vane.IR
 open Vane.Spec.Machine
@@ -229,6 +230,60 @@ def evalCoreConvVal (kh kw sy sx : Nat) (pads : Array Nat) (groups : Nat)
       | none => none
     | _, _, _ => none
 
+/-- Hardware-exact fp16 compute evaluation for one modelled `CoreOp.pool` node
+    (dispatching via `resolvePoolBackend` to `evalPePoolPixel` for `.pePool` and
+    `evalNePoolPixel` for `.nePool` with `1 ≤ kh ≤ 15 ∧ 1 ≤ kw ≤ 8`). -/
+def evalCorePoolVal (kind : PoolKind) (kh kw sh sw : Nat) (pad : PoolPad) (excl : Bool)
+    (x : TensorVal UInt16) (outTy : TensorType) : Option (List (TensorVal UInt16)) :=
+  if outTy.dtype != .fp16 then none
+  else match parseDims4DList? x.shape, parseDims4D? outTy.shape with
+    | some inD, some outD =>
+      if hx : x.shape = [1, inD.c, inD.h, inD.w] then
+        let pspec : PoolSpec := {
+          target := .h16, op := kind, dims := inD,
+          kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl
+        }
+        match resolvePoolBackend pspec with
+        | .ok (backend, gh, gw) =>
+          if outD.c == inD.c && outD.h == gh.out && outD.w == gw.out then
+            let tx := tensorValToTensor inD x hx
+            let readIn (ch y x : Nat) : UInt16 :=
+              if hc : ch < inD.c ∧ y < inD.h ∧ x < inD.w then
+                tx ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+              else 0x0000
+            match backend with
+            | .pePool =>
+              if 1 <= kh && kh <= 5 && 1 <= kw && kw <= 5 &&
+                 (gh.sEff == 1 || gh.sEff == 2) && (gw.sEff == 1 || gw.sEff == 2) &&
+                 gh.padBefore < kh && gw.padBefore < kw then
+                let pKind : PePoolKind := match kind with | .max => .max | .avg => .avg excl
+                let outT : Tensor UInt16 outD := fun ch r col =>
+                  evalPePoolPixel inD.h inD.w kh kw gh.sEff gw.sEff gh.padBefore gw.padBefore
+                    pKind readIn ch.val r.val col.val
+                some [tensorToTensorVal outD outT]
+              else none
+            | .nePool =>
+              let avgPadOk : Bool := match kind with
+                | .max => true
+                | .avg => !excl || (gh.padBefore == 0 && gh.padAfter == 0 &&
+                                    gw.padBefore == 0 && gw.padAfter == 0)
+              if 1 <= kh && kh <= 15 && 1 <= kw && kw <= 8 &&
+                 (gh.sEff == 1 || gh.sEff == 2) && (gw.sEff == 1 || gw.sEff == 2) &&
+                 gh.padBefore < kh && gw.padBefore < kw && avgPadOk then
+                let nKind : NePoolKind := match kind with
+                  | .max => .max
+                  | .avg => .avg (invF16 (kh * kw))
+                let outT : Tensor UInt16 outD := fun ch r col =>
+                  evalNePoolPixel inD.h inD.w kh kw gh.sEff gw.sEff gh.padBefore gw.padBefore
+                    nKind readIn ch.val r.val col.val
+                some [tensorToTensorVal outD outT]
+              else none
+            | .peReduceGlobal => none
+          else none
+        | .error _ => none
+      else none
+    | _, _ => none
+
 /-- Hardware-exact fp16 compute evaluator for modelled `CoreOp`s over `TensorVal UInt16`. -/
 def coreFp16EvalCompute :
     CoreOp → List (TensorVal UInt16) → List TensorType → Option (List (TensorVal UInt16))
@@ -286,6 +341,8 @@ def coreFp16EvalCompute :
           some [tensorToTensorVal outD (fun ch r col => actOp.eval (tx ch r col))]
         else none
       | _, _ => none
+  | .pool kind kh kw sh sw pad excl, [x], [outTy] =>
+    evalCorePoolVal kind kh kw sh sw pad excl x outTy
   | _, _, _ => none
 
 private theorem evalCoreConvVal_len (kh kw sy sx : Nat) (pads : Array Nat) (groups : Nat)
@@ -305,6 +362,17 @@ private theorem evalCoreConvVal_len (kh kw sy sx : Nat) (pads : Array Nat) (grou
         · cases h
       · cases h
     · cases h
+
+private theorem evalCorePoolVal_len (kind : PoolKind) (kh kw sh sw : Nat) (pad : PoolPad) (excl : Bool)
+    (x : TensorVal UInt16) (outTy : TensorType) (outs : List (TensorVal UInt16))
+    (h : evalCorePoolVal kind kh kw sh sw pad excl x outTy = some outs) :
+    outs.length = 1 := by
+  unfold evalCorePoolVal at h
+  repeat
+    try dsimp only at h
+    first
+    | (cases h; try rfl)
+    | split at h
 
 theorem coreFp16EvalCompute_len :
     ∀ op ins outTys outs, coreFp16EvalCompute op ins outTys = some outs →
@@ -348,6 +416,7 @@ theorem coreFp16EvalCompute_len :
         · cases h; rfl
         · cases h
       · cases h
+  · exact evalCorePoolVal_len _ _ _ _ _ _ _ _ _ _ h
   · cases h
 
 /-- Concrete hardware-exact fp16 `OpSemantics CoreOp UInt16` built via `mkCoreSemantics`. -/
@@ -455,6 +524,70 @@ def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv
                               wWords (some bWords) actDesc), (outId, outDims) :: env, cEnv)
                           | none => none
                   | _, _ => none
+            | .pool kind kh kw sh sw pad excl =>
+              match nd.inputs.toList with
+              | [inId] =>
+                match lookupShape env inId with
+                | some inDims =>
+                  let pspec : PoolSpec := {
+                    target := .h16, op := kind, dims := inDims,
+                    kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl
+                  }
+                  match resolvePoolBackend pspec with
+                  | .ok (backend, gh, gw) =>
+                    if outDims.c == inDims.c && outDims.h == gh.out && outDims.w == gw.out then
+                      match backend with
+                      | .pePool =>
+                        if 1 <= kh && kh <= 5 && 1 <= kw && kw <= 5 &&
+                           (gh.sEff == 1 || gh.sEff == 2) && (gw.sEff == 1 || gw.sEff == 2) &&
+                           gh.padBefore < kh && gw.padBefore < kw then
+                          let pKind : PePoolKind := match kind with | .max => .max | .avg => .avg excl
+                          some (some (.pePool inId outId inDims outDims kh kw gh.sEff gw.sEff gh.padBefore gw.padBefore pKind),
+                            (outId, outDims) :: env, cEnv)
+                        else none
+                      | .nePool =>
+                        let avgPadOk : Bool := match kind with
+                          | .max => true
+                          | .avg => !excl || (gh.padBefore == 0 && gh.padAfter == 0 &&
+                                              gw.padBefore == 0 && gw.padAfter == 0)
+                        if 1 <= kh && kh <= 15 && 1 <= kw && kw <= 8 &&
+                           (gh.sEff == 1 || gh.sEff == 2) && (gw.sEff == 1 || gw.sEff == 2) &&
+                           gh.padBefore < kh && gw.padBefore < kw && avgPadOk then
+                          let nKind : NePoolKind := match kind with
+                            | .max => .max
+                            | .avg => .avg (invF16 (kh * kw))
+                          some (some (.nePool inId outId inDims outDims kh kw gh.sEff gw.sEff gh.padBefore gw.padBefore nKind),
+                            (outId, outDims) :: env, cEnv)
+                        else none
+                      | .peReduceGlobal => none
+                    else none
+                  | .error _ => none
+                | none => none
+              | _ => none
+            | .slice beg en st =>
+              match nd.inputs.toList with
+              | [inId] =>
+                match lookupShape env inId with
+                | some inDims =>
+                  match beg.toList, en.toList, st.toList with
+                  | [0, c0, 0, 0], [1, c1, h1, w1], [1, 1, 1, 1] =>
+                    if h1 == inDims.h && w1 == inDims.w && c0 < c1 && c1 <= inDims.c &&
+                       outDims.c == c1 - c0 && outDims.h == inDims.h && outDims.w == inDims.w then
+                      some (some (.cSlice inId outId inDims outDims c0), (outId, outDims) :: env, cEnv)
+                    else none
+                  | _, _, _ => none
+                | none => none
+              | _ => none
+            | .concat axis =>
+              if axis == 1 && nd.inputs.size >= 2 then
+                match lookupShapeList env nd.inputs.toList with
+                | some inDims =>
+                  if inDims.all (fun d => d.h == outDims.h && d.w == outDims.w) &&
+                     cConcatSumC inDims == outDims.c then
+                    some (some (.cConcat nd.inputs.toList outId inDims outDims), (outId, outDims) :: env, cEnv)
+                  else none
+                | none => none
+              else none
             | _ => none
   | _ => none
 

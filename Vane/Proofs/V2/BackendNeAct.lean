@@ -574,6 +574,7 @@ private theorem finalizeAneCompile_neact_sound
     (htot : cm.verifySummary.total = 1) :
     validateSingleNeActHwx aneIn cm.hwx cm.info = .ok () := by
   unfold finalizeAneCompile at h
+  simp only [Bool.false_eq_true, ↓reduceIte] at h
   by_cases h1 : (c.verifySummary.total == 1) = true
   · simp only [h1, ↓reduceIte] at h
     obtain ⟨_, _, h⟩ := except_bind_ok' h
