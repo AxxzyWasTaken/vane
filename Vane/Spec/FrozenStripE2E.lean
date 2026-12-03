@@ -79,10 +79,12 @@ def S_e2e_core_to_hwx_strip_concurrent : Prop :=
 
 /-- Fail-closed end-to-end CoreIR → CoreFuse → LayoutSelect → compileAneProgram → concrete
     4-micro-op concurrent HWX execution soundness under `strictVerified = true` (`--strict-verified`).
-    Requires NO `CoreDagGraph`, NO `DagAneProgram`, NO `stripAxis = 2`, and NO task-count hypothesis:
-    whenever `opts.strictVerified = true` and compilation succeeds, `g2` is guaranteed to be a
-    `CoreDagGraph`, `verifyHwxTasksWithFootprints` succeeds, and every complete concurrent hardware
-    trace computes the exact `coreFp16Sem` output of `g0`. -/
+    Supports multi-output packed surfaces (`outputs.size ≥ 1`), SOK channel-split (`Cout > 512`),
+    spatial H-strips (`stripAxis = 2`), sequence W-strips (`stripAxis = 3`, guarded by
+    `aneOut.stripAxis = 3 → EnvNonNaN env`), and aliased-BO buffer donations
+    (`runProgramConcurrentDonated` agrees with `runProgramConcurrent` and `coreFp16Sem` on every
+    packed output `oi` at `packedOutOffset`). Requires NO `MultiCoreDagGraph`, NO `MultiDagAneProgram`,
+    NO `stripAxis` hypothesis, and NO task-count hypothesis. -/
 def S_e2e_strict_verified_concurrent : Prop :=
   ∀ (g0 : SSAGraph CoreOp) (fuel : Nat) (opts : LayoutSelectOptions)
     (stripMode : StripMode) (allowW : Bool)
@@ -92,24 +94,109 @@ def S_e2e_strict_verified_concurrent : Prop :=
     let g2 := fuseSiluCore (viewSimplify (dce g0) fuel)
     lowerCoreToAne g2 opts = .ok aneProg →
     compileAneProgram aneProg stripMode allowW true = .ok (aneOut, cm) →
-    ∃ (hCore : CoreDagGraph g2) (summary : TaskVerifySummary)
+    ∃ (hCore : MultiCoreDagGraph g2) (summary : TaskVerifySummary)
       (fps : Array VerifiedTaskFootprint),
       verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
       fps.size = cm.verifySummary.total ∧
-      ∀ (env : Env UInt16) (yCore : TensorVal UInt16),
-        evalGraphOutputs coreFp16Sem g0 env = some [yCore] →
+      cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneProg.donations ∧
+      ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
+        (aneOut.stripAxis = 3 → EnvNonNaN env) →
+        evalGraphOutputs coreFp16Sem g0 env = some ysCore →
         ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
-          coreInputSurfaces g2 hCore env = some inSurfs ∧
+          multiCoreInputSurfaces g2 hCore env = some inSurfs ∧
           (∀ (tr : List MicroOp) (stEnd : ConcState),
             ConcTrace fps initConcState tr stEnd →
             allDone fps.size stEnd →
-            runProgramConcurrent cm.hwx cm.info inSurfs tr = .ok #[yHwx]) ∧
-          ∃ (hsh : yCore.shape = [1, (coreDagOutDims g2 hCore).c, (coreDagOutDims g2 hCore).h, (coreDagOutDims g2 hCore).w]),
-            ∀ (ch : Fin (coreDagOutDims g2 hCore).c)
-              (r : Fin (coreDagOutDims g2 hCore).h)
-              (col : Fin (coreDagOutDims g2 hCore).w),
-              elem (coreDagOutDims g2 hCore) yHwx ch r col =
-                some (yCore.data ⟨flatIdx4D (coreDagOutDims g2 hCore) ch.val r.val col.val,
-                  hsh ▸ flatIdx4D_lt (coreDagOutDims g2 hCore) ch r col⟩)
+            runProgramConcurrent cm.hwx cm.info inSurfs tr = .ok #[yHwx] ∧
+            runProgramConcurrentDonated cm.hwx cm.info aneProg.donations.toList inSurfs tr = .ok #[yHwx]) ∧
+          ∃ (hLen : ysCore.length = (multiCoreDagOuts g2 hCore).size),
+            ∀ (oi : Fin (multiCoreDagOuts g2 hCore).size),
+              let outSpec := (multiCoreDagOuts g2 hCore)[oi]
+              let yCore := ysCore[oi.val]'(hLen.symm ▸ oi.isLt)
+              let byteOff := packedOutOffset (multiCoreDagOuts g2 hCore) oi.val
+              ∃ (hsh : yCore.shape = [1, outSpec.dims.c, outSpec.dims.h, outSpec.dims.w]),
+                ∀ (ch : Fin outSpec.dims.c) (r : Fin outSpec.dims.h) (col : Fin outSpec.dims.w),
+                  elemAt outSpec.dims byteOff yHwx ch r col =
+                    some (yCore.data ⟨flatIdx4D outSpec.dims ch.val r.val col.val,
+                      hsh ▸ flatIdx4D_lt outSpec.dims ch r col⟩)
+
+/-- Precondition asserting no input tensor in `xs` contains an IEEE fp16 NaN bit pattern
+    (required for W-strip `w_slice` `neNorm` input copies). -/
+def MultiDagInputsNonNaN (aneIn : AneProgram) (h : MultiDagAneProgram aneIn)
+    (xs : MultiDagAneInputs aneIn h) : Prop :=
+  ∀ (i : Fin (multiDagAneDesc aneIn h).inputs.size)
+    (ch : Fin (multiDagAneDesc aneIn h).inputs[i].dims.c)
+    (r : Fin (multiDagAneDesc aneIn h).inputs[i].dims.h)
+    (col : Fin (multiDagAneDesc aneIn h).inputs[i].dims.w),
+    isF16NaN (xs i ch r col) = false
+
+/-- Fail-closed end-to-end AneIR → `compileAneProgram` → concrete 4-micro-op concurrent HWX
+    execution soundness under `strictVerified = true` (`--strict-verified`), covering
+    `compile-graph` directly on arbitrary `AneProgram` inputs (multi-output packed surfaces,
+    SOK channel-split, unstripped, spatial H-strips, sequence W-strips under
+    `MultiDagInputsNonNaN`, and aliased-BO buffer donations). -/
+def S_e2e_strict_verified_ane_concurrent : Prop :=
+  ∀ (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
+    (aneOut : AneProgram) (cm : CompiledMachineProgram),
+    compileAneProgram aneIn stripMode allowW true = .ok (aneOut, cm) →
+    ∃ (hAne : MultiDagAneProgram aneIn) (summary : TaskVerifySummary)
+      (fps : Array VerifiedTaskFootprint),
+      verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
+      fps.size = cm.verifySummary.total ∧
+      cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneIn.donations ∧
+      ∀ (xs : MultiDagAneInputs aneIn hAne),
+        (aneOut.stripAxis = 3 → MultiDagInputsNonNaN aneIn hAne xs) →
+        ∃ (yHwx : Machine.Surface UInt16),
+          (∀ (tr : List MicroOp) (stEnd : ConcState),
+            ConcTrace fps initConcState tr stEnd →
+            allDone fps.size stEnd →
+            runProgramConcurrent cm.hwx cm.info (multiDagAneInputSurfaces aneIn hAne xs) tr = .ok #[yHwx] ∧
+            runProgramConcurrentDonated cm.hwx cm.info aneIn.donations.toList
+              (multiDagAneInputSurfaces aneIn hAne xs) tr = .ok #[yHwx]) ∧
+          ∀ (oi : Fin (multiDagAneOuts aneIn hAne).size)
+            (ch : Fin (multiDagAneOuts aneIn hAne)[oi].dims.c)
+            (r : Fin (multiDagAneOuts aneIn hAne)[oi].dims.h)
+            (col : Fin (multiDagAneOuts aneIn hAne)[oi].dims.w),
+            elemAt (multiDagAneOuts aneIn hAne)[oi].dims
+              (packedOutOffset (multiDagAneOuts aneIn hAne) oi.val) yHwx ch r col =
+              some (multiDagAneSem aneIn hAne xs oi ch r col)
+
+/-- Fail-closed end-to-end CoreIR → LayoutSelect → `compileAneProgram` → concrete 4-micro-op
+    concurrent HWX execution soundness under `strictVerified = true` (`--strict-verified`) for
+    ANY `WellFormed g` passed directly to `lowerCoreToAne g opts` (covering the `coreGraph`
+    produced by `runStandardPipeline` in `compile-onnx`). -/
+def S_e2e_strict_verified_core_direct_concurrent : Prop :=
+  ∀ (g : SSAGraph CoreOp) (opts : LayoutSelectOptions)
+    (stripMode : StripMode) (allowW : Bool)
+    (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram),
+    WellFormed g →
+    opts.strictVerified = true →
+    lowerCoreToAne g opts = .ok aneProg →
+    compileAneProgram aneProg stripMode allowW true = .ok (aneOut, cm) →
+    ∃ (hCore : MultiCoreDagGraph g) (summary : TaskVerifySummary)
+      (fps : Array VerifiedTaskFootprint),
+      verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
+      fps.size = cm.verifySummary.total ∧
+      cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneProg.donations ∧
+      ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
+        (aneOut.stripAxis = 3 → EnvNonNaN env) →
+        evalGraphOutputs coreFp16Sem g env = some ysCore →
+        ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
+          multiCoreInputSurfaces g hCore env = some inSurfs ∧
+          (∀ (tr : List MicroOp) (stEnd : ConcState),
+            ConcTrace fps initConcState tr stEnd →
+            allDone fps.size stEnd →
+            runProgramConcurrent cm.hwx cm.info inSurfs tr = .ok #[yHwx] ∧
+            runProgramConcurrentDonated cm.hwx cm.info aneProg.donations.toList inSurfs tr = .ok #[yHwx]) ∧
+          ∃ (hLen : ysCore.length = (multiCoreDagOuts g hCore).size),
+            ∀ (oi : Fin (multiCoreDagOuts g hCore).size),
+              let outSpec := (multiCoreDagOuts g hCore)[oi]
+              let yCore := ysCore[oi.val]'(hLen.symm ▸ oi.isLt)
+              let byteOff := packedOutOffset (multiCoreDagOuts g hCore) oi.val
+              ∃ (hsh : yCore.shape = [1, outSpec.dims.c, outSpec.dims.h, outSpec.dims.w]),
+                ∀ (ch : Fin outSpec.dims.c) (r : Fin outSpec.dims.h) (col : Fin outSpec.dims.w),
+                  elemAt outSpec.dims byteOff yHwx ch r col =
+                    some (yCore.data ⟨flatIdx4D outSpec.dims ch.val r.val col.val,
+                      hsh ▸ flatIdx4D_lt outSpec.dims ch r col⟩)
 
 end Vane.Spec

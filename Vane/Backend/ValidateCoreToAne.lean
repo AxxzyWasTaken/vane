@@ -197,30 +197,42 @@ def validateDagNodes (cnodes : List DagAneNode) (rel : List (ValueId × ValueId)
     let rel' := closeIdentitySlices cnodes (newPairs ++ rel)
     validateDagNodes cnodes rel' rest
 
+/-- Check that every lowered `AneProgram` output is related to the corresponding CoreIR output
+    in `relFinal` with matching 3D dimensions. -/
+def checkOutputsRelated (rel : List (ValueId × ValueId)) :
+    Nat → List DagAneOutput → List DagAneOutput → Except String Unit
+  | _, [], [] => .ok ()
+  | oi, a :: as, c :: cs =>
+    if !isRelated rel a.id c.id then
+      let mapped := (rel.filter (fun p => p.1 == a.id)).map Prod.snd
+      .error s!"validateCoreToAne: output ValueId mismatch (output[{oi}], ane=%{a.id} mapped to core={mapped}, expected core=%{c.id})"
+    else if a.dims != c.dims then
+      .error s!"validateCoreToAne: output dims mismatch (output[{oi}], ane={repr a.dims}, core={repr c.dims})"
+    else
+      checkOutputsRelated rel (oi + 1) as cs
+  | _, _, _ =>
+    .error "validateCoreToAne: output count mismatch between CoreIR and AneProgram"
+
 /-- Option A translation validator checking `lowerCoreToAne g opts = .ok ane` against `g`.
-    When `strict = false`, passes through (`.ok ()`) whenever `extractCoreDag? g = none`.
-    When `strict = true`, fails closed whenever `extractCoreDag? g = none`. -/
+    Supports single- and multi-output graphs (`outputs.size ≥ 1`) and passes through buffer
+    donations cleanly. When `strict = false`, passes through (`.ok ()`) whenever
+    `extractMultiCoreDag? g = none`. When `strict = true`, fails closed whenever
+    `extractMultiCoreDag? g = none`. -/
 def validateCoreToAne (g : SSAGraph CoreOp) (ane : AneProgram) (strict : Bool := false) :
     Except String Unit :=
-  match extractCoreDag? g with
+  match extractMultiCoreDag? g with
   | none =>
     if strict then
       .error "validateCoreToAne (strict): CoreIR graph is outside the formally verified fp16 DAG subset"
     else
       .ok ()
   | some cdesc =>
-    match extractDagAne? ane with
+    match extractMultiDagAne? ane with
     | none => .error "validateCoreToAne: lowered AneProgram is not a modelled fp16 PE/NE-Act/Conv/Pool/C-View DAG"
     | some adesc =>
       matchInputs adesc.inputs.toList cdesc.inputs.toList >>= fun rel0 =>
       let rel0' := closeIdentitySlices cdesc.nodes.toList rel0
       validateDagNodes cdesc.nodes.toList rel0' adesc.nodes.toList >>= fun relFinal =>
-      if !isRelated relFinal adesc.outId cdesc.outId then
-        let mapped := (relFinal.filter (fun p => p.1 == adesc.outId)).map Prod.snd
-        .error s!"validateCoreToAne: output ValueId mismatch (ane=%{adesc.outId} mapped to core={mapped}, expected core=%{cdesc.outId})"
-      else if adesc.outDims != cdesc.outDims then
-        .error s!"validateCoreToAne: output dims mismatch (ane={repr adesc.outDims}, core={repr cdesc.outDims})"
-      else
-        .ok ()
+      checkOutputsRelated relFinal 0 adesc.outputs.toList cdesc.outputs.toList
 
 end Vane.Backend.ValidateCoreToAne

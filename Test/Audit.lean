@@ -44,7 +44,7 @@ def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
 /-- Lower bound on user-declared theorems in `Vane.Proofs`; guards against an
 empty or truncated audit passing silently. -/
-def minProofTheorems : Nat := 1294
+def minProofTheorems : Nat := 1470
 
 def proofsModule : Name := `Vane.Proofs
 
@@ -593,16 +593,20 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.V2.concurrent_trace_serializable, "ed45e3c9c2850c212b077cac4d851b0d378c836a61153b6540563dedd9773c54"),
   (`Vane.Proofs.V2.e2e_core_to_hwx_concurrent_sound, "bfc6370af3bf88211c1eb1e76e56f361450fed2ab429d050410bc080dcbaa4df"),
   (`Vane.Proofs.V2.s_e2e_core_to_hwx_concurrent_unfolded, "020ee0f35c8965c81399b5cf949eac53d7ab99ea69943e92d373d152a9b56856"),
-  (`Vane.Proofs.C3Sync.computeSynchronization_complete, "093d6c3a391d9be50bb5ac77ebd82c4e700bbe5625f1ba7749166ed94dfc63b2"),
-  (`Vane.Proofs.C3Sync.computeSynchronization_verifyPairwiseHazards, "20317f6cdd3ddca5084671a32d219dc32d506eba8b2c4b188692c92e0b2d680a"),
+  (`Vane.Proofs.C3Sync.computeSynchronization_complete, "2e5bc429c987fe78bc6125cbaa8a3c4820f7b8d4633f424d7d6722c38ef7835d"),
+  (`Vane.Proofs.C3Sync.computeSynchronization_verifyPairwiseHazards, "92c36126b146c4140d0e0991903343f4bcc11cf6a831b727a4588f31d822bf93"),
   (`Vane.Proofs.V2.runProgramConcurrent_eq_runProgram, "8468edb7b8e19f929d2babd2c3a777041970d6566b47b74c067320a73b26dff1"),
   (`Vane.Proofs.V2.s_e2e_core_to_hwx_machine_concurrent_unfolded, "e6a99f855593d4086ac04c8c32e492c8e1ed13a5407d4eec7c521f3028efb7d7"),
   (`Vane.Proofs.V2.backend_strip_dag_sound, "4b99a03924f765220c9d5c0c9846d1c301af86e2edd87065ab1efe59bb7634e7"),
   (`Vane.Proofs.V2.s_c2_strip_dag_unfolded, "562f59d9dfe297a3e607abda78903889e3c86d849ba567f439f8e0fe071311f3"),
   (`Vane.Proofs.V2.e2e_core_to_hwx_strip_concurrent_sound, "6fd6c3e0aa27b1bbed89b9f3571a02dc6b64c3818675fbbdf5d1bd1bd413745c"),
   (`Vane.Proofs.V2.s_e2e_core_to_hwx_strip_concurrent_unfolded, "583693e9aa9e3aaf2c98b5580c4b3cd1d541806315c80e0139093cc424784650"),
-  (`Vane.Proofs.V2.e2e_strict_verified_concurrent_sound, "708d9dec5ba0c1ece435132b415640978d40e89449d2af9e783296beee87c446"),
-  (`Vane.Proofs.V2.s_e2e_strict_verified_concurrent_unfolded, "e05c38e3adcb6addc5fc7b8e63b1e334d45ad88c5898d792e9218409bcb0dfaa")
+  (`Vane.Proofs.V2.e2e_strict_verified_concurrent_sound, "82d1b238926010463df0cb098393989071bda80c9eb9c7af01c6765c6ec90540"),
+  (`Vane.Proofs.V2.s_e2e_strict_verified_concurrent_unfolded, "1d9c07c97572ddff95315e0aa89cfac52d68a636afcf3d426f131301576aa563"),
+  (`Vane.Proofs.V2.e2e_strict_verified_ane_concurrent_sound, "28379b5dd8b79bcfaa8f1917f6816cd461b27460bdfa5aaaa459f348e4fae427"),
+  (`Vane.Proofs.V2.s_e2e_strict_verified_ane_concurrent_unfolded, "6d1b7c7d8aca873057d889ac10c1c02d8df3582b9b9fa193bf2a43d4a4d97c85"),
+  (`Vane.Proofs.V2.e2e_strict_verified_core_direct_concurrent_sound, "3bc16e8be30760af6bf8f3668772fc723addc75701bae5a8605e4650f86145f8"),
+  (`Vane.Proofs.V2.s_e2e_strict_verified_core_direct_concurrent_unfolded, "72c4c6607ab36eadac4254f61d8ecef39bbfbff261788f6790b0e1f2cf1220fa")
 ]
 
 structure Report where

@@ -3,6 +3,7 @@ import Vane.Float16
 import Vane.TaskStream
 import Vane.Hwx
 import Vane.Register
+import Vane.Reach
 import Vane.Verify
 import Vane.Lut
 import Vane.Pe
@@ -36,6 +37,7 @@ open Vane.Float16
 open Vane.TaskStream
 open Vane.Hwx
 open Vane.Register
+open Vane.Reach
 open Vane.Verify
 open Vane.Lut
 open Vane.Pe
@@ -77,6 +79,12 @@ def inputSurfRegion (s : ValidatedSurface) (d : TensorDims) : Machine.MemRegion 
 def outputSurfRegion (s : ValidatedSurface) (d : TensorDims) : Machine.MemRegion := {
   target := .outputSurf s.sect.addr s.span.toNat
   port := { layout := .chw, base := 0, chanStride := surfPlane d, rowStride := surfRow d }
+}
+
+/-- Expected `.chw` `MemRegion` for a logical output of shape `d` packed at `byteOff` inside `s`. -/
+def outputSurfRegionAt (s : ValidatedSurface) (d : TensorDims) (byteOff : Nat) : Machine.MemRegion := {
+  target := .outputSurf s.sect.addr s.span.toNat
+  port := { layout := .chw, base := byteOff, chanStride := surfPlane d, rowStride := surfRow d }
 }
 
 /-- Build the initial `LiveLocMap` from validated HWX input surfaces and `desc.inputs`, verifying
@@ -608,11 +616,15 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
     pruning dead bindings (`lastUse ≤ nodeIdx`). Every computed single-task op outputs `isNormed = true`. -/
 def validateDagStep (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
     (totalTasks : Nat) (lastUse : ValueId → Nat)
-    (nodeIdx taskId : Nat) (nd : DagAneNode) (task : DecodedTask) (loc : LiveLocMap) :
+    (nodeIdx taskId : Nat) (nd : DagAneNode) (task : DecodedTask) (loc : LiveLocMap)
+    (forbidOutputSurf : Bool := false) :
     Except String LiveLocMap := do
   guardOk (decide (task.writes.map (·.byteAddr)).toList.Nodup)
     s!"DAG validator (task {taskId}): duplicate register write"
   let (dst, stages) ← validateDagNodeTask hwx info out0 totalTasks taskId nd task loc
+  if forbidOutputSurf then
+    guardOk (match dst.target with | .outputSurf _ _ => false | _ => true)
+      s!"DAG validator (task {taskId}): output surface destination forbidden in this context"
   checkDisjointAll dst nd.outDims taskId loc
   checkStageDisjointAll stages taskId loc
   let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
@@ -775,58 +787,282 @@ def validateDagMatCConcat (info : HwxInfo) (out0 : ValidatedSurface)
   | _, _, _ =>
     .error s!"DAG validator (task {taskId}): materialized cConcat requires >= 2 inputs and matching tasks"
 
+/-- Collect `k ≥ 2` consecutive dense `.neConv` tasks contiguously partitioning `[0, outDims.c)`
+    with exact weight and bias slices, checking each slice's destination and DMA L2 staging ranges
+    disjoint from `baseLoc` and all earlier slices. Returns `(slices, nextTaskId, remTasks)` where
+    each slice is `(dst, sliceOutDims, c0)`. -/
+def collectSokConvSlices (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
+    (totalTasks : Nat) (inDims outDims : TensorDims)
+    (kh kw sy sx pt pl : Nat) (weights : Array UInt16) (bias? : Option (Array UInt16))
+    (act : ConvActDesc) (srcReg : Machine.MemRegion) (baseLoc : LiveLocMap)
+    (cOff taskId : Nat) (tasks : List DecodedTask)
+    (acc : List (Machine.MemRegion × TensorDims × Nat)) (sliceLoc : LiveLocMap)
+    (forbidOutputSurf : Bool := false) :
+    Except String (List (Machine.MemRegion × TensorDims × Nat) × Nat × List DecodedTask) :=
+  if cOff >= outDims.c then
+    if cOff == outDims.c && acc.length >= 2 then
+      .ok (acc.reverse, taskId, tasks)
+    else
+      .error s!"DAG validator (task {taskId}): SOK conv channel partition mismatch ({cOff} != {outDims.c}, slices={acc.length})"
+  else match tasks with
+    | [] =>
+      .error s!"DAG validator (task {taskId}): ran out of tasks mid-SOK conv (cOff={cOff}/{outDims.c})"
+    | task :: rest => do
+      guardOk (decide (task.writes.map (·.byteAddr)).toList.Nodup)
+        s!"DAG validator (task {taskId}): duplicate register write in SOK conv slice"
+      guardOk (classifyTask task == .neConv)
+        s!"DAG validator (task {taskId}): expected NE conv task for SOK slice"
+      let (_, _, _, dc, _, _) ← Machine.decodeNeConvDims task.writes
+      guardOk (dc > 0 && cOff + dc <= outDims.c)
+        s!"DAG validator (task {taskId}): SOK conv slice Cout={dc} out of bounds at cOff={cOff}/{outDims.c}"
+      let sliceOutDims : TensorDims := { outDims with c := dc }
+      let taps := kh * kw
+      let wStart := cOff * inDims.c * taps
+      let wEnd := (cOff + dc) * inDims.c * taps
+      let wSlice := weights.extract wStart wEnd
+      let bSlice? := bias?.map fun b => b.extract cOff (cOff + dc)
+      let (dst, stages) ← validateDagNeConv hwx info out0 totalTasks taskId task.writes
+        inDims sliceOutDims kh kw sy sx pt pl false wSlice bSlice? act srcReg
+      if forbidOutputSurf then
+        guardOk (match dst.target with | .outputSurf _ _ => false | _ => true)
+          s!"DAG validator (task {taskId}): SOK conv slice output surface destination forbidden in this context"
+      let allLive := sliceLoc ++ baseLoc
+      checkDisjointAll dst sliceOutDims taskId allLive
+      checkStageDisjointAll stages taskId allLive
+      let nextSliceLoc := (0, dst, sliceOutDims, true) :: sliceLoc
+      collectSokConvSlices hwx info out0 totalTasks inDims outDims kh kw sy sx pt pl
+        weights bias? act srcReg baseLoc
+        (cOff + dc) (taskId + 1) rest ((dst, sliceOutDims, cOff) :: acc) nextSliceLoc
+        (forbidOutputSurf := forbidOutputSurf)
+termination_by tasks.length
+
+/-- Validate Pattern 1A (zero-copy SOK): all `k ≥ 2` slice convs wrote contiguously into `.chw`
+    `parentReg` (`target ≠ .l2`, `base = parentBase + c0 * surfPlane outDims`), consuming 0 join tasks. -/
+def checkSokZeroCopy (outDims : TensorDims) (taskId : Nat)
+    (slices : List (Machine.MemRegion × TensorDims × Nat)) : Except String Machine.MemRegion := do
+  match slices with
+  | (dst0, d0, c0) :: rest =>
+    guardOk (c0 == 0) s!"DAG validator (task {taskId}): SOK zero-copy first slice c0 != 0"
+    guardOk (dst0.port.layout == .chw)
+      s!"DAG validator (task {taskId}): SOK zero-copy destination must have CHW layout"
+    guardOk (match dst0.target with | .l2 => false | _ => true)
+      s!"DAG validator (task {taskId}): SOK zero-copy destination cannot be L2-resident"
+    let parentReg : Machine.MemRegion := {
+      target := dst0.target
+      port := {
+        layout := .chw
+        base := dst0.port.base
+        chanStride := surfPlane outDims
+        rowStride := surfRow outDims
+      }
+    }
+    guardOk (memRegionEquiv d0 dst0 parentReg)
+      s!"DAG validator (task {taskId}): SOK zero-copy slice 0 region mismatch"
+    for (dstJ, dJ, cJ) in rest do
+      let expJ : Machine.MemRegion := {
+        target := dst0.target
+        port := {
+          layout := .chw
+          base := dst0.port.base + cJ * surfPlane outDims
+          chanStride := surfPlane outDims
+          rowStride := surfRow outDims
+        }
+      }
+      guardOk (memRegionEquiv dJ dstJ expJ)
+        s!"DAG validator (task {taskId}): SOK zero-copy slice at c={cJ} region mismatch"
+    pure parentReg
+  | [] => .error s!"DAG validator (task {taskId}): empty SOK slices"
+
+/-- Validate the remaining `.neView` copy tasks (`sok_concat`) of a Pattern 1B materialized SOK conv,
+    enforcing disjointness against `baseLoc` and all remaining unread slices. -/
+def validateSokMatCopiesRest (info : HwxInfo) (out0 : ValidatedSurface)
+    (baseLoc : LiveLocMap) (outDims : TensorDims)
+    (parentTgt : Machine.MemTarget) (parentBase : Nat)
+    (taskId : Nat) (slices : List (Machine.MemRegion × TensorDims × Nat))
+    (tasks : List DecodedTask) (forbidOutputSurf : Bool := false) :
+    Except String (Nat × List DecodedTask) :=
+  match slices, tasks with
+  | [], tasks => .ok (taskId, tasks)
+  | (srcReg, d, c0) :: restSlices, task :: restTasks => do
+    let (dst, stages) ← validateDagViewCopy info out0 task d srcReg taskId
+    if forbidOutputSurf then
+      guardOk (match dst.target with | .outputSurf _ _ => false | _ => true)
+        s!"DAG validator (task {taskId}): SOK materialized copy output surface destination forbidden in this context"
+    let expDst : Machine.MemRegion := {
+      target := parentTgt
+      port := {
+        layout := .chw
+        base := parentBase + c0 * surfPlane outDims
+        chanStride := surfPlane outDims
+        rowStride := surfRow outDims
+      }
+    }
+    guardOk (memRegionEquiv d dst expDst)
+      s!"DAG validator (task {taskId}): SOK materialized copy destination mismatch at c={c0}"
+    let unreadLoc : LiveLocMap := restSlices.map fun (r, sd, _) => (0, r, sd, true)
+    checkDisjointAll dst d taskId (unreadLoc ++ baseLoc)
+    checkStageDisjointAll stages taskId (unreadLoc ++ baseLoc)
+    validateSokMatCopiesRest info out0 baseLoc outDims parentTgt parentBase
+      (taskId + 1) restSlices restTasks (forbidOutputSurf := forbidOutputSurf)
+  | _, _ =>
+    .error s!"DAG validator (task {taskId}): SOK materialized copy task count mismatch"
+
+/-- Validate Pattern 1B (materialized SOK): `k ≥ 2` consecutive `.neView` copy tasks (`sok_concat`)
+    copying intermediate slice regions into `.chw` `parentReg` (`target ≠ .l2`), with destinations
+    and DMA L2 staging ranges disjoint from `baseLoc` and remaining unread slices. -/
+def validateSokMatCopies (info : HwxInfo) (out0 : ValidatedSurface)
+    (baseLoc : LiveLocMap) (outDims : TensorDims)
+    (slices : List (Machine.MemRegion × TensorDims × Nat))
+    (taskId : Nat) (tasks : List DecodedTask)
+    (forbidOutputSurf : Bool := false) :
+    Except String (Machine.MemRegion × Nat × List DecodedTask) :=
+  match slices, tasks with
+  | (srcReg0, d0, c0) :: restSlices, task0 :: restTasks => do
+    guardOk (c0 == 0) s!"DAG validator (task {taskId}): SOK materialized copy 0 c0 != 0"
+    let (dst0, stages0) ← validateDagViewCopy info out0 task0 d0 srcReg0 taskId
+    if forbidOutputSurf then
+      guardOk (match dst0.target with | .outputSurf _ _ => false | _ => true)
+        s!"DAG validator (task {taskId}): SOK materialized copy output surface destination forbidden in this context"
+    guardOk (dst0.port.layout == .chw)
+      s!"DAG validator (task {taskId}): SOK materialized copy destination must have CHW layout"
+    guardOk (match dst0.target with | .l2 => false | _ => true)
+      s!"DAG validator (task {taskId}): SOK materialized copy destination cannot be L2-resident"
+    let parentReg : Machine.MemRegion := {
+      target := dst0.target
+      port := {
+        layout := .chw
+        base := dst0.port.base
+        chanStride := surfPlane outDims
+        rowStride := surfRow outDims
+      }
+    }
+    guardOk (memRegionEquiv d0 dst0 parentReg)
+      s!"DAG validator (task {taskId}): SOK materialized copy 0 destination mismatch"
+    let unreadLoc : LiveLocMap := restSlices.map fun (r, sd, _) => (0, r, sd, true)
+    checkDisjointAll dst0 d0 taskId (unreadLoc ++ baseLoc)
+    checkStageDisjointAll stages0 taskId (unreadLoc ++ baseLoc)
+    let (nextTaskId, remTasks) ← validateSokMatCopiesRest info out0 baseLoc outDims
+      dst0.target dst0.port.base (taskId + 1) restSlices restTasks (forbidOutputSurf := forbidOutputSurf)
+    pure (parentReg, nextTaskId, remTasks)
+  | _, _ =>
+    .error s!"DAG validator (task {taskId}): SOK materialized copy requires slices and tasks"
+
 /-- Validate a sequence of `DagAneNode`s against a decoded task stream (supporting variable task
-    counts for zero-copy and materialized `cSlice`/`cConcat`), tracking both `nodeIdx` (for
-    `lastUse` pruning) and `taskId` (consumed from `tasks`). -/
-def validateDagSteps (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
-    (totalTasks : Nat) (lastUse : ValueId → Nat) :
-    Nat → Nat → List DagAneNode → List DecodedTask → LiveLocMap → Except String LiveLocMap
-  | _, _, [], [], loc => .ok loc
-  | _, taskId, [], _ :: _, _ =>
-    .error s!"DAG validator (task {taskId}): trailing tasks after final DAG node"
-  | nodeIdx, taskId, nd :: nds, tasks, loc =>
+    counts for zero-copy/materialized `cSlice`/`cConcat` and Pattern 1A/1B SOK channel-split
+    dense `.neConv`), invoking `finish` on the remaining tasks and live map after the last node. -/
+def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
+    (totalTasks : Nat) (lastUse : ValueId → Nat)
+    (finish : Nat → List DecodedTask → LiveLocMap → Except String α)
+    (nodeIdx taskId : Nat) (nds : List DagAneNode) (tasks : List DecodedTask) (loc : LiveLocMap)
+    (forbidOutputSurf : Bool := false) : Except String α :=
+  match nds with
+  | [] => finish taskId tasks loc
+  | nd :: nds =>
     match nd with
     | .cSlice inId outId inDims outDims cStart =>
-      let matRes : Except String LiveLocMap := do
+      let matRes : Except String α := do
         let (subReg, srcNorm) ← validateDagCSliceSubview loc inId inDims outDims cStart taskId
         guardOk srcNorm
           s!"DAG validator (task {taskId}): materialized cSlice requires neNorm-normalized input {inId}"
         match tasks with
         | task :: restTasks =>
           let (dst, stages) ← validateDagViewCopy info out0 task outDims subReg taskId
+          if forbidOutputSurf then
+            guardOk (match dst.target with | .outputSurf _ _ => false | _ => true)
+              s!"DAG validator (task {taskId}): materialized cSlice output surface destination forbidden in this context"
           checkDisjointAll dst outDims taskId loc
           checkStageDisjointAll stages taskId loc
           let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
-          validateDagSteps hwx info out0 totalTasks lastUse (nodeIdx + 1) (taskId + 1) nds restTasks
-            ((outId, dst, outDims, true) :: pruned)
+          validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+            (nodeIdx + 1) (taskId + 1) nds restTasks ((outId, dst, outDims, true) :: pruned)
+            (forbidOutputSurf := forbidOutputSurf)
         | [] => .error s!"DAG validator (task {taskId}): missing task for materialized cSlice"
       match matRes with
-      | .ok locF => .ok locF
+      | .ok r => .ok r
       | .error _ => do
         let (subReg, srcNorm) ← validateDagCSliceSubview loc inId inDims outDims cStart taskId
         let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
-        validateDagSteps hwx info out0 totalTasks lastUse (nodeIdx + 1) taskId nds tasks
-          ((outId, subReg, outDims, srcNorm) :: pruned)
+        validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+          (nodeIdx + 1) taskId nds tasks ((outId, subReg, outDims, srcNorm) :: pruned)
+          (forbidOutputSurf := forbidOutputSurf)
     | .cConcat inIds outId inDims outDims =>
-      let zcRes : Except String LiveLocMap := do
+      let zcRes : Except String α := do
         let (parentReg, allNorm) ← validateDagZeroCopyCConcat loc inIds inDims outDims taskId
         let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
-        validateDagSteps hwx info out0 totalTasks lastUse (nodeIdx + 1) taskId nds tasks
-          ((outId, parentReg, outDims, allNorm) :: pruned)
+        validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+          (nodeIdx + 1) taskId nds tasks ((outId, parentReg, outDims, allNorm) :: pruned)
+          (forbidOutputSurf := forbidOutputSurf)
       match zcRes with
-      | .ok locF => .ok locF
+      | .ok r => .ok r
       | .error _ => do
         let (parentReg, nextTaskId, restTasks) ←
           validateDagMatCConcat info out0 loc inIds inDims outDims taskId tasks
+        if forbidOutputSurf then
+          guardOk (match parentReg.target with | .outputSurf _ _ => false | _ => true)
+            s!"DAG validator (task {taskId}): materialized cConcat output surface destination forbidden in this context"
         let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
-        validateDagSteps hwx info out0 totalTasks lastUse (nodeIdx + 1) nextTaskId nds restTasks
-          ((outId, parentReg, outDims, true) :: pruned)
+        validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+          (nodeIdx + 1) nextTaskId nds restTasks ((outId, parentReg, outDims, true) :: pruned)
+          (forbidOutputSurf := forbidOutputSurf)
+    | .neConv inId outId inDims outDims kh kw sy sx pt pl false weights bias? act =>
+      match tasks with
+      | [] => .error s!"DAG validator (task {taskId}): ran out of decoded tasks at node {nodeIdx}"
+      | task0 :: rest0 => do
+        guardOk (classifyTask task0 == .neConv)
+          s!"DAG validator (task {taskId}): expected NE conv task"
+        let (_, _, _, dc0, _, _) ← Machine.decodeNeConvDims task0.writes
+        if dc0 == outDims.c then
+          let loc' ← validateDagStep hwx info out0 totalTasks lastUse nodeIdx taskId nd task0 loc
+            (forbidOutputSurf := forbidOutputSurf)
+          validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+            (nodeIdx + 1) (taskId + 1) nds rest0 loc'
+            (forbidOutputSurf := forbidOutputSurf)
+        else
+          let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
+            s!"DAG validator (task {taskId}): SOK conv input value {inId} is not live"
+          guardOk (decide (srcD = inDims))
+            s!"DAG validator (task {taskId}): SOK conv input value {inId} dims mismatch"
+          let (slices, afterConvId, afterConvTasks) ←
+            collectSokConvSlices hwx info out0 totalTasks inDims outDims kh kw sy sx pt pl
+              weights bias? act srcReg loc 0 taskId tasks [] [] (forbidOutputSurf := forbidOutputSurf)
+          let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+          let pat1ARes : Except String α := do
+            let parentReg ← checkSokZeroCopy outDims taskId slices
+            validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+              (nodeIdx + 1) afterConvId nds afterConvTasks ((outId, parentReg, outDims, true) :: pruned)
+              (forbidOutputSurf := forbidOutputSurf)
+          match pat1ARes with
+          | .ok r => .ok r
+          | .error _ => do
+            let (parentReg, afterJoinId, afterJoinTasks) ←
+              validateSokMatCopies info out0 pruned outDims slices afterConvId afterConvTasks
+                (forbidOutputSurf := forbidOutputSurf)
+            validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+              (nodeIdx + 1) afterJoinId nds afterJoinTasks ((outId, parentReg, outDims, true) :: pruned)
+              (forbidOutputSurf := forbidOutputSurf)
     | _ =>
       match tasks with
       | task :: restTasks => do
         let loc' ← validateDagStep hwx info out0 totalTasks lastUse nodeIdx taskId nd task loc
-        validateDagSteps hwx info out0 totalTasks lastUse (nodeIdx + 1) (taskId + 1) nds restTasks loc'
+          (forbidOutputSurf := forbidOutputSurf)
+        validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+          (nodeIdx + 1) (taskId + 1) nds restTasks loc'
+          (forbidOutputSurf := forbidOutputSurf)
       | [] => .error s!"DAG validator (task {taskId}): ran out of decoded tasks at node {nodeIdx}"
+
+/-- Validate a sequence of `DagAneNode`s against a decoded task stream (supporting variable task
+    counts for zero-copy and materialized `cSlice`/`cConcat` and SOK channel-split dense `.neConv`),
+    requiring zero trailing tasks. -/
+def validateDagSteps (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
+    (totalTasks : Nat) (lastUse : ValueId → Nat)
+    (nodeIdx taskId : Nat) (nds : List DagAneNode) (tasks : List DecodedTask) (loc : LiveLocMap) :
+    Except String LiveLocMap :=
+  validateDagStepsWithCont hwx info out0 totalTasks lastUse
+    (fun tid rem locF =>
+      match rem with
+      | [] => .ok locF
+      | _ :: _ => .error s!"DAG validator (task {tid}): trailing tasks after final DAG node")
+    nodeIdx taskId nds tasks loc
 
 /-- Validate that `(hwx, info)` implements the multi-task DAG `AneProgram` `prog`.
     When `strict = false`, returns `.ok ()` without checking when `prog` is outside the modelled
@@ -844,7 +1080,7 @@ def validateDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
     let tasks ← decodeTaskStream info.target text
     guardOk (tasks.size >= 1) "DAG validator: program has no tasks"
     let hasVarTaskNode := desc.nodes.any fun nd =>
-      match nd with | .cSlice .. | .cConcat .. => true | _ => false
+      match nd with | .cSlice .. | .cConcat .. | .neConv .. => true | _ => false
     if !hasVarTaskNode then
       guardOk (tasks.size == desc.nodes.size)
         s!"DAG validator: expected {desc.nodes.size} tasks, got {tasks.size}"
@@ -871,5 +1107,170 @@ def validateDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
       "DAG validator: final output region does not match output surface 0"
     guardOk (out0.span.toNat == surfSpan desc.outDims)
       s!"DAG validator: output surface span {out0.span.toNat} != expected {surfSpan desc.outDims}"
+
+-- ============================================================================
+-- Multi-Output Packed-Surface Validator (`validateMultiDagHwx`)
+-- ============================================================================
+
+/-- Last node index that reads `v`, or `totalNodes` if `v` is one of `outputs` (keeping every
+    logical output alive through the end of `desc.nodes`). -/
+def lastUseOfMulti (nodes : List DagAneNode) (outputs : Array DagAneOutput)
+    (totalNodes : Nat) (v : ValueId) : Nat :=
+  if outputs.any (·.id == v) then totalNodes
+  else
+    let rec go (idx best : Nat) : List DagAneNode → Nat
+      | [] => best
+      | nd :: rest =>
+        let best' := if nd.inIds.contains v then idx else best
+        go (idx + 1) best' rest
+    go 0 0 nodes
+
+/-- Validate trailing packed multi-output stores (`oi = 0 .. K - 1`): each logical output `out_oi`
+    either already resides at `outputSurfRegionAt out0 d slotOff` (0 tasks consumed) or is copied
+    there by the next `.neView` copy task (`pack_out`, requiring `srcNorm = true` and disjointness
+    against `loc` and all previously packed output slots). Zero tasks may remain afterwards. -/
+def validatePackedOutputs (info : HwxInfo) (out0 : ValidatedSurface)
+    (allOuts : Array DagAneOutput) :
+    Nat → List DagAneOutput → Nat → List DecodedTask → LiveLocMap →
+    List (Machine.MemRegion × TensorDims) → Except String Unit
+  | _, [], taskId, tasks, _, _ =>
+    guardOk tasks.isEmpty
+      s!"multi-DAG validator (task {taskId}): trailing tasks after packing all outputs"
+  | oi, outSpec :: restOuts, taskId, tasks, loc, packedSlots => do
+    let d := outSpec.dims
+    let slotOff := packedOutOffset allOuts oi
+    let expReg := outputSurfRegionAt out0 d slotOff
+    let (curReg, curDims, curNorm) ← requireSome (lookupLoc loc outSpec.id)
+      s!"multi-DAG validator (output[{oi}]): output value {outSpec.id} missing from live map"
+    guardOk (decide (curDims = d))
+      s!"multi-DAG validator (output[{oi}]): dims {repr curDims} != expected {repr d}"
+    let packedLoc : LiveLocMap := packedSlots.map fun (r, pd) => (0, r, pd, true)
+    let stillNeeded := restOuts.any (·.id == outSpec.id)
+    if memRegionEquiv d curReg expReg then
+      checkDisjointAll curReg d taskId packedLoc
+      let loc' := if stillNeeded then loc else loc.filter fun e => e.1 != outSpec.id
+      validatePackedOutputs info out0 allOuts (oi + 1) restOuts taskId tasks loc'
+        ((expReg, d) :: packedSlots)
+    else
+      guardOk curNorm
+        s!"multi-DAG validator (output[{oi}], task {taskId}): pack_out requires neNorm-normalized source {outSpec.id}"
+      match tasks with
+      | [] =>
+        .error s!"multi-DAG validator (output[{oi}], task {taskId}): missing pack_out task for output {outSpec.id}"
+      | task :: restTasks => do
+        let (dst, stages) ← validateDagViewCopy info out0 task d curReg taskId
+        guardOk (memRegionEquiv d dst expReg)
+          s!"multi-DAG validator (output[{oi}], task {taskId}): pack_out destination does not match packed slot offset {slotOff}"
+        checkDisjointAll dst d taskId (packedLoc ++ loc)
+        checkStageDisjointAll stages taskId loc
+        let loc' := if stillNeeded then loc else loc.filter fun e => e.1 != outSpec.id
+        validatePackedOutputs info out0 allOuts (oi + 1) restOuts (taskId + 1) restTasks loc'
+          ((expReg, d) :: packedSlots)
+
+/-- Validate that `(hwx, info)` implements the multi-output (`K ≥ 1`) unstripped `AneProgram`
+    DAG `prog`, supporting SOK channel-split dense convs, `cSlice`/`cConcat`, and ABI v3 packed
+    multi-output surfaces (direct zero-copy and/or trailing `pack_out` copies). -/
+def validateMultiDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
+    (strict : Bool := false) : Except String Unit :=
+  match extractMultiDagAne? prog with
+  | none =>
+    if strict then
+      .error "multi-DAG validator (strict): AneProgram is outside the formally verified fp16 DAG subset"
+    else
+      .ok ()
+  | some desc => do
+    let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
+    let tasks ← decodeTaskStream info.target text
+    guardOk (tasks.size >= 1) "multi-DAG validator: program has no tasks"
+    let ins := info.surfaces.filter (·.direction == .input)
+    let outs := info.surfaces.filter (·.direction == .output)
+    guardOk (ins.size == desc.inputs.size)
+      s!"multi-DAG validator: expected {desc.inputs.size} input surface(s), got {ins.size}"
+    guardOk (outs.size == 1)
+      s!"multi-DAG validator: expected 1 output surface, got {outs.size}"
+    guardOk (decide (ins.map (·.sect.addr)).toList.Nodup)
+      "multi-DAG validator: duplicate input surface VM address"
+    guardOk (decide (outs.map (·.sect.addr)).toList.Nodup)
+      "multi-DAG validator: duplicate output surface VM address"
+    let out0 ← requireSome outs[0]? "multi-DAG validator: missing output surface 0"
+    let totalPacked := packedOutTotalBytes desc.outputs
+    if desc.outputs.size == 1 then
+      guardOk (out0.span.toNat == totalPacked)
+        s!"multi-DAG validator: single-output surface span {out0.span.toNat} != expected {totalPacked}"
+    else
+      guardOk (out0.span.toNat >= totalPacked)
+        s!"multi-DAG validator: packed output surface span {out0.span.toNat} < required {totalPacked}"
+    let loc0 ← initDagLoc ins.toList desc.inputs.toList
+    let lastUse := lastUseOfMulti desc.nodes.toList desc.outputs desc.nodes.size
+    validateDagStepsWithCont hwx info out0 tasks.size lastUse
+      (fun tid remTasks locF =>
+        validatePackedOutputs info out0 desc.outputs 0 desc.outputs.toList tid remTasks locF [])
+      0 0 desc.nodes.toList tasks.toList loc0
+
+-- ============================================================================
+-- Buffer Donation Safety & All-Pairs HB Validator (`validateDonationsHwxRaw`)
+-- ============================================================================
+
+/-- Find the index of `surf` inside `info.surfaces` by matching section VM address
+    (matching `Vane.Verify.findSurfaceIndex`). -/
+def surfaceIndexOf (info : HwxInfo) (surf : ValidatedSurface) : Nat :=
+  (info.surfaces.findIdx? fun s => s.sect.addr == surf.sect.addr).getD 0
+
+/-- Validate buffer donation safety directly against the independently verified HWX footprints:
+    - When both `aneIn.donations` and `machineDonations` are empty, returns `.ok ()`.
+    - Otherwise enforces: single-output `MultiDagAneDesc`, exact donation list agreement,
+      distinct in-bounds input/output indices, exact surface span & tensor dims match, and
+      for EVERY `(inIdx, outIdx)` donation, EVERY reader `k` of `inSurf[inIdx]` and EVERY
+      writer `i` of `outSurf[outIdx]` satisfies `k < i && reachB hbTbl k i`. -/
+def validateDonationsHwxRaw (aneIn : AneProgram) (hwx : ByteArray) (info : HwxInfo)
+    (machineDonations : Array (Nat × Nat)) : Except String Unit := do
+  if aneIn.donations.isEmpty && machineDonations.isEmpty then
+    return ()
+  guardOk (machineDonations == aneIn.donations)
+    s!"donation validator: machine donations {repr machineDonations} != input donations {repr aneIn.donations}"
+  let desc ← requireSome (extractMultiDagAne? aneIn)
+    "donation validator: AneProgram is outside the formally verified fp16 DAG subset"
+  guardOk (desc.outputs.size == 1)
+    s!"donation validator: buffer donations require single-output graph, got {desc.outputs.size} outputs"
+  let ins := info.surfaces.filter (·.direction == .input)
+  let outs := info.surfaces.filter (·.direction == .output)
+  guardOk (ins.size == desc.inputs.size && outs.size == 1)
+    s!"donation validator: surface count mismatch (ins={ins.size}/{desc.inputs.size}, outs={outs.size})"
+  let out0 ← requireSome outs[0]? "donation validator: missing output surface 0"
+  let out0Desc ← requireSome desc.outputs[0]? "donation validator: missing output descriptor 0"
+  let inIdxs := aneIn.donations.toList.map Prod.fst
+  let outIdxs := aneIn.donations.toList.map Prod.snd
+  guardOk (decide inIdxs.Nodup) "donation validator: duplicate donated input surface index"
+  guardOk (decide outIdxs.Nodup) "donation validator: duplicate donated output surface index"
+  for (inIdx, outIdx) in aneIn.donations do
+    guardOk (inIdx < ins.size && outIdx < outs.size)
+      s!"donation validator: donation ({inIdx} -> {outIdx}) out of bounds"
+    let inS ← requireSome ins[inIdx]? s!"donation validator: missing input surface {inIdx}"
+    let inDesc ← requireSome desc.inputs[inIdx]? s!"donation validator: missing input descriptor {inIdx}"
+    guardOk (inS.span == out0.span)
+      s!"donation validator: donation ({inIdx} -> {outIdx}) surface span mismatch ({inS.span} != {out0.span})"
+    guardOk (inDesc.dims == out0Desc.dims)
+      s!"donation validator: donation ({inIdx} -> {outIdx}) dims mismatch ({repr inDesc.dims} != {repr out0Desc.dims})"
+  let (_, fps) ← verifyHwxTasksWithFootprints hwx info true
+  let (hbTbl, _) := buildHBReachTables fps
+  for (inIdx, outIdx) in aneIn.donations do
+    let inS ← requireSome ins[inIdx]? s!"donation validator: missing input surface {inIdx}"
+    let outS ← requireSome outs[outIdx]? s!"donation validator: missing output surface {outIdx}"
+    let inAllIdx := surfaceIndexOf info inS
+    let outAllIdx := surfaceIndexOf info outS
+    for k in [:fps.size] do
+      let readsIn := fps[k]!.dramAccesses.any fun a =>
+        match a.resource with
+        | .surface idx _ => idx == inAllIdx && !a.isWrite
+        | _ => false
+      if readsIn then
+        for i in [:fps.size] do
+          let writesOut := fps[i]!.dramAccesses.any fun b =>
+            match b.resource with
+            | .surface idx _ => idx == outAllIdx && b.isWrite
+            | _ => false
+          if writesOut then
+            guardOk (k < i && reachB hbTbl k i)
+              s!"donation validator: unsafe BO aliasing ({inIdx} -> {outIdx}): reader task {k} does not happen-before writer task {i}"
 
 end Vane.Backend.ValidateDag

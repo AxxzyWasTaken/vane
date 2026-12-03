@@ -31,6 +31,7 @@ def S_lowerCoreToAne : Prop :=
   ∀ (g : SSAGraph CoreOp) (opts : LayoutSelectOptions) (aneProg : AneProgram),
     (hCore : CoreDagGraph g) →
     lowerCoreToAne g opts = .ok aneProg →
+    aneProg.donations.isEmpty = true →
     ∃ (hDag : DagAneProgram aneProg)
       (hDim : dagAneOutDims aneProg hDag = coreDagOutDims g hCore),
       ∀ (env : Env UInt16) (yCore : TensorVal UInt16),

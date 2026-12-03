@@ -680,7 +680,7 @@ theorem verifyPeTaskMulti_footprint
       have hDram1 : ∃ (d1 : Array VerifiedDramAccess) (sy1 : TaskSyncInfo),
           (src1.target ≠ .l2 →
             ∃ a ∈ d1.toList, (.s1 t) = dramAccessOp t a ∧ MemTargetRes info (mySurfRes info) src1.target a.resource ∧
-              a.lo ≤ src1.port.base ∧
+              a.isWrite = false ∧ a.lo ≤ src1.port.base ∧
               src1.port.base + src1.port.extent
                 (if b1C == 1 then 1 else wCin.value.toNat)
                 (if b1H == 1 then 1 else outHU.toNat)
@@ -702,7 +702,7 @@ theorem verifyPeTaskMulti_footprint
             refine ⟨dramAccs0.push { resource := mySurfRes info s, lo := off, hi := off + ext, isWrite := false, port := .src1Dma },
               _, ?_, hVer8⟩
             intro _
-            refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩, ?_, ?_⟩
+            refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩, rfl, ?_, ?_⟩
             · dsimp only; rw [hB1]; exact Nat.le_refl _
             · dsimp only; rw [hB1]; omega
           | scratch sc =>
@@ -711,7 +711,7 @@ theorem verifyPeTaskMulti_footprint
             refine ⟨dramAccs0.push { resource := .scratch, lo := off, hi := off + ext, isWrite := false, port := .src1Dma },
               _, ?_, hVer8⟩
             intro _
-            refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; rfl, ?_, ?_⟩
+            refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; rfl, rfl, ?_, ?_⟩
             · dsimp only; rw [hB1]; exact Nat.le_refl _
             · dsimp only; rw [hB1]; omega
           | kernel _ => exact False.elim hTgtMatch
@@ -723,7 +723,7 @@ theorem verifyPeTaskMulti_footprint
           (∀ x ∈ d1.toList, x ∈ d2.toList) ∧
           (src2.target ≠ .l2 →
             ∃ a ∈ d2.toList, (.s2 t) = dramAccessOp t a ∧ MemTargetRes info (mySurfRes info) src2.target a.resource ∧
-              a.lo ≤ src2.port.base ∧
+              a.isWrite = false ∧ a.lo ≤ src2.port.base ∧
               src2.port.base + src2.port.extent
                 (if b2C == 1 then 1 else wCin.value.toNat)
                 (if b2H == 1 then 1 else outHU.toNat)
@@ -745,7 +745,7 @@ theorem verifyPeTaskMulti_footprint
             refine ⟨d1.push { resource := mySurfRes info s, lo := off, hi := off + ext, isWrite := false, port := .src2Dma },
               _, fun _ hx => mem_toList_push_left hx, ?_, hVer9⟩
             intro _
-            refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩, ?_, ?_⟩
+            refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩, rfl, ?_, ?_⟩
             · dsimp only; rw [hB2]; exact Nat.le_refl _
             · dsimp only; rw [hB2]; omega
           | scratch sc =>
@@ -754,7 +754,7 @@ theorem verifyPeTaskMulti_footprint
             refine ⟨d1.push { resource := .scratch, lo := off, hi := off + ext, isWrite := false, port := .src2Dma },
               _, fun _ hx => mem_toList_push_left hx, ?_, hVer9⟩
             intro _
-            refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; rfl, ?_, ?_⟩
+            refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; rfl, rfl, ?_, ?_⟩
             · dsimp only; rw [hB2]; exact Nat.le_refl _
             · dsimp only; rw [hB2]; omega
           | kernel _ => exact False.elim hTgtMatch
@@ -847,20 +847,20 @@ theorem verifyPeTaskMulti_footprint
       refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
       · intro hEq; obtain ⟨a, ha, ht, hlo, hhi⟩ := hL2_1_res hEq
         exact ⟨a, hFpL2 ▸ hL2_23 _ (hL2_12 _ ha), ht, Or.inl rfl, hlo, hhi⟩
-      · intro hNe; obtain ⟨a, ha, hop, hres, hlo, hhi⟩ := hD1Cov hNe
-        exact ⟨a, hFpD ▸ hD23 _ (hD12 _ ha), hop, hres, Or.inl rfl, hlo, hhi⟩
+      · intro hNe; obtain ⟨a, ha, hop, hres, hw, hlo, hhi⟩ := hD1Cov hNe
+        exact ⟨a, hFpD ▸ hD23 _ (hD12 _ ha), hop, hres, hw, hlo, hhi⟩
       · intro r hr; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_1_stg r hr
         exact ⟨a, hFpL2 ▸ hL2_23 _ (hL2_12 _ ha), ht, Or.inr hw, hlo, hhi⟩
       · intro hEq; obtain ⟨a, ha, ht, hlo, hhi⟩ := hL2_2_res hEq
         exact ⟨a, hFpL2 ▸ hL2_23 _ ha, ht, Or.inl rfl, hlo, hhi⟩
-      · intro hNe; obtain ⟨a, ha, hop, hres, hlo, hhi⟩ := hD2Cov hNe
-        exact ⟨a, hFpD ▸ hD23 _ ha, hop, hres, Or.inl rfl, hlo, hhi⟩
+      · intro hNe; obtain ⟨a, ha, hop, hres, hw, hlo, hhi⟩ := hD2Cov hNe
+        exact ⟨a, hFpD ▸ hD23 _ ha, hop, hres, hw, hlo, hhi⟩
       · intro r hr; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_2_stg r hr
         exact ⟨a, hFpL2 ▸ hL2_23 _ ha, ht, Or.inr hw, hlo, hhi⟩
       · intro hEq; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_3_res hEq
         exact ⟨a, hFpL2 ▸ ha, ht, Or.inr hw, hlo, hhi⟩
       · intro hNe; obtain ⟨a, ha, hop, hres, hw, hlo, hhi⟩ := hD3Cov hNe
-        exact ⟨a, hFpD ▸ ha, hop, hres, Or.inr hw, hlo, hhi⟩
+        exact ⟨a, hFpD ▸ ha, hop, hres, hw, hlo, hhi⟩
       · intro r hr; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_3_stg r hr
         exact ⟨a, hFpL2 ▸ ha, ht, Or.inr hw, hlo, hhi⟩
   | false =>
@@ -1260,7 +1260,7 @@ theorem verifyPeTaskMulti_footprint
       have hDram1 : ∃ (d1 : Array VerifiedDramAccess) (sy1 : TaskSyncInfo),
           (src.target ≠ .l2 →
             ∃ a ∈ d1.toList, (.s1 t) = dramAccessOp t a ∧ MemTargetRes info (mySurfRes info) src.target a.resource ∧
-              a.lo ≤ src.port.base ∧ src.port.base + src.port.extent wCin.value.toNat outHU.toNat outWU.toNat ≤ a.hi) ∧
+              a.isWrite = false ∧ a.lo ≤ src.port.base ∧ src.port.base + src.port.extent wCin.value.toNat outHU.toNat outWU.toNat ≤ a.hi) ∧
           jpD1 () d1 sy1 = Except.ok fp := by
         by_cases hMode : m1V = portModeL2
         · have hNone := hS1TgtL2 hMode; rw [hNone] at hVer6
@@ -1278,7 +1278,7 @@ theorem verifyPeTaskMulti_footprint
             refine ⟨dramAccs0.push { resource := mySurfRes info s, lo := off, hi := off + ext, isWrite := false, port := .src1Dma },
               _, ?_, hVer6⟩
             intro _
-            refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩, ?_, ?_⟩
+            refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩, rfl, ?_, ?_⟩
             · dsimp only; rw [hB1]; exact Nat.le_refl _
             · dsimp only; rw [hB1]; omega
           | scratch sc =>
@@ -1287,7 +1287,7 @@ theorem verifyPeTaskMulti_footprint
             refine ⟨dramAccs0.push { resource := .scratch, lo := off, hi := off + ext, isWrite := false, port := .src1Dma },
               _, ?_, hVer6⟩
             intro _
-            refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; rfl, ?_, ?_⟩
+            refine ⟨_, mem_toList_push_right _ _, rfl, by rw [hTgtMatch]; rfl, rfl, ?_, ?_⟩
             · dsimp only; rw [hB1]; exact Nat.le_refl _
             · dsimp only; rw [hB1]; omega
           | kernel _ => exact False.elim hTgtMatch
@@ -1388,14 +1388,14 @@ theorem verifyPeTaskMulti_footprint
       refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
       · intro hEq; obtain ⟨a, ha, ht, hlo, hhi⟩ := hL2_1_res hEq
         exact ⟨a, hFpL2 ▸ hL2_12 _ ha, ht, Or.inl rfl, hlo, hhi⟩
-      · intro hNe; obtain ⟨a, ha, hop, hres, hlo, hhi⟩ := hD1Cov hNe
-        exact ⟨a, hFpD ▸ hD12 _ ha, hop, hres, Or.inl rfl, hlo, hhi⟩
+      · intro hNe; obtain ⟨a, ha, hop, hres, hw, hlo, hhi⟩ := hD1Cov hNe
+        exact ⟨a, hFpD ▸ hD12 _ ha, hop, hres, hw, hlo, hhi⟩
       · intro r hr; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_1_stg r hr
         exact ⟨a, hFpL2 ▸ hL2_12 _ ha, ht, Or.inr hw, hlo, hhi⟩
       · intro hEq; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_2_res hEq
         exact ⟨a, hFpL2 ▸ ha, ht, Or.inr hw, hlo, hhi⟩
       · intro hNe; obtain ⟨a, ha, hop, hres, hw, hlo, hhi⟩ := hD2Cov hNe
-        exact ⟨a, hFpD ▸ ha, hop, hres, Or.inr hw, hlo, hhi⟩
+        exact ⟨a, hFpD ▸ ha, hop, hres, hw, hlo, hhi⟩
       · intro r hr; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_2_stg r hr
         exact ⟨a, hFpL2 ▸ ha, ht, Or.inr hw, hlo, hhi⟩
 

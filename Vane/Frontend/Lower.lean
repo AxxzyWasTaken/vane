@@ -103,6 +103,8 @@ structure LowerOptions where
   quantize : Option QuantFormat := none
   /-- Fail closed unless end-to-end formally verified CoreIR → AneIR → HWX validators succeed. -/
   strictVerified : Bool := false
+  /-- Opt-in to sequence W-stripping (`stripAxis = 3`, requiring non-NaN inputs) under `--strict-verified`. -/
+  allowWStrip : Bool := false
   deriving BEq, Inhabited
 
 /-- Summary statistics and diagnostics produced by `lowerOnnx`. -/
@@ -2117,7 +2119,8 @@ def lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String Lo
     Supports both single-output and multi-output (`1..3` outputs) ONNX models natively! -/
 def compileOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String CompiledOnnx := do
   let lowered ← lowerOnnxInternal model opts false
-  let (finalAne, cm) ← compileAneProgram lowered.aneProgram opts.stripMode true opts.strictVerified
+  let allowW := if opts.strictVerified then opts.allowWStrip else true
+  let (finalAne, cm) ← compileAneProgram lowered.aneProgram opts.stripMode allowW opts.strictVerified
   let compiled := compiledMachineToGraph cm (some finalAne)
   pure {
     lowered := lowered

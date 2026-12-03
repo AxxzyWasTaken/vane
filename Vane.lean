@@ -43,6 +43,7 @@ import Vane.Backend.ValidatePe
 import Vane.Backend.ValidateNeAct
 import Vane.Backend.ValidateDag
 import Vane.Backend.ValidateStripDag
+import Vane.Backend.ValidateWStripDag
 import Vane.Backend.SyncAndEmit
 import Vane.Graph
 import Vane.IR.ToGraph

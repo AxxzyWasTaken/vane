@@ -25,6 +25,7 @@ import Vane.Backend.ValidatePe
 import Vane.Backend.ValidateNeAct
 import Vane.Backend.ValidateDag
 import Vane.Backend.ValidateStripDag
+import Vane.Backend.ValidateWStripDag
 
 namespace Vane.Backend.SyncAndEmit
 
@@ -773,6 +774,20 @@ def syncL2PairSatisfied
 def syncDonationSatisfied (hbTbl : Array (Array Bool)) (d : BufferDonation) : Bool :=
   reachB hbTbl d.lastReadTask d.firstWriteTask
 
+/-- `true` iff `tk` reads a donated input surface and `ti` writes an output surface, requiring
+    all-pairs happens-before `reachB hbTbl k i` so cross-engine multi-reader donations never race. -/
+def syncDonationPairConflict (donations : Array BufferDonation)
+    (tk ti : VerifiedTaskFootprint) : Bool :=
+  donations.any fun d =>
+    tk.dramAccesses.any (fun a =>
+      match a.resource with
+      | .surface idx _ => idx == d.inputSurfIdx && !a.isWrite
+      | _ => false) &&
+    ti.dramAccesses.any (fun b =>
+      match b.resource with
+      | .surface _ _ => b.isWrite
+      | _ => false)
+
 /-- Monotone wait-bit update on `src1` for prior engine `eng`, clearing dominated handoff bits. -/
 def syncSetSrc1Wait (s : TaskSyncInfo) (eng : Engine) : TaskSyncInfo × Bool :=
   match eng with
@@ -832,7 +847,11 @@ def syncStateConverged
               if (a.isWrite || b.isWrite) && vIntervalsOverlap a.lo a.hi b.lo b.hi then
                 syncL2PairSatisfied fps hbTbl hblTbl latestNe latestPe k i a b
               else true) ti.l2Accesses.size) tk.l2Accesses.size
-        dramOk && l2Ok) i) n &&
+        let donOk :=
+          if syncDonationPairConflict donations tk ti then
+            reachB hbTbl k i
+          else true
+        dramOk && l2Ok && donOk) i) n &&
   syncAllLt (fun di =>
     let d := donations[di]!
     if d.firstWriteTask < n && d.lastReadTask < d.firstWriteTask then
@@ -941,6 +960,15 @@ def syncStep
                 if tk.engine == .pe then
                   let (s2, ch2) := cascadePeChain syncs k i
                   if ch2 then syncs := s2; changed := true
+
+      -- B2. All-pairs BufferDonation conflicts: every reader `k` of donated `inSurf` must HB every writer `i` of `outSurf`
+      if syncDonationPairConflict donations tk ti then
+        if !reachB hbTbl k i then
+          let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
+          if ch then syncs := syncs.set! i s'; changed := true
+          if tk.engine == .pe then
+            let (s2, ch2) := cascadePeChain syncs k i
+            if ch2 then syncs := s2; changed := true
 
     -- C. Explicit happens-before edge for every active BufferDonation (`lastReadTask < firstWriteTask`)
     for d in donations do
@@ -2046,13 +2074,19 @@ private def chooseAutoStripHeightExact
         if worseStreak >= 4 then break
   return best?.map fun (h, _, _) => h
 
+/-- Validate buffer donation liveness and all-pairs happens-before safety against the
+    independently verified HWX task footprints. -/
+def validateDonationsHwx (aneIn : AneProgram) (cm : CompiledMachineProgram) : Except String Unit :=
+  Vane.Backend.ValidateDag.validateDonationsHwxRaw aneIn cm.hwx cm.info
+    (cm.machine.donations.map fun d => (d.inputSurfIdx, d.outputSurfIdx))
+
 /-- Finalize `compileAneProgram` by running the single-task PE / standalone NE activation
     validators (`total == 1`), the unstripped multi-task DAG validator, and the spatially
-    H-stripped multi-task DAG validator (`stripAxis == 2`, `stripCount > 1`,
-    `total == stripCount * nodes.size`) against the caller's input program `aneIn`.
-    When `strictVerified = true`, compilation fails closed unless `aneIn.donations.isEmpty`
-    and either `validateDagHwx` (for `stripCount == 1`) or `validateStripDagHwx`
-    (for H-stripped cascades) succeeds with `strict = true`. -/
+    stripped multi-task DAG validators against the caller's input program `aneIn`.
+    When `strictVerified = true`, compilation fails closed unless `validateDonationsHwx` succeeds
+    and the strip-appropriate multi-output validator succeeds with `strict = true`
+    (`validateMultiDagHwx` for `stripCount == 1`, `validateMultiStripDagHwx` for H-strips,
+    `validateWStripDagHwx` for W-strips). -/
 def finalizeAneCompile (aneIn aneOut : AneProgram) (cm : CompiledMachineProgram)
     (strictVerified : Bool := false) :
     Except String (AneProgram × CompiledMachineProgram) := do
@@ -2060,21 +2094,27 @@ def finalizeAneCompile (aneIn aneOut : AneProgram) (cm : CompiledMachineProgram)
     Vane.Backend.ValidatePe.validateSinglePeHwx aneIn cm.hwx cm.info
     Vane.Backend.ValidateNeAct.validateSingleNeActHwx aneIn cm.hwx cm.info
   if strictVerified then
-    if !aneIn.donations.isEmpty then
-      throw "strict-verified: buffer donations are not supported"
+    validateDonationsHwx aneIn cm
     if aneOut.stripCount == 1 then
-      Vane.Backend.ValidateDag.validateDagHwx aneIn cm.hwx cm.info true
-    else if aneOut.stripAxis == 2 && aneOut.stripCount > 1 &&
-            cm.verifySummary.total == aneOut.stripCount * aneIn.graph.nodes.size then
-      Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn aneOut cm.hwx cm.info true
+      Vane.Backend.ValidateDag.validateMultiDagHwx aneIn cm.hwx cm.info true
+    else if aneOut.stripAxis == 2 && aneOut.stripCount > 1 then
+      Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn aneOut cm.hwx cm.info true
+    else if aneOut.stripAxis == 3 && aneOut.stripCount > 1 then
+      Vane.Backend.ValidateWStripDag.validateWStripDagHwx aneIn aneOut cm.hwx cm.info true
     else
       throw s!"strict-verified: unsupported strip/task configuration (stripAxis={aneOut.stripAxis}, stripCount={aneOut.stripCount}, total={cm.verifySummary.total}, nodes={aneIn.graph.nodes.size})"
   else
     if cm.verifySummary.total == aneIn.graph.nodes.size then
-      Vane.Backend.ValidateDag.validateDagHwx aneIn cm.hwx cm.info false
+      if aneIn.donations.isEmpty then
+        Vane.Backend.ValidateDag.validateDagHwx aneIn cm.hwx cm.info false
+      else
+        Vane.Backend.ValidateDag.validateMultiDagHwx aneIn cm.hwx cm.info false
     else if aneOut.stripAxis == 2 && aneOut.stripCount > 1 &&
             cm.verifySummary.total == aneOut.stripCount * aneIn.graph.nodes.size then
-      Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn aneOut cm.hwx cm.info false
+      if aneIn.donations.isEmpty then
+        Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn aneOut cm.hwx cm.info false
+      else
+        Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn aneOut cm.hwx cm.info false
   pure (aneOut, cm)
 
 /-- Run the complete L2 → L3 → L4 backend pipeline:
@@ -2136,9 +2176,10 @@ def compileAneProgram
                 if curS <= 2 then break
                 curH := ceilDiv hFull (curS - 1)
               else
-                throw msg
+                break
           if let some res := result? then
-            return ← finalizeAneCompile aneIn res.1 res.2 strictVerified
+            if let .ok final := finalizeAneCompile aneIn res.1 res.2 strictVerified then
+              return final
     | .error _ =>
       -- 3. Try W/sequence stripping for `H = 1, W = seq_len` blocks when enabled.
       if allowSequenceWStrip then
@@ -2148,7 +2189,8 @@ def compileAneProgram
           if wCasc.stripCount > 1 then
             if let .ok mp := Vane.Backend.MemoryPlan.planMemory wCasc then
               if let .ok cm := syncAndEmit mp then
-                return ← finalizeAneCompile aneIn wCasc cm strictVerified
+                if let .ok final := finalizeAneCompile aneIn wCasc cm strictVerified then
+                  return final
 
     -- 4. Fallback: emit unstripped with selective L2 <-> DRAM BAR 3 spilling!
     let mp ← unstrippedMpRes

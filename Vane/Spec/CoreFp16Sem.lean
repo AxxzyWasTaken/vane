@@ -679,4 +679,67 @@ def coreEnvOfInputs (g : SSAGraph CoreOp) (h : CoreDagGraph g)
     (desc.inputs[i].id, tensorToTensorVal desc.inputs[i].dims (xs i))).foldr
     (fun p e => Env.set e p.1 p.2) Env.empty
 
+-- ============================================================================
+-- 4. Multi-Output CoreIR DAG Descriptor & Non-NaN Precondition
+-- ============================================================================
+
+/-- Spec-owned descriptor of a multi-output (`K ≥ 1`) modelled fp16 `SSAGraph CoreOp` DAG. -/
+structure MultiCoreDagDesc where
+  inputs : Array DagAneInput
+  nodes : Array DagAneNode
+  outputs : Array DagAneOutput
+  deriving Repr, BEq, DecidableEq
+
+/-- Spec-owned decidable extractor for multi-output (`K ≥ 1`) fp16 modelled `SSAGraph CoreOp` DAGs
+    (`1..3` fp16 positive-4D inputs, `≥ 1` non-aliased fp16 outputs, `nodes.size ≥ 1`, fresh SSA IDs). -/
+def extractMultiCoreDag? (g : SSAGraph CoreOp) : Option MultiCoreDagDesc :=
+  if g.nodes.size < 1 || g.inputs.size < 1 || g.inputs.size > 3 || g.outputs.size < 1 then none
+  else match extractDagInputs g.inputs.toList with
+    | none => none
+    | some inps =>
+      let env0 := dagInputShapeEnv inps
+      match extractCoreDagNodes env0 [] g.nodes.toList with
+      | none => none
+      | some (cNodes, envFinal, _) =>
+        if cNodes.isEmpty then none
+        else match extractDagOutputs env0 envFinal g.outputs.toList with
+          | none => none
+          | some outs =>
+            some {
+              inputs := inps.toArray
+              nodes := cNodes.toArray
+              outputs := outs.toArray
+            }
+
+/-- Decidable predicate asserting `g` is a modelled multi-output fp16 CoreIR DAG. -/
+def MultiCoreDagGraph (g : SSAGraph CoreOp) : Prop :=
+  (extractMultiCoreDag? g).isSome = true
+
+instance (g : SSAGraph CoreOp) : Decidable (MultiCoreDagGraph g) :=
+  inferInstanceAs (Decidable ((extractMultiCoreDag? g).isSome = true))
+
+/-- Extract the `MultiCoreDagDesc` witnessed by `h : MultiCoreDagGraph g`. -/
+def multiCoreDagDesc (g : SSAGraph CoreOp) (h : MultiCoreDagGraph g) : MultiCoreDagDesc :=
+  (extractMultiCoreDag? g).get h
+
+/-- Logical output descriptors of a `MultiCoreDagGraph`. -/
+def multiCoreDagOuts (g : SSAGraph CoreOp) (h : MultiCoreDagGraph g) : Array DagAneOutput :=
+  (multiCoreDagDesc g h).outputs
+
+/-- Encode all runtime inputs of a `MultiCoreDagGraph` from `env` into HWX input surfaces. -/
+def multiCoreInputSurfaces (g : SSAGraph CoreOp) (h : MultiCoreDagGraph g) (env : Env UInt16) :
+    Option (Array (Machine.Surface UInt16)) :=
+  (coreInputSurfacesList (multiCoreDagDesc g h).inputs.toList env).map List.toArray
+
+/-- `true` iff `u` is an IEEE 754 binary16 NaN bit pattern (exponent `0x1f`, non-zero fraction). -/
+def isF16NaN (u : UInt16) : Bool :=
+  (u &&& 0x7c00) == 0x7c00 && (u &&& 0x03ff) != 0
+
+/-- Precondition asserting no tensor bound in `env` contains an IEEE fp16 NaN bit pattern
+    (required for W-strip `w_slice` `neNorm` input copies: `neNorm` maps `-0.0` to `+0.0` and
+    maps every exponent-31 pattern — `±Inf` and all NaNs — to signed infinity `±Inf`, i.e.,
+    `u &&& 0xfc00`). -/
+def EnvNonNaN (env : Env UInt16) : Prop :=
+  ∀ v t, env v = some t → ∀ i, isF16NaN (t.data i) = false
+
 end Vane.Spec

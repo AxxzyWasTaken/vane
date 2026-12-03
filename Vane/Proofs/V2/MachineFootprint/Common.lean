@@ -1,5 +1,5 @@
 import Vane.Spec.MachineMicroOp
-import Vane.Proofs.V2.ConcurrentSync
+import Vane.Proofs.V2.ConcurrentSync.Core
 
 /-!
 # MachineFootprint Common Infrastructure
@@ -1129,7 +1129,7 @@ def DramCovered (info : HwxInfo) (surfRes : ValidatedSurface → BarResource)
     (tgt : MemTarget) (lo hi : Nat) : Prop :=
   ∃ a ∈ fp.dramAccesses.toList,
     m = dramAccessOp t a ∧ MemTargetRes info surfRes tgt a.resource ∧
-    (needWrite = false ∨ a.isWrite = true) ∧ a.lo ≤ lo ∧ hi ≤ a.hi
+    a.isWrite = needWrite ∧ a.lo ≤ lo ∧ hi ≤ a.hi
 
 /-- Per-task footprint containment: every L2 resident read/write, L2 staging poison range,
     and DRAM read/write of `op` is contained in a matching entry of `fp`. -/

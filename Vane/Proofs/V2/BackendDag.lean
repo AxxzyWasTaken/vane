@@ -294,6 +294,19 @@ private theorem except_bind_ok_dag {ε α β : Type} {x : Except ε α} {f : α 
 private theorem guardOk_ok_dag {c : Bool} {msg : String} (h : guardOk c msg = .ok ()) : c = true := by
   unfold guardOk at h; cases c <;> first | rfl | cases h
 
+private theorem guardForbidOutputSurf_ok {α : Type} {forbid : Bool} {dst : MemRegion}
+    {msg : String} {k : Unit → Except String α} {r : α}
+    (h : (if forbid = true then
+            guardOk (match dst.target with | .outputSurf _ _ => false | _ => true) msg >>= k
+          else k ()) = .ok r) :
+    (forbid = true → ∀ a sp, dst.target ≠ .outputSurf a sp) ∧ k () = .ok r := by
+  cases forbid with
+  | false => exact ⟨(fun hc => by cases hc), h⟩
+  | true =>
+    obtain ⟨_, hNoOut, hRest⟩ := except_bind_ok_dag h
+    have hNoOut := guardOk_ok_dag hNoOut
+    exact ⟨(fun _ a sp hEq => by rw [hEq] at hNoOut; cases hNoOut), hRest⟩
+
 private theorem guardDims_ok_dag {c h w : Nat} {d : TensorDims} {msg : String}
     (hG : guardOk (c == d.c && h == d.h && w == d.w) msg = .ok ()) :
     c = d.c ∧ h = d.h ∧ w = d.w := by
@@ -2623,7 +2636,7 @@ theorem validateDagNePool_sound
   · intro liveReg liveD liveT hLiveV hLiveM hDisj hStDisj
     exact regionMatches_poisonL2 hLiveV (hFrame liveReg liveD liveT hLiveV hLiveM hDisj) hStDisj
 
-private theorem validateDagViewCopy_sound
+theorem validateDagViewCopy_sound
     {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface} {totalTasks taskId : Nat}
     {task : DecodedTask} {dims : TensorDims} {srcReg dst : MemRegion} {stages : List L2Range}
     {st : ProgState} {t : Tensor UInt16 dims}
@@ -2727,17 +2740,22 @@ private theorem validateDagStep_sound
     {totalTasks : Nat} {lastUse : ValueId → Nat} {nodeIdx taskId : Nat}
     {sEnv : List (ValueId × TensorDims)} {vEnv : DagEnv}
     {nd : DagAneNode} {task : DecodedTask} {loc loc' : LiveLocMap} {st : ProgState}
+    {forbidOutputSurf : Bool}
     (hNdV : nd.Valid sEnv)
     (hDom : ∀ k, (lookupDagVal vEnv k).isSome = (lookupShape sEnv k).isSome)
     (hInv : LiveStateMatch out0 vEnv loc st)
-    (hVal : validateDagStep hwx info out0 totalTasks lastUse nodeIdx taskId nd task loc = .ok loc') :
+    (hVal : validateDagStep hwx info out0 totalTasks lastUse nodeIdx taskId nd task loc
+      forbidOutputSurf = .ok loc') :
     ∃ vEnv' st', evalDagNode vEnv nd = some vEnv' ∧
       Machine.stepTask hwx info totalTasks taskId task st = .ok st' ∧
       (∀ k, (lookupDagVal vEnv' k).isSome = (lookupShape ((nd.outId, nd.outDims) :: sEnv) k).isSome) ∧
-      LiveStateMatch out0 vEnv' loc' st' := by
+      LiveStateMatch out0 vEnv' loc' st' ∧
+      st'.inputs = st.inputs ∧
+      (forbidOutputSurf = true → st'.outputs = st.outputs) := by
   unfold validateDagStep at hVal
   obtain ⟨_, hNodupB, hVal⟩ := except_bind_ok_dag hVal; have hNodupB := guardOk_ok_dag hNodupB
-  obtain ⟨⟨dst, stages⟩, hBody, hTail⟩ := except_bind_ok_dag hVal; dsimp only at hTail
+  obtain ⟨⟨dst, stages⟩, hBody, hTail0⟩ := except_bind_ok_dag hVal; dsimp only at hTail0
+  obtain ⟨hNoOutF, hTail⟩ := guardForbidOutputSurf_ok hTail0
   obtain ⟨_, hDisjAll, hTail2⟩ := except_bind_ok_dag hTail
   obtain ⟨_, hStageAll, hPure⟩ := except_bind_ok_dag hTail2; cases hPure
   have hDomExt : ∀ (outId : ValueId) (outDims : TensorDims) (outT : Tensor UInt16 outDims) k,
@@ -2768,10 +2786,11 @@ private theorem validateDagStep_sound
       obtain ⟨_, hModeEq, hBody⟩ := except_bind_ok_dag hBody; have hModeEq := beq_iff_eq.mp (guardOk_ok_dag hModeEq)
       obtain ⟨_, hOpFind, hBody⟩ := except_bind_ok_dag hBody; have hOpFind := requireSome_ok_dag hOpFind
       obtain ⟨_, hOpVal, hOne⟩ := except_bind_ok_dag hBody; have hOpVal := beq_iff_eq.mp (guardOk_ok_dag hOpVal)
-      obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
+      obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
         validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne (peF16Unary .abs)
       refine ⟨_, st', hEval, ?_, hDomExt outId dims _,
-        liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM (fun _ => hOutNorm) hFrame hDisjAll hStageAll⟩
+        liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM (fun _ => hOutNorm) hFrame hDisjAll hStageAll,
+        hOutPres.1, fun hF => hOutPres.2.1 (hNoOutF hF)⟩
       unfold Machine.stepTask
       simp only [hNodupB, hCls, hPeComReg, hModeDec, hModeEq, hOpFind, hOpVal,
         Bool.not_true, Bool.false_eq_true, bne_self_eq_false, beq_self_eq_true,
@@ -2784,10 +2803,11 @@ private theorem validateDagStep_sound
       obtain ⟨_, hModeEq, hBody⟩ := except_bind_ok_dag hBody; have hModeEq := beq_iff_eq.mp (guardOk_ok_dag hModeEq)
       obtain ⟨_, hOpFind, hBody⟩ := except_bind_ok_dag hBody; have hOpFind := requireSome_ok_dag hOpFind
       obtain ⟨_, hOpVal, hOne⟩ := except_bind_ok_dag hBody; have hOpVal := beq_iff_eq.mp (guardOk_ok_dag hOpVal)
-      obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
+      obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
         validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne (peF16Unary .square)
       refine ⟨_, st', hEval, ?_, hDomExt outId dims _,
-        liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM (fun _ => hOutNorm) hFrame hDisjAll hStageAll⟩
+        liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM (fun _ => hOutNorm) hFrame hDisjAll hStageAll,
+        hOutPres.1, fun hF => hOutPres.2.1 (hNoOutF hF)⟩
       unfold Machine.stepTask
       simp only [hNodupB, hCls, hPeComReg, hModeDec, hModeEq, hOpFind, hOpVal,
         Bool.not_true, Bool.false_eq_true, bne_self_eq_false, beq_self_eq_true,
@@ -2812,14 +2832,15 @@ private theorem validateDagStep_sound
            (bias.map fun h => PeScalar.const (α := F16Exact) (f16ToF32Bits h)).isNone &&
            (scale.map fun h => PeScalar.const (α := F16Exact) (f16ToF32Bits h)).isNone) = false := by
         cases inScale <;> cases bias <;> cases scale <;> simp at hAnyC ⊢
-      obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
+      obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
         validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne
           (peF16Chain
             (inScale.map fun h => PeScalar.const (α := F16Exact) (f16ToF32Bits h))
             (bias.map fun h => PeScalar.const (α := F16Exact) (f16ToF32Bits h))
             (scale.map fun h => PeScalar.const (α := F16Exact) (f16ToF32Bits h)))
       refine ⟨_, st', hEval, ?_, hDomExt outId dims _,
-        liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM (fun _ => hOutNorm) hFrame hDisjAll hStageAll⟩
+        liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM (fun _ => hOutNorm) hFrame hDisjAll hStageAll,
+        hOutPres.1, fun hF => hOutPres.2.1 (hNoOutF hF)⟩
       unfold Machine.stepTask
       simp only [hNodupB, hCls, hPeComReg, hModeDec, hModeEq, hNoOp, hcInS, hcBias, hcScale,
         hNotAllNone, Bool.not_true, Bool.false_eq_true, bne_self_eq_false,
@@ -2862,10 +2883,11 @@ private theorem validateDagStep_sound
         cases hop : actOp with
         | copy =>
           simp only [hop] at hReluEq
-          obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
+          obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
             validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne neNorm
           refine ⟨_, st', by simpa [hop, evalDagUnaryOp, NeActOpDesc.eval] using hEval, ?_, hDomExt outId dims _,
-            liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM (fun _ ch r col => neNorm_neNorm _) hFrame hDisjAll hStageAll⟩
+            liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM (fun _ ch r col => neNorm_neNorm _) hFrame hDisjAll hStageAll,
+            hOutPres.1, fun hF => hOutPres.2.1 (hNoOutF hF)⟩
           unfold Machine.stepTask
           rcases hClsNeOrView with hCls | hCls <;>
           · simp only [hNodupB, hCls, hDwReg, hDwDec, hPgi, hNcReg, hKindDec, hWideDec,
@@ -2875,10 +2897,11 @@ private theorem validateDagStep_sound
               show ((0 : UInt32) == 1) = false from rfl, ↓reduceIte, bind, Except.bind]; exact hStep
         | relu =>
           simp only [hop] at hReluEq
-          obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
+          obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
             validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne neRelu
           refine ⟨_, st', by simpa [hop, evalDagUnaryOp, NeActOpDesc.eval] using hEval, ?_, hDomExt outId dims _,
-            liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM (fun _ ch r col => neNorm_neRelu _) hFrame hDisjAll hStageAll⟩
+            liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM (fun _ ch r col => neNorm_neRelu _) hFrame hDisjAll hStageAll,
+            hOutPres.1, fun hF => hOutPres.2.1 (hNoOutF hF)⟩
           unfold Machine.stepTask
           rcases hClsNeOrView with hCls | hCls <;>
           · simp only [hNodupB, hCls, hDwReg, hDwDec, hPgi, hNcReg, hKindDec, hWideDec,
@@ -2897,14 +2920,15 @@ private theorem validateDagStep_sound
         obtain ⟨pwl, hLutTbl, hBody⟩ := except_bind_ok_dag hBody
         obtain ⟨_, hPwlEq, hOne⟩ := except_bind_ok_dag hBody
         have hPwlEq := beq_iff_eq.mp (guardOk_ok_dag hPwlEq); subst hPwlEq
-        obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
+        obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
           validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne pwl.eval
         have hFunEq : (fun ch r col => pwl.eval (t ch r col)) =
             (fun ch r col => evalDagUnaryOp (.neAct actOp) (t ch r col)) :=
           funext fun ch => funext fun r => funext fun col => pwlLut_eval_eq_op hOpV hExp (t ch r col)
         rw [hFunEq] at hDstM
         refine ⟨_, st', hEval, ?_, hDomExt outId dims _,
-          liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM (fun _ => hOutNorm) hFrame hDisjAll hStageAll⟩
+          liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM (fun _ => hOutNorm) hFrame hDisjAll hStageAll,
+          hOutPres.1, fun hF => hOutPres.2.1 (hNoOutF hF)⟩
         unfold Machine.stepTask
         rcases hClsNeOrView with hCls | hCls <;>
         · simp only [hNodupB, hCls, hDwReg, hDwDec, hPgi, hNcReg, hKindDec, hWideDec,
@@ -2942,10 +2966,11 @@ private theorem validateDagStep_sound
       rw [dite_eq_left_of_eq_true (eq_true hcond), dite_eq_left_of_eq_true (eq_true hb)]
     have hOutNorm : TensorNormed outDims outT := fun ch r col => by
       dsimp only [outT]; split <;> exact neNorm_peF16Binary _ _ _
-    obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
+    obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
       validateDagTwoSrc_sound ⟨hc0, hh0, hw0⟩ hbx hbz hInv.1 hxM hzM hTwo
     refine ⟨_, st', hEval, ?_, hDomExt outId outDims outT,
-      liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM (fun _ => hOutNorm) hFrame hDisjAll hStageAll⟩
+      liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM (fun _ => hOutNorm) hFrame hDisjAll hStageAll,
+      hOutPres.1, fun hF => hOutPres.2.1 (hNoOutF hF)⟩
     unfold Machine.stepTask
     simp only [hNodupB, hCls, hPeComReg, hModeDec, hModeEq,
       Bool.not_true, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte, bind, Except.bind]; exact hStep
@@ -2960,7 +2985,7 @@ private theorem validateDagStep_sound
     obtain ⟨_, hCls, hConv⟩ := except_bind_ok_dag hBody2
     have hCls := taskKind_eq_of_beq (guardOk_ok_dag hCls)
     have ⟨_, t, htLookup, hSrcM, _⟩ := hInv.2 inId srcReg inDims srcNorm (lookupLoc_mem hLocIn)
-    obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
+    obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
       validateDagNeConv_sound ⟨hc0, hh0, hw0⟩ hSy hSx hDwC hActV hInv.1 hSrcM hConv
     have hEval : evalDagNode vEnv (.neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act) =
         some ((outId, ⟨outDims, fun ch r col =>
@@ -2972,7 +2997,8 @@ private theorem validateDagStep_sound
       simp only [evalDagNode, htLookup, ↓reduceDIte]; rfl
     refine ⟨_, st', hEval, ?_, hDomExt outId outDims _,
       liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM
-        (fun _ ch r col => neNorm_convActDesc hActV (neNorm_q15ToFp16 _)) hFrame hDisjAll hStageAll⟩
+        (fun _ ch r col => neNorm_convActDesc hActV (neNorm_q15ToFp16 _)) hFrame hDisjAll hStageAll,
+      hOutPres.1, fun hF => hOutPres.2.1 (hNoOutF hF)⟩
     unfold Machine.stepTask
     simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     exact hStep
@@ -2987,7 +3013,7 @@ private theorem validateDagStep_sound
     obtain ⟨_, hCls, hPool⟩ := except_bind_ok_dag hBody2
     have hCls := taskKind_eq_of_beq (guardOk_ok_dag hCls)
     have ⟨_, t, htLookup, hSrcM, _⟩ := hInv.2 inId srcReg inDims srcNorm (lookupLoc_mem hLocIn)
-    obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
+    obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
       validateDagPePool_sound ⟨hc0, hh0, hw0⟩ hCC hPt hPl hInv.1 hSrcM hPool
     have hEval : evalDagNode vEnv (.pePool inId outId inDims outDims kh kw sy sx pt pl kind) =
         some ((outId, ⟨outDims, fun ch r col =>
@@ -2997,7 +3023,8 @@ private theorem validateDagStep_sound
       simp only [evalDagNode, htLookup, ↓reduceDIte]
     refine ⟨_, st', hEval, ?_, hDomExt outId outDims _,
       liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM
-        (fun _ ch r col => neNorm_evalPePoolPixel _ _ _ _ _ _ _ _ _ _ _ _ _) hFrame hDisjAll hStageAll⟩
+        (fun _ ch r col => neNorm_evalPePoolPixel _ _ _ _ _ _ _ _ _ _ _ _ _) hFrame hDisjAll hStageAll,
+      hOutPres.1, fun hF => hOutPres.2.1 (hNoOutF hF)⟩
     unfold Machine.stepTask
     simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     exact hStep
@@ -3012,7 +3039,7 @@ private theorem validateDagStep_sound
     obtain ⟨_, hCls, hPool⟩ := except_bind_ok_dag hBody2
     have hCls := taskKind_eq_of_beq (guardOk_ok_dag hCls)
     have ⟨_, t, htLookup, hSrcM, _⟩ := hInv.2 inId srcReg inDims srcNorm (lookupLoc_mem hLocIn)
-    obtain ⟨hDstV, st', hStep, hOuts', hDstM, _, hFrame⟩ :=
+    obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
       validateDagNePool_sound ⟨hc0, hh0, hw0⟩ hCC hPt hPl hInv.1 hSrcM hPool
     have hEval : evalDagNode vEnv (.nePool inId outId inDims outDims kh kw sy sx pt pl kind) =
         some ((outId, ⟨outDims, fun ch r col =>
@@ -3022,14 +3049,15 @@ private theorem validateDagStep_sound
       simp only [evalDagNode, htLookup, ↓reduceDIte]
     refine ⟨_, st', hEval, ?_, hDomExt outId outDims _,
       liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM
-        (fun _ ch r col => neNorm_evalNePoolPixel _ _ _ _ _ _ _ _ _ _ _ _ _) hFrame hDisjAll hStageAll⟩
+        (fun _ ch r col => neNorm_evalNePoolPixel _ _ _ _ _ _ _ _ _ _ _ _ _) hFrame hDisjAll hStageAll,
+      hOutPres.1, fun hF => hOutPres.2.1 (hNoOutF hF)⟩
     unfold Machine.stepTask
     simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     exact hStep
   | cSlice _ _ _ _ _ => cases hBody
   | cConcat _ _ _ _ => cases hBody
 
-private theorem runTasksFrom_append_dag (hwx : ByteArray) (info : HwxInfo) (totalTasks : Nat) :
+theorem runTasksFrom_append_dag (hwx : ByteArray) (info : HwxInfo) (totalTasks : Nat) :
     ∀ (start : Nat) (ts1 ts2 : List DecodedTask) (st : ProgState),
       Machine.runTasksFrom hwx info totalTasks start (ts1 ++ ts2) st =
       (Machine.runTasksFrom hwx info totalTasks start ts1 st >>=
@@ -3208,10 +3236,13 @@ private theorem validateDagMatCConcatRest_sound
           let parentPort : MemPort :=
             { layout := .chw, base := dstBase, chanStride := surfPlane outDims, rowStride := surfRow outDims }
           bufF.getD (parentPort.offset (cOff + ch) r.val col.val / 2) none =
-            some (evalConcatPixel outDims.h outDims.w ts ch r col))
+            some (evalConcatPixel outDims.h outDims.w ts ch r col)) ∧
+        stFinal.inputs = st.inputs ∧
+        ((∀ a sp, dstTgt ≠ .outputSurf a sp) → stFinal.outputs = st.outputs)
   | taskId, cOff, _, [], [], tasks, restTasks, st, buf0, prevVal, _, _, hInv, hRead0, hPrev, hVal => by
     cases hVal
-    exact ⟨[], [], st, buf0, rfl, rfl, rfl, rfl, hInv, hRead0, hPrev, fun ch hch => by simp [cConcatSumC] at hch⟩
+    exact ⟨[], [], st, buf0, rfl, rfl, rfl, rfl, hInv, hRead0, hPrev,
+      fun ch hch => by simp [cConcatSumC] at hch, rfl, fun _ => rfl⟩
   | _, _, _, [], _ :: _, _, _, _, _, _, hlen, _, _, _, _, _ => by cases hlen
   | _, _, _, _ :: _, [], _, _, _, _, _, hlen, _, _, _, _, _ => by cases hlen
   | _, _, _, _ :: _, _ :: _, [], _, _, _, _, _, _, _, _, _, hVal => by cases hVal
@@ -3343,13 +3374,14 @@ private theorem validateDagMatCConcatRest_sound
         rw [hOffEq]
         exact hElem1 ⟨ch' - cOff, hlt2⟩ ⟨r.val, hhD.symm ▸ r.isLt⟩ ⟨col.val, hwD.symm ▸ col.isLt⟩
     obtain ⟨tsRest, tsConsumedRest, stFinal, bufF, hTsRest, hTasksRest, hNextId, hRunRest, hInvF,
-        hReadF, hPrevF, hRestF⟩ :=
+        hReadF, hPrevF, hRestF, hInF, hOutF⟩ :=
       validateDagMatCConcatRest_sound hNotL2 hOutPos (by simpa using hlen)
         (fun x hx => hAllD x (List.mem_cons_of_mem _ hx)) hInv1 hRead1 hNextPrev hRestVal
     refine ⟨⟨d, t⟩ :: tsRest, task :: tsConsumedRest, stFinal, bufF, ?_, by simp [hTasksRest],
       by simp [hNextId]; omega,
       by simp only [Machine.runTasksFrom, hStep1, bind, Except.bind]; exact hRunRest,
-      hInvF, hReadF, ?_, ?_⟩
+      hInvF, hReadF, ?_, ?_, hInF.trans hOutPres1.1, fun hNoOut =>
+        (hOutF hNoOut).trans (hOutPres1.2.1 (fun a sp => (memRegionEquiv_elim hDstEq).1.symm ▸ hNoOut a sp))⟩
     · unfold lookupDagConcatInputs
       rw [htLookup, hTsRest]
       have hc : d.h = outDims.h ∧ d.w = outDims.w := ⟨hhD, hwD⟩
@@ -3382,22 +3414,652 @@ private theorem validateDagMatCConcatRest_sound
         rw [hIdxEq]
         exact hRestF (ch - d.c) (by omega) r col
 
-private theorem validateDagSteps_sound
+-- ============================================================================
+-- 3b. SOK Channel-Split Dense Conv Soundness (Pattern 1A & Pattern 1B)
+-- ============================================================================
+
+private theorem array_extract_getD {α : Type} (arr : Array α) (lo hi idx : Nat) (d : α)
+    (hHi : hi ≤ arr.size) (hIdx : idx < hi - lo) :
+    (arr.extract lo hi).getD idx d = arr.getD (lo + idx) d := by
+  have hSz : (arr.extract lo hi).size = hi - lo := by
+    rw [Array.size_extract]; omega
+  rw [Array.getD_eq_getD_getElem?, Array.getD_eq_getD_getElem?,
+    Array.getElem?_eq_getElem (by omega), Array.getElem?_eq_getElem (by omega)]
+  simp [Array.getElem_extract]
+
+/-- Every collected SOK output slice `(r, sd, c0)` is valid and matches the corresponding
+    channel slice `[c0, c0 + sd.c)` of `fullOutT` in `st`. -/
+def SokSlicesMatch (st : ProgState) (outDims : TensorDims) (fullOutT : Tensor UInt16 outDims)
+    (slices : List (MemRegion × TensorDims × Nat)) : Prop :=
+  ∀ r sd c0, (r, sd, c0) ∈ slices →
+    ∃ (hH : sd.h = outDims.h) (hW : sd.w = outDims.w) (_hC : 0 < sd.c) (hBound : c0 + sd.c ≤ outDims.c),
+      RegionValid r sd ∧
+      RegionMatches st r sd (fun ch row col =>
+        fullOutT ⟨c0 + ch.val, by have := ch.isLt; omega⟩
+          ⟨row.val, hH ▸ row.isLt⟩
+          ⟨col.val, hW ▸ col.isLt⟩)
+
+/-- Contiguous partition of channel interval `[lo, hi)` by a list of SOK slices. -/
+def SokPartition : Nat → Nat → List (MemRegion × TensorDims × Nat) → Prop
+  | lo, hi, [] => lo = hi
+  | lo, hi, (_, sd, c0) :: rest =>
+    c0 = lo ∧ 0 < sd.c ∧ c0 + sd.c ≤ hi ∧ SokPartition (c0 + sd.c) hi rest
+
+private theorem sokPartition_snoc :
+    ∀ {lo mid hi : Nat} {xs : List (MemRegion × TensorDims × Nat)} {r : MemRegion} {sd : TensorDims},
+      SokPartition lo mid xs → 0 < sd.c → mid + sd.c = hi →
+      SokPartition lo hi (xs ++ [(r, sd, mid)])
+  | lo, mid, hi, [], _, _, hP, hc, hEq => by
+    dsimp only [SokPartition] at hP ⊢
+    subst hP; exact ⟨rfl, hc, by omega, hEq⟩
+  | lo, mid, hi, (r0, sd0, c0) :: rest, r, sd, ⟨h1, h2, h3, hRest⟩, hc, hEq => by
+    exact ⟨h1, h2, by omega, sokPartition_snoc hRest hc hEq⟩
+
+private theorem sokPartition_mem_of_lt :
+    ∀ {lo hi : Nat} {xs : List (MemRegion × TensorDims × Nat)} {ch : Nat},
+      SokPartition lo hi xs → lo ≤ ch → ch < hi →
+      ∃ r sd c0, (r, sd, c0) ∈ xs ∧ c0 ≤ ch ∧ ch < c0 + sd.c
+  | _, _, [], _, hP, hLo, hHi => by dsimp only [SokPartition] at hP; omega
+  | _, _, (r0, sd0, c0) :: rest, ch, ⟨h1, h2, h3, hRest⟩, hLo, hHi => by
+    by_cases hlt : ch < c0 + sd0.c
+    · exact ⟨r0, sd0, c0, List.mem_cons_self .., by omega, hlt⟩
+    · obtain ⟨r, sd, c, hm, hL, hU⟩ := sokPartition_mem_of_lt hRest (by omega) hHi
+      exact ⟨r, sd, c, List.mem_cons_of_mem _ hm, hL, hU⟩
+
+private theorem forIn_except_guard_list {α : Type} (p : α → Bool) (msg : α → String) :
+    ∀ (xs : List α),
+      forIn xs () (fun x _ => do guardOk (p x) (msg x); pure (ForInStep.yield ())) = .ok () →
+      ∀ x ∈ xs, p x = true
+  | [], _, _, hm => by cases hm
+  | x :: rest, hOk, y, hm => by
+    simp only [List.forIn_cons] at hOk
+    obtain ⟨step, hStep, hRest⟩ := except_bind_ok_dag hOk
+    obtain ⟨_, hP, hPure⟩ := except_bind_ok_dag hStep
+    cases hPure
+    dsimp only at hRest
+    rcases List.mem_cons.mp hm with rfl | hm'
+    · exact guardOk_ok_dag hP
+    · exact forIn_except_guard_list p msg rest hRest y hm'
+
+private theorem collectSokConvSlices_sound
+    {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface} {totalTasks : Nat}
+    {inDims outDims : TensorDims} {kh kw sy sx pt pl : Nat}
+    {weights : Array UInt16} {bias? : Option (Array UInt16)} {act : ConvActDesc}
+    {srcReg : MemRegion} {vEnv : DagEnv} {baseLoc : LiveLocMap} {forbidOutputSurf : Bool}
+    {t : Tensor UInt16 inDims}
+    (hOutPos : 0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w)
+    (_hInPos : 0 < inDims.c ∧ 0 < inDims.h ∧ 0 < inDims.w)
+    (hSy : sy = 1 ∨ sy = 2) (hSx : sx = 1 ∨ sx = 2) (hActV : act.Valid)
+    (hWSz : weights.size = outDims.c * inDims.c * (kh * kw))
+    (hBSz : ∀ b, bias? = some b → b.size = outDims.c)
+    (hSrcInBase : ∃ inId srcNorm, (inId, srcReg, inDims, srcNorm) ∈ baseLoc ∧
+      lookupDagVal vEnv inId = some ⟨inDims, t⟩) :
+    let taps := kh * kw
+    let readIn (ch y x : Nat) : UInt16 :=
+      if hc : ch < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+        t ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+      else 0x0000
+    let weightAt (oc ci tp : Nat) : UInt16 :=
+      weights.getD ((oc * inDims.c + ci) * taps + tp) 0x0000
+    let biasAt (oc : Nat) : UInt16 :=
+      match (generalizing := false) bias? with
+      | none => 0x0000
+      | some b => b.getD oc 0x0000
+    let fullOutT : Tensor UInt16 outDims := fun ch row col =>
+      act.eval (evalNeConvPixel inDims.h inDims.w inDims.c kh kw sy sx pt pl false
+        readIn weightAt biasAt ch.val row.val col.val)
+    ∀ (tasks : List DecodedTask) {cOff taskId nextTaskId : Nat}
+      {acc slices : List (MemRegion × TensorDims × Nat)}
+      {sliceLoc : LiveLocMap} {remTasks : List DecodedTask} {st : ProgState},
+      LiveStateMatch out0 vEnv baseLoc st →
+      SokSlicesMatch st outDims fullOutT acc →
+      SokPartition 0 cOff acc.reverse →
+      (∀ r sd c0, (r, sd, c0) ∈ acc → (0, r, sd, true) ∈ sliceLoc) →
+      collectSokConvSlices hwx info out0 totalTasks inDims outDims kh kw sy sx pt pl
+        weights bias? act srcReg baseLoc cOff taskId tasks acc sliceLoc forbidOutputSurf =
+        .ok (slices, nextTaskId, remTasks) →
+      ∃ tsConsumed stFinal,
+        tasks = tsConsumed ++ remTasks ∧
+        nextTaskId = taskId + tsConsumed.length ∧
+        Machine.runTasksFrom hwx info totalTasks taskId tsConsumed st = .ok stFinal ∧
+        LiveStateMatch out0 vEnv baseLoc stFinal ∧
+        SokSlicesMatch stFinal outDims fullOutT slices ∧
+        SokPartition 0 outDims.c slices ∧
+        stFinal.inputs = st.inputs ∧
+        (forbidOutputSurf = true → stFinal.outputs = st.outputs) := by
+  intro taps readIn weightAt biasAt fullOutT tasks
+  induction tasks with
+  | nil =>
+    intro cOff taskId nextTaskId acc slices sliceLoc remTasks st hInv hAccM hPart _ hVal
+    unfold collectSokConvSlices at hVal
+    by_cases hGe : cOff ≥ outDims.c
+    · simp only [hGe, ↓reduceIte] at hVal
+      split at hVal
+      · rename_i hDone
+        simp only [Except.ok.injEq, Prod.mk.injEq] at hVal
+        rcases hVal with ⟨rfl, rfl, rfl⟩
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hDone
+        refine ⟨[], st, rfl, rfl, rfl, hInv, ?_, hDone.1 ▸ hPart, rfl, fun _ => rfl⟩
+        intro r sd c0 hm
+        exact hAccM r sd c0 (List.mem_reverse.mp hm)
+      · cases hVal
+    · simp only [hGe, ↓reduceIte] at hVal; cases hVal
+  | cons task rest ih =>
+    intro cOff taskId nextTaskId acc slices sliceLoc remTasks st hInv hAccM hPart hSliceLoc hVal
+    unfold collectSokConvSlices at hVal
+    by_cases hGe : cOff ≥ outDims.c
+    · simp only [hGe, ↓reduceIte] at hVal
+      split at hVal
+      · rename_i hDone
+        simp only [Except.ok.injEq, Prod.mk.injEq] at hVal
+        rcases hVal with ⟨rfl, rfl, rfl⟩
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hDone
+        refine ⟨[], st, rfl, rfl, rfl, hInv, ?_, hDone.1 ▸ hPart, rfl, fun _ => rfl⟩
+        intro r sd c0 hm
+        exact hAccM r sd c0 (List.mem_reverse.mp hm)
+      · cases hVal
+    · simp only [hGe, ↓reduceIte] at hVal
+      obtain ⟨_, hNodupB, hVal1⟩ := except_bind_ok_dag hVal; have hNodupB := guardOk_ok_dag hNodupB
+      obtain ⟨_, hCls, hVal2⟩ := except_bind_ok_dag hVal1; have hCls := taskKind_eq_of_beq (guardOk_ok_dag hCls)
+      obtain ⟨⟨_, _, _, dc, _, _⟩, _, hVal3⟩ := except_bind_ok_dag hVal2; dsimp only at hVal3
+      obtain ⟨_, hDcOk, hVal4⟩ := except_bind_ok_dag hVal3
+      have hDcOk := guardOk_ok_dag hDcOk
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hDcOk
+      rcases hDcOk with ⟨hDcPos, hDcBound⟩
+      obtain ⟨⟨dst, stages⟩, hConv, hVal5⟩ := except_bind_ok_dag hVal4; dsimp only at hVal5
+      let sliceOutDims : TensorDims := { outDims with c := dc }
+      obtain ⟨hNoOutF, hVal6⟩ := guardForbidOutputSurf_ok hVal5
+      obtain ⟨_, hDisjAll, hVal7⟩ := except_bind_ok_dag hVal6
+      obtain ⟨_, hStageAll, hRecVal⟩ := except_bind_ok_dag hVal7
+      -- Recover `RegionMatches st srcReg inDims t` from `hSrcInBase` and `hInv`
+      rcases hSrcInBase with ⟨inId, srcNorm, hSrcMem, hSrcLu⟩
+      have ⟨_, t', ht'Lu, hSrcM', _⟩ := hInv.2 inId srcReg inDims srcNorm hSrcMem
+      have htEq : t' = t := by
+        rw [hSrcLu] at ht'Lu
+        have hInj := Option.some.inj ht'Lu
+        exact eq_of_heq (Sigma.mk.inj hInj).2.symm
+      subst htEq
+      -- Apply `validateDagNeConv_sound` to this SOK slice
+      obtain ⟨hDstV, st1, hStepNeConv, hOuts1, hDstM1, hOutPres1, hFrame1⟩ :=
+        validateDagNeConv_sound (isDw := false) (outDims := sliceOutDims)
+          ⟨hDcPos, hOutPos.2.1, hOutPos.2.2⟩ hSy hSx (fun hc => by cases hc) hActV hInv.1 hSrcM' hConv
+      have hStep1 : Machine.stepTask hwx info totalTasks taskId task st = .ok st1 := by
+        unfold Machine.stepTask
+        simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        exact hStepNeConv
+      -- Prove the slice tensor matches `fullOutT` on channels `[cOff, cOff + dc)`
+      have hSliceTensorEq :
+          (fun (ch : Fin sliceOutDims.c) (row : Fin sliceOutDims.h) (col : Fin sliceOutDims.w) =>
+            act.eval (evalNeConvPixel inDims.h inDims.w (if false then 1 else inDims.c) kh kw sy sx pt pl false
+              readIn
+              (fun oc ci tp => (weights.extract (cOff * inDims.c * taps) ((cOff + dc) * inDims.c * taps)).getD
+                ((oc * (if false then 1 else inDims.c) + ci) * taps + tp) 0x0000)
+              (fun oc => match (generalizing := false) (bias?.map fun b => b.extract cOff (cOff + dc)) with
+                | none => 0x0000
+                | some b => b.getD oc 0x0000)
+              ch.val row.val col.val)) =
+          (fun (ch : Fin sliceOutDims.c) (row : Fin sliceOutDims.h) (col : Fin sliceOutDims.w) =>
+            fullOutT ⟨cOff + ch.val, by have hChLt : ch.val < dc := ch.isLt; omega⟩
+              ⟨row.val, row.isLt⟩ ⟨col.val, col.isLt⟩) := by
+        funext ch row col
+        have hChLt : ch.val < dc := ch.isLt
+        dsimp only [fullOutT]
+        apply congrArg act.eval
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        have hShift :
+            evalNeConvPixel inDims.h inDims.w inDims.c kh kw sy sx pt pl false
+              readIn (fun oc ci tp => weightAt (cOff + oc) ci tp) (fun oc => biasAt (cOff + oc))
+              ch.val row.val col.val =
+            evalNeConvPixel inDims.h inDims.w inDims.c kh kw sy sx pt pl false
+              readIn weightAt biasAt (cOff + ch.val) row.val col.val := rfl
+        rw [← hShift]
+        apply evalNeConvPixel_congr
+        · cases hbi : bias? with
+          | none => simp [biasAt, hbi]
+          | some b =>
+            simp only [Option.map_some, biasAt, hbi]
+            have hBSz' := hBSz b hbi
+            exact array_extract_getD b cOff (cOff + dc) ch.val 0x0000 (by omega) (by omega)
+        · intro ci hci tp htp x
+          have hHiW : (cOff + dc) * inDims.c * taps ≤ weights.size := by
+            rw [hWSz]
+            exact Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ hDcBound)
+          have hSubW : (cOff + dc) * inDims.c * taps - cOff * inDims.c * taps = dc * inDims.c * taps := by
+            have h1 : (cOff + dc) * inDims.c * taps = cOff * inDims.c * taps + dc * inDims.c * taps := by
+              rw [Nat.add_mul, Nat.add_mul]
+            omega
+          have hIdxLt : (ch.val * inDims.c + ci) * taps + tp < dc * inDims.c * taps := by
+            have h1 : ch.val * inDims.c + ci < dc * inDims.c := by
+              have h2 : (ch.val + 1) * inDims.c ≤ dc * inDims.c :=
+                Nat.mul_le_mul_right _ (by omega)
+              rw [Nat.add_mul, Nat.one_mul] at h2; omega
+            have h3 : (ch.val * inDims.c + ci + 1) * taps ≤ dc * inDims.c * taps :=
+              Nat.mul_le_mul_right _ h1
+            rw [Nat.add_mul, Nat.one_mul] at h3; omega
+          have hOffEq : cOff * inDims.c * taps + ((ch.val * inDims.c + ci) * taps + tp) =
+              ((cOff + ch.val) * inDims.c + ci) * taps + tp := by
+            simp only [Nat.add_mul]; omega
+          dsimp only [weightAt]
+          rw [array_extract_getD weights (cOff * inDims.c * taps) ((cOff + dc) * inDims.c * taps)
+                ((ch.val * inDims.c + ci) * taps + tp) 0x0000 hHiW (by omega), hOffEq]
+        · intro _ _; exact Iff.rfl
+        · intro _ _; exact Iff.rfl
+        · intro _ _ _ _ _ _; rfl
+      rw [hSliceTensorEq] at hDstM1
+      -- Preserve `LiveStateMatch` on `baseLoc`
+      have hInv1 : LiveStateMatch out0 vEnv baseLoc st1 := by
+        refine ⟨hOuts1, fun vk rk dk nk hmk => ?_⟩
+        have ⟨hrv, tk, htk, hrm, hrn⟩ := hInv.2 vk rk dk nk hmk
+        have hInAll : (vk, rk, dk, nk) ∈ sliceLoc ++ baseLoc := List.mem_append_right _ hmk
+        exact ⟨hrv, tk, htk,
+          hFrame1 rk dk tk hrv hrm (checkDisjointAll_elim hDisjAll vk rk dk nk hInAll)
+            (checkStageDisjointAll_elim hStageAll vk rk dk nk hInAll), hrn⟩
+      -- Preserve `SokSlicesMatch` on `(dst, sliceOutDims, cOff) :: acc`
+      have hAccM1 : SokSlicesMatch st1 outDims fullOutT ((dst, sliceOutDims, cOff) :: acc) := by
+        intro r sd c0 hm
+        rcases List.mem_cons.mp hm with heq | hm'
+        · cases heq
+          exact ⟨rfl, rfl, hDcPos, hDcBound, hDstV, hDstM1⟩
+        · obtain ⟨hsh, hsw, hsc, hsb, hrv, hrm⟩ := hAccM r sd c0 hm'
+          have hInAll : (0, r, sd, true) ∈ sliceLoc ++ baseLoc :=
+            List.mem_append_left _ (hSliceLoc r sd c0 hm')
+          exact ⟨hsh, hsw, hsc, hsb, hrv,
+            hFrame1 r sd _ hrv hrm (checkDisjointAll_elim hDisjAll 0 r sd true hInAll)
+              (checkStageDisjointAll_elim hStageAll 0 r sd true hInAll)⟩
+      have hPart1 : SokPartition 0 (cOff + dc) ((dst, sliceOutDims, cOff) :: acc).reverse := by
+        rw [List.reverse_cons]
+        exact sokPartition_snoc hPart hDcPos rfl
+      have hSliceLoc1 : ∀ r sd c0, (r, sd, c0) ∈ (dst, sliceOutDims, cOff) :: acc →
+          (0, r, sd, true) ∈ (0, dst, sliceOutDims, true) :: sliceLoc := by
+        intro r sd c0 hm
+        rcases List.mem_cons.mp hm with heq | hm'
+        · cases heq; exact List.mem_cons_self ..
+        · exact List.mem_cons_of_mem _ (hSliceLoc r sd c0 hm')
+      obtain ⟨tsRest, stFinal, hTasksRest, hNextId, hRunRest, hInvF, hSlicesF, hPartF, hInF, hOutF⟩ :=
+        ih hInv1 hAccM1 hPart1 hSliceLoc1 hRecVal
+      refine ⟨task :: tsRest, stFinal, by simp [hTasksRest], by simp [hNextId]; omega,
+        by simp only [Machine.runTasksFrom, hStep1, bind, Except.bind]; exact hRunRest,
+        hInvF, hSlicesF, hPartF, hInF.trans hOutPres1.1,
+        fun hF => (hOutF hF).trans (hOutPres1.2.1 (hNoOutF hF))⟩
+
+private theorem checkSokZeroCopy_sound
+    {st : ProgState} {outDims : TensorDims} {fullOutT : Tensor UInt16 outDims}
+    {taskId : Nat} {slices : List (MemRegion × TensorDims × Nat)} {parentReg : MemRegion}
+    (hOutPos : 0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w)
+    (hSlicesM : SokSlicesMatch st outDims fullOutT slices)
+    (hPart : SokPartition 0 outDims.c slices)
+    (hVal : checkSokZeroCopy outDims taskId slices = .ok parentReg) :
+    RegionValid parentReg outDims ∧ RegionMatches st parentReg outDims fullOutT := by
+  unfold checkSokZeroCopy at hVal
+  cases slices with
+  | nil => cases hVal
+  | cons s0 rest =>
+    rcases s0 with ⟨dst0, d0, c0⟩
+    obtain ⟨_, hc0, hVal1⟩ := except_bind_ok_dag hVal; have hc0 : c0 = 0 := beq_iff_eq.mp (guardOk_ok_dag hc0)
+    subst hc0
+    obtain ⟨_, hLay0, hVal2⟩ := except_bind_ok_dag hVal1; have hLay0 := memLayout_eq_of_beq (guardOk_ok_dag hLay0)
+    obtain ⟨_, _, hVal3⟩ := except_bind_ok_dag hVal2
+    obtain ⟨_, hEq0, hVal4⟩ := except_bind_ok_dag hVal3; have hEq0 := guardOk_ok_dag hEq0
+    obtain ⟨_, hFor, hPure⟩ := except_bind_ok_dag hVal4
+    simp only [pure, Except.pure, Except.ok.injEq] at hPure
+    subst hPure
+    have hAllRest : ∀ s ∈ rest,
+        memRegionEquiv s.2.1 s.1 {
+          target := dst0.target
+          port := {
+            layout := .chw
+            base := dst0.port.base + s.2.2 * surfPlane outDims
+            chanStride := surfPlane outDims
+            rowStride := surfRow outDims
+          }
+        } = true := by
+      intro s hs
+      exact forIn_except_guard_list
+        (fun x : MemRegion × TensorDims × Nat =>
+          memRegionEquiv x.2.1 x.1 {
+            target := dst0.target
+            port := {
+              layout := .chw
+              base := dst0.port.base + x.2.2 * surfPlane outDims
+              chanStride := surfPlane outDims
+              rowStride := surfRow outDims
+            }
+          })
+        (fun x => s!"DAG validator (task {taskId}): SOK zero-copy slice at c={x.2.2} region mismatch")
+        rest hFor s hs
+    obtain ⟨_, _, _, _, hDst0V, ⟨buf, hRead0, _⟩⟩ := hSlicesM dst0 d0 0 (List.mem_cons_self ..)
+    have hBase64 : dst0.port.base % 64 = 0 := by
+      have := hDst0V.2.2.2; unfold memPortStridesOk at this; rw [hLay0] at this; exact this.1
+    have hr64 : surfRow outDims % 64 = 0 := alignUp64_dvd _
+    have hp64 : surfPlane outDims % 64 = 0 := by unfold surfPlane; rw [Nat.mul_mod, hr64]; simp
+    refine ⟨⟨hOutPos.1, hOutPos.2.1, hOutPos.2.2, ⟨hBase64, hr64, hp64, alignUp64_ge _, Nat.le_refl _⟩⟩,
+      ⟨buf, hRead0, fun ch row col => ?_⟩⟩
+    obtain ⟨r, sd, cJ, hm, hcLo, hcHi⟩ := sokPartition_mem_of_lt hPart (Nat.zero_le ch.val) ch.isLt
+    obtain ⟨hsdh, hsdw, _, _, _, hSliceM⟩ := hSlicesM r sd cJ hm
+    have hEqJ : memRegionEquiv sd r {
+        target := dst0.target
+        port := {
+          layout := .chw
+          base := dst0.port.base + cJ * surfPlane outDims
+          chanStride := surfPlane outDims
+          rowStride := surfRow outDims
+        }
+      } = true := by
+      rcases List.mem_cons.mp hm with heq | hm'
+      · cases heq; simpa using hEq0
+      · exact hAllRest (r, sd, cJ) hm'
+    have hSliceM' := memRegionEquiv_regionMatches (memRegionEquiv_symm hEqJ) hSliceM
+    rcases hSliceM' with ⟨buf', hRead', hElem'⟩
+    have hBufEq : buf' = buf := Except.ok.inj (hRead'.symm.trans hRead0)
+    subst hBufEq
+    have hOffEq :
+        (MemPort.mk .chw dst0.port.base (surfPlane outDims) (surfRow outDims)).offset ch.val row.val col.val =
+        (MemPort.mk .chw (dst0.port.base + cJ * surfPlane outDims)
+          (surfPlane outDims) (surfRow outDims)).offset (ch.val - cJ) row.val col.val := by
+      simp only [MemPort.offset]
+      have hmul : cJ * surfPlane outDims + (ch.val - cJ) * surfPlane outDims = ch.val * surfPlane outDims := by
+        rw [← Nat.add_mul, Nat.add_sub_cancel' hcLo]
+      omega
+    rw [hOffEq]
+    have h1 := hElem' ⟨ch.val - cJ, by omega⟩ ⟨row.val, hsdh.symm ▸ row.isLt⟩ ⟨col.val, hsdw.symm ▸ col.isLt⟩
+    have hChEq : (⟨cJ + (ch.val - cJ), by omega⟩ : Fin outDims.c) = ch := by
+      apply Fin.ext; dsimp only; omega
+    simpa [hChEq] using h1
+
+private theorem validateSokMatCopiesRest_sound
+    {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface} {totalTasks : Nat}
+    {vEnv : DagEnv} {baseLoc : LiveLocMap} {outDims : TensorDims}
+    {parentTgt : MemTarget} {parentBase : Nat} {forbidOutputSurf : Bool}
+    {fullOutT : Tensor UInt16 outDims}
+    (hNotL2 : parentTgt ≠ .l2)
+    (hOutPos : 0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w)
+    (hFullNorm : TensorNormed outDims fullOutT) :
+    ∀ {taskId cOff nextTaskId : Nat}
+      {slices : List (MemRegion × TensorDims × Nat)}
+      {tasks remTasks : List DecodedTask} {st : ProgState} {buf0 : Surface UInt16},
+      LiveStateMatch out0 vEnv baseLoc st →
+      SokSlicesMatch st outDims fullOutT slices →
+      SokPartition cOff outDims.c slices →
+      st.readBuf parentTgt = .ok buf0 →
+      (∀ ch' (_hch' : ch' < cOff) (hcLt : ch' < outDims.c) (row : Fin outDims.h) (col : Fin outDims.w),
+        let parentPort : MemPort :=
+          { layout := .chw, base := parentBase, chanStride := surfPlane outDims, rowStride := surfRow outDims }
+        buf0.getD (parentPort.offset ch' row.val col.val / 2) none =
+          some (fullOutT ⟨ch', hcLt⟩ row col)) →
+      validateSokMatCopiesRest info out0 baseLoc outDims parentTgt parentBase
+        taskId slices tasks forbidOutputSurf = .ok (nextTaskId, remTasks) →
+      ∃ tsConsumed stFinal bufF,
+        tasks = tsConsumed ++ remTasks ∧
+        nextTaskId = taskId + tsConsumed.length ∧
+        Machine.runTasksFrom hwx info totalTasks taskId tsConsumed st = .ok stFinal ∧
+        LiveStateMatch out0 vEnv baseLoc stFinal ∧
+        stFinal.readBuf parentTgt = .ok bufF ∧
+        (∀ (ch : Fin outDims.c) (row : Fin outDims.h) (col : Fin outDims.w),
+          let parentPort : MemPort :=
+            { layout := .chw, base := parentBase, chanStride := surfPlane outDims, rowStride := surfRow outDims }
+          bufF.getD (parentPort.offset ch.val row.val col.val / 2) none =
+            some (fullOutT ch row col)) ∧
+        stFinal.inputs = st.inputs ∧
+        (forbidOutputSurf = true → stFinal.outputs = st.outputs)
+  | taskId, cOff, _, [], tasks, remTasks, st, buf0, hInv, _, hPart, hRead0, hPrev, hVal => by
+    cases hVal
+    dsimp only [SokPartition] at hPart
+    exact ⟨[], st, buf0, rfl, rfl, rfl, hInv, hRead0,
+      fun ch row col => hPrev ch.val (hPart ▸ ch.isLt) ch.isLt row col, rfl, fun _ => rfl⟩
+  | _, _, _, _ :: _, [], _, _, _, _, _, _, _, _, hVal => by cases hVal
+  | taskId, cOff, nextTaskId, (srcReg, d, c0) :: restSlices, task :: restTasks, remTasks, st, buf0,
+      hInv, hSlicesM, ⟨hc0Eq, hdcPos, hdcBound, hPartRest⟩, hRead0, hPrev, hVal => by
+    subst hc0Eq
+    unfold validateSokMatCopiesRest at hVal
+    obtain ⟨⟨dst, stages⟩, hViewCopy, hVal1⟩ := except_bind_ok_dag hVal; dsimp only at hVal1
+    obtain ⟨hNoOutF, hVal2⟩ := guardForbidOutputSurf_ok hVal1
+    obtain ⟨_, hDstEq, hVal3⟩ := except_bind_ok_dag hVal2; have hDstEq := guardOk_ok_dag hDstEq
+    obtain ⟨_, hDisjAll, hVal4⟩ := except_bind_ok_dag hVal3
+    obtain ⟨_, hStageAll, hRestVal⟩ := except_bind_ok_dag hVal4
+    obtain ⟨hdh, hdw, _, _, _, hSrcM⟩ := hSlicesM srcReg d c0 (List.mem_cons_self ..)
+    have hSliceNorm : TensorNormed d (fun ch row col =>
+        fullOutT ⟨c0 + ch.val, by have := ch.isLt; omega⟩
+          ⟨row.val, hdh ▸ row.isLt⟩ ⟨col.val, hdw ▸ col.isLt⟩) :=
+      fun ch row col => hFullNorm _ _ _
+    obtain ⟨hDstV, st1, hStep1, hOuts1, hDstM1, hOutPres1, hFrame1⟩ :=
+      validateDagViewCopy_sound (hwx := hwx) (totalTasks := totalTasks)
+        ⟨hdcPos, hdh ▸ hOutPos.2.1, hdw ▸ hOutPos.2.2⟩ hSliceNorm hInv.1 hSrcM hViewCopy
+    have hDstM1' := memRegionEquiv_regionMatches (memRegionEquiv_symm hDstEq) hDstM1
+    rcases hDstM1' with ⟨buf1, hRead1, hElem1⟩
+    let unreadLoc : LiveLocMap := restSlices.map fun (r, sd, _) => (0, r, sd, true)
+    have hInv1 : LiveStateMatch out0 vEnv baseLoc st1 := by
+      refine ⟨hOuts1, fun vk rk dk nk hmk => ?_⟩
+      have ⟨hrv, tk, htk, hrm, hrn⟩ := hInv.2 vk rk dk nk hmk
+      have hInAll : (vk, rk, dk, nk) ∈ unreadLoc ++ baseLoc := List.mem_append_right _ hmk
+      exact ⟨hrv, tk, htk,
+        hFrame1 rk dk tk hrv hrm (checkDisjointAll_elim hDisjAll vk rk dk nk hInAll)
+          (checkStageDisjointAll_elim hStageAll vk rk dk nk hInAll), hrn⟩
+    have hSlicesM1 : SokSlicesMatch st1 outDims fullOutT restSlices := by
+      intro r sd cJ hm
+      obtain ⟨hsh, hsw, hsc, hsb, hrv, hrm⟩ := hSlicesM r sd cJ (List.mem_cons_of_mem _ hm)
+      have hInUnread : (0, r, sd, true) ∈ unreadLoc :=
+        List.mem_map.mpr ⟨(r, sd, cJ), hm, rfl⟩
+      have hInAll : (0, r, sd, true) ∈ unreadLoc ++ baseLoc := List.mem_append_left _ hInUnread
+      exact ⟨hsh, hsw, hsc, hsb, hrv,
+        hFrame1 r sd _ hrv hrm (checkDisjointAll_elim hDisjAll 0 r sd true hInAll)
+          (checkStageDisjointAll_elim hStageAll 0 r sd true hInAll)⟩
+    have hPrev1 : ∀ ch' (hch' : ch' < c0 + d.c) (hcLt : ch' < outDims.c)
+        (row : Fin outDims.h) (col : Fin outDims.w),
+        let parentPort : MemPort :=
+          { layout := .chw, base := parentBase, chanStride := surfPlane outDims, rowStride := surfRow outDims }
+        buf1.getD (parentPort.offset ch' row.val col.val / 2) none =
+          some (fullOutT ⟨ch', hcLt⟩ row col) := by
+      intro ch' hch' hcLt row col
+      by_cases hlt : ch' < c0
+      · have hr64 : surfRow outDims % 64 = 0 := alignUp64_dvd _
+        have hp64 : surfPlane outDims % 64 = 0 := by unfold surfPlane; rw [Nat.mul_mod, hr64]; simp
+        have hDstBaseEq : dst.port.base = parentBase + c0 * surfPlane outDims := (memRegionEquiv_elim hDstEq).2.2.1
+        have hBase64 : parentBase % 64 = 0 := by
+          have h1 : dst.port.base % 64 = 0 := by
+            have := hDstV.2.2.2; unfold memPortStridesOk at this
+            rw [(memRegionEquiv_elim hDstEq).2.1] at this; exact this.1
+          have h2 : (c0 * surfPlane outDims) % 64 = 0 := by rw [Nat.mul_mod, hp64]; simp
+          omega
+        let sliceReg : MemRegion := {
+          target := parentTgt
+          port := { layout := .chw, base := parentBase + ch' * surfPlane outDims,
+                    chanStride := surfPlane outDims, rowStride := surfRow outDims }
+        }
+        have hSliceBase64 : (parentBase + ch' * surfPlane outDims) % 64 = 0 := by
+          have h2 : (ch' * surfPlane outDims) % 64 = 0 := by rw [Nat.mul_mod, hp64]; simp
+          omega
+        let sliceD : TensorDims := { c := 1, h := outDims.h, w := outDims.w }
+        have hSliceV : RegionValid sliceReg sliceD :=
+          ⟨by dsimp only [sliceD]; omega, hOutPos.2.1, hOutPos.2.2,
+            ⟨hSliceBase64, hr64, hp64, alignUp64_ge _, Nat.le_refl _⟩⟩
+        let sliceT : Tensor UInt16 sliceD := fun _ r' col' => fullOutT ⟨ch', hcLt⟩ r' col'
+        have hSliceM : RegionMatches st sliceReg sliceD sliceT := by
+          refine ⟨buf0, hRead0, fun ch0 r' col' => ?_⟩
+          have h0 : ch0.val = 0 := by have := ch0.isLt; dsimp only [sliceD] at this; omega
+          have hOff : sliceReg.port.offset ch0.val r'.val col'.val =
+              (MemPort.mk .chw parentBase (surfPlane outDims) (surfRow outDims)).offset ch' r'.val col'.val := by
+            simp only [sliceReg, MemPort.offset, h0, Nat.zero_mul, Nat.add_zero]
+          rw [hOff]; exact hPrev ch' hlt hcLt r' col'
+        have hSliceDisj : regionDisjointFromWrite dst d sliceReg sliceD = true := by
+          unfold regionDisjointFromWrite
+          have hExtLe : sliceReg.port.extent 1 outDims.h outDims.w ≤ surfPlane outDims := by
+            unfold MemPort.extent
+            simp only [sliceReg, Nat.sub_self, Nat.zero_mul, Nat.add_zero]
+            have hrowGe : 2 * outDims.w ≤ surfRow outDims := alignUp64_ge _
+            have h1 : 2 * outDims.w + (outDims.h - 1) * surfRow outDims ≤ outDims.h * surfRow outDims := by
+              have hhh : outDims.h * surfRow outDims = surfRow outDims + (outDims.h - 1) * surfRow outDims := by
+                cases hh : outDims.h with
+                | zero => omega
+                | succ h' => simp [Nat.succ_mul, Nat.add_comm]
+              omega
+            exact alignUp64_le_of_le_dvd h1 hp64
+          have hHiLe : sliceReg.port.base + sliceReg.port.extent 1 outDims.h outDims.w ≤ dst.port.base := by
+            rw [hDstBaseEq]
+            have hstep : (ch' + 1) * surfPlane outDims ≤ c0 * surfPlane outDims :=
+              Nat.mul_le_mul_right _ hlt
+            rw [Nat.add_mul, Nat.one_mul] at hstep
+            have hBaseEq : sliceReg.port.base = parentBase + ch' * surfPlane outDims := rfl
+            rw [hBaseEq]; omega
+          split
+          · rfl
+          · simp only [Bool.or_eq_true, decide_eq_true_eq]; exact Or.inr hHiLe
+        have hSliceM1 := hFrame1 sliceReg sliceD sliceT hSliceV hSliceM hSliceDisj
+          (fun hL2 => absurd hL2 hNotL2)
+        rcases hSliceM1 with ⟨buf1', hRead1', hElem1'⟩
+        have hEqBuf : buf1' = buf1 := Except.ok.inj (hRead1'.symm.trans hRead1)
+        subst hEqBuf
+        have hOff : sliceReg.port.offset 0 row.val col.val =
+            (MemPort.mk .chw parentBase (surfPlane outDims) (surfRow outDims)).offset ch' row.val col.val := by
+          simp only [sliceReg, MemPort.offset, Nat.zero_mul, Nat.add_zero]
+        dsimp only; rw [← hOff]
+        exact hElem1' ⟨0, by dsimp only [sliceD]; omega⟩ row col
+      · have hOffEq : (MemPort.mk .chw parentBase (surfPlane outDims) (surfRow outDims)).offset
+              ch' row.val col.val =
+            (MemPort.mk .chw (parentBase + c0 * surfPlane outDims)
+              (surfPlane outDims) (surfRow outDims)).offset (ch' - c0) row.val col.val := by
+          simp only [MemPort.offset]
+          have hmul : c0 * surfPlane outDims + (ch' - c0) * surfPlane outDims = ch' * surfPlane outDims := by
+            rw [← Nat.add_mul, Nat.add_sub_cancel' (by omega)]
+          omega
+        dsimp only; rw [hOffEq]
+        have h1 := hElem1 ⟨ch' - c0, by omega⟩ ⟨row.val, hdh.symm ▸ row.isLt⟩ ⟨col.val, hdw.symm ▸ col.isLt⟩
+        have hChEq : (⟨c0 + (ch' - c0), by omega⟩ : Fin outDims.c) = ⟨ch', hcLt⟩ := by
+          apply Fin.ext; dsimp only; omega
+        simpa [hChEq] using h1
+    obtain ⟨tsConsumedRest, stFinal, bufF, hTasksRest, hNextId, hRunRest, hInvF, hReadF, hElemF,
+        hInF, hOutF⟩ :=
+      validateSokMatCopiesRest_sound hNotL2 hOutPos hFullNorm hInv1 hSlicesM1 hPartRest hRead1 hPrev1 hRestVal
+    exact ⟨task :: tsConsumedRest, stFinal, bufF, by simp [hTasksRest], by simp [hNextId]; omega,
+      by simp only [Machine.runTasksFrom, hStep1, bind, Except.bind]; exact hRunRest,
+      hInvF, hReadF, hElemF, hInF.trans hOutPres1.1,
+      fun hF => (hOutF hF).trans (hOutPres1.2.1 (hNoOutF hF))⟩
+
+private theorem validateSokMatCopies_sound
+    {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface} {totalTasks : Nat}
+    {vEnv : DagEnv} {baseLoc : LiveLocMap} {outDims : TensorDims}
+    {slices : List (MemRegion × TensorDims × Nat)}
+    {taskId nextTaskId : Nat} {tasks remTasks : List DecodedTask}
+    {st : ProgState} {parentReg : MemRegion} {forbidOutputSurf : Bool}
+    {fullOutT : Tensor UInt16 outDims}
+    (hOutPos : 0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w)
+    (hFullNorm : TensorNormed outDims fullOutT)
+    (hInv : LiveStateMatch out0 vEnv baseLoc st)
+    (hSlicesM : SokSlicesMatch st outDims fullOutT slices)
+    (hPart : SokPartition 0 outDims.c slices)
+    (hVal : validateSokMatCopies info out0 baseLoc outDims slices taskId tasks forbidOutputSurf =
+      .ok (parentReg, nextTaskId, remTasks)) :
+    RegionValid parentReg outDims ∧
+    ∃ tsConsumed stFinal,
+      tasks = tsConsumed ++ remTasks ∧
+      nextTaskId = taskId + tsConsumed.length ∧
+      Machine.runTasksFrom hwx info totalTasks taskId tsConsumed st = .ok stFinal ∧
+      LiveStateMatch out0 vEnv baseLoc stFinal ∧
+      RegionMatches stFinal parentReg outDims fullOutT ∧
+      stFinal.inputs = st.inputs ∧
+      (forbidOutputSurf = true → stFinal.outputs = st.outputs) := by
+  unfold validateSokMatCopies at hVal
+  cases slices with
+  | nil => cases hVal
+  | cons s0 restSlices =>
+    rcases s0 with ⟨srcReg0, d0, c0⟩
+    cases tasks with
+    | nil => cases hVal
+    | cons task0 restTasks =>
+      obtain ⟨_, hc0, hVal1⟩ := except_bind_ok_dag hVal; have hc0 : c0 = 0 := beq_iff_eq.mp (guardOk_ok_dag hc0)
+      subst hc0
+      obtain ⟨⟨dst0, stages0⟩, hView0, hVal2⟩ := except_bind_ok_dag hVal1; dsimp only at hVal2
+      obtain ⟨hNoOutF, hVal3⟩ := guardForbidOutputSurf_ok hVal2
+      obtain ⟨_, hLay0, hVal4⟩ := except_bind_ok_dag hVal3; have hLay0 := memLayout_eq_of_beq (guardOk_ok_dag hLay0)
+      obtain ⟨_, hNotL2B, hVal5⟩ := except_bind_ok_dag hVal4; have hNotL2B := guardOk_ok_dag hNotL2B
+      have hNotL2 : dst0.target ≠ .l2 := fun hEq => by rw [hEq] at hNotL2B; cases hNotL2B
+      obtain ⟨_, hDst0Eq, hVal6⟩ := except_bind_ok_dag hVal5; have hDst0Eq := guardOk_ok_dag hDst0Eq
+      obtain ⟨_, hDisj0, hVal7⟩ := except_bind_ok_dag hVal6
+      obtain ⟨_, hStage0, hVal8⟩ := except_bind_ok_dag hVal7
+      obtain ⟨⟨nextTaskId', remTasks'⟩, hRestMat, hPure⟩ := except_bind_ok_dag hVal8
+      simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPure
+      rcases hPure with ⟨hParentEq, rfl, rfl⟩
+      rcases hPart with ⟨_, hd0Pos, _, hPartRest⟩
+      obtain ⟨hd0h, hd0w, _, _, _, hSrcM0⟩ := hSlicesM srcReg0 d0 0 (List.mem_cons_self ..)
+      have hSlice0Norm : TensorNormed d0 (fun ch row col =>
+          fullOutT ⟨0 + ch.val, by have := ch.isLt; omega⟩
+            ⟨row.val, hd0h ▸ row.isLt⟩ ⟨col.val, hd0w ▸ col.isLt⟩) :=
+        fun ch row col => hFullNorm _ _ _
+      obtain ⟨hDst0V, st1, hStep0, hOuts1, hDstM0, hOutPres0, hFrame0⟩ :=
+        validateDagViewCopy_sound (hwx := hwx) (totalTasks := totalTasks)
+          ⟨hd0Pos, hd0h ▸ hOutPos.2.1, hd0w ▸ hOutPos.2.2⟩ hSlice0Norm hInv.1 hSrcM0 hView0
+      have hDstM0' := memRegionEquiv_regionMatches (memRegionEquiv_symm hDst0Eq) hDstM0
+      rcases hDstM0' with ⟨buf1, hRead1, hElem0⟩
+      let unreadLoc : LiveLocMap := restSlices.map fun (r, sd, _) => (0, r, sd, true)
+      have hInv1 : LiveStateMatch out0 vEnv baseLoc st1 := by
+        refine ⟨hOuts1, fun vk rk dk nk hmk => ?_⟩
+        have ⟨hrv, tk, htk, hrm, hrn⟩ := hInv.2 vk rk dk nk hmk
+        have hInAll : (vk, rk, dk, nk) ∈ unreadLoc ++ baseLoc := List.mem_append_right _ hmk
+        exact ⟨hrv, tk, htk,
+          hFrame0 rk dk tk hrv hrm (checkDisjointAll_elim hDisj0 vk rk dk nk hInAll)
+            (checkStageDisjointAll_elim hStage0 vk rk dk nk hInAll), hrn⟩
+      have hSlicesM1 : SokSlicesMatch st1 outDims fullOutT restSlices := by
+        intro r sd cJ hm
+        obtain ⟨hsh, hsw, hsc, hsb, hrv, hrm⟩ := hSlicesM r sd cJ (List.mem_cons_of_mem _ hm)
+        have hInUnread : (0, r, sd, true) ∈ unreadLoc := List.mem_map.mpr ⟨(r, sd, cJ), hm, rfl⟩
+        have hInAll : (0, r, sd, true) ∈ unreadLoc ++ baseLoc := List.mem_append_left _ hInUnread
+        exact ⟨hsh, hsw, hsc, hsb, hrv,
+          hFrame0 r sd _ hrv hrm (checkDisjointAll_elim hDisj0 0 r sd true hInAll)
+            (checkStageDisjointAll_elim hStage0 0 r sd true hInAll)⟩
+      have hPrev0 : ∀ ch' (hch' : ch' < 0 + d0.c) (hcLt : ch' < outDims.c)
+          (row : Fin outDims.h) (col : Fin outDims.w),
+          let parentPort : MemPort :=
+            { layout := .chw, base := dst0.port.base, chanStride := surfPlane outDims, rowStride := surfRow outDims }
+          buf1.getD (parentPort.offset ch' row.val col.val / 2) none =
+            some (fullOutT ⟨ch', hcLt⟩ row col) := by
+        intro ch' hch' hcLt row col
+        have h1 := hElem0 ⟨ch', by omega⟩ ⟨row.val, hd0h.symm ▸ row.isLt⟩ ⟨col.val, hd0w.symm ▸ col.isLt⟩
+        simpa using h1
+      obtain ⟨tsConsumedRest, stFinal, bufF, hTasksRest, hNextId, hRunRest, hInvF, hReadF, hElemF,
+          hInF, hOutF⟩ :=
+        validateSokMatCopiesRest_sound hNotL2 hOutPos hFullNorm hInv1 hSlicesM1 hPartRest hRead1 hPrev0 hRestMat
+      have hBase64 : dst0.port.base % 64 = 0 := by
+        have := hDst0V.2.2.2; unfold memPortStridesOk at this; rw [hLay0] at this; exact this.1
+      have hr64 : surfRow outDims % 64 = 0 := alignUp64_dvd _
+      have hp64 : surfPlane outDims % 64 = 0 := by unfold surfPlane; rw [Nat.mul_mod, hr64]; simp
+      have hParentV : RegionValid parentReg outDims := by
+        rw [← hParentEq]
+        exact ⟨hOutPos.1, hOutPos.2.1, hOutPos.2.2, ⟨hBase64, hr64, hp64, alignUp64_ge _, Nat.le_refl _⟩⟩
+      refine ⟨hParentV, task0 :: tsConsumedRest, stFinal, by simp [hTasksRest], by simp [hNextId]; omega,
+        by simp only [Machine.runTasksFrom, hStep0, bind, Except.bind]; exact hRunRest,
+        hInvF, ?_, hInF.trans hOutPres0.1,
+        fun hF => (hOutF hF).trans (hOutPres0.2.1 (hNoOutF hF))⟩
+      rw [← hParentEq]
+      exact ⟨bufF, hReadF, hElemF⟩
+
+/-- General continuation-passing soundness of `validateDagStepsWithCont` (supporting zero-copy and
+    materialized `cSlice`/`cConcat`, Pattern 1A/1B SOK channel-split dense `.neConv`, and
+    `forbidOutputSurf` preservation of `stFinal.outputs = st.outputs`). -/
+theorem validateDagStepsWithCont_sound {α : Type}
     {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
-    {totalTasks : Nat} {lastUse : ValueId → Nat} :
+    {totalTasks : Nat} {lastUse : ValueId → Nat}
+    {finish : Nat → List DecodedTask → LiveLocMap → Except String α}
+    {forbidOutputSurf : Bool} :
     ∀ {nodeIdx taskId : Nat} {sEnv sEnvOut : List (ValueId × TensorDims)} {vEnv : DagEnv}
       {nodes : List DagAneNode} {tasks : List DecodedTask}
-      {loc locFinal : LiveLocMap} {st : ProgState},
+      {loc : LiveLocMap} {st : ProgState} {res : α},
       DagNodesValid sEnv nodes sEnvOut →
       (∀ k, (lookupDagVal vEnv k).isSome = (lookupShape sEnv k).isSome) →
       LiveStateMatch out0 vEnv loc st →
-      validateDagSteps hwx info out0 totalTasks lastUse nodeIdx taskId nodes tasks loc = .ok locFinal →
-      ∃ vEnvFinal stFinal, evalDagNodes vEnv nodes = some vEnvFinal ∧
-        Machine.runTasksFrom hwx info totalTasks taskId tasks st = .ok stFinal ∧
-        LiveStateMatch out0 vEnvFinal locFinal stFinal
-  | _, _, _, _, vEnv, [], [], _, _, st, _, _, hInv, hVal => by cases hVal; exact ⟨vEnv, st, rfl, rfl, hInv⟩
-  | _, _, _, _, _, [], _ :: _, _, _, _, _, _, _, hVal => by cases hVal
-  | nodeIdx, taskId, sEnv, sEnvOut, vEnv, nd :: nds, tasks, loc, locFinal, st,
+      validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+        nodeIdx taskId nodes tasks loc forbidOutputSurf = .ok res →
+      ∃ vEnvFinal stFinal tsConsumed remTasks nextTaskId locFinal,
+        tasks = tsConsumed ++ remTasks ∧
+        nextTaskId = taskId + tsConsumed.length ∧
+        evalDagNodes vEnv nodes = some vEnvFinal ∧
+        Machine.runTasksFrom hwx info totalTasks taskId tsConsumed st = .ok stFinal ∧
+        LiveStateMatch out0 vEnvFinal locFinal stFinal ∧
+        finish nextTaskId remTasks locFinal = .ok res ∧
+        stFinal.inputs = st.inputs ∧
+        (forbidOutputSurf = true → stFinal.outputs = st.outputs)
+  | _, taskId, _, _, vEnv, [], tasks, loc, st, _, _, _, hInv, hVal => by
+    unfold validateDagStepsWithCont at hVal
+    exact ⟨vEnv, st, [], tasks, taskId, loc, rfl, rfl, rfl, rfl, hInv, hVal, rfl, fun _ => rfl⟩
+  | nodeIdx, taskId, sEnv, sEnvOut, vEnv, nd :: nds, tasks, loc, st, res,
       ⟨hndV, hrestV⟩, hDom, hInv, hVal => by
     have hDomExt : ∀ (outId : ValueId) (outDims : TensorDims) (outT : Tensor UInt16 outDims) k,
         (lookupDagVal ((outId, ⟨outDims, outT⟩) :: vEnv) k).isSome =
@@ -3407,10 +4069,10 @@ private theorem validateDagSteps_sound
     | cSlice inId outId inDims outDims cStart =>
       rcases hndV with ⟨hc0, hh0, hw0, hFreshS, _, _, _, _, hH, hW, hCB⟩
       have hFreshV := lookupDagVal_none_of_shape_none hDom hFreshS
-      unfold validateDagSteps at hVal
+      unfold validateDagStepsWithCont at hVal
       dsimp only at hVal
       split at hVal
-      · rename_i locF hMat
+      · rename_i rMat hMat
         cases hVal
         obtain ⟨⟨subReg, srcNorm⟩, hSubVal, hMat1⟩ := except_bind_ok_dag hMat; dsimp only at hMat1
         obtain ⟨_, hNormOk, hMat2⟩ := except_bind_ok_dag hMat1; have hNormOk := guardOk_ok_dag hNormOk
@@ -3418,8 +4080,9 @@ private theorem validateDagSteps_sound
         | nil => cases hMat2
         | cons task restTasks =>
           obtain ⟨⟨dst, stages⟩, hViewCopy, hMat3⟩ := except_bind_ok_dag hMat2; dsimp only at hMat3
-          obtain ⟨_, hDisjAll, hMat4⟩ := except_bind_ok_dag hMat3
-          obtain ⟨_, hStageAll, hRestVal⟩ := except_bind_ok_dag hMat4
+          obtain ⟨hNoOutF, hMat4⟩ := guardForbidOutputSurf_ok hMat3
+          obtain ⟨_, hDisjAll, hMat5⟩ := except_bind_ok_dag hMat4
+          obtain ⟨_, hStageAll, hRestVal⟩ := except_bind_ok_dag hMat5
           obtain ⟨_, t, htLookup, hSubM, hSubN⟩ :=
             validateDagCSliceSubview_sound ⟨hc0, hh0, hw0⟩ hH hW hCB hInv hSubVal
           let outT : Tensor UInt16 outDims := fun ch r col =>
@@ -3430,15 +4093,20 @@ private theorem validateDagSteps_sound
               ⟨rfl, hH, hW, hCB⟩
             dsimp only [evalDagNode]; rw [htLookup]; dsimp only
             rw [dite_eq_left_of_eq_true (eq_true hcond)]
-          obtain ⟨hDstV, st', hStep1, hOuts', hDstM, _, hFrame⟩ :=
+          obtain ⟨hDstV, st', hStep1, hOuts', hDstM, hOutPres1, hFrame⟩ :=
             validateDagViewCopy_sound (hwx := hwx) (totalTasks := totalTasks)
               ⟨hc0, hh0, hw0⟩ (hSubN hNormOk) hInv.1 hSubM hViewCopy
           have hInv' := liveStateMatch_after_step (lastUse := lastUse) (nodeIdx := nodeIdx) (isNormed := true)
             hInv hFreshV hOuts' hDstV hDstM (fun _ => hSubN hNormOk) hFrame hDisjAll hStageAll
-          obtain ⟨vEnvF, stF, hEvRest, hRunRest, hInvF⟩ :=
-            validateDagSteps_sound hrestV (hDomExt outId outDims outT) hInv' hRestVal
-          exact ⟨vEnvF, stF, by simp [evalDagNodes, hEval1, hEvRest],
-            by simp [Machine.runTasksFrom, hStep1, hRunRest, bind, Except.bind], hInvF⟩
+          obtain ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId, hEvRest,
+              hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+            validateDagStepsWithCont_sound hrestV (hDomExt outId outDims outT) hInv' hRestVal
+          exact ⟨vEnvF, stF, task :: tsRest, remTasks, nextTaskId, locF,
+            by simp [hTasksR], by simp [hNextId]; omega,
+            by simp [evalDagNodes, hEval1, hEvRest],
+            by simp [Machine.runTasksFrom, hStep1, hRunRest, bind, Except.bind],
+            hInvF, hFin, hInF.trans hOutPres1.1,
+            fun hF => (hOutF hF).trans (hOutPres1.2.1 (hNoOutF hF))⟩
       · obtain ⟨⟨subReg, srcNorm⟩, hSubVal, hRestVal⟩ := except_bind_ok_dag hVal; dsimp only at hRestVal
         obtain ⟨hSubV, t, htLookup, hSubM, hSubN⟩ :=
           validateDagCSliceSubview_sound ⟨hc0, hh0, hw0⟩ hH hW hCB hInv hSubVal
@@ -3459,9 +4127,11 @@ private theorem validateDagSteps_sound
             have ⟨hRegV, tv, htvLookup, hRegM, hRegN⟩ := hInv.2 v reg d normed hmLoc
             have hNe : outId ≠ v := fun hEq => by subst hEq; rw [hFreshV] at htvLookup; cases htvLookup
             exact ⟨hRegV, tv, by unfold lookupDagVal; simp [beq_eq_false_iff_ne.mpr hNe, htvLookup], hRegM, hRegN⟩
-        obtain ⟨vEnvF, stF, hEvRest, hRunRest, hInvF⟩ :=
-          validateDagSteps_sound hrestV (hDomExt outId outDims outT) hInv' hRestVal
-        exact ⟨vEnvF, stF, by simp [evalDagNodes, hEval1, hEvRest], hRunRest, hInvF⟩
+        obtain ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId, hEvRest,
+            hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+          validateDagStepsWithCont_sound hrestV (hDomExt outId outDims outT) hInv' hRestVal
+        exact ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId,
+          by simp [evalDagNodes, hEval1, hEvRest], hRunRest, hInvF, hFin, hInF, hOutF⟩
     | cConcat inIds outId inDims outDims =>
       rcases hndV with ⟨hc0, hh0, hw0, hFreshS, hGe2, hLenEq, hAllZip, hSumC⟩
       have hFreshV := lookupDagVal_none_of_shape_none hDom hFreshS
@@ -3473,10 +4143,10 @@ private theorem validateDagSteps_sound
           have : (inIds.zip inDims)[i]'hi' = (inIds[i]'(by omega), inDims[i]) := List.getElem_zip
           rw [← this]; exact List.getElem_mem hi'
         exact (hAllZip _ hmem).2
-      unfold validateDagSteps at hVal
+      unfold validateDagStepsWithCont at hVal
       dsimp only at hVal
       split at hVal
-      · rename_i locF hZc
+      · rename_i rZc hZc
         cases hVal
         obtain ⟨⟨parentReg, allNorm⟩, hZcVal, hRestVal⟩ := except_bind_ok_dag hZc; dsimp only at hRestVal
         unfold validateDagZeroCopyCConcat at hZcVal
@@ -3533,10 +4203,14 @@ private theorem validateDagSteps_sound
                 have ⟨hRegV, tv, htvLookup, hRegM, hRegN⟩ := hInv.2 v reg d normed hmLoc
                 have hNe : outId ≠ v := fun hEq => by subst hEq; rw [hFreshV] at htvLookup; cases htvLookup
                 exact ⟨hRegV, tv, by unfold lookupDagVal; simp [beq_eq_false_iff_ne.mpr hNe, htvLookup], hRegM, hRegN⟩
-            obtain ⟨vEnvF, stF, hEvRest, hRunRest, hInvF⟩ :=
-              validateDagSteps_sound hrestV (hDomExt outId outDims outT) hInv' hRestVal
-            exact ⟨vEnvF, stF, by simp [evalDagNodes, hEval1, hEvRest], hRunRest, hInvF⟩
-      · obtain ⟨⟨parentReg, nextTaskId, restTasks⟩, hMatVal, hRestVal⟩ := except_bind_ok_dag hVal; dsimp only at hRestVal
+            obtain ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId, hEvRest,
+                hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+              validateDagStepsWithCont_sound hrestV (hDomExt outId outDims outT) hInv' hRestVal
+            exact ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId,
+              by simp [evalDagNodes, hEval1, hEvRest], hRunRest, hInvF, hFin, hInF, hOutF⟩
+      · obtain ⟨⟨parentReg, nextTaskId0, restTasks0⟩, hMatVal, hValAfterMat⟩ := except_bind_ok_dag hVal
+        dsimp only at hValAfterMat
+        obtain ⟨hNoOutParent, hRestVal⟩ := guardForbidOutputSurf_ok hValAfterMat
         unfold validateDagMatCConcat at hMatVal
         cases hInIds : inIds with
         | nil => simp [hInIds] at hMatVal
@@ -3565,11 +4239,13 @@ private theorem validateDagSteps_sound
               obtain ⟨⟨nextTaskId', restTasks'⟩, hRestMat, hPure⟩ := except_bind_ok_dag hM9
               simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPure
               rcases hPure with ⟨hParentEq, rfl, rfl⟩
+              have hNoOutDst0 : forbidOutputSurf = true → ∀ a sp, dst0.target ≠ .outputSurf a sp := by
+                intro hF a sp; have := hNoOutParent hF a sp; rw [← hParentEq] at this; exact this
               have hAllD' : ∀ d ∈ d0 :: ds, 0 < d.c ∧ d.h = outDims.h ∧ d.w = outDims.w := by
                 simpa [hInDims] using hAllD
               have ⟨hcD0, hhD0, hwD0⟩ := hAllD' d0 (List.mem_cons_self ..)
               have ⟨_, t0, ht0Lookup, hSrcM0, hSrcN0⟩ := hInv.2 v0 srcReg0 d0 srcNorm0 (lookupLoc_mem hLoc0)
-              obtain ⟨hDst0V, st1, hStep0, hOuts1, hDstM0, _, hFrame0⟩ :=
+              obtain ⟨hDst0V, st1, hStep0, hOuts1, hDstM0, hOutPres0, hFrame0⟩ :=
                 validateDagViewCopy_sound (hwx := hwx) (totalTasks := totalTasks)
                   ⟨hcD0, hhD0 ▸ hh0, hwD0 ▸ hw0⟩ (hSrcN0 hNorm0Ok) hInv.1 hSrcM0 hView0
               have hDstM0' := memRegionEquiv_regionMatches (memRegionEquiv_symm hDst0Eq) hDstM0
@@ -3590,8 +4266,8 @@ private theorem validateDagSteps_sound
                     some (prev0 ch' r col) := fun ch' hch' r col => by
                 simp only [prev0, hch', ↓reduceDIte]
                 exact hElem0 ⟨ch', hch'⟩ ⟨r.val, hhD0.symm ▸ r.isLt⟩ ⟨col.val, hwD0.symm ▸ col.isLt⟩
-              obtain ⟨tsRest, tsConsumedRest, stMid, bufMid, hTsRest, hTasksRest, hNextId, hRunMid,
-                  hInvMid, hReadMid, hPrevMid, hRestMid⟩ :=
+              obtain ⟨tsRest, tsConsumedRest, stMid, bufMid, hTsRest, hTasksRest, hNextIdMid, hRunMid,
+                  hInvMid, hReadMid, hPrevMid, hRestMid, hInMid, hOutMid⟩ :=
                 validateDagMatCConcatRest_sound (hwx := hwx) (totalTasks := totalTasks)
                   hNotL2 ⟨hc0, hh0, hw0⟩
                   (by simpa [hInIds, hInDims] using hLenEq)
@@ -3640,10 +4316,7 @@ private theorem validateDagSteps_sound
                   have hIdx : d0.c + (ch.val - d0.c) = ch.val := by omega
                   have h1 := hRestMid (ch.val - d0.c) (by omega) r col
                   simpa [hIdx] using h1
-              -- Every slice input was `srcNorm = true`, so `outT` is `TensorNormed`!
               have hOutNorm : TensorNormed outDims outT := by
-                -- Actually we can get `TensorNormed` directly from `hSrcN0 hNorm0Ok` and each slice in `hRestMat`!
-                -- Even simpler: prove `evalConcatPixel` normed for `tsRest` via a 10-line local induction on `hRestMat`.
                 have hRestNorm : ∀ {tid cO nt : Nat} {is : List ValueId} {ds' : List TensorDims}
                     {tsIn tsR : List DecodedTask} {tsVals : List ((d : TensorDims) × Tensor UInt16 d)},
                     validateDagMatCConcatRest info out0 loc outDims dst0.target dst0.port.base tid cO is ds' tsIn =
@@ -3704,65 +4377,244 @@ private theorem validateDagSteps_sound
                   have ⟨hRegV, tv, htvLookup, hRegM, hRegN⟩ := hInvMid.2 v reg d normed hmLoc
                   have hNe : outId ≠ v := fun hEq => by subst hEq; rw [hFreshV] at htvLookup; cases htvLookup
                   exact ⟨hRegV, tv, by unfold lookupDagVal; simp [beq_eq_false_iff_ne.mpr hNe, htvLookup], hRegM, hRegN⟩
-              obtain ⟨vEnvF, stF, hEvRest, hRunRest, hInvF⟩ :=
-                validateDagSteps_sound hrestV (hDomExt outId outDims outT) hInvMid' hRestVal
-              refine ⟨vEnvF, stF, by simp [evalDagNodes, hEval1, hEvRest], ?_, hInvF⟩
-              rw [hTasksRest]
+              obtain ⟨vEnvF, stF, tsAfter, remTasks, nextTaskIdF, locF, hTasksAfter, hNextIdF, hEvRest,
+                  hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+                validateDagStepsWithCont_sound hrestV (hDomExt outId outDims outT) hInvMid' hRestVal
+              refine ⟨vEnvF, stF, task0 :: (tsConsumedRest ++ tsAfter), remTasks, nextTaskIdF, locF,
+                by simp [hTasksRest, hTasksAfter, List.append_assoc],
+                by simp [hNextIdF, hNextIdMid]; omega,
+                by simp [evalDagNodes, hEval1, hEvRest], ?_, hInvF, hFin,
+                hInF.trans (hInMid.trans hOutPres0.1),
+                fun hF => (hOutF hF).trans ((hOutMid (hNoOutDst0 hF)).trans (hOutPres0.2.1 (hNoOutDst0 hF)))⟩
               simp only [Machine.runTasksFrom, hStep0, bind, Except.bind]
               rw [runTasksFrom_append_dag, hRunMid]
               simp only [bind, Except.bind]
-              rw [← hNextId]
+              rw [← hNextIdMid]
+              exact hRunRest
+    | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
+      cases isDw with
+      | true =>
+        unfold validateDagStepsWithCont at hVal; dsimp only at hVal
+        cases tasks with
+        | nil => cases hVal
+        | cons task restTasks =>
+          obtain ⟨loc', hStepVal, hRestVal⟩ := except_bind_ok_dag hVal
+          obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv', hIn1, hOut1⟩ :=
+            validateDagStep_sound hndV hDom hInv hStepVal
+          obtain ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId, hEvRest,
+              hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+            validateDagStepsWithCont_sound hrestV hDom' hInv' hRestVal
+          exact ⟨vEnvF, stF, task :: tsRest, remTasks, nextTaskId, locF,
+            by simp [hTasksR], by simp [hNextId]; omega,
+            by simp [evalDagNodes, hEv1, hEvRest],
+            by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind],
+            hInvF, hFin, hInF.trans hIn1, fun hF => (hOutF hF).trans (hOut1 hF)⟩
+      | false =>
+        unfold validateDagStepsWithCont at hVal; dsimp only at hVal
+        cases tasks with
+        | nil => cases hVal
+        | cons task0 rest0 =>
+          obtain ⟨_, _, hVal1⟩ := except_bind_ok_dag hVal
+          obtain ⟨⟨_, _, _, dc0, _, _⟩, _, hVal2⟩ := except_bind_ok_dag hVal1; dsimp only at hVal2
+          by_cases hDcEq : (dc0 == outDims.c) = true
+          · simp only [hDcEq, ↓reduceIte] at hVal2
+            obtain ⟨loc', hStepVal, hRestVal⟩ := except_bind_ok_dag hVal2
+            obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv', hIn1, hOut1⟩ :=
+              validateDagStep_sound hndV hDom hInv hStepVal
+            obtain ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId, hEvRest,
+                hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+              validateDagStepsWithCont_sound hrestV hDom' hInv' hRestVal
+            exact ⟨vEnvF, stF, task0 :: tsRest, remTasks, nextTaskId, locF,
+              by simp [hTasksR], by simp [hNextId]; omega,
+              by simp [evalDagNodes, hEv1, hEvRest],
+              by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind],
+              hInvF, hFin, hInF.trans hIn1, fun hF => (hOutF hF).trans (hOut1 hF)⟩
+          · simp only [hDcEq, Bool.false_eq_true, ↓reduceIte] at hVal2
+            rcases hndV with ⟨hc0, hh0, hw0, hFreshS, _, hInC, hInH, hInW, _, _, _, _,
+              hSy, hSx, _, _, _, _, _, hWSz, hBSz, hActV⟩
+            have hFreshV := lookupDagVal_none_of_shape_none hDom hFreshS
+            obtain ⟨⟨srcReg, srcD, srcNorm⟩, hLocIn, hVal3⟩ := except_bind_ok_dag hVal2
+            have hLocIn := requireSome_ok_dag hLocIn; dsimp only at hVal3
+            obtain ⟨_, hDimsEq, hVal4⟩ := except_bind_ok_dag hVal3
+            have hDimsEq : srcD = inDims := of_decide_eq_true (guardOk_ok_dag hDimsEq)
+            rcases hDimsEq.symm with rfl
+            obtain ⟨⟨slices, afterConvId, afterConvTasks⟩, hCollect, hVal5⟩ := except_bind_ok_dag hVal4
+            dsimp only at hVal5
+            have ⟨_, t, htLookup, _, _⟩ := hInv.2 inId srcReg inDims srcNorm (lookupLoc_mem hLocIn)
+            let taps := kh * kw
+            let readIn (ch y x : Nat) : UInt16 :=
+              if hc : ch < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+                t ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+              else 0x0000
+            let weightAt (oc ci tp : Nat) : UInt16 :=
+              weights.getD ((oc * inDims.c + ci) * taps + tp) 0x0000
+            let biasAt (oc : Nat) : UInt16 :=
+              match (generalizing := false) bias? with
+              | none => 0x0000
+              | some b => b.getD oc 0x0000
+            let fullOutT : Tensor UInt16 outDims := fun ch row col =>
+              act.eval (evalNeConvPixel inDims.h inDims.w inDims.c kh kw sy sx pt pl false
+                readIn weightAt biasAt ch.val row.val col.val)
+            have hEval1 : evalDagNode vEnv
+                (.neConv inId outId inDims outDims kh kw sy sx pt pl false weights bias? act) =
+                some ((outId, ⟨outDims, fullOutT⟩) :: vEnv) := by
+              simp only [evalDagNode, htLookup, ↓reduceDIte]; rfl
+            have hFullNorm : TensorNormed outDims fullOutT :=
+              fun ch row col => neNorm_convActDesc hActV (neNorm_q15ToFp16 _)
+            have hWSz' : weights.size = outDims.c * inDims.c * (kh * kw) := by simpa using hWSz
+            obtain ⟨tsConv, stConv, hTasksConv, hAfterConvId, hRunConv, hInvConv, hSlicesM, hPart,
+                hInConv, hOutConv⟩ :=
+              collectSokConvSlices_sound ⟨hc0, hh0, hw0⟩ ⟨hInC, hInH, hInW⟩ hSy hSx hActV
+                hWSz' hBSz ⟨inId, srcNorm, lookupLoc_mem hLocIn, htLookup⟩
+                (task0 :: rest0) (cOff := 0) (acc := []) hInv (fun _ _ _ hm => by cases hm) rfl
+                (fun _ _ _ hm => by cases hm) hCollect
+            let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+            have hInvPruned : LiveStateMatch out0 vEnv pruned stConv :=
+              ⟨hInvConv.1, fun v r d n hm => hInvConv.2 v r d n (List.mem_filter.mp hm).1⟩
+            split at hVal5
+            · -- Pattern 1A: zero-copy SOK
+              rename_i r1A h1A
+              cases hVal5
+              obtain ⟨parentReg, hZc, hRestVal⟩ := except_bind_ok_dag h1A
+              obtain ⟨hParentV, hParentM⟩ := checkSokZeroCopy_sound ⟨hc0, hh0, hw0⟩ hSlicesM hPart hZc
+              have hInvNext : LiveStateMatch out0 ((outId, ⟨outDims, fullOutT⟩) :: vEnv)
+                  ((outId, parentReg, outDims, true) :: pruned) stConv := by
+                refine ⟨hInvConv.1, fun v r d n hm => ?_⟩
+                rcases List.mem_cons.mp hm with heq | hm'
+                · cases heq; exact ⟨hParentV, fullOutT, by simp [lookupDagVal], hParentM, fun _ => hFullNorm⟩
+                · have hmLoc := (List.mem_filter.mp hm').1
+                  have ⟨hrv, tv, htvLu, hrm, hrn⟩ := hInvConv.2 v r d n hmLoc
+                  have hNe : outId ≠ v := fun hEq => by subst hEq; rw [hFreshV] at htvLu; cases htvLu
+                  exact ⟨hrv, tv, by unfold lookupDagVal; simp [beq_eq_false_iff_ne.mpr hNe, htvLu], hrm, hrn⟩
+              obtain ⟨vEnvF, stF, tsAfter, remTasks, nextTaskIdF, locF, hTasksAfter, hNextIdF, hEvRest,
+                  hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+                validateDagStepsWithCont_sound hrestV (hDomExt outId outDims fullOutT) hInvNext hRestVal
+              refine ⟨vEnvF, stF, tsConv ++ tsAfter, remTasks, nextTaskIdF, locF,
+                by rw [hTasksConv, hTasksAfter, List.append_assoc],
+                by simp [hNextIdF, hAfterConvId]; omega,
+                by simp [evalDagNodes, hEval1, hEvRest], ?_, hInvF, hFin,
+                hInF.trans hInConv, fun hF => (hOutF hF).trans (hOutConv hF)⟩
+              rw [runTasksFrom_append_dag, hRunConv]
+              simp only [bind, Except.bind]
+              rw [← hAfterConvId]
+              exact hRunRest
+            · -- Pattern 1B: materialized SOK (`sok_concat`)
+              obtain ⟨⟨parentReg, afterJoinId, afterJoinTasks⟩, hMatSok, hRestVal⟩ := except_bind_ok_dag hVal5
+              dsimp only at hRestVal
+              obtain ⟨hParentV, tsJoin, stJoin, hTasksJoin, hAfterJoinId, hRunJoin, hInvJoin,
+                  hParentM, hInJoin, hOutJoin⟩ :=
+                validateSokMatCopies_sound ⟨hc0, hh0, hw0⟩ hFullNorm hInvPruned hSlicesM hPart hMatSok
+              have hInvNext : LiveStateMatch out0 ((outId, ⟨outDims, fullOutT⟩) :: vEnv)
+                  ((outId, parentReg, outDims, true) :: pruned) stJoin := by
+                refine ⟨hInvJoin.1, fun v r d n hm => ?_⟩
+                rcases List.mem_cons.mp hm with heq | hm'
+                · cases heq; exact ⟨hParentV, fullOutT, by simp [lookupDagVal], hParentM, fun _ => hFullNorm⟩
+                · have ⟨hrv, tv, htvLu, hrm, hrn⟩ := hInvJoin.2 v r d n hm'
+                  have hNe : outId ≠ v := fun hEq => by subst hEq; rw [hFreshV] at htvLu; cases htvLu
+                  exact ⟨hrv, tv, by unfold lookupDagVal; simp [beq_eq_false_iff_ne.mpr hNe, htvLu], hrm, hrn⟩
+              obtain ⟨vEnvF, stF, tsAfter, remTasks, nextTaskIdF, locF, hTasksAfter, hNextIdF, hEvRest,
+                  hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+                validateDagStepsWithCont_sound hrestV (hDomExt outId outDims fullOutT) hInvNext hRestVal
+              refine ⟨vEnvF, stF, tsConv ++ (tsJoin ++ tsAfter), remTasks, nextTaskIdF, locF,
+                by rw [hTasksConv, hTasksJoin, hTasksAfter, List.append_assoc, List.append_assoc],
+                by simp [hNextIdF, hAfterJoinId, hAfterConvId]; omega,
+                by simp [evalDagNodes, hEval1, hEvRest], ?_, hInvF, hFin,
+                hInF.trans (hInJoin.trans hInConv),
+                fun hF => (hOutF hF).trans ((hOutJoin hF).trans (hOutConv hF))⟩
+              rw [runTasksFrom_append_dag, hRunConv]
+              simp only [bind, Except.bind]
+              rw [← hAfterConvId, runTasksFrom_append_dag, hRunJoin]
+              simp only [bind, Except.bind]
+              rw [← hAfterJoinId]
               exact hRunRest
     | unary _ _ _ _ =>
-      unfold validateDagSteps at hVal; dsimp only at hVal
+      unfold validateDagStepsWithCont at hVal; dsimp only at hVal
       cases tasks with
       | nil => cases hVal
       | cons task restTasks =>
         obtain ⟨loc', hStepVal, hRestVal⟩ := except_bind_ok_dag hVal
-        obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv'⟩ := validateDagStep_sound hndV hDom hInv hStepVal
-        obtain ⟨vEnvF, stF, hEvRest, hRunRest, hInvF⟩ := validateDagSteps_sound hrestV hDom' hInv' hRestVal
-        exact ⟨vEnvF, stF, by simp [evalDagNodes, hEv1, hEvRest],
-          by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind], hInvF⟩
+        obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv', hIn1, hOut1⟩ :=
+          validateDagStep_sound hndV hDom hInv hStepVal
+        obtain ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId, hEvRest,
+            hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+          validateDagStepsWithCont_sound hrestV hDom' hInv' hRestVal
+        exact ⟨vEnvF, stF, task :: tsRest, remTasks, nextTaskId, locF,
+          by simp [hTasksR], by simp [hNextId]; omega,
+          by simp [evalDagNodes, hEv1, hEvRest],
+          by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind],
+          hInvF, hFin, hInF.trans hIn1, fun hF => (hOutF hF).trans (hOut1 hF)⟩
     | binary _ _ _ _ _ _ _ _ =>
-      unfold validateDagSteps at hVal; dsimp only at hVal
+      unfold validateDagStepsWithCont at hVal; dsimp only at hVal
       cases tasks with
       | nil => cases hVal
       | cons task restTasks =>
         obtain ⟨loc', hStepVal, hRestVal⟩ := except_bind_ok_dag hVal
-        obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv'⟩ := validateDagStep_sound hndV hDom hInv hStepVal
-        obtain ⟨vEnvF, stF, hEvRest, hRunRest, hInvF⟩ := validateDagSteps_sound hrestV hDom' hInv' hRestVal
-        exact ⟨vEnvF, stF, by simp [evalDagNodes, hEv1, hEvRest],
-          by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind], hInvF⟩
-    | neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
-      unfold validateDagSteps at hVal; dsimp only at hVal
-      cases tasks with
-      | nil => cases hVal
-      | cons task restTasks =>
-        obtain ⟨loc', hStepVal, hRestVal⟩ := except_bind_ok_dag hVal
-        obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv'⟩ := validateDagStep_sound hndV hDom hInv hStepVal
-        obtain ⟨vEnvF, stF, hEvRest, hRunRest, hInvF⟩ := validateDagSteps_sound hrestV hDom' hInv' hRestVal
-        exact ⟨vEnvF, stF, by simp [evalDagNodes, hEv1, hEvRest],
-          by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind], hInvF⟩
+        obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv', hIn1, hOut1⟩ :=
+          validateDagStep_sound hndV hDom hInv hStepVal
+        obtain ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId, hEvRest,
+            hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+          validateDagStepsWithCont_sound hrestV hDom' hInv' hRestVal
+        exact ⟨vEnvF, stF, task :: tsRest, remTasks, nextTaskId, locF,
+          by simp [hTasksR], by simp [hNextId]; omega,
+          by simp [evalDagNodes, hEv1, hEvRest],
+          by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind],
+          hInvF, hFin, hInF.trans hIn1, fun hF => (hOutF hF).trans (hOut1 hF)⟩
     | pePool _ _ _ _ _ _ _ _ _ _ _ =>
-      unfold validateDagSteps at hVal; dsimp only at hVal
+      unfold validateDagStepsWithCont at hVal; dsimp only at hVal
       cases tasks with
       | nil => cases hVal
       | cons task restTasks =>
         obtain ⟨loc', hStepVal, hRestVal⟩ := except_bind_ok_dag hVal
-        obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv'⟩ := validateDagStep_sound hndV hDom hInv hStepVal
-        obtain ⟨vEnvF, stF, hEvRest, hRunRest, hInvF⟩ := validateDagSteps_sound hrestV hDom' hInv' hRestVal
-        exact ⟨vEnvF, stF, by simp [evalDagNodes, hEv1, hEvRest],
-          by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind], hInvF⟩
+        obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv', hIn1, hOut1⟩ :=
+          validateDagStep_sound hndV hDom hInv hStepVal
+        obtain ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId, hEvRest,
+            hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+          validateDagStepsWithCont_sound hrestV hDom' hInv' hRestVal
+        exact ⟨vEnvF, stF, task :: tsRest, remTasks, nextTaskId, locF,
+          by simp [hTasksR], by simp [hNextId]; omega,
+          by simp [evalDagNodes, hEv1, hEvRest],
+          by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind],
+          hInvF, hFin, hInF.trans hIn1, fun hF => (hOutF hF).trans (hOut1 hF)⟩
     | nePool _ _ _ _ _ _ _ _ _ _ _ =>
-      unfold validateDagSteps at hVal; dsimp only at hVal
+      unfold validateDagStepsWithCont at hVal; dsimp only at hVal
       cases tasks with
       | nil => cases hVal
       | cons task restTasks =>
         obtain ⟨loc', hStepVal, hRestVal⟩ := except_bind_ok_dag hVal
-        obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv'⟩ := validateDagStep_sound hndV hDom hInv hStepVal
-        obtain ⟨vEnvF, stF, hEvRest, hRunRest, hInvF⟩ := validateDagSteps_sound hrestV hDom' hInv' hRestVal
-        exact ⟨vEnvF, stF, by simp [evalDagNodes, hEv1, hEvRest],
-          by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind], hInvF⟩
+        obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv', hIn1, hOut1⟩ :=
+          validateDagStep_sound hndV hDom hInv hStepVal
+        obtain ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId, hEvRest,
+            hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+          validateDagStepsWithCont_sound hrestV hDom' hInv' hRestVal
+        exact ⟨vEnvF, stF, task :: tsRest, remTasks, nextTaskId, locF,
+          by simp [hTasksR], by simp [hNextId]; omega,
+          by simp [evalDagNodes, hEv1, hEvRest],
+          by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind],
+          hInvF, hFin, hInF.trans hIn1, fun hF => (hOutF hF).trans (hOut1 hF)⟩
+
+private theorem validateDagSteps_sound
+    {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
+    {totalTasks : Nat} {lastUse : ValueId → Nat}
+    {nodeIdx taskId : Nat} {sEnv sEnvOut : List (ValueId × TensorDims)} {vEnv : DagEnv}
+    {nodes : List DagAneNode} {tasks : List DecodedTask}
+    {loc locFinal : LiveLocMap} {st : ProgState}
+    (hNodesV : DagNodesValid sEnv nodes sEnvOut)
+    (hDom : ∀ k, (lookupDagVal vEnv k).isSome = (lookupShape sEnv k).isSome)
+    (hInv : LiveStateMatch out0 vEnv loc st)
+    (hVal : validateDagSteps hwx info out0 totalTasks lastUse nodeIdx taskId nodes tasks loc = .ok locFinal) :
+    ∃ vEnvFinal stFinal, evalDagNodes vEnv nodes = some vEnvFinal ∧
+      Machine.runTasksFrom hwx info totalTasks taskId tasks st = .ok stFinal ∧
+      LiveStateMatch out0 vEnvFinal locFinal stFinal := by
+  unfold validateDagSteps at hVal
+  obtain ⟨vEnvF, stF, tsConsumed, remTasks, _, locF, hTasks, _, hEv, hRun, hInvF, hFin, _, _⟩ :=
+    validateDagStepsWithCont_sound hNodesV hDom hInv hVal
+  cases remTasks with
+  | nil =>
+    cases hFin
+    rw [List.append_nil] at hTasks
+    subst hTasks
+    exact ⟨vEnvF, stF, hEv, hRun, hInvF⟩
+  | cons _ _ => cases hFin
 
 -- ============================================================================
 -- 4. Initial Input State, `validateDagHwx_sound`, and End-to-End `S_c2_dag`
@@ -4073,6 +4925,356 @@ theorem validateDagHwx_strict_extract
   | some _ => simp [DagAneProgram, hExt]
 
 -- ============================================================================
+-- 4b. Multi-Output Packed Surface Soundness (`validatePackedOutputs_sound`, `validateMultiDagHwx_sound`)
+-- ============================================================================
+
+theorem surfSpan_dvd_64 (d : TensorDims) : surfSpan d % 64 = 0 := by
+  have hr : surfRow d % 64 = 0 := alignUp64_dvd _
+  have hp : surfPlane d % 64 = 0 := by unfold surfPlane; rw [Nat.mul_mod, hr]; simp
+  unfold surfSpan; rw [Nat.mul_mod, hp]; simp
+
+theorem packedOutOffset_dvd_64 (outs : Array DagAneOutput) (oi : Nat) :
+    packedOutOffset outs oi % 64 = 0 := by
+  have hGo : ∀ (rem j acc : Nat), rem = min oi outs.size - j → acc % 64 = 0 →
+      packedOutOffset.go outs oi j acc % 64 = 0 := by
+    intro rem
+    induction rem with
+    | zero =>
+      intro j acc hrem hacc
+      unfold packedOutOffset.go
+      have hNotLt : ¬ j < min oi outs.size := by omega
+      simp only [hNotLt, ↓reduceDIte]
+      exact hacc
+    | succ r ih =>
+      intro j acc hrem hacc
+      unfold packedOutOffset.go
+      have hLt : j < min oi outs.size := by omega
+      simp only [hLt, ↓reduceDIte]
+      have hSp : surfSpan outs[j].dims % 64 = 0 := surfSpan_dvd_64 _
+      exact ih (j + 1) (acc + surfSpan outs[j].dims) (by omega) (by omega)
+  exact hGo (min oi outs.size) 0 0 (by omega) rfl
+
+theorem packedOutOffset_zero (outs : Array DagAneOutput) :
+    packedOutOffset outs 0 = 0 := by
+  unfold packedOutOffset packedOutOffset.go
+  simp
+
+theorem elemAt_zero_eq_elem (d : TensorDims) (y : Surface UInt16)
+    (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w) :
+    elemAt d 0 y ch r col = elem d y ch r col := by
+  unfold elemAt elem; simp
+
+/-- Every already-packed logical output `j < oi` lives at `outputSurfRegionAt out0 d slotOff`
+    in `st` and is recorded in `packedSlots`. -/
+def PackedSlotsMatch (out0 : ValidatedSurface) (allOuts : Array DagAneOutput)
+    (vEnv : DagEnv) (st : ProgState) (oi : Nat)
+    (packedSlots : List (MemRegion × TensorDims)) : Prop :=
+  ∀ j (hj : j < oi) (hjSz : j < allOuts.size),
+    let spec := allOuts[j]
+    let expReg := outputSurfRegionAt out0 spec.dims (packedOutOffset allOuts j)
+    (expReg, spec.dims) ∈ packedSlots ∧
+    RegionValid expReg spec.dims ∧
+    ∃ t : Tensor UInt16 spec.dims,
+      lookupDagVal vEnv spec.id = some ⟨spec.dims, t⟩ ∧
+      RegionMatches st expReg spec.dims t
+
+/-- Soundness of trailing packed multi-output stores (`validatePackedOutputs`). -/
+theorem validatePackedOutputs_sound
+    {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
+    {totalTasks : Nat} {allOuts : Array DagAneOutput} {vEnv : DagEnv} :
+    ∀ {oi taskId : Nat} {remOuts : List DagAneOutput} {tasks : List DecodedTask}
+      {loc : LiveLocMap} {packedSlots : List (MemRegion × TensorDims)} {st : ProgState}
+      (_hLen : oi + remOuts.length = allOuts.size),
+      (∀ k (hk : k < remOuts.length), remOuts[k] = allOuts[oi + k]'(by omega)) →
+      LiveStateMatch out0 vEnv loc st →
+      PackedSlotsMatch out0 allOuts vEnv st oi packedSlots →
+      validatePackedOutputs info out0 allOuts oi remOuts taskId tasks loc packedSlots = .ok () →
+      ∃ stFinal y,
+        Machine.runTasksFrom hwx info totalTasks taskId tasks st = .ok stFinal ∧
+        stFinal.outputs = #[(out0, y)] ∧
+        ∀ (idx : Fin allOuts.size),
+          ∃ t : Tensor UInt16 allOuts[idx].dims,
+            lookupDagVal vEnv allOuts[idx].id = some ⟨allOuts[idx].dims, t⟩ ∧
+            RegionMatches stFinal
+              (outputSurfRegionAt out0 allOuts[idx].dims (packedOutOffset allOuts idx.val))
+              allOuts[idx].dims t
+  | oi, taskId, [], tasks, loc, packedSlots, st, hLen, _, hInv, hPacked, hVal => by
+    unfold validatePackedOutputs at hVal
+    have hEmpty := guardOk_ok_dag hVal
+    cases tasks with
+    | cons _ _ => simp at hEmpty
+    | nil =>
+      rcases hInv.1 with ⟨y, hy⟩
+      have hOiEq : oi = allOuts.size := by simp at hLen; exact hLen
+      refine ⟨st, y, rfl, hy, fun idx => ?_⟩
+      obtain ⟨_, _, t, hLu, hM⟩ := hPacked idx.val (hOiEq ▸ idx.isLt) idx.isLt
+      exact ⟨t, hLu, hM⟩
+  | oi, taskId, outSpec :: restOuts, tasks, loc, packedSlots, st, hLen, hIdxEq, hInv, hPacked, hVal => by
+    unfold validatePackedOutputs at hVal
+    obtain ⟨⟨curReg, curDims, curNorm⟩, hLocOut, hVal1⟩ := except_bind_ok_dag hVal
+    have hLocOut := requireSome_ok_dag hLocOut; dsimp only at hVal1
+    obtain ⟨_, hDimsEq, hVal2⟩ := except_bind_ok_dag hVal1
+    have hDimsEq : curDims = outSpec.dims := of_decide_eq_true (guardOk_ok_dag hDimsEq)
+    rcases hDimsEq.symm with rfl
+    have hOiLt : oi < allOuts.size := by simp at hLen; omega
+    have hSpecEq : outSpec = allOuts[oi] := by
+      have h0 := hIdxEq 0 (by simp)
+      simpa using h0
+    have ⟨hCurV, tOut, htOutLu, hCurM, hCurN⟩ :=
+      hInv.2 outSpec.id curReg outSpec.dims curNorm (lookupLoc_mem hLocOut)
+    let slotOff := packedOutOffset allOuts oi
+    let expReg := outputSurfRegionAt out0 outSpec.dims slotOff
+    have hExpV : RegionValid expReg outSpec.dims := by
+      have hr64 : surfRow outSpec.dims % 64 = 0 := alignUp64_dvd _
+      have hp64 : surfPlane outSpec.dims % 64 = 0 := by unfold surfPlane; rw [Nat.mul_mod, hr64]; simp
+      exact ⟨hCurV.1, hCurV.2.1, hCurV.2.2.1,
+        ⟨packedOutOffset_dvd_64 allOuts oi, hr64, hp64, alignUp64_ge _, Nat.le_refl _⟩⟩
+    have hLenRest : oi + 1 + restOuts.length = allOuts.size := by simp at hLen; omega
+    have hIdxRest : ∀ k (hk : k < restOuts.length), restOuts[k] = allOuts[oi + 1 + k]'(by omega) := by
+      intro k hk
+      have hk1 := hIdxEq (k + 1) (by simp; omega)
+      have hAdd : oi + (k + 1) = oi + 1 + k := by omega
+      simpa [hAdd] using hk1
+    let stillNeeded := restOuts.any (·.id == outSpec.id)
+    let loc' := if stillNeeded then loc else loc.filter fun e => e.1 != outSpec.id
+    have hLoc'Sub : ∀ e ∈ loc', e ∈ loc := by
+      intro e he
+      dsimp only [loc'] at he
+      split at he
+      · exact he
+      · exact (List.mem_filter.mp he).1
+    by_cases hDirect : memRegionEquiv outSpec.dims curReg expReg = true
+    · simp only [expReg, slotOff] at hDirect
+      simp only [hDirect, ↓reduceIte] at hVal2
+      obtain ⟨_, _, hRestVal⟩ := except_bind_ok_dag hVal2
+      have hInv' : LiveStateMatch out0 vEnv loc' st :=
+        ⟨hInv.1, fun v r d n hm => hInv.2 v r d n (hLoc'Sub _ hm)⟩
+      have hPacked' : PackedSlotsMatch out0 allOuts vEnv st (oi + 1) ((expReg, outSpec.dims) :: packedSlots) := by
+        intro j hj hjSz
+        by_cases hjeq : j = oi
+        · subst hjeq
+          rw [← hSpecEq]
+          exact ⟨List.mem_cons_self .., hExpV, tOut, htOutLu,
+            memRegionEquiv_regionMatches (memRegionEquiv_symm hDirect) hCurM⟩
+        · obtain ⟨hMem, hV, tj, hLu, hM⟩ := hPacked j (by omega) hjSz
+          exact ⟨List.mem_cons_of_mem _ hMem, hV, tj, hLu, hM⟩
+      exact validatePackedOutputs_sound hLenRest hIdxRest hInv' hPacked' hRestVal
+    · simp only [expReg, slotOff] at hDirect
+      simp only [hDirect, Bool.false_eq_true, ↓reduceIte] at hVal2
+      obtain ⟨_, hNormOk, hVal3⟩ := except_bind_ok_dag hVal2; have hNormOk := guardOk_ok_dag hNormOk
+      cases tasks with
+      | nil => cases hVal3
+      | cons task restTasks =>
+        obtain ⟨⟨dst, stages⟩, hViewCopy, hVal4⟩ := except_bind_ok_dag hVal3; dsimp only at hVal4
+        obtain ⟨_, hDstEq, hVal5⟩ := except_bind_ok_dag hVal4; have hDstEq := guardOk_ok_dag hDstEq
+        obtain ⟨_, hDisjAll, hVal6⟩ := except_bind_ok_dag hVal5
+        obtain ⟨_, hStageAll, hRestVal⟩ := except_bind_ok_dag hVal6
+        obtain ⟨hDstV, st1, hStep1, hOuts1, hDstM1, _, hFrame1⟩ :=
+          validateDagViewCopy_sound (hwx := hwx) (totalTasks := totalTasks)
+            ⟨hCurV.1, hCurV.2.1, hCurV.2.2.1⟩ (hCurN hNormOk) hInv.1 hCurM hViewCopy
+        let packedLoc : LiveLocMap := packedSlots.map fun (r, pd) => (0, r, pd, true)
+        have hInv1 : LiveStateMatch out0 vEnv loc' st1 := by
+          refine ⟨hOuts1, fun v r d n hm => ?_⟩
+          have hmLoc := hLoc'Sub _ hm
+          have ⟨hrv, tv, htvLu, hrm, hrn⟩ := hInv.2 v r d n hmLoc
+          have hInAll : (v, r, d, n) ∈ packedLoc ++ loc := List.mem_append_right _ hmLoc
+          exact ⟨hrv, tv, htvLu,
+            hFrame1 r d tv hrv hrm (checkDisjointAll_elim hDisjAll v r d n hInAll)
+              (checkStageDisjointAll_elim hStageAll v r d n hmLoc), hrn⟩
+        have hPacked1 : PackedSlotsMatch out0 allOuts vEnv st1 (oi + 1) ((expReg, outSpec.dims) :: packedSlots) := by
+          intro j hj hjSz
+          by_cases hjeq : j = oi
+          · subst hjeq
+            rw [← hSpecEq]
+            exact ⟨List.mem_cons_self .., hExpV, tOut, htOutLu,
+              memRegionEquiv_regionMatches (memRegionEquiv_symm hDstEq) hDstM1⟩
+          · obtain ⟨hMem, hV, tj, hLu, hM⟩ := hPacked j (by omega) hjSz
+            have hInPacked : (0, outputSurfRegionAt out0 allOuts[j].dims (packedOutOffset allOuts j),
+                allOuts[j].dims, true) ∈ packedLoc :=
+              List.mem_map.mpr ⟨_, hMem, rfl⟩
+            have hInAll := List.mem_append_left loc hInPacked
+            have hNotL2 : (outputSurfRegionAt out0 allOuts[j].dims (packedOutOffset allOuts j)).target ≠ .l2 := by
+              simp [outputSurfRegionAt]
+            exact ⟨List.mem_cons_of_mem _ hMem, hV, tj, hLu,
+              hFrame1 _ _ tj hV hM (checkDisjointAll_elim hDisjAll _ _ _ _ hInAll)
+                (fun hL2 => absurd hL2 hNotL2)⟩
+        obtain ⟨stFinal, y, hRunRest, hyEq, hOutAll⟩ :=
+          validatePackedOutputs_sound hLenRest hIdxRest hInv1 hPacked1 hRestVal
+        exact ⟨stFinal, y,
+          by simp only [Machine.runTasksFrom, hStep1, bind, Except.bind]; exact hRunRest,
+          hyEq, hOutAll⟩
+
+private theorem initMultiDagEnv_dom (desc : MultiDagAneDesc) (xs : desc.Inputs) (k : ValueId) :
+    (lookupDagVal (initMultiDagEnv desc xs) k).isSome =
+    (lookupShape (dagInputShapeEnv desc.inputs.toList) k).isSome := by
+  have hAux : ∀ {n : Nat} (f : Fin n → DagAneInput) (g : (i : Fin n) → Tensor UInt16 (f i).dims),
+      (lookupDagVal (List.ofFn fun i : Fin n => ((f i).id, (⟨(f i).dims, g i⟩ : DagVal))) k).isSome =
+      (lookupShape (dagInputShapeEnv (List.ofFn f)) k).isSome := by
+    intro n; induction n with
+    | zero => intro _ _; simp [List.ofFn, lookupDagVal, dagInputShapeEnv, lookupShape]
+    | succ _ ih =>
+      intro f g; rw [List.ofFn_succ, List.ofFn_succ, dagInputShapeEnv, lookupDagVal, lookupShape]
+      by_cases hEq : (f 0).id == k
+      · simp [hEq]
+      · simp only [hEq, Bool.false_eq_true, ↓reduceIte]; exact ih (fun i => f i.succ) (fun i => g i.succ)
+  have hToList : desc.inputs.toList = List.ofFn (fun i : Fin desc.inputs.size => desc.inputs[i]) := by
+    apply List.ext_getElem <;> simp
+  rw [hToList]; exact hAux (fun i => desc.inputs[i]) xs
+
+/-- Reusable Translation Validator soundness theorem for multi-output (`K ≥ 1`) unstripped DAGs
+    (`validateMultiDagHwx`), supporting SOK channel-split dense convs, `cSlice`/`cConcat`, and
+    ABI v3 packed multi-output surfaces. -/
+theorem validateMultiDagHwx_sound
+    (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo) (strict : Bool := false)
+    (desc : MultiDagAneDesc)
+    (hDesc : extractMultiDagAne? prog = some desc)
+    (hVal : validateMultiDagHwx prog hwx info strict = .ok ())
+    (xs : desc.Inputs) :
+    ∃ y, Machine.runProgram hwx info (desc.inputSurfaces xs) = .ok #[y] ∧
+      ∀ (oi : Fin desc.outputs.size)
+        (ch : Fin desc.outputs[oi].dims.c) (r : Fin desc.outputs[oi].dims.h)
+        (col : Fin desc.outputs[oi].dims.w),
+        elemAt desc.outputs[oi].dims (packedOutOffset desc.outputs oi.val) y ch r col =
+          some (desc.eval (extractMultiDagAne_valid hDesc) xs oi ch r col) := by
+  have hValid := extractMultiDagAne_valid hDesc
+  unfold validateMultiDagHwx at hVal; rw [hDesc] at hVal
+  obtain ⟨text, hSlice, hVal⟩ := except_bind_ok_dag hVal
+  obtain ⟨tasks, hDecode, hVal⟩ := except_bind_ok_dag hVal
+  obtain ⟨_, hTGe, hVal⟩ := except_bind_ok_dag hVal; have hTGe : 1 ≤ tasks.size := by simpa using guardOk_ok_dag hTGe
+  obtain ⟨_, hInSz, hVal⟩ := except_bind_ok_dag hVal; have hInSz := beq_iff_eq.mp (guardOk_ok_dag hInSz)
+  obtain ⟨_, hOutSz, hVal⟩ := except_bind_ok_dag hVal; have hOutSz := beq_iff_eq.mp (guardOk_ok_dag hOutSz)
+  obtain ⟨_, hInNdB, hVal⟩ := except_bind_ok_dag hVal; have hInNdB := guardOk_ok_dag hInNdB
+  obtain ⟨_, hOutNdB, hVal⟩ := except_bind_ok_dag hVal; have hOutNdB := guardOk_ok_dag hOutNdB
+  obtain ⟨out0, hOut0, hVal⟩ := except_bind_ok_dag hVal; have hOut0 := requireSome_ok_dag hOut0
+  have hAfterSpan :
+      (do
+        let loc0 ← initDagLoc (info.surfaces.filter (fun s : ValidatedSurface => s.direction == SurfaceDirection.input)).toList desc.inputs.toList
+        let lastUse := lastUseOfMulti desc.nodes.toList desc.outputs desc.nodes.size
+        validateDagStepsWithCont hwx info out0 tasks.size lastUse
+          (fun tid remTasks locF =>
+            validatePackedOutputs info out0 desc.outputs 0 desc.outputs.toList tid remTasks locF [])
+          0 0 desc.nodes.toList tasks.toList loc0) = .ok () := by
+    dsimp only at hVal
+    split at hVal
+    · obtain ⟨_, _, hRest⟩ := except_bind_ok_dag hVal; exact hRest
+    · obtain ⟨_, _, hRest⟩ := except_bind_ok_dag hVal; exact hRest
+  obtain ⟨loc0, hLoc0, hSteps⟩ := except_bind_ok_dag hAfterSpan
+  have hOutsEq : info.surfaces.filter (·.direction == .output) = #[out0] := by
+    cases h : info.surfaces.filter (·.direction == .output) with
+    | mk l => cases l with
+      | nil => rw [h] at hOutSz; simp at hOutSz
+      | cons a t => cases t with
+        | nil => rw [h] at hOut0; simp at hOut0; subst hOut0; rfl
+        | cons _ _ => rw [h] at hOutSz; simp at hOutSz
+  have ⟨hSpans, hLoc0Mem⟩ := initDagLoc_props hLoc0
+  have hInNdList : ((info.surfaces.filter (·.direction == .input)).toList.map (·.sect.addr)).Nodup := by
+    simpa using of_decide_eq_true hInNdB
+  have hSurfToList : (desc.inputSurfaces xs).toList =
+      List.ofFn (fun i : Fin desc.inputs.size => surfaceOf desc.inputs[i].dims (xs i)) := by
+    apply List.ext_getElem <;> simp [MultiDagAneDesc.inputSurfaces]
+  have hInpToList : desc.inputs.toList = List.ofFn (fun i : Fin desc.inputs.size => desc.inputs[i]) := by
+    apply List.ext_getElem <;> simp
+  have hAllSurfSize : ((info.surfaces.filter (·.direction == .input)).zip (desc.inputSurfaces xs)).all
+      (fun p => p.2.size == p.1.span.toNat / 2) = true := by
+    rw [Array.all_eq_true]; intro idx hidx
+    have hidx1 : idx < (info.surfaces.filter (·.direction == .input)).size := by simp at hidx; omega
+    have hidx2 : idx < desc.inputs.size := by omega
+    have hMem : ((info.surfaces.filter (·.direction == .input))[idx], desc.inputs[idx]) ∈
+        (info.surfaces.filter (·.direction == .input)).toList.zip desc.inputs.toList := by
+      have hlenZ : idx < ((info.surfaces.filter (·.direction == .input)).toList.zip desc.inputs.toList).length := by
+        rw [List.length_zip, Array.length_toList, Array.length_toList]; omega
+      have hGet : ((info.surfaces.filter (·.direction == .input)).toList.zip desc.inputs.toList)[idx]'hlenZ =
+          ((info.surfaces.filter (·.direction == .input))[idx], desc.inputs[idx]) := by
+        rw [List.getElem_zip]; rfl
+      rw [← hGet]; exact List.getElem_mem hlenZ
+    have hSp := hSpans _ _ hMem
+    simp [MultiDagAneDesc.inputSurfaces, surfaceOf, hSp]
+  let st0 : ProgState := {
+    inputs := (info.surfaces.filter (·.direction == .input)).zip (desc.inputSurfaces xs)
+    outputs := (info.surfaces.filter (·.direction == .output)).map fun s => (s, Array.replicate (s.span.toNat / 2) none)
+    l2 := #[], scratch := #[]
+  }
+  rcases hValid with ⟨hI1, hI3, hN1, hO1, hIdNd, hInPos, envFinal, hNodesV, hOutsSpec⟩
+  have hInv0 : LiveStateMatch out0 (initMultiDagEnv desc xs) loc0 st0 := by
+    refine ⟨⟨Array.replicate (out0.span.toNat / 2) none, by simp [st0, hOutsEq]⟩, ?_⟩
+    intro v reg d normed hm
+    obtain ⟨s, hsMem, rfl, rfl⟩ := hLoc0Mem v reg d normed hm
+    rw [hInpToList] at hsMem
+    obtain ⟨i, hd, hid, hSurfMem, hEnvMem⟩ :=
+      mem_zip_ofFn_find (info.surfaces.filter (·.direction == .input)).toList
+        (fun j => desc.inputs[j]) xs (by rw [Array.length_toList]; exact hInSz) hsMem
+    have hPosI := hInPos desc.inputs[i] (List.mem_iff_getElem.mpr ⟨i.val, by simp, rfl⟩)
+    subst hd; subst hid
+    have hEnvNd : ((initMultiDagEnv desc xs).map Prod.fst).Nodup := by
+      have hmap : (initMultiDagEnv desc xs).map Prod.fst = desc.inputs.toList.map (·.id) := by
+        apply List.ext_getElem <;> simp [initMultiDagEnv]
+      rw [hmap]; exact hIdNd
+    have hReadBuf : st0.readBuf (.inputSurf s.sect.addr s.span.toNat) =
+        .ok (surfaceOf desc.inputs[i].dims (xs i)) := by
+      have hZip : ((info.surfaces.filter (·.direction == .input)).zip (desc.inputSurfaces xs)).toList =
+          (info.surfaces.filter (·.direction == .input)).toList.zip (desc.inputSurfaces xs).toList := by
+        apply List.ext_getElem <;> simp
+      have hFind : ∀ {α : Type} (a : Array α) (p : α → Bool), a.find? p = a.toList.find? p := fun a p => by
+        cases a; simp
+      dsimp only [ProgState.readBuf, st0]
+      rw [hFind, hZip, hSurfToList, find_zip_nodup (f := fun s : ValidatedSurface => s.sect.addr) hInNdList hSurfMem]
+    exact ⟨⟨hPosI.1, hPosI.2.1, hPosI.2.2, inputSurfRegion_stridesOk s desc.inputs[i].dims⟩,
+      xs i, lookupDagVal_of_mem_nodup hEnvNd hEnvMem,
+      ⟨surfaceOf desc.inputs[i].dims (xs i), hReadBuf,
+        fun ch r col => surfaceOf_getD_inputPort desc.inputs[i].dims (xs i) ch r col⟩,
+      fun hc => by cases hc⟩
+  obtain ⟨vEnvMid, stMid, tsCompute, remTasks, afterComputeId, locMid,
+      hTasksSplit, hAfterComputeId, hEvNodes, hRunCompute, hInvMid, hPackVal, _, _⟩ :=
+    validateDagStepsWithCont_sound hNodesV (initMultiDagEnv_dom desc xs) hInv0 hSteps
+  obtain ⟨stFinal, y, hRunPack, hyEq, hOutAll⟩ :=
+    validatePackedOutputs_sound
+      (by simp) (fun k hk => by simp) hInvMid (fun _ hj _ => by omega) hPackVal
+  have hRunAll : Machine.runTasksFrom hwx info tasks.size 0 tasks.toList st0 = .ok stFinal := by
+    rw [hTasksSplit, runTasksFrom_append_dag, hRunCompute]
+    simp only [bind, Except.bind]
+    have hIdEq : 0 + tsCompute.length = afterComputeId := hAfterComputeId.symm
+    rw [hIdEq]
+    exact hRunPack
+  refine ⟨y, ?_, fun oi ch r col => ?_⟩
+  · unfold Machine.runProgram
+    have hInSurfSz : (desc.inputSurfaces xs).size = (info.surfaces.filter (·.direction == .input)).size := by
+      simp [MultiDagAneDesc.inputSurfaces, hInSz]
+    simp only [hSlice, hDecode, show ¬(tasks.size < 1) by omega, hInNdB, hOutNdB, hInSurfSz,
+      hAllSurfSize, bne_self_eq_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      bind, Except.bind, pure, Except.pure]
+    change (Machine.runTasksFrom hwx info tasks.size 0 tasks.toList st0 >>=
+      fun stF => pure (stF.outputs.map Prod.snd)) = .ok #[y]
+    rw [hRunAll]; simp [hyEq, bind, Except.bind, pure, Except.pure]
+  · obtain ⟨tOut, htOutLu, ⟨bufOut, hReadOut, hElemOut⟩⟩ := hOutAll oi
+    simp only [outputSurfRegionAt, ProgState.readBuf, hyEq, beq_self_eq_true, Array.find?_singleton,
+      ↓reduceIte, Except.ok.injEq] at hReadOut; subst hReadOut
+    have hEvalEq : desc.evalTensor xs oi = some tOut := by
+      unfold MultiDagAneDesc.evalTensor
+      rw [hEvNodes]
+      dsimp only
+      rw [htOutLu]
+      simp
+    have hEvalGet : desc.eval (extractMultiDagAne_valid hDesc) xs oi = tOut := by
+      unfold MultiDagAneDesc.eval; simp [hEvalEq]
+    rw [hEvalGet]
+    have hOffEq : (outputSurfRegionAt out0 desc.outputs[oi].dims (packedOutOffset desc.outputs oi.val)).port.offset
+        ch.val r.val col.val =
+        packedOutOffset desc.outputs oi.val + surfOffset desc.outputs[oi].dims ch.val r.val col.val := by
+      simp only [outputSurfRegionAt, MemPort.offset, surfOffset]; omega
+    unfold elemAt; rw [← hOffEq]; exact hElemOut ch r col
+
+/-- When `validateMultiDagHwx` succeeds with `strict = true`, `prog` is guaranteed to be a
+    `MultiDagAneProgram`. -/
+theorem validateMultiDagHwx_strict_extract
+    {prog : AneProgram} {hwx : ByteArray} {info : HwxInfo}
+    (hVal : validateMultiDagHwx prog hwx info true = .ok ()) :
+    MultiDagAneProgram prog := by
+  unfold validateMultiDagHwx at hVal
+  cases hExt : extractMultiDagAne? prog with
+  | none => simp [hExt] at hVal
+  | some _ => simp [MultiDagAneProgram, hExt]
+
+-- ============================================================================
 -- 5. `compileAneProgram` Validation Gate & End-to-End `S_c2_dag`
 -- ============================================================================
 
@@ -4086,10 +5288,16 @@ private theorem finalizeAneCompile_dag_sound
   have hAfter :
       (do
         if c.verifySummary.total == aneIn.graph.nodes.size then
-          validateDagHwx aneIn c.hwx c.info false
+          if aneIn.donations.isEmpty then
+            validateDagHwx aneIn c.hwx c.info false
+          else
+            validateMultiDagHwx aneIn c.hwx c.info false
         else if a.stripAxis == 2 && a.stripCount > 1 &&
                 c.verifySummary.total == a.stripCount * aneIn.graph.nodes.size then
-          Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn a c.hwx c.info false
+          if aneIn.donations.isEmpty then
+            Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn a c.hwx c.info false
+          else
+            Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn a c.hwx c.info false
         pure (a, c)) = .ok (aneOut, cm) := by
     by_cases h1 : (c.verifySummary.total == 1) = true
     · simp only [h1, ↓reduceIte] at h
@@ -4100,14 +5308,63 @@ private theorem finalizeAneCompile_dag_sound
       exact h
   have hPairEq : a = aneOut ∧ c = cm := by
     split at hAfter
-    · obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩
+    · split at hAfter <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩)
     · split at hAfter
-      · obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩
+      · split at hAfter <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩)
       · cases hAfter; exact ⟨rfl, rfl⟩
   rcases hPairEq with ⟨rfl, rfl⟩
   have hCond : (c.verifySummary.total == aneIn.graph.nodes.size) = true := by
     simp [htot]
   simp only [hCond, ↓reduceIte] at hAfter
+  cases hDon : aneIn.donations.isEmpty with
+  | true =>
+    simp only [hDon, ↓reduceIte] at hAfter
+    obtain ⟨_, hVal, hPure⟩ := except_bind_ok_dag hAfter
+    cases hPure
+    exact hVal
+  | false =>
+    unfold validateDagHwx extractDagAne?
+    simp [hDon]
+
+private theorem finalizeAneCompile_multi_dag_nonStrict_sound
+    {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
+    (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm))
+    (hDon : aneIn.donations.isEmpty = false)
+    (htot : cm.verifySummary.total = aneIn.graph.nodes.size) :
+    validateMultiDagHwx aneIn cm.hwx cm.info false = .ok () := by
+  unfold finalizeAneCompile at h
+  simp only [Bool.false_eq_true, ↓reduceIte] at h
+  have hAfter :
+      (do
+        if c.verifySummary.total == aneIn.graph.nodes.size then
+          if aneIn.donations.isEmpty then
+            validateDagHwx aneIn c.hwx c.info false
+          else
+            validateMultiDagHwx aneIn c.hwx c.info false
+        else if a.stripAxis == 2 && a.stripCount > 1 &&
+                c.verifySummary.total == a.stripCount * aneIn.graph.nodes.size then
+          if aneIn.donations.isEmpty then
+            Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn a c.hwx c.info false
+          else
+            Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn a c.hwx c.info false
+        pure (a, c)) = .ok (aneOut, cm) := by
+    by_cases h1 : (c.verifySummary.total == 1) = true
+    · simp only [h1, ↓reduceIte] at h
+      obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+      obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+      exact h
+    · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
+      exact h
+  have hPairEq : a = aneOut ∧ c = cm := by
+    split at hAfter
+    · split at hAfter <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩)
+    · split at hAfter
+      · split at hAfter <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩)
+      · cases hAfter; exact ⟨rfl, rfl⟩
+  rcases hPairEq with ⟨rfl, rfl⟩
+  have hCond : (c.verifySummary.total == aneIn.graph.nodes.size) = true := by
+    simp [htot]
+  simp only [hCond, hDon, Bool.false_eq_true, ↓reduceIte] at hAfter
   obtain ⟨_, hVal, hPure⟩ := except_bind_ok_dag hAfter
   cases hPure
   exact hVal
@@ -4137,6 +5394,38 @@ theorem compileAneProgram_dag_validated
     repeat
       first
         | exact finalizeAneCompile_dag_sound h htot
+        | (cases h; exact finalizeAneCompile_dag_sound ‹_› htot)
+        | (obtain ⟨_, _, h⟩ := except_bind_ok_dag h)
+        | split at h
+
+/-- Every unstripped donated `.ok (aneOut, cm)` returned by `compileAneProgram aneIn`
+    (`aneIn.donations.isEmpty = false`, `cm.verifySummary.total = aneIn.graph.nodes.size`)
+    has passed `validateMultiDagHwx`. -/
+theorem compileAneProgram_multi_dag_nonStrict_validated
+    (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
+    (aneOut : AneProgram) (cm : CompiledMachineProgram)
+    (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm))
+    (hDon : aneIn.donations.isEmpty = false)
+    (htot : cm.verifySummary.total = aneIn.graph.nodes.size) :
+    validateMultiDagHwx aneIn cm.hwx cm.info false = .ok () := by
+  unfold compileAneProgram at h
+  obtain ⟨aneSplit, _, h⟩ := except_bind_ok_dag h
+  cases stripMode with
+  | off =>
+    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+    exact finalizeAneCompile_multi_dag_nonStrict_sound h hDon htot
+  | fixed hOut =>
+    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+    exact finalizeAneCompile_multi_dag_nonStrict_sound h hDon htot
+  | auto =>
+    dsimp only at h
+    repeat
+      first
+        | exact finalizeAneCompile_multi_dag_nonStrict_sound h hDon htot
+        | (cases h; exact finalizeAneCompile_multi_dag_nonStrict_sound ‹_› hDon htot)
         | (obtain ⟨_, _, h⟩ := except_bind_ok_dag h)
         | split at h
 

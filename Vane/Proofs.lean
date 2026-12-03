@@ -23,4 +23,6 @@ import Vane.Proofs.V2.BackendDag
 import Vane.Proofs.V2.CoreToHwx
 import Vane.Proofs.V2.ConcurrentSync
 import Vane.Proofs.V2.MachineFootprint
+import Vane.Proofs.V2.DonatedConcurrent
+import Vane.Proofs.V2.BackendWStripDag
 import Vane.Proofs.V2.BackendStripDag

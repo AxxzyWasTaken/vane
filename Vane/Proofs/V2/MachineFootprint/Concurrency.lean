@@ -56,8 +56,8 @@ private theorem l2_disjoint_of_not_conflict
       omega
     have hWrite : a.isWrite = true ∨ b.isWrite = true := by
       rcases hW with rfl | rfl
-      · exact Or.inl (by rcases haW with h | h; exact absurd h (by decide); exact h)
-      · exact Or.inr (by rcases hbW with h | h; exact absurd h (by decide); exact h)
+      · exact Or.inl (haW.resolve_left (by decide))
+      · exact Or.inr (hbW.resolve_left (by decide))
     exact hNoConf (Or.inr ⟨hne, Or.inl ⟨ht1, ht2, a, haMem, b, hbMem, haT, hbT, hWrite, hOv⟩⟩)
 
 private theorem dram_disjoint_of_not_conflict
@@ -87,8 +87,8 @@ private theorem dram_disjoint_of_not_conflict
       omega
     have hWrite : a.isWrite = true ∨ b.isWrite = true := by
       rcases hW with rfl | rfl
-      · exact Or.inl (by rcases haW with h | h; exact absurd h (by decide); exact h)
-      · exact Or.inr (by rcases hbW with h | h; exact absurd h (by decide); exact h)
+      · exact Or.inl haW
+      · exact Or.inr hbW
     exact hNoConf (Or.inr ⟨hne, Or.inr ⟨ht1, ht2, a, haMem, b, hbMem, haOp, hbOp, hResEq, hWrite, hOv⟩⟩)
 
 /-- Helper action descriptors to factor the 4×4 distinct-task commutativity proof cleanly!
