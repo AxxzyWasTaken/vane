@@ -1746,10 +1746,16 @@ private theorem finalizeAneCompile_cm_eq
             throw s!"strict-verified: unsupported strip/task configuration (stripAxis={a.stripAxis}, stripCount={a.stripCount}, total={c.verifySummary.total}, nodes={aneIn.graph.nodes.size})"
         else
           if c.verifySummary.total == aneIn.graph.nodes.size then
-            Vane.Backend.ValidateDag.validateDagHwx aneIn c.hwx c.info false
+            if aneIn.donations.isEmpty then
+              Vane.Backend.ValidateDag.validateDagHwx aneIn c.hwx c.info false
+            else
+              Vane.Backend.ValidateDag.validateMultiDagHwx aneIn c.hwx c.info false
           else if a.stripAxis == 2 && a.stripCount > 1 &&
                   c.verifySummary.total == a.stripCount * aneIn.graph.nodes.size then
-            Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn a c.hwx c.info false
+            if aneIn.donations.isEmpty then
+              Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn a c.hwx c.info false
+            else
+              Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn a c.hwx c.info false
         pure (a, c)) = k →
       k = .ok (aneOut, cm) → cm = c := by
     intro _ hEq hOk
@@ -1768,9 +1774,9 @@ private theorem finalizeAneCompile_cm_eq
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte] at hOk
       split at hOk
-      · obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl
+      · split at hOk <;> (obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl)
       · split at hOk
-        · obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl
+        · split at hOk <;> (obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl)
         · cases hOk; rfl
   by_cases h1 : (c.verifySummary.total == 1) = true
   · simp only [h1, ↓reduceIte] at h
@@ -1862,7 +1868,7 @@ private theorem compileAneProgram_verified
                         · split at hf
                           · cases hf
                           · cases hf; exact hPa
-                        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hf)
+                        · cases hf)
                   (fun _ a b hPa hf => by
                     split at hf
                     · cases hf; exact hPa
@@ -1872,12 +1878,16 @@ private theorem compileAneProgram_verified
                         · split at hf
                           · cases hf; exact hPa
                           · cases hf
-                        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hf)
+                        · cases hf; exact hPa)
                   _ _ (fun _ hc => by cases hc) hLoop
               split at hAfter
               · rename_i res hSome
-                rw [finalizeAneCompile_cm_eq hAfter]
-                exact hInvLoop res hSome
+                split at hAfter
+                · rename_i final hFin
+                  cases hAfter
+                  rw [finalizeAneCompile_cm_eq hFin]
+                  exact hInvLoop res hSome
+                · exact hFallback hAfter
               · exact hFallback hAfter
             · exact hFallback h
           · exact hFallback h
@@ -1887,7 +1897,12 @@ private theorem compileAneProgram_verified
               · split at h
                 · split at h
                   · rename_i c hSync
-                    rw [finalizeAneCompile_cm_eq h]; exact syncAndEmit_verified _ c hSync
+                    split at h
+                    · rename_i final hFin
+                      cases h
+                      rw [finalizeAneCompile_cm_eq hFin]
+                      exact syncAndEmit_verified _ c hSync
+                    · exact hFallback h
                   · exact hFallback h
                 · exact hFallback h
               · exact hFallback h
@@ -1920,7 +1935,7 @@ private theorem compileAneProgram_verified
                       · split at hf
                         · cases hf
                         · cases hf; exact hPa
-                      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hf)
+                      · cases hf)
                 (fun _ a b hPa hf => by
                   split at hf
                   · cases hf; exact hPa
@@ -1930,12 +1945,16 @@ private theorem compileAneProgram_verified
                       · split at hf
                         · cases hf; exact hPa
                         · cases hf
-                      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hf)
+                      · cases hf; exact hPa)
                 _ _ (fun _ hc => by cases hc) hLoop
             split at hAfter
             · rename_i res hSome
-              rw [finalizeAneCompile_cm_eq hAfter]
-              exact hInvLoop res hSome
+              split at hAfter
+              · rename_i final hFin
+                cases hAfter
+                rw [finalizeAneCompile_cm_eq hFin]
+                exact hInvLoop res hSome
+              · exact hFallback hAfter
             · exact hFallback hAfter
           · exact hFallback h
         · exact hFallback h
@@ -1945,7 +1964,12 @@ private theorem compileAneProgram_verified
             · split at h
               · split at h
                 · rename_i c hSync
-                  rw [finalizeAneCompile_cm_eq h]; exact syncAndEmit_verified _ c hSync
+                  split at h
+                  · rename_i final hFin
+                    cases h
+                    rw [finalizeAneCompile_cm_eq hFin]
+                    exact syncAndEmit_verified _ c hSync
+                  · exact hFallback h
                 · exact hFallback h
               · exact hFallback h
             · exact hFallback h

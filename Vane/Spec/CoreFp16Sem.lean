@@ -736,7 +736,9 @@ def isF16NaN (u : UInt16) : Bool :=
   (u &&& 0x7c00) == 0x7c00 && (u &&& 0x03ff) != 0
 
 /-- Precondition asserting no tensor bound in `env` contains an IEEE fp16 NaN bit pattern
-    (required for W-strip `w_slice` `neNorm` input copies, which canonicalize NaN fraction bits). -/
+    (required for W-strip `w_slice` `neNorm` input copies: `neNorm` maps `-0.0` to `+0.0` and
+    maps every exponent-31 pattern — `±Inf` and all NaNs — to signed infinity `±Inf`, i.e.,
+    `u &&& 0xfc00`). -/
 def EnvNonNaN (env : Env UInt16) : Prop :=
   ∀ v t, env v = some t → ∀ i, isF16NaN (t.data i) = false
 

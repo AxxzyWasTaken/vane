@@ -5288,10 +5288,16 @@ private theorem finalizeAneCompile_dag_sound
   have hAfter :
       (do
         if c.verifySummary.total == aneIn.graph.nodes.size then
-          validateDagHwx aneIn c.hwx c.info false
+          if aneIn.donations.isEmpty then
+            validateDagHwx aneIn c.hwx c.info false
+          else
+            validateMultiDagHwx aneIn c.hwx c.info false
         else if a.stripAxis == 2 && a.stripCount > 1 &&
                 c.verifySummary.total == a.stripCount * aneIn.graph.nodes.size then
-          Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn a c.hwx c.info false
+          if aneIn.donations.isEmpty then
+            Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn a c.hwx c.info false
+          else
+            Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn a c.hwx c.info false
         pure (a, c)) = .ok (aneOut, cm) := by
     by_cases h1 : (c.verifySummary.total == 1) = true
     · simp only [h1, ↓reduceIte] at h
@@ -5302,14 +5308,63 @@ private theorem finalizeAneCompile_dag_sound
       exact h
   have hPairEq : a = aneOut ∧ c = cm := by
     split at hAfter
-    · obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩
+    · split at hAfter <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩)
     · split at hAfter
-      · obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩
+      · split at hAfter <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩)
       · cases hAfter; exact ⟨rfl, rfl⟩
   rcases hPairEq with ⟨rfl, rfl⟩
   have hCond : (c.verifySummary.total == aneIn.graph.nodes.size) = true := by
     simp [htot]
   simp only [hCond, ↓reduceIte] at hAfter
+  cases hDon : aneIn.donations.isEmpty with
+  | true =>
+    simp only [hDon, ↓reduceIte] at hAfter
+    obtain ⟨_, hVal, hPure⟩ := except_bind_ok_dag hAfter
+    cases hPure
+    exact hVal
+  | false =>
+    unfold validateDagHwx extractDagAne?
+    simp [hDon]
+
+private theorem finalizeAneCompile_multi_dag_nonStrict_sound
+    {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
+    (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm))
+    (hDon : aneIn.donations.isEmpty = false)
+    (htot : cm.verifySummary.total = aneIn.graph.nodes.size) :
+    validateMultiDagHwx aneIn cm.hwx cm.info false = .ok () := by
+  unfold finalizeAneCompile at h
+  simp only [Bool.false_eq_true, ↓reduceIte] at h
+  have hAfter :
+      (do
+        if c.verifySummary.total == aneIn.graph.nodes.size then
+          if aneIn.donations.isEmpty then
+            validateDagHwx aneIn c.hwx c.info false
+          else
+            validateMultiDagHwx aneIn c.hwx c.info false
+        else if a.stripAxis == 2 && a.stripCount > 1 &&
+                c.verifySummary.total == a.stripCount * aneIn.graph.nodes.size then
+          if aneIn.donations.isEmpty then
+            Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn a c.hwx c.info false
+          else
+            Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn a c.hwx c.info false
+        pure (a, c)) = .ok (aneOut, cm) := by
+    by_cases h1 : (c.verifySummary.total == 1) = true
+    · simp only [h1, ↓reduceIte] at h
+      obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+      obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+      exact h
+    · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
+      exact h
+  have hPairEq : a = aneOut ∧ c = cm := by
+    split at hAfter
+    · split at hAfter <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩)
+    · split at hAfter
+      · split at hAfter <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩)
+      · cases hAfter; exact ⟨rfl, rfl⟩
+  rcases hPairEq with ⟨rfl, rfl⟩
+  have hCond : (c.verifySummary.total == aneIn.graph.nodes.size) = true := by
+    simp [htot]
+  simp only [hCond, hDon, Bool.false_eq_true, ↓reduceIte] at hAfter
   obtain ⟨_, hVal, hPure⟩ := except_bind_ok_dag hAfter
   cases hPure
   exact hVal
@@ -5339,6 +5394,38 @@ theorem compileAneProgram_dag_validated
     repeat
       first
         | exact finalizeAneCompile_dag_sound h htot
+        | (cases h; exact finalizeAneCompile_dag_sound ‹_› htot)
+        | (obtain ⟨_, _, h⟩ := except_bind_ok_dag h)
+        | split at h
+
+/-- Every unstripped donated `.ok (aneOut, cm)` returned by `compileAneProgram aneIn`
+    (`aneIn.donations.isEmpty = false`, `cm.verifySummary.total = aneIn.graph.nodes.size`)
+    has passed `validateMultiDagHwx`. -/
+theorem compileAneProgram_multi_dag_nonStrict_validated
+    (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
+    (aneOut : AneProgram) (cm : CompiledMachineProgram)
+    (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm))
+    (hDon : aneIn.donations.isEmpty = false)
+    (htot : cm.verifySummary.total = aneIn.graph.nodes.size) :
+    validateMultiDagHwx aneIn cm.hwx cm.info false = .ok () := by
+  unfold compileAneProgram at h
+  obtain ⟨aneSplit, _, h⟩ := except_bind_ok_dag h
+  cases stripMode with
+  | off =>
+    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+    exact finalizeAneCompile_multi_dag_nonStrict_sound h hDon htot
+  | fixed hOut =>
+    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
+    exact finalizeAneCompile_multi_dag_nonStrict_sound h hDon htot
+  | auto =>
+    dsimp only at h
+    repeat
+      first
+        | exact finalizeAneCompile_multi_dag_nonStrict_sound h hDon htot
+        | (cases h; exact finalizeAneCompile_multi_dag_nonStrict_sound ‹_› hDon htot)
         | (obtain ⟨_, _, h⟩ := except_bind_ok_dag h)
         | split at h
 

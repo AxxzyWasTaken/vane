@@ -19,6 +19,7 @@ import Vane.Backend.ValidateDag
 import Vane.Backend.ValidateStripDag
 import Vane.Backend.ValidateWStripDag
 import Vane.Backend.SyncAndEmit
+import Vane.Graph
 import Vane.Spec.Machine
 import Vane.Spec.DagAneDesc
 import Vane.Spec.CoreFp16Sem
@@ -43,6 +44,7 @@ open Vane.Backend.ValidateDag
 open Vane.Backend.ValidateStripDag
 open Vane.Backend.ValidateWStripDag
 open Vane.Backend.SyncAndEmit
+open Vane.Graph
 open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine
@@ -203,6 +205,14 @@ private def expectStrictRejected (label : String) (g0 : SSAGraph CoreOp)
   match res with
   | .ok () => throw s!"{label}: expected strictVerified=true rejection, but compilation succeeded"
   | .error _ => pure ()
+
+private def expectErrorContains {α : Type} (label needle : String) (res : Except String α) :
+    Except String Unit :=
+  match res with
+  | .ok _ => throw s!"{label}: expected error containing {repr needle}, but succeeded"
+  | .error msg =>
+    if (msg.splitOn needle).length > 1 then pure ()
+    else throw s!"{label}: expected error containing {repr needle}, got {repr msg}"
 
 /-- Verify `Machine.runProgram` (and `runProgramConcurrent` / `runProgramConcurrentDonated` when
     `checkConc = true`) against `evalGraphOutputsMemo` across ALL packed outputs (`outputs.size ≥ 1`). -/
@@ -907,6 +917,248 @@ def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :
           throw s!"{tgt.name}/donate-dram-scratch: expected non-zero DRAM scratchBytes"
         pure ()
     runChecks parallel checks
+  ))
+
+  -- 4f. Direct HWX-level tamper tests (validateMultiDagHwx, validateMultiStripDagHwx, validateWStripDagHwx, validateDonationsHwxRaw)
+  tasks := tasks.push (fun () => checkOk "v2-strict direct HWX tamper: swapped/dropped multi-output, multi-H-strip, W-strip width & op, SOK weights, and donation validator rejections" (do
+    -- 1. Multi-output HWX tamper (`validateMultiDagHwx`): swapped output & dropped output
+    let gMulti2 : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 4 8)]
+      nodes := #[
+        { name := "w", op := .const (.fp16 (mkF16Bytes (4 * 4 * 1) 601)),
+          inputs := #[], outputs := #[(1, { shape := #[4, 4, 1, 1], dtype := .fp16 })] },
+        { name := "c", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .relu,
+          inputs := #[0, 1], outputs := #[(2, mkTy 4 4 8)] },
+        { name := "a", op := .elemUnary .abs,
+          inputs := #[0], outputs := #[(3, mkTy 4 4 8)] }
+      ]
+      outputs := #[2, 3]
+    }
+    let (aneMulti2, _, cmMulti2) ← checkStrictMultiE2E "tamper-setup-multi2" gMulti2 601 (checkRun := false)
+    let aneSwapped : AneProgram := {
+      aneMulti2 with
+      graph := { aneMulti2.graph with outputs := #[aneMulti2.graph.outputs[1]!, aneMulti2.graph.outputs[0]!] }
+    }
+    expectErrorContains "tamper-multi-swapped-out" "multi-DAG validator"
+      (validateMultiDagHwx aneSwapped cmMulti2.hwx cmMulti2.info true)
+    let aneDropped : AneProgram := {
+      aneMulti2 with
+      graph := { aneMulti2.graph with outputs := #[aneMulti2.graph.outputs[0]!] }
+    }
+    expectErrorContains "tamper-multi-dropped-out" "multi-DAG validator: single-output surface span"
+      (validateMultiDagHwx aneDropped cmMulti2.hwx cmMulti2.info true)
+
+    -- 2. Multi-output H-strip HWX tamper (`validateMultiStripDagHwx`): wrong strip height & swapped outputs
+    let gMultiH : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 8 8)]
+      nodes := #[
+        { name := "w0", op := .const (.fp16 (mkF16Bytes (4 * 4 * 9) 605)),
+          inputs := #[], outputs := #[(1, { shape := #[4, 4, 3, 3], dtype := .fp16 })] },
+        { name := "c3", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 false .relu,
+          inputs := #[0, 1], outputs := #[(2, mkTy 4 8 8)] },
+        { name := "w1", op := .const (.fp16 (mkF16Bytes (4 * 4 * 1) 606)),
+          inputs := #[], outputs := #[(3, { shape := #[4, 4, 1, 1], dtype := .fp16 })] },
+        { name := "y0", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none,
+          inputs := #[2, 3], outputs := #[(4, mkTy 4 8 8)] },
+        { name := "y1", op := .elemUnary .abs,
+          inputs := #[2], outputs := #[(5, mkTy 4 8 8)] }
+      ]
+      outputs := #[4, 5]
+    }
+    let (aneMH, aneOutMH, cmMH) ← checkStrictMultiE2E "tamper-setup-multi-hstrip" gMultiH 605 (.fixed 4) false (checkRun := false)
+    expectErrorContains "tamper-multi-hstrip-height" "multi-strip DAG validator: stripCount"
+      (validateMultiStripDagHwx aneMH { aneOutMH with stripHeight := 2 } cmMH.hwx cmMH.info true)
+    let aneMHSwapped : AneProgram := {
+      aneMH with
+      graph := { aneMH.graph with outputs := #[aneMH.graph.outputs[1]!, aneMH.graph.outputs[0]!] }
+    }
+    expectErrorContains "tamper-multi-hstrip-swapped" "multi-strip DAG validator"
+      (validateMultiStripDagHwx aneMHSwapped aneOutMH cmMH.hwx cmMH.info true)
+
+    -- 3. W-strip HWX tamper (`validateWStripDagHwx`): wrong strip width & tampered W-strip HWX op
+    let gWA : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 1 96)]
+      nodes := #[
+        { name := "a", op := .elemUnary .abs, inputs := #[0], outputs := #[(1, mkTy 4 1 96)] },
+        { name := "l", op := .lut (.lut .relu6), inputs := #[1], outputs := #[(2, mkTy 4 1 96)] }
+      ]
+      outputs := #[2]
+    }
+    let gWB : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 1 96)]
+      nodes := #[
+        { name := "a", op := .elemUnary .square, inputs := #[0], outputs := #[(1, mkTy 4 1 96)] },
+        { name := "l", op := .lut (.lut .relu6), inputs := #[1], outputs := #[(2, mkTy 4 1 96)] }
+      ]
+      outputs := #[2]
+    }
+    let (aneWA, aneOutWA, cmWA) ← checkStrictWStripFixed "tamper-setup-wstripA" gWA 32 701 (checkRun := false)
+    let (_, _, cmWB) ← checkStrictWStripFixed "tamper-setup-wstripB" gWB 32 701 (checkRun := false)
+    expectErrorContains "tamper-wstrip-wrong-width" "W-strip DAG validator"
+      (validateWStripDagHwx aneWA { aneOutWA with stripHeight := 64 } cmWA.hwx cmWA.info true)
+    expectErrorContains "tamper-wstrip-op-mismatch" "DAG validator"
+      (validateWStripDagHwx aneWA aneOutWA cmWB.hwx cmWB.info true)
+
+    -- 4. SOK channel-split HWX tamper (`validateMultiDagHwx`): tampered SOK kernel weights
+    let gSokA : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 8 2 4)]
+      nodes := #[
+        { name := "w", op := .const (.fp16 (mkF16Bytes (768 * 8 * 1) 501)),
+          inputs := #[], outputs := #[(1, { shape := #[768, 8, 1, 1], dtype := .fp16 })] },
+        { name := "b", op := .const (.fp16 (mkF16Bytes 768 502)),
+          inputs := #[], outputs := #[(2, { shape := #[768], dtype := .fp16 })] },
+        { name := "c", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 true .relu,
+          inputs := #[0, 1, 2], outputs := #[(3, mkTy 768 2 4)] }
+      ]
+      outputs := #[3]
+    }
+    let gSokB : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 8 2 4)]
+      nodes := #[
+        { name := "w", op := .const (.fp16 (mkF16Bytes (768 * 8 * 1) 599)),
+          inputs := #[], outputs := #[(1, { shape := #[768, 8, 1, 1], dtype := .fp16 })] },
+        { name := "b", op := .const (.fp16 (mkF16Bytes 768 502)),
+          inputs := #[], outputs := #[(2, { shape := #[768], dtype := .fp16 })] },
+        { name := "c", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 true .relu,
+          inputs := #[0, 1, 2], outputs := #[(3, mkTy 768 2 4)] }
+      ]
+      outputs := #[3]
+    }
+    let (aneSokA, _, _) ← checkStrictMultiE2E "tamper-setup-sokA" gSokA 501 (checkRun := false)
+    let (_, _, cmSokB) ← checkStrictMultiE2E "tamper-setup-sokB" gSokB 501 (checkRun := false)
+    expectErrorContains "tamper-sok-weights" "decoded NE conv weights mismatch"
+      (validateMultiDagHwx aneSokA cmSokB.hwx cmSokB.info true)
+
+    -- 5. Direct `validateDonationsHwxRaw` tamper tests
+    let g2In : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 4 8), (1, "y", mkTy 4 4 8)]
+      nodes := #[
+        { name := "s", op := .elemBinary .add, inputs := #[0, 1], outputs := #[(2, mkTy 4 4 8)] },
+        { name := "r", op := .lut .relu, inputs := #[2], outputs := #[(3, mkTy 4 4 8)] }
+      ]
+      outputs := #[3]
+    }
+    let (ane2In, _, cm2In) ← checkStrictMultiE2E "tamper-setup-2in" g2In 803 (checkRun := false)
+    expectErrorContains "tamper-don-dup-input" "duplicate donated input surface index"
+      (validateDonationsHwxRaw { ane2In with donations := #[(0, 0), (0, 0)] } cm2In.hwx cm2In.info #[(0, 0), (0, 0)])
+    expectErrorContains "tamper-don-dup-output" "duplicate donated output surface index"
+      (validateDonationsHwxRaw { ane2In with donations := #[(0, 0), (1, 0)] } cm2In.hwx cm2In.info #[(0, 0), (1, 0)])
+    expectErrorContains "tamper-don-oob" "donation (5 -> 0) out of bounds"
+      (validateDonationsHwxRaw { ane2In with donations := #[(5, 0)] } cm2In.hwx cm2In.info #[(5, 0)])
+
+    -- Single-task in-place donation directly rejected by `validateDonationsHwxRaw`
+    let gSingle : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 4 8)]
+      nodes := #[{ name := "r", op := .lut .relu, inputs := #[0], outputs := #[(1, mkTy 4 4 8)] }]
+      outputs := #[1]
+    }
+    let (aneSingle, _, cmSingle) ← checkStrictMultiE2E "tamper-setup-single" gSingle 804 (checkRun := false)
+    expectErrorContains "tamper-don-single-inplace" "unsafe BO aliasing (0 -> 0): reader task 0 does not happen-before writer task 0"
+      (validateDonationsHwxRaw { aneSingle with donations := #[(0, 0)] } cmSingle.hwx cmSingle.info #[(0, 0)])
+
+    -- Non-donated HWX missing donation sync wait rejected by `validateDonationsHwxRaw`
+    let gChain : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 4 8)]
+      nodes := #[
+        { name := "a", op := .elemUnary .abs, inputs := #[0], outputs := #[(1, mkTy 4 4 8)] },
+        { name := "b", op := .elemUnary (.scalarAdd 0x3c00), inputs := #[1], outputs := #[(2, mkTy 4 4 8)] }
+      ]
+      outputs := #[2]
+    }
+    let (aneNoDon, _, cmNoDon) ← checkStrictMultiE2E "tamper-setup-chain-nodon" gChain 805 (checkRun := false)
+    expectErrorContains "tamper-don-missing-sync-wait" "unsafe BO aliasing (0 -> 0): reader task 0 does not happen-before writer task 1"
+      (validateDonationsHwxRaw { aneNoDon with donations := #[(0, 0)] } cmNoDon.hwx cmNoDon.info #[(0, 0)])
+  ))
+
+  -- 4g. Discriminating positive donation test (donated HWX != non-donated HWX, validator accepts donated & rejects non-donated, concurrent donated matches exact output)
+  tasks := tasks.push (fun () => checkOk "v2-strict discriminating donation: donated HWX differs from non-donated HWX, validateDonationsHwxRaw discriminates, and runProgramConcurrentDonated matches coreFp16Sem" (do
+    for tgt in #[Target.h16, Target.h17] do
+      let g : SSAGraph CoreOp := {
+        target := tgt
+        inputs := #[(0, "x", mkTy 4 4 8)]
+        nodes := #[
+          { name := "a", op := .elemUnary .abs, inputs := #[0], outputs := #[(1, mkTy 4 4 8)] },
+          { name := "b", op := .elemUnary (.scalarAdd 0x3c00), inputs := #[1], outputs := #[(2, mkTy 4 4 8)] }
+        ]
+        outputs := #[2]
+      }
+      let (_, _, cmNoDon) ← checkStrictMultiE2E s!"{tgt.name}/disc-nodon" g 811 .off true #[] .auto 2 false false
+      let (aneDon, _, cmDon) ← checkStrictMultiE2E s!"{tgt.name}/disc-don" g 811 .off true #[(0, 0)] .auto 2 true true
+      if cmDon.hwx == cmNoDon.hwx then
+        throw s!"{tgt.name}/disc-don: donated HWX bytes unexpectedly identical to non-donated HWX (missing donation sync wait)"
+      validateDonationsHwxRaw aneDon cmDon.hwx cmDon.info #[(0, 0)]
+      expectErrorContains s!"{tgt.name}/disc-reject-nodon" "unsafe BO aliasing (0 -> 0): reader task 0 does not happen-before writer task 1"
+        (validateDonationsHwxRaw aneDon cmNoDon.hwx cmNoDon.info #[(0, 0)])
+  ))
+
+  -- 4h. Option A (`compileGraph` explicit opt-in for W-strip + manifest metadata) & MINOR 1 (`StripMode.auto` fallback to unstripped)
+  tasks := tasks.push (fun () => checkOk "v2-strict Option A & auto fallback: allowWStrip opt-in on compileGraph, manifest metadata, and StripMode.auto fallback on W-strip broadcast & donated 64x128x128" (do
+    -- Option A: compileGraph on 256x1x2048 diamond with strictVerified=true, stripMode=.auto
+    let mkWSpec (allowW : Bool) : GraphSpec := {
+      target := .h16
+      inputs := #[{ name := "x", shape := { c := 256, h := 1, w := 2048 } }]
+      nodes := #[
+        { id := "b0", inputs := #["x"], op := .pe1 .abs },
+        { id := "b1", inputs := #["x"], op := .pe1 .square },
+        { id := "b2", inputs := #["x"], op := .lut .relu },
+        { id := "m0", inputs := #["b0", "b1"], op := .pe2 .add },
+        { id := "m1", inputs := #["m0", "b2"], op := .pe2 .add },
+        { id := "out", inputs := #["m1", "x"], op := .pe2 .add }
+      ]
+      stripMode := .auto
+      strictVerified := true
+      allowWStrip := allowW
+    }
+    let cgDefault ← compileGraph (mkWSpec false)
+    if cgDefault.stripCount != 1 || cgDefault.stripAxis != 2 || cgDefault.requiresNonNaNInputs != false then
+      throw s!"Option A default allowWStrip=false: expected stripCount=1, stripAxis=2, requiresNonNaNInputs=false; got count={cgDefault.stripCount}, axis={cgDefault.stripAxis}, nonNaN={cgDefault.requiresNonNaNInputs}"
+    let cgOptIn ← compileGraph (mkWSpec true)
+    if cgOptIn.stripCount <= 1 || cgOptIn.stripAxis != 3 || cgOptIn.requiresNonNaNInputs != true then
+      throw s!"Option A opt-in allowWStrip=true: expected stripCount>1, stripAxis=3, requiresNonNaNInputs=true; got count={cgOptIn.stripCount}, axis={cgOptIn.stripAxis}, nonNaN={cgOptIn.requiresNonNaNInputs}"
+
+    -- MINOR 1a: broadcast add at C=256, H=1, W=2048 (ValidateWStripDag rejects broadcast; auto falls back to unstripped!)
+    let tyFull := mkTy 256 1 2048
+    let tyBcast := mkTy 256 1 1
+    let gBcastW : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", tyFull), (1, "b", tyBcast)]
+      nodes := #[
+        { name := "b0", op := .elemUnary .abs, inputs := #[0], outputs := #[(2, tyFull)] },
+        { name := "b1", op := .elemUnary .square, inputs := #[0], outputs := #[(3, tyFull)] },
+        { name := "m0", op := .elemBinary .add, inputs := #[2, 3], outputs := #[(4, tyFull)] },
+        { name := "out", op := .elemBinary .add, inputs := #[4, 1], outputs := #[(5, tyFull)] }
+      ]
+      outputs := #[5]
+    }
+    let (_, aneBcast, _) ← checkStrictMultiE2E "minor1-bcast-w-fallback" gBcastW 901 .auto true #[] .auto 2 false false
+    if aneBcast.stripCount != 1 then
+      throw s!"minor1-bcast-w-fallback: expected fallback to unstripped (stripCount=1), got stripCount={aneBcast.stripCount}, axis={aneBcast.stripAxis}"
+
+    -- MINOR 1b: donated 64x128x128 graph under StripMode.auto + strictVerified=true (H-strip incompatible with donation; auto falls back to unstripped!)
+    let tyBig := mkTy 64 128 128
+    let gDonBig : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", tyBig)]
+      nodes := #[
+        { name := "a", op := .elemUnary .abs, inputs := #[0], outputs := #[(1, tyBig)] },
+        { name := "b", op := .elemUnary (.scalarAdd 0x3c00), inputs := #[1], outputs := #[(2, tyBig)] }
+      ]
+      outputs := #[2]
+    }
+    let (_, aneDonBig, cmDonBig) ← checkStrictMultiE2E "minor1-donated-64x128x128-fallback" gDonBig 902 .auto true #[(0, 0)] .auto 2 false false
+    if aneDonBig.stripCount != 1 then
+      throw s!"minor1-donated-64x128x128-fallback: expected fallback to unstripped (stripCount=1), got stripCount={aneDonBig.stripCount}, axis={aneDonBig.stripAxis}"
+    if cmDonBig.machine.donations.size != 1 then
+      throw s!"minor1-donated-64x128x128-fallback: expected 1 machine donation, got {cmDonBig.machine.donations.size}"
   ))
 
   -- 5. Positive real CNN end-to-end tests under strictVerified=true

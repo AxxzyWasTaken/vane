@@ -2714,7 +2714,7 @@ theorem validateCoreToAne_multi_sound
         (multiDagAneDesc aneProg hDag) hExtCore hExtAne' hVal
     exact ⟨hDag, hOutSz, hDims, hRun⟩
 
-private theorem extractCoreDag_to_multi {g : SSAGraph CoreOp} {cdesc : CoreDagDesc}
+theorem extractCoreDag_to_multi {g : SSAGraph CoreOp} {cdesc : CoreDagDesc}
     (h : extractCoreDag? g = some cdesc) :
     extractMultiCoreDag? g = some {
       inputs := cdesc.inputs
@@ -2766,6 +2766,7 @@ private theorem extractCoreDag_to_multi {g : SSAGraph CoreOp} {cdesc : CoreDagDe
 
 private theorem extractMultiDagAne_to_single {ane : AneProgram} {adesc : MultiDagAneDesc}
     (h : extractMultiDagAne? ane = some adesc)
+    (hNoDon : ane.donations.isEmpty = true)
     (hSz1 : adesc.outputs.size = 1) :
     extractDagAne? ane = some {
       inputs := adesc.inputs
@@ -2775,6 +2776,7 @@ private theorem extractMultiDagAne_to_single {ane : AneProgram} {adesc : MultiDa
     } := by
   unfold extractMultiDagAne? at h
   unfold extractDagAne?
+  simp only [hNoDon, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
   split at h
   · cases h
   · rename_i hsz
@@ -2836,7 +2838,8 @@ theorem validateCoreToAne_sound
     (g : SSAGraph CoreOp) (aneProg : AneProgram)
     (hCore : CoreDagGraph g)
     {strict : Bool}
-    (hVal : validateCoreToAne g aneProg strict = .ok ()) :
+    (hVal : validateCoreToAne g aneProg strict = .ok ())
+    (hNoDon : aneProg.donations.isEmpty = true) :
     ∃ (hDag : DagAneProgram aneProg)
       (hDim : dagAneOutDims aneProg hDag = coreDagOutDims g hCore),
       ∀ (env : Env UInt16) (yCore : TensorVal UInt16),
@@ -2864,7 +2867,7 @@ theorem validateCoreToAne_sound
     rw [hOutSz]; simp [multiCoreDagOuts, hMultiCoreDesc]
   have hExtMultiAne : extractMultiDagAne? aneProg = some (multiDagAneDesc aneProg hMultiDag) :=
     (Option.some_get hMultiDag).symm
-  have hExtSingleAne := extractMultiDagAne_to_single hExtMultiAne hOutSz1
+  have hExtSingleAne := extractMultiDagAne_to_single hExtMultiAne hNoDon hOutSz1
   have hDag : DagAneProgram aneProg := by simp [DagAneProgram, hExtSingleAne]
   have hSingleAneDesc : dagAneDesc aneProg hDag = {
       inputs := (multiDagAneDesc aneProg hMultiDag).inputs
@@ -3055,8 +3058,90 @@ theorem lowerCoreToAne_multi_sound (g : SSAGraph CoreOp) (opts : LayoutSelectOpt
 
 /-- Single-stage soundness of `Vane.Backend.LayoutSelect.lowerCoreToAne`. -/
 theorem lowerCoreToAne_sound : Vane.Spec.S_lowerCoreToAne := by
-  intro g opts aneProg hCore hLower
-  exact validateCoreToAne_sound g aneProg hCore (lowerCoreToAne_validated g opts aneProg hLower)
+  intro g opts aneProg hCore hLower hNoDon
+  exact validateCoreToAne_sound g aneProg hCore (lowerCoreToAne_validated g opts aneProg hLower) hNoDon
+
+private theorem e2e_core_to_hwx_donated_aux
+    (g2 : SSAGraph CoreOp) (opts : LayoutSelectOptions)
+    (stripMode : StripMode) (allowW : Bool)
+    (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram)
+    (hCore : CoreDagGraph g2)
+    (hLower : lowerCoreToAne g2 opts = .ok aneProg)
+    (hComp : compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm))
+    (hTot : cm.verifySummary.total = aneProg.graph.nodes.size)
+    (hDon : aneProg.donations.isEmpty = false)
+    (env : Env UInt16) (yCore : TensorVal UInt16)
+    (hev2 : evalGraphOutputs coreFp16Sem g2 env = some [yCore]) :
+    ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
+      coreInputSurfaces g2 hCore env = some inSurfs ∧
+      Machine.runProgram cm.hwx cm.info inSurfs = .ok #[yHwx] ∧
+      ∃ (hsh : yCore.shape = [1, (coreDagOutDims g2 hCore).c, (coreDagOutDims g2 hCore).h, (coreDagOutDims g2 hCore).w]),
+        ∀ (ch : Fin (coreDagOutDims g2 hCore).c)
+          (r : Fin (coreDagOutDims g2 hCore).h)
+          (col : Fin (coreDagOutDims g2 hCore).w),
+          elem (coreDagOutDims g2 hCore) yHwx ch r col =
+            some (yCore.data ⟨flatIdx4D (coreDagOutDims g2 hCore) ch.val r.val col.val,
+              hsh ▸ flatIdx4D_lt (coreDagOutDims g2 hCore) ch r col⟩) := by
+  have hExtCore : extractCoreDag? g2 = some (coreDagDesc g2 hCore) := (Option.some_get hCore).symm
+  have hExtMultiCore := extractCoreDag_to_multi hExtCore
+  have hMultiCore : MultiCoreDagGraph g2 := by simp [MultiCoreDagGraph, hExtMultiCore]
+  have hMultiCoreDesc : multiCoreDagDesc g2 hMultiCore = {
+      inputs := (coreDagDesc g2 hCore).inputs
+      nodes := (coreDagDesc g2 hCore).nodes
+      outputs := #[{ id := (coreDagDesc g2 hCore).outId, dims := (coreDagDesc g2 hCore).outDims }]
+    } := by
+    unfold multiCoreDagDesc; simp [hExtMultiCore]
+  obtain ⟨hMultiDag, hOutSz, hDims, hLow⟩ := lowerCoreToAne_multi_sound g2 opts aneProg hMultiCore hLower
+  obtain ⟨xs, _, hSurfs, _, hOutAll⟩ := hLow env [yCore] hev2
+  have hExtMultiAne : extractMultiDagAne? aneProg = some (multiDagAneDesc aneProg hMultiDag) :=
+    (Option.some_get hMultiDag).symm
+  have hVal := compileAneProgram_multi_dag_nonStrict_validated aneProg stripMode allowW aneOut cm hComp hDon hTot
+  obtain ⟨yHwx, hRun, hHwxEq⟩ :=
+    validateMultiDagHwx_sound aneProg cm.hwx cm.info false (multiDagAneDesc aneProg hMultiDag) hExtMultiAne hVal xs
+  have h0Lt : 0 < (multiCoreDagOuts g2 hMultiCore).size := by
+    simp [multiCoreDagOuts, hMultiCoreDesc]
+  have hOutSpec0 : (multiCoreDagOuts g2 hMultiCore)[0]'h0Lt =
+      { id := (coreDagDesc g2 hCore).outId, dims := (coreDagDesc g2 hCore).outDims } := by
+    simp [multiCoreDagOuts, hMultiCoreDesc]
+  have hDim0 : ((multiDagAneDesc aneProg hMultiDag).outputs[0]'(hOutSz.symm ▸ h0Lt)).dims =
+      coreDagOutDims g2 hCore := by
+    have hD0 := hDims ⟨0, h0Lt⟩
+    simpa [coreDagOutDims, hOutSpec0] using hD0
+  have hMC : multiCoreInputSurfaces g2 hMultiCore env = coreInputSurfaces g2 hCore env := by
+    unfold multiCoreInputSurfaces coreInputSurfaces; rw [hMultiCoreDesc]
+  rw [hMC] at hSurfs
+  obtain ⟨hsh0, hElem0⟩ := hOutAll ⟨0, h0Lt⟩
+  have hsh : yCore.shape =
+      [1, (coreDagOutDims g2 hCore).c, (coreDagOutDims g2 hCore).h, (coreDagOutDims g2 hCore).w] := by
+    simpa [coreDagOutDims, hOutSpec0] using hsh0
+  refine ⟨(multiDagAneDesc aneProg hMultiDag).inputSurfaces xs, yHwx, hSurfs, hRun, hsh, ?_⟩
+  intro ch r col
+  let oiA : Fin (multiDagAneDesc aneProg hMultiDag).outputs.size := ⟨0, hOutSz.symm ▸ h0Lt⟩
+  have hDimOi : (multiDagAneDesc aneProg hMultiDag).outputs[oiA].dims = coreDagOutDims g2 hCore := by
+    simpa [oiA] using hDim0
+  have h1 := hHwxEq oiA ⟨ch.val, by rw [hDimOi]; exact ch.isLt⟩
+    ⟨r.val, by rw [hDimOi]; exact r.isLt⟩ ⟨col.val, by rw [hDimOi]; exact col.isLt⟩
+  rw [packedOutOffset_zero, elemAt_zero_eq_elem] at h1
+  have h2 := hElem0 ⟨ch.val, by simpa [hOutSpec0, coreDagOutDims] using ch.isLt⟩
+    ⟨r.val, by simpa [hOutSpec0, coreDagOutDims] using r.isLt⟩
+    ⟨col.val, by simpa [hOutSpec0, coreDagOutDims] using col.isLt⟩
+  have hEvalEq : (multiDagAneDesc aneProg hMultiDag).eval (extractMultiDagAne_valid hExtMultiAne) xs oiA
+      ⟨ch.val, by rw [hDimOi]; exact ch.isLt⟩ ⟨r.val, by rw [hDimOi]; exact r.isLt⟩
+      ⟨col.val, by rw [hDimOi]; exact col.isLt⟩ =
+      yCore.data ⟨flatIdx4D (coreDagOutDims g2 hCore) ch.val r.val col.val,
+        hsh ▸ flatIdx4D_lt (coreDagOutDims g2 hCore) ch r col⟩ := by
+    simpa [oiA, hOutSpec0, coreDagOutDims] using h2
+  rw [hEvalEq] at h1
+  have hElemEq : elem (coreDagOutDims g2 hCore) yHwx ch r col =
+      elem (multiDagAneDesc aneProg hMultiDag).outputs[oiA].dims yHwx
+        ⟨ch.val, by rw [hDimOi]; exact ch.isLt⟩ ⟨r.val, by rw [hDimOi]; exact r.isLt⟩
+        ⟨col.val, by rw [hDimOi]; exact col.isLt⟩ := by
+    unfold elem; dsimp only [oiA]
+    let cv := ch.val; let rv := r.val; let colv := col.val
+    change yHwx.getD (surfOffset (coreDagOutDims g2 hCore) cv rv colv / 2) none =
+      yHwx.getD (surfOffset (multiDagAneDesc aneProg hMultiDag).outputs[oiA].dims cv rv colv / 2) none
+    rw [hDimOi]
+  rw [hElemEq, h1]
 
 /-- Unbroken end-to-end compilation soundness from `WellFormed` L1b `SSAGraph CoreOp`,
     through `dce → viewSimplify → fuseSiluCore → lowerCoreToAne → compileAneProgram`,
@@ -3074,21 +3159,26 @@ theorem e2e_core_to_hwx_sound : Vane.Spec.S_e2e_core_to_hwx := by
     hvs.2 g_dce hwf_dce env [yCore] hev_dce
   have hev2 : evalGraphOutputs coreFp16Sem g2 env = some [yCore] :=
     s_fuseSiluCore_unfolded coreFp16Sem coreFp16Sem_siluLaw g1 hwf1 env [yCore] hev1
-  obtain ⟨hDag, hDim, hLow⟩ := lowerCoreToAne_sound g2 opts aneProg hCore hLower
-  obtain ⟨xs, hsh, hSurfs, hDagEq⟩ := hLow env yCore hev2
-  obtain ⟨yHwx, hRun, hHwxEq⟩ := backend_dag_sound aneProg stripMode allowW aneOut cm hComp hTot hDag xs
-  refine ⟨dagAneInputSurfaces aneProg hDag xs, yHwx, hSurfs, hRun, hsh, ?_⟩
-  intro ch r col
-  have h1 := hHwxEq ⟨ch.val, hDim.symm ▸ ch.isLt⟩ ⟨r.val, hDim.symm ▸ r.isLt⟩
-    ⟨col.val, hDim.symm ▸ col.isLt⟩
-  have h2 := hDagEq ⟨ch.val, hDim.symm ▸ ch.isLt⟩ ⟨r.val, hDim.symm ▸ r.isLt⟩
-    ⟨col.val, hDim.symm ▸ col.isLt⟩
-  rw [h2] at h1
-  have hElemEq : elem (coreDagOutDims g2 hCore) yHwx ch r col =
-      elem (dagAneOutDims aneProg hDag) yHwx ⟨ch.val, hDim.symm ▸ ch.isLt⟩
-        ⟨r.val, hDim.symm ▸ r.isLt⟩ ⟨col.val, hDim.symm ▸ col.isLt⟩ := by
-    unfold elem; dsimp only; rw [hDim]
-  rw [hElemEq, h1]
+  cases hDon : aneProg.donations.isEmpty with
+  | true =>
+    obtain ⟨hDag, hDim, hLow⟩ := lowerCoreToAne_sound g2 opts aneProg hCore hLower hDon
+    obtain ⟨xs, hsh, hSurfs, hDagEq⟩ := hLow env yCore hev2
+    obtain ⟨yHwx, hRun, hHwxEq⟩ := backend_dag_sound aneProg stripMode allowW aneOut cm hComp hTot hDag xs
+    refine ⟨dagAneInputSurfaces aneProg hDag xs, yHwx, hSurfs, hRun, hsh, ?_⟩
+    intro ch r col
+    have h1 := hHwxEq ⟨ch.val, hDim.symm ▸ ch.isLt⟩ ⟨r.val, hDim.symm ▸ r.isLt⟩
+      ⟨col.val, hDim.symm ▸ col.isLt⟩
+    have h2 := hDagEq ⟨ch.val, hDim.symm ▸ ch.isLt⟩ ⟨r.val, hDim.symm ▸ r.isLt⟩
+      ⟨col.val, hDim.symm ▸ col.isLt⟩
+    rw [h2] at h1
+    have hElemEq : elem (coreDagOutDims g2 hCore) yHwx ch r col =
+        elem (dagAneOutDims aneProg hDag) yHwx ⟨ch.val, hDim.symm ▸ ch.isLt⟩
+          ⟨r.val, hDim.symm ▸ r.isLt⟩ ⟨col.val, hDim.symm ▸ col.isLt⟩ := by
+      unfold elem; dsimp only; rw [hDim]
+    rw [hElemEq, h1]
+  | false =>
+    exact e2e_core_to_hwx_donated_aux g2 opts stripMode allowW aneProg aneOut cm
+      hCore hLower hComp hTot hDon env yCore hev2
 
 /-- Unfolded form of `e2e_core_to_hwx_sound` (registered in `Test/Audit.lean`). -/
 theorem s_e2e_core_to_hwx_unfolded :

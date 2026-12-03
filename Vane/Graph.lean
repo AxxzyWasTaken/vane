@@ -105,6 +105,7 @@ structure GraphSpec where
   outputs : Array String := #[]
   donations : Array (Nat × Nat) := #[]
   strictVerified : Bool := false
+  allowWStrip : Bool := false
   deriving BEq
 
 /-- Concrete storage location assigned to a graph tensor. -/
@@ -140,6 +141,8 @@ structure CompiledGraph where
   kernelBytes : Nat
   stripCount : Nat := 1
   stripHeight : Nat := 0
+  stripAxis : Nat := 2
+  requiresNonNaNInputs : Bool := false
   nodes : Array CompiledGraphNode
   hwx : ByteArray
   info : HwxInfo
@@ -642,6 +645,7 @@ def compiledMachineToGraph
       direct := mt.tilePlan.direct
       l2UseBytes := mt.tilePlan.l2Peak
     }
+  let sAxis := (ane?.map (·.stripAxis)).getD 2
   {
     target := mp.target
     taskCount := mp.tasks.size
@@ -650,6 +654,8 @@ def compiledMachineToGraph
     kernelBytes := mp.kernelBytes
     stripCount := mp.stripCount
     stripHeight := mp.stripHeight
+    stripAxis := sAxis
+    requiresNonNaNInputs := mp.stripCount > 1 && sAxis == 3
     nodes := compiledNodes
     hwx := cm.hwx
     info := cm.info
@@ -663,7 +669,8 @@ def compiledMachineToGraph
     verified HWX binary and its 4 host-built Linux LOAD sections. -/
 def compileGraph (spec : GraphSpec) : Except String CompiledGraph := do
   let aneProg ← graphSpecToAne spec
-  let (finalAne, cm) ← compileAneProgram aneProg spec.stripMode true spec.strictVerified
+  let allowW := if spec.strictVerified then spec.allowWStrip else true
+  let (finalAne, cm) ← compileAneProgram aneProg spec.stripMode allowW spec.strictVerified
   pure (compiledMachineToGraph cm (some finalAne))
 
 end Vane.Graph

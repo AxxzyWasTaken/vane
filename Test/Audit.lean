@@ -44,7 +44,7 @@ def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
 /-- Lower bound on user-declared theorems in `Vane.Proofs`; guards against an
 empty or truncated audit passing silently. -/
-def minProofTheorems : Nat := 1294
+def minProofTheorems : Nat := 1470
 
 def proofsModule : Name := `Vane.Proofs
 
@@ -548,7 +548,7 @@ def requiredClosureHashes : List (Name × String) := [
   --             some (Vane.Spec.neActAneSem aneIn h x ch r col)
   (`Vane.Proofs.V2.s_c2_neact_unfolded,        "fa2dcf742e08dabe771df1439daf222bde9d30a175b40316b2dc3a2f70505646"),
   -- Vane.Proofs.V2.backend_dag_sound : Vane.Spec.S_c2_dag
-  (`Vane.Proofs.V2.backend_dag_sound,          "8c9970a169222ac60f1cb51a9fd599fa3b2f5d436ae6b3dd99dc7ccd4be102be"),
+  (`Vane.Proofs.V2.backend_dag_sound,          "44f99b12d0ccd76c9c369e32452013f714ea020b947c0ad9ae8f8561662662a0"),
   -- Vane.Proofs.V2.s_c2_dag_unfolded :
   --   ∀ (aneIn : Vane.Ane.AneProgram) (stripMode : Vane.Ane.StripMode) (allowW : Bool)
   --     (aneOut : Vane.Ane.AneProgram) (cm : Vane.Backend.SyncAndEmit.CompiledMachineProgram),
@@ -562,7 +562,7 @@ def requiredClosureHashes : List (Name × String) := [
   --           (col : Fin (Vane.Spec.dagAneOutDims aneIn h).w),
   --           Vane.Spec.elem (Vane.Spec.dagAneOutDims aneIn h) y ch r col =
   --             some (Vane.Spec.dagAneSem aneIn h xs ch r col)
-  (`Vane.Proofs.V2.s_c2_dag_unfolded,          "abfa38ee41a8f8a593cf954228fde316d7069db660fe2c286cf9a98759d336d1"),
+  (`Vane.Proofs.V2.s_c2_dag_unfolded,          "b972f34532ab1a8dcf6c3fb2dd679eb9769a85e3f31889c35363ed592967693f"),
   -- Vane.Proofs.V2.e2e_core_to_hwx_sound : Vane.Spec.S_e2e_core_to_hwx
   (`Vane.Proofs.V2.e2e_core_to_hwx_sound,      "41c73b2cf090845019c696b728ada37b113c6145b2f38f156714cf72dc00278f"),
   -- Vane.Proofs.V2.s_e2e_core_to_hwx_unfolded :
@@ -597,12 +597,16 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.C3Sync.computeSynchronization_verifyPairwiseHazards, "92c36126b146c4140d0e0991903343f4bcc11cf6a831b727a4588f31d822bf93"),
   (`Vane.Proofs.V2.runProgramConcurrent_eq_runProgram, "8468edb7b8e19f929d2babd2c3a777041970d6566b47b74c067320a73b26dff1"),
   (`Vane.Proofs.V2.s_e2e_core_to_hwx_machine_concurrent_unfolded, "e6a99f855593d4086ac04c8c32e492c8e1ed13a5407d4eec7c521f3028efb7d7"),
-  (`Vane.Proofs.V2.backend_strip_dag_sound, "e8142a1ed3209977d315be7ea847066fbb57a6090b6e8c40d91758b4bd73bc42"),
-  (`Vane.Proofs.V2.s_c2_strip_dag_unfolded, "10e3d55aa2c88f2dbfe27d7f5d260a055700bfefe696b2a0df89a1e2f0193507"),
+  (`Vane.Proofs.V2.backend_strip_dag_sound, "4b99a03924f765220c9d5c0c9846d1c301af86e2edd87065ab1efe59bb7634e7"),
+  (`Vane.Proofs.V2.s_c2_strip_dag_unfolded, "562f59d9dfe297a3e607abda78903889e3c86d849ba567f439f8e0fe071311f3"),
   (`Vane.Proofs.V2.e2e_core_to_hwx_strip_concurrent_sound, "6fd6c3e0aa27b1bbed89b9f3571a02dc6b64c3818675fbbdf5d1bd1bd413745c"),
   (`Vane.Proofs.V2.s_e2e_core_to_hwx_strip_concurrent_unfolded, "583693e9aa9e3aaf2c98b5580c4b3cd1d541806315c80e0139093cc424784650"),
   (`Vane.Proofs.V2.e2e_strict_verified_concurrent_sound, "82d1b238926010463df0cb098393989071bda80c9eb9c7af01c6765c6ec90540"),
-  (`Vane.Proofs.V2.s_e2e_strict_verified_concurrent_unfolded, "1d9c07c97572ddff95315e0aa89cfac52d68a636afcf3d426f131301576aa563")
+  (`Vane.Proofs.V2.s_e2e_strict_verified_concurrent_unfolded, "1d9c07c97572ddff95315e0aa89cfac52d68a636afcf3d426f131301576aa563"),
+  (`Vane.Proofs.V2.e2e_strict_verified_ane_concurrent_sound, "28379b5dd8b79bcfaa8f1917f6816cd461b27460bdfa5aaaa459f348e4fae427"),
+  (`Vane.Proofs.V2.s_e2e_strict_verified_ane_concurrent_unfolded, "6d1b7c7d8aca873057d889ac10c1c02d8df3582b9b9fa193bf2a43d4a4d97c85"),
+  (`Vane.Proofs.V2.e2e_strict_verified_core_direct_concurrent_sound, "3bc16e8be30760af6bf8f3668772fc723addc75701bae5a8605e4650f86145f8"),
+  (`Vane.Proofs.V2.s_e2e_strict_verified_core_direct_concurrent_unfolded, "72c4c6607ab36eadac4254f61d8ecef39bbfbff261788f6790b0e1f2cf1220fa")
 ]
 
 structure Report where

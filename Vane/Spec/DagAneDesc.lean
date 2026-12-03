@@ -496,10 +496,11 @@ def extractDagNodes (env : List (ValueId × TensorDims)) :
       | some (dNodes, envFinal) => some (dNode :: dNodes, envFinal)
 
 /-- Spec-owned decidable extractor for multi-task (`N ≥ 1`) PE + NE Act `AneProgram` DAGs
-    (`1..3` input surfaces, `1` output surface, positive 4D `[1, C, H, W]` shapes,
-    fresh SSA outputs; independent of BO buffer-donation aliasing). -/
+    (`1..3` input surfaces, `1` output surface, no donations, positive 4D `[1, C, H, W]` shapes,
+    fresh SSA outputs). -/
 def extractDagAne? (prog : AneProgram) : Option DagAneDesc :=
-  if prog.graph.nodes.size < 1 || prog.graph.inputs.size < 1 || prog.graph.inputs.size > 3 then none
+  if !prog.donations.isEmpty then none
+  else if prog.graph.nodes.size < 1 || prog.graph.inputs.size < 1 || prog.graph.inputs.size > 3 then none
   else match prog.graph.outputs.toList with
     | [outId] =>
       match extractDagInputs prog.graph.inputs.toList with
@@ -1322,42 +1323,44 @@ theorem extractDagAne_valid {prog : AneProgram} {desc : DagAneDesc}
   unfold extractDagAne? at h
   split at h
   · cases h
-  · rename_i hsz
-    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hsz
-    rcases hsz with ⟨⟨hNodesGe, hInsGe⟩, hInsLe⟩
-    split at h
-    · rename_i outId _
-      cases hi : extractDagInputs prog.graph.inputs.toList with
-      | none => simp [hi] at h
-      | some inps =>
-        simp only [hi] at h
-        cases hn : extractDagNodes (dagInputShapeEnv inps) prog.graph.nodes.toList with
-        | none => simp [hn] at h
-        | some pair =>
-          rcases pair with ⟨dNodes, envFinal⟩
-          simp only [hn] at h
-          split at h
-          · cases h
-          · rename_i hnotIn0
-            have hnotIn0' : lookupShape (dagInputShapeEnv inps) outId = none := by
-              cases hl : lookupShape (dagInputShapeEnv inps) outId with
-              | none => rfl
-              | some _ => simp [hl] at hnotIn0
-            cases ho : lookupShape envFinal outId with
-            | none => simp [ho] at h
-            | some outDims =>
-              simp only [ho, Option.some.injEq] at h
-              subst h
-              have ⟨hInLen, hInNd, hInPos⟩ := extractDagInputs_props hi
-              have ⟨hNdLen, hNdV⟩ := extractDagNodes_valid (dagInputShapeEnv_pos hInPos) hn
-              have hInSz : inps.toArray.size = prog.graph.inputs.size := by
-                simpa [Array.length_toList] using hInLen
-              have hNdSz : dNodes.toArray.size = prog.graph.nodes.size := by
-                simpa [Array.length_toList] using hNdLen
-              refine ⟨by dsimp only; omega, by dsimp only; omega, by dsimp only; omega,
-                by simpa using hInNd, by simpa using hInPos,
-                envFinal, by simpa using hNdV, by simpa using hnotIn0', ho⟩
+  · split at h
     · cases h
+    · rename_i hsz
+      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hsz
+      rcases hsz with ⟨⟨hNodesGe, hInsGe⟩, hInsLe⟩
+      split at h
+      · rename_i outId _
+        cases hi : extractDagInputs prog.graph.inputs.toList with
+        | none => simp [hi] at h
+        | some inps =>
+          simp only [hi] at h
+          cases hn : extractDagNodes (dagInputShapeEnv inps) prog.graph.nodes.toList with
+          | none => simp [hn] at h
+          | some pair =>
+            rcases pair with ⟨dNodes, envFinal⟩
+            simp only [hn] at h
+            split at h
+            · cases h
+            · rename_i hnotIn0
+              have hnotIn0' : lookupShape (dagInputShapeEnv inps) outId = none := by
+                cases hl : lookupShape (dagInputShapeEnv inps) outId with
+                | none => rfl
+                | some _ => simp [hl] at hnotIn0
+              cases ho : lookupShape envFinal outId with
+              | none => simp [ho] at h
+              | some outDims =>
+                simp only [ho, Option.some.injEq] at h
+                subst h
+                have ⟨hInLen, hInNd, hInPos⟩ := extractDagInputs_props hi
+                have ⟨hNdLen, hNdV⟩ := extractDagNodes_valid (dagInputShapeEnv_pos hInPos) hn
+                have hInSz : inps.toArray.size = prog.graph.inputs.size := by
+                  simpa [Array.length_toList] using hInLen
+                have hNdSz : dNodes.toArray.size = prog.graph.nodes.size := by
+                  simpa [Array.length_toList] using hNdLen
+                refine ⟨by dsimp only; omega, by dsimp only; omega, by dsimp only; omega,
+                  by simpa using hInNd, by simpa using hInPos,
+                  envFinal, by simpa using hNdV, by simpa using hnotIn0', ho⟩
+      · cases h
 
 theorem dagAneDesc_valid (prog : AneProgram) (h : DagAneProgram prog) :
     (dagAneDesc prog h).Valid :=
@@ -1735,5 +1738,28 @@ theorem MultiDagAneDesc.evalTensor_isSome (desc : MultiDagAneDesc) (hv : desc.Va
 def MultiDagAneDesc.eval (desc : MultiDagAneDesc) (hv : desc.Valid) (xs : desc.Inputs)
     (oi : Fin desc.outputs.size) : Tensor UInt16 desc.outputs[oi].dims :=
   (desc.evalTensor xs oi).get (desc.evalTensor_isSome hv xs oi)
+
+/-- Logical output descriptors of a `MultiDagAneProgram`. -/
+def multiDagAneOuts (prog : AneProgram) (h : MultiDagAneProgram prog) : Array DagAneOutput :=
+  (multiDagAneDesc prog h).outputs
+
+/-- Input tensors (in graph-input order) for a `MultiDagAneProgram`. -/
+def MultiDagAneInputs (prog : AneProgram) (h : MultiDagAneProgram prog) : Type :=
+  (multiDagAneDesc prog h).Inputs
+
+/-- Input surfaces (in HWX input-surface order) for a `MultiDagAneProgram`. -/
+def multiDagAneInputSurfaces (prog : AneProgram) (h : MultiDagAneProgram prog)
+    (xs : MultiDagAneInputs prog h) : Array (Machine.Surface UInt16) :=
+  (multiDagAneDesc prog h).inputSurfaces xs
+
+/-- Exact pure mathematical fp16 semantics of a `MultiDagAneProgram` at output `oi` and
+    coordinate `(ch, r, col)`. -/
+def multiDagAneSem (prog : AneProgram) (h : MultiDagAneProgram prog)
+    (xs : MultiDagAneInputs prog h)
+    (oi : Fin (multiDagAneOuts prog h).size)
+    (ch : Fin (multiDagAneOuts prog h)[oi].dims.c)
+    (r : Fin (multiDagAneOuts prog h)[oi].dims.h)
+    (col : Fin (multiDagAneOuts prog h)[oi].dims.w) : UInt16 :=
+  (multiDagAneDesc prog h).eval (multiDagAneDesc_valid prog h) xs oi ch r col
 
 end Vane.Spec

@@ -2105,10 +2105,16 @@ def finalizeAneCompile (aneIn aneOut : AneProgram) (cm : CompiledMachineProgram)
       throw s!"strict-verified: unsupported strip/task configuration (stripAxis={aneOut.stripAxis}, stripCount={aneOut.stripCount}, total={cm.verifySummary.total}, nodes={aneIn.graph.nodes.size})"
   else
     if cm.verifySummary.total == aneIn.graph.nodes.size then
-      Vane.Backend.ValidateDag.validateDagHwx aneIn cm.hwx cm.info false
+      if aneIn.donations.isEmpty then
+        Vane.Backend.ValidateDag.validateDagHwx aneIn cm.hwx cm.info false
+      else
+        Vane.Backend.ValidateDag.validateMultiDagHwx aneIn cm.hwx cm.info false
     else if aneOut.stripAxis == 2 && aneOut.stripCount > 1 &&
             cm.verifySummary.total == aneOut.stripCount * aneIn.graph.nodes.size then
-      Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn aneOut cm.hwx cm.info false
+      if aneIn.donations.isEmpty then
+        Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn aneOut cm.hwx cm.info false
+      else
+        Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn aneOut cm.hwx cm.info false
   pure (aneOut, cm)
 
 /-- Run the complete L2 → L3 → L4 backend pipeline:
@@ -2170,9 +2176,10 @@ def compileAneProgram
                 if curS <= 2 then break
                 curH := ceilDiv hFull (curS - 1)
               else
-                throw msg
+                break
           if let some res := result? then
-            return ← finalizeAneCompile aneIn res.1 res.2 strictVerified
+            if let .ok final := finalizeAneCompile aneIn res.1 res.2 strictVerified then
+              return final
     | .error _ =>
       -- 3. Try W/sequence stripping for `H = 1, W = seq_len` blocks when enabled.
       if allowSequenceWStrip then
@@ -2182,7 +2189,8 @@ def compileAneProgram
           if wCasc.stripCount > 1 then
             if let .ok mp := Vane.Backend.MemoryPlan.planMemory wCasc then
               if let .ok cm := syncAndEmit mp then
-                return ← finalizeAneCompile aneIn wCasc cm strictVerified
+                if let .ok final := finalizeAneCompile aneIn wCasc cm strictVerified then
+                  return final
 
     -- 4. Fallback: emit unstripped with selective L2 <-> DRAM BAR 3 spilling!
     let mp ← unstrippedMpRes
