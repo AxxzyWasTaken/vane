@@ -59,4 +59,5 @@ import Vane.Spec.FrozenBackendNeAct
 import Vane.Spec.FrozenBackendDag
 import Vane.Spec.FrozenCoreToHwx
 import Vane.Spec.ConcurrentMachine
+import Vane.Spec.MachineMicroOp
 import Vane.Proofs

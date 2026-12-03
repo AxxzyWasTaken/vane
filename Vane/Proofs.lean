@@ -22,3 +22,4 @@ import Vane.Proofs.V2.BackendNeAct
 import Vane.Proofs.V2.BackendDag
 import Vane.Proofs.V2.CoreToHwx
 import Vane.Proofs.V2.ConcurrentSync
+import Vane.Proofs.V2.MachineFootprint
