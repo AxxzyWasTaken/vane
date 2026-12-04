@@ -241,8 +241,9 @@ def evalCoreConvVal (kh kw sy sx : Nat) (pads : Array Nat) (groups : Nat)
     | _, _, _ => none
 
 /-- Hardware-exact fp16 compute evaluation for one modelled `CoreOp.pool` node
-    (dispatching via `resolvePoolBackend` to `evalPePoolPixel` for `.pePool` and
-    `evalNePoolPixel` for `.nePool` with `1 ≤ kh ≤ 15 ∧ 1 ≤ kw ≤ 8`). -/
+    (dispatching via `resolvePoolBackend` to `evalPePoolPixel` for `.pePool`,
+    `evalNePoolPixel` for `.nePool` with `1 ≤ kh ≤ 15 ∧ 1 ≤ kw ≤ 8`, and
+    `peReduceEvalTensor` for `.peReduceGlobal`). -/
 def evalCorePoolVal (kind : PoolKind) (kh kw sh sw : Nat) (pad : PoolPad) (excl : Bool)
     (x : TensorVal UInt16) (outTy : TensorType) : Option (List (TensorVal UInt16)) :=
   if outTy.dtype != .fp16 then none
@@ -316,7 +317,13 @@ def parseCoreReduceAxes? (axes : Array Nat) : Option (Bool × Bool × Bool) :=
 
 /-- Core pure zero-`Float` tensor evaluator for `CoreOp.reduce`, returning `some outT` for all
     modelled reductions (native `.peReduce`, native `.neChannelReduce`, and composite C-axis
-    reductions on `W > 1`). -/
+    reductions on `W > 1`).
+
+    Hardware arithmetic note: the `W > 1` NE channel-reduction path accumulates in signed
+    Q15.16 fixed-point, saturating partial sums at `±32768` (`±Inf`) and flushing sub-`2⁻¹⁶`
+    products to zero before multiplying by `neScale` (`evalNeChannelReducePixel`), whereas
+    `W = 1` or W-reducing paths execute on the PE using its 24-bit floating-point accumulator
+    (`evalPeReduceCell`). -/
 def evalCoreReduceTensor? (op : ReduceOp) (rc rh rw : Bool) (eps : UInt16)
     (inD outD : TensorDims) (tx : Tensor UInt16 inD) : Option (Tensor UInt16 outD) :=
   let expOutC := if rc then 1 else inD.c

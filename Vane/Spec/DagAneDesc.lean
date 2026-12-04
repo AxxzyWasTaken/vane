@@ -36,7 +36,8 @@ def invF16 (n : Nat) : UInt16 :=
   F16Exact.round16 (F16Exact.inv11 n)
 
 /-- Pure exact 24-bit binary32 reciprocal `1 / n` as `F16Exact` (zero `Float`), matching
-    `F16Exact.ofF32Bits (floatToF32Bits (1.0 / Float.ofNat n))` bit-for-bit for all `1 ≤ n ≤ 2^48`. -/
+    `F16Exact.ofF32Bits (floatToF32Bits (1.0 / Float.ofNat n))` bit-for-bit for all `1 ≤ n < 2^24`
+    (larger `n` can differ by 1 ULP from binary64→binary32 double-rounding, e.g. `n = 943201287`). -/
 def invF32Exact (n : Nat) : F16Exact :=
   if n == 0 then ⟨false, 0, 0⟩
   else

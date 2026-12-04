@@ -1344,9 +1344,36 @@ private theorem stepPeReduce_micro_body
     have hl2Eq := writePeRedBuf_nonL2_l2 hNeL2 hWr
     rw [← poisonRanges_append, ← hl2Eq]
 
+private theorem decodePeRedSrcStage_props {ws : Array DecodedWrite} {sC sD w th peK : Nat}
+    {tgt : MemTarget} {srcStage? : Option L2Range}
+    (hOk : decodePeRedSrcStage ws sC sD w th peK tgt = .ok srcStage?) :
+    (tgt = .l2 → srcStage? = none) ∧
+    (∀ r : L2Range, srcStage? = some r → r.lo < r.hi) := by
+  unfold decodePeRedSrcStage at hOk
+  cases ht : tgt with
+  | l2 =>
+    rw [ht] at hOk
+    simp only [pure, Except.pure, Except.ok.injEq] at hOk
+    subst hOk
+    exact ⟨fun _ => rfl, fun _ hc => by cases hc⟩
+  | inputSurf _ _ | outputSurf _ _ | scratch _ =>
+    rw [ht] at hOk; dsimp only at hOk
+    obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+    obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+    obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+    obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+    obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+    have ⟨_, hOk⟩ := ex_ite_err hOk
+    have ⟨_, hOk⟩ := ex_ite_err hOk
+    have ⟨_, hOk⟩ := ex_ite_err hOk
+    have ⟨_, hOk⟩ := ex_ite_err hOk
+    obtain ⟨r0, hChk, hEq⟩ := ex_map_ok hOk
+    subst hEq
+    exact ⟨(fun hc => by cases hc), (fun r hr => by cases hr; exact checkStageRange_props hChk)⟩
+
 private theorem stepPeReduce_after_s2
     {info : HwxInfo} {ws : Array DecodedWrite} {st st' : ProgState}
-    {sN sC sH sD w th : Nat}
+    {sN sC sH sD w th peK : Nat}
     (hsN0 : 0 < sN) (hsC0 : 0 < sC) (hsH0 : 0 < sH) (hsD0 : 0 < sD) (hw0 : 0 < w)
     (hStep : ((do
         let kind ← decodePeReduceKind ws
@@ -1359,13 +1386,7 @@ private theorem stepPeReduce_after_s2
           let dHi := dLo + dst.extent sN sC
           if !(dHi <= sLo || sHi <= dLo) then
             .error s!"PE reduce task: overlapping same-task source [{sLo}, {sHi}) and result [{dLo}, {dHi})"
-        let srcStage? ← match src.target with
-          | .l2 => pure none
-          | _ =>
-            let lo := (← reg ws regSrc1Base "source port L2 staging base").toNat
-            let row := (← reg ws regSrc1RowStride "source port L2 staging row stride").toNat
-            let size := alignUp (th * row) 64
-            some <$> checkStageRange lo size "source port"
+        let srcStage? ← decodePeRedSrcStage ws sC sD w th peK src.target
         let dstStage? ← match dst.target with
           | .l2 => pure none
           | _ =>
@@ -1402,13 +1423,7 @@ private theorem stepPeReduce_after_s2
           let dHi := dLo + dst.extent sN sC
           if !(dHi <= sLo || sHi <= dLo) then
             .error s!"PE reduce task: overlapping same-task source [{sLo}, {sHi}) and result [{dLo}, {dHi})"
-        let srcStage? ← match src.target with
-          | .l2 => pure none
-          | _ =>
-            let lo := (← reg ws regSrc1Base "source port L2 staging base").toNat
-            let row := (← reg ws regSrc1RowStride "source port L2 staging row stride").toNat
-            let size := alignUp (th * row) 64
-            some <$> checkStageRange lo size "source port"
+        let srcStage? ← decodePeRedSrcStage ws sC sD w th peK src.target
         let dstStage? ← match dst.target with
           | .l2 => pure none
           | _ =>
@@ -1452,30 +1467,8 @@ private theorem stepPeReduce_after_s2
       exact ⟨(fun _ => hnd), hStep'⟩
   obtain ⟨hDisjCond, hStep⟩ := hDisj
   dsimp -zeta only [jpDisj] at hStep
-  extract_lets -underBinder +onlyGivenNames jpSS at hStep
-  have hSS : ∃ srcStage?,
-      (src.target = .l2 → srcStage? = none) ∧
-      (∀ r : L2Range, srcStage? = some r → r.lo < r.hi) ∧
-      (src.target ≠ .l2 → ∃ bV rV,
-        reg ws regSrc1Base "source port L2 staging base" = .ok bV ∧
-        reg ws regSrc1RowStride "source port L2 staging row stride" = .ok rV ∧
-        (some <$> checkStageRange bV.toNat (alignUp (th * rV.toNat) 64) "source port") = .ok srcStage?) ∧
-      jpSS srcStage? = .ok st' := by
-    cases hSt : src.target with
-    | l2 =>
-      rw [hSt] at hStep; dsimp only at hStep
-      obtain ⟨ss, hEq, hStep⟩ := ex_bind_mf hStep; cases hEq
-      exact ⟨none, (fun _ => rfl), (fun _ hc => by cases hc), (fun hne => absurd rfl hne), hStep⟩
-    | inputSurf _ _ | outputSurf _ _ | scratch _ =>
-      rw [hSt] at hStep; dsimp only at hStep
-      obtain ⟨bV, hB, hStep⟩ := ex_bind_mf hStep; try dsimp only at hStep
-      obtain ⟨rV, hR, hStep⟩ := ex_bind_mf hStep; try dsimp only at hStep
-      obtain ⟨ss, hMap, hStep⟩ := ex_bind_mf hStep
-      obtain ⟨r0, hChk, rfl⟩ := ex_map_ok hMap
-      exact ⟨some r0, (fun hc => by cases hc), (fun r hr => by cases hr; exact checkStageRange_props hChk),
-        (fun _ => ⟨bV, rV, hB, hR, hMap⟩), hStep⟩
-  obtain ⟨srcStage?, hSSl2, hSSlt, hSSNonL2, hStep⟩ := hSS
-  dsimp -zeta only [jpSS] at hStep
+  obtain ⟨srcStage?, hSS, hStep⟩ := ex_bind_mf hStep
+  have ⟨hSSl2, hSSlt⟩ := decodePeRedSrcStage_props hSS
   extract_lets -underBinder +onlyGivenNames jpDS at hStep
   have hDS : ∃ dstStage?,
       (dst.target = .l2 → dstStage? = none) ∧
@@ -1520,16 +1513,7 @@ private theorem stepPeReduce_after_s2
     | true => simp only [↓reduceIte, hDisjCond ha, Bool.false_eq_true]; exact h
   apply hG1
   dsimp -zeta only [jpDisjG]
-  extract_lets -underBinder +onlyGivenNames jpSSG
-  suffices hG2 : jpSSG srcStage? = .ok (.peReduce sN sC sH sD w kind src dst srcStage? dstStage?) by
-    cases hSt : src.target with
-    | l2 =>
-      have hss := hSSl2 hSt; subst hss
-      simpa [hSt, pure, Except.pure, bind, Except.bind] using hG2
-    | inputSurf _ _ | outputSurf _ _ | scratch _ =>
-      obtain ⟨bV, rV, hB, hR, hMap⟩ := hSSNonL2 (by rw [hSt]; intro hc; cases hc)
-      simpa [hSt, bind, Except.bind, hB, hR, hMap] using hG2
-  dsimp -zeta only [jpSSG]
+  rw [hSS]; dsimp -zeta only [bind, Except.bind]
   extract_lets -underBinder +onlyGivenNames jpDSG
   suffices hG3 : jpDSG dstStage? = .ok (.peReduce sN sC sH sD w kind src dst srcStage? dstStage?) by
     cases hDt : dst.target with
@@ -1573,7 +1557,7 @@ private theorem stepPeReduce_eq_decode_and_micro
     simp only [hPeModeOk, Bool.false_eq_true, ↓reduceIte]
     obtain ⟨th, hTh, hStep⟩ := ex_bind_mf hStep
     rw [hTh]; dsimp only [bind, Except.bind]
-    obtain ⟨⟨⟩, hPeTile, hStep⟩ := ex_bind_mf hStep
+    obtain ⟨peK, hPeTile, hStep⟩ := ex_bind_mf hStep
     rw [hPeTile]; dsimp only [bind, Except.bind]
     have ⟨hsN0, hsC0, hsH0, hsD0, hw0⟩ := decodePeReduceDims_pos hDims
     cases hs2 : ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
@@ -1605,6 +1589,10 @@ private theorem stepNeChannelReduce_eq_decode_and_micro
     simp only [hkn] at hStep ⊢
     obtain ⟨⟨cin, h, w⟩, hDims, hStep⟩ := ex_bind_mf hStep
     rw [hDims]; dsimp only [bind, Except.bind]
+    obtain ⟨tCfg, hTCfg, hStep⟩ := ex_bind_mf hStep
+    rw [hTCfg]; dsimp only [bind, Except.bind]
+    have ⟨hTCfgOk, hStep⟩ := ex_ite_err hStep
+    simp only [hTCfgOk, Bool.false_eq_true, ↓reduceIte]
     obtain ⟨wDw, hDw, hStep⟩ := ex_bind_mf hStep
     rw [hDw]; dsimp only [bind, Except.bind]
     obtain ⟨cc, hCc, hStep⟩ := ex_bind_mf hStep

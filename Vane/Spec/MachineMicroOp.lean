@@ -223,7 +223,7 @@ def decodePeReduceOp (info : HwxInfo) (ws : Array DecodedWrite) : Except String 
   if (← decodeFieldChecked peCommonLayout (← reg ws regPeCommon "peCommon") "mode") != peCommonReduceValue then
     unsupported "PE reduce peCommon mode != 0x50"
   let th ← decodeTh ws sH
-  checkPeReduceTile ws
+  let peK ← decodePeReduceTile ws sC sH sD w th
   if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
     if s2.value != src2CfgValue then unsupported "enabled second source port"
   let kind ← decodePeReduceKind ws
@@ -236,13 +236,7 @@ def decodePeReduceOp (info : HwxInfo) (ws : Array DecodedWrite) : Except String 
     let dHi := dLo + dst.extent sN sC
     if !(dHi <= sLo || sHi <= dLo) then
       .error s!"PE reduce task: overlapping same-task source [{sLo}, {sHi}) and result [{dLo}, {dHi})"
-  let srcStage? ← match src.target with
-    | .l2 => pure none
-    | _ =>
-      let lo := (← reg ws regSrc1Base "source port L2 staging base").toNat
-      let row := (← reg ws regSrc1RowStride "source port L2 staging row stride").toNat
-      let size := alignUp (th * row) 64
-      some <$> checkStageRange lo size "source port"
+  let srcStage? ← decodePeRedSrcStage ws sC sD w th peK src.target
   let dstStage? ← match dst.target with
     | .l2 => pure none
     | _ =>
@@ -266,6 +260,8 @@ def decodeNeChannelReduceOp (info : HwxInfo) (ws : Array DecodedWrite) : Except 
   if let some w := ws.find? (fun w => !neChannelReduceRegs.contains w.byteAddr) then
     unsupported s!"register {toHex w.byteAddr} outside the NE channel reduce register set"
   let (cin, h, w) ← decodeNeChannelReduceDims ws
+  if (← reg ws regTargetCfg "targetCfg") != targetCfgValue info.target then
+    unsupported s!"NE channel reduce targetCfg != {toHex (targetCfgValue info.target).toNat}"
   let chanCount := (← decodeFieldChecked neChanReduceGroupsLayout (← reg ws regDwGroups "dwGroups") "chanCount").toNat
   if chanCount != cin then
     .error s!"NE channel reduce: dwGroups chanCount={chanCount} != Cin={cin}"

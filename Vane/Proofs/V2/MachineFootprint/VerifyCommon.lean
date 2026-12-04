@@ -2096,7 +2096,7 @@ theorem decodePeReduceOp_extract {info : HwxInfo}
   obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
   obtain ⟨th, hTh, hOk⟩ := ex_bind_mf hOk
-  obtain ⟨⟨⟩, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨peK, _, hOk⟩ := ex_bind_mf hOk
   extract_lets -underBinder +onlyGivenNames jpS2 at hOk
   have hOk1 : jpS2 () = .ok op := by
     cases hs2 : ws.find? (fun x => x.byteAddr == regSrc2Cfg) with
@@ -2116,36 +2116,43 @@ theorem decodePeReduceOp_extract {info : HwxInfo}
     · exact (ex_ite_err hOk1).2
     · exact hOk1
   dsimp -zeta only [jpDisj] at hOk2
-  extract_lets -underBinder +onlyGivenNames jpSS at hOk2
-  have hSSEx : ∃ srcStage?,
+  obtain ⟨srcStage?, hSS, hOk2⟩ := ex_bind_mf hOk2
+  have hSSProps :
       (src.target = .l2 → srcStage? = none) ∧
       (∀ r : L2Range, srcStage? = some r → src.target ≠ .l2 ∧
         ∃ wB wR, ws.find? (fun x => x.byteAddr == regSrc1Base) = some wB ∧
           ws.find? (fun x => x.byteAddr == regSrc1RowStride) = some wR ∧
-          r.lo = wB.value.toNat ∧ r.hi = wB.value.toNat + alignUp (th * wR.value.toNat) 64) ∧
-      jpSS srcStage? = .ok op := by
+          r.lo = wB.value.toNat ∧ r.hi = wB.value.toNat + alignUp (th * wR.value.toNat) 64) := by
+    unfold decodePeRedSrcStage at hSS
     cases ht : src.target with
     | l2 =>
-      rw [ht] at hOk2; dsimp only at hOk2
-      obtain ⟨ss, hEq, hOk2⟩ := ex_bind_mf hOk2; cases hEq
-      exact ⟨none, (fun _ => rfl), (fun _ hc => by cases hc), hOk2⟩
+      rw [ht] at hSS
+      simp only [pure, Except.pure, Except.ok.injEq] at hSS
+      subst hSS
+      exact ⟨fun _ => rfl, fun _ hc => by cases hc⟩
     | inputSurf _ _ | outputSurf _ _ | scratch _ =>
-      rw [ht] at hOk2; dsimp only at hOk2
-      obtain ⟨bV, hB, hOk2⟩ := ex_bind_mf hOk2; try dsimp only at hOk2
-      obtain ⟨rV, hR, hOk2⟩ := ex_bind_mf hOk2; try dsimp only at hOk2
-      obtain ⟨ss, hMap, hOk2⟩ := ex_bind_mf hOk2
-      obtain ⟨r0, hChk, hEq⟩ := ex_map_ok hMap; subst hEq
+      rw [ht] at hSS; dsimp only at hSS
+      obtain ⟨bV, hB, hSS⟩ := ex_bind_mf hSS
+      obtain ⟨_, _, hSS⟩ := ex_bind_mf hSS
+      obtain ⟨rV, hR, hSS⟩ := ex_bind_mf hSS
+      obtain ⟨_, _, hSS⟩ := ex_bind_mf hSS
+      obtain ⟨_, _, hSS⟩ := ex_bind_mf hSS
+      have ⟨_, hSS⟩ := ex_ite_err hSS
+      have ⟨hRowNe, hSS⟩ := ex_ite_err hSS
+      have ⟨_, hSS⟩ := ex_ite_err hSS
+      have ⟨_, hSS⟩ := ex_ite_err hSS
+      have hRowEq : rV.toNat = sC * sD * (2 * min (alignUp w 8) (max ((1 : Nat) <<< peK) 32)) :=
+        bne_eq_false_iff_eq.mp hRowNe
+      obtain ⟨r0, hChk, hEq⟩ := ex_map_ok hSS
+      subst hEq
       have hR0 := checkStageRange_ok hChk; subst hR0
       obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
       obtain ⟨wR, hfR, rfl⟩ := reg_eq_find hR
-      exact ⟨some ⟨wB.value.toNat, wB.value.toNat + alignUp (th * wR.value.toNat) 64⟩,
-        (fun hc => by cases hc),
-        (fun r hr => by
-          cases hr
-          exact ⟨(fun hc => by cases hc), wB, wR, hfB, hfR, rfl, rfl⟩),
-        hOk2⟩
-  obtain ⟨srcStage?, hSSL2, hSSSome, hOk2⟩ := hSSEx
-  dsimp -zeta only [jpSS] at hOk2
+      exact ⟨(fun hc => by cases hc), (fun r hr => by
+        cases hr
+        refine ⟨(fun hc => by cases hc), wB, wR, hfB, hfR, rfl, ?_⟩
+        rw [← hRowEq])⟩
+  obtain ⟨hSSL2, hSSSome⟩ := hSSProps
   extract_lets -underBinder +onlyGivenNames jpDS at hOk2
   have hDSEx : ∃ dstStage?,
       (dst.target = .l2 → dstStage? = none) ∧
@@ -2241,6 +2248,8 @@ theorem decodeNeChannelReduceOp_extract {info : HwxInfo}
   obtain ⟨hKn, hOk⟩ := hKnEx
   dsimp -zeta only [jpKn] at hOk
   obtain ⟨⟨cin, h, w⟩, hDims, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
   obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
   obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk

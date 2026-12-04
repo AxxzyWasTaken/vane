@@ -3528,7 +3528,7 @@ theorem validateDagPeReduce_sound
   obtain ⟨mode, hModeDec, hVal⟩ := except_bind_ok_dag hVal
   obtain ⟨_, hModeEq, hVal⟩ := except_bind_ok_dag hVal; have hModeEq := beq_iff_eq.mp (guardOk_ok_dag hModeEq)
   obtain ⟨th, hTh, hVal⟩ := except_bind_ok_dag hVal
-  obtain ⟨⟨⟩, hPeTile, hVal⟩ := except_bind_ok_dag hVal
+  obtain ⟨peK, hPeTile, hVal⟩ := except_bind_ok_dag hVal
   obtain ⟨_, hSrc2, hVal⟩ := except_bind_ok_dag hVal
   have hSrc2Val : ∀ s2, ws.find? (·.byteAddr == regSrc2Cfg) = some s2 → s2.value = src2CfgValue := by
     intro s2 hs2; unfold checkDisabledSrc2 at hSrc2; simp only [hs2] at hSrc2
@@ -4110,13 +4110,6 @@ theorem validateDagPeReduce_sound
       intro hAl
       simp only [Bool.or_eq_true, decide_eq_true_eq]
       exact hNoSameOvl hAl
-    have hDecSrcSt' : (match src.target with
-        | .l2 => pure none
-        | _ => do
-          let lo := (← Machine.reg ws regSrc1Base "source port L2 staging base").toNat
-          let row := (← Machine.reg ws regSrc1RowStride "source port L2 staging row stride").toNat
-          let size := alignUp (th * row) 64
-          some <$> Machine.checkStageRange lo size "source port") = .ok srcStage? := hDecSrcSt
     have hDecDstSt' : (match dst.target with
         | .l2 => pure none
         | _ => do
@@ -4165,13 +4158,6 @@ theorem validateDagPeReduce_sound
         Bool.not_true, Bool.false_eq_true, ↓reduceIte, hWb', stages']
     have hAfterOvl' :
         (do
-          let srcStage? ← match src.target with
-            | .l2 => pure none
-            | _ =>
-              let lo := (← reg ws regSrc1Base "source port L2 staging base").toNat
-              let row := (← reg ws regSrc1RowStride "source port L2 staging row stride").toNat
-              let size := alignUp (th * row) 64
-              some <$> checkStageRange lo size "source port"
           let dstStage? ← match dst.target with
             | .l2 => pure none
             | _ =>
@@ -4198,75 +4184,26 @@ theorem validateDagPeReduce_sound
             some (evalPeReduceCell sH sD inDims.w kind readIn)
           pure { st1 with l2 := poisonRanges st1.l2 (srcStage?.toList ++ dstStage?.toList) }) =
         .ok { st' with l2 := poisonRanges st'.l2 stages' } := by
-      have finishDst : ∀ (sS : Option L2Range), srcStage? = sS →
-          (do
-            let dstStage? ← match dst.target with
-              | .l2 => pure none
-              | _ =>
-                let lo := (← reg ws regResBase "result port L2 staging base").toNat
-                some <$> checkStageRange lo 2048 "result port"
-            let l2Accs : List L2Access :=
-              (match src.target with
-               | .l2 => [{ range := { lo := src.base, hi := src.base + src.extent sN sC sH sD inDims.w }, isWrite := false : L2Access }]
-               | _ => []) ++
-              (sS.map fun r => { range := r, isWrite := true : L2Access }).toList ++
-              (match dst.target with
-               | .l2 => [{ range := { lo := dst.base, hi := dst.base + dst.extent sN sC }, isWrite := true : L2Access }]
-               | _ => []) ++
-              (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList
-            checkIntraTaskL2 l2Accs
-            let srcBuf ← st.readBuf src.target
-            let readOpt (n c h d x : Nat) : Option UInt16 := srcBuf.getD (src.offset n c h d x / 2) none
-            if !(List.range sN).all (fun n => (List.range sC).all fun c =>
-                 (List.range sH).all fun h => (List.range sD).all fun d =>
-                 (List.range inDims.w).all fun x => (readOpt n c h d x).isSome) then
-              .error "input element read by the task holds no value"
-            let st1 ← st.writePeRedBuf dst sN sC fun n c =>
-              let readIn (h d x : Nat) : UInt16 := (readOpt n c h d x).getD 0x0000
-              some (evalPeReduceCell sH sD inDims.w kind readIn)
-            pure { st1 with l2 := poisonRanges st1.l2 (sS.toList ++ dstStage?.toList) }) =
-          .ok { st' with l2 := poisonRanges st'.l2 stages' } := by
-        intro sS hsSEq; subst hsSEq
-        cases hdt : dst.target with
-        | l2 =>
-          rw [hdt] at hDecDstSt'
-          simp only [pure, Except.pure, Except.ok.injEq] at hDecDstSt'; subst hDecDstSt'
-          simp only [hdt, bind, Except.bind, pure, Except.pure] at hTail ⊢
-          exact hTail
-        | inputSurf _ _ | outputSurf _ _ | scratch _ =>
-          rw [hdt] at hDecDstSt'
-          obtain ⟨loW, hLo, hR1⟩ := except_bind_ok_dag hDecDstSt'
-          simp only [Functor.map, Except.map] at hR1
-          cases hChk : checkStageRange loW.toNat 2048 "result port" with
-          | error _ => rw [hChk] at hR1; cases hR1
-          | ok r =>
-            rw [hChk] at hR1; cases hR1
-            simp only [hdt, hLo, hChk, Functor.map, Except.map, bind, Except.bind, pure, Except.pure] at hTail ⊢
-            exact hTail
-      cases hst : src.target with
+      cases hdt : dst.target with
       | l2 =>
-        rw [hst] at hDecSrcSt'
-        simp only [pure, Except.pure, Except.ok.injEq] at hDecSrcSt'
-        have hF := finishDst none hDecSrcSt'.symm
-        simp only [hst, bind, Except.bind, pure, Except.pure] at hF ⊢
-        exact hF
+        rw [hdt] at hDecDstSt'
+        simp only [pure, Except.pure, Except.ok.injEq] at hDecDstSt'; subst hDecDstSt'
+        simp only [hdt, bind, Except.bind, pure, Except.pure] at hTail ⊢
+        exact hTail
       | inputSurf _ _ | outputSurf _ _ | scratch _ =>
-        rw [hst] at hDecSrcSt'
-        obtain ⟨loW, hLo, hR1⟩ := except_bind_ok_dag hDecSrcSt'
-        obtain ⟨rowW, hRow, hR2⟩ := except_bind_ok_dag hR1
-        simp only [Functor.map, Except.map] at hR2
-        cases hChk : checkStageRange loW.toNat (alignUp (th * rowW.toNat) 64) "source port" with
-        | error _ => rw [hChk] at hR2; cases hR2
+        rw [hdt] at hDecDstSt'
+        obtain ⟨loW, hLo, hR1⟩ := except_bind_ok_dag hDecDstSt'
+        simp only [Functor.map, Except.map] at hR1
+        cases hChk : checkStageRange loW.toNat 2048 "result port" with
+        | error _ => rw [hChk] at hR1; cases hR1
         | ok r =>
-          rw [hChk] at hR2
-          have hS : srcStage? = some r := (Except.ok.inj hR2).symm
-          have hF := finishDst (some r) hS
-          simp only [hst, hLo, hRow, hChk, Functor.map, Except.map, bind, Except.bind, pure, Except.pure] at hF ⊢
-          exact hF
+          rw [hChk] at hR1; cases hR1
+          simp only [hdt, hLo, hChk, Functor.map, Except.map, bind, Except.bind, pure, Except.pure] at hTail ⊢
+          exact hTail
     cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
     | none =>
       simp only [hKnown, hDims, hTgtReg, hTgt0, hPeComReg, hModeDec, hModeEq, hTh, hPeTile, hKindDec,
-        hDecSrc, hDecDst, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+        hDecSrc, hDecDst, hDecSrcSt, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
         bind, Except.bind, pure, Except.pure]
       by_cases hAl : memTargetsAlias src.target dst.target = true
       · simp only [hAl, hOvlCond hAl, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
@@ -4276,7 +4213,7 @@ theorem validateDagPeReduce_sound
     | some s2 =>
       have hv := hSrc2Val s2 hs2
       simp only [hKnown, hDims, hTgtReg, hTgt0, hPeComReg, hModeDec, hModeEq, hTh, hPeTile, hv, hKindDec,
-        hDecSrc, hDecDst, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+        hDecSrc, hDecDst, hDecSrcSt, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
         bind, Except.bind, pure, Except.pure]
       by_cases hAl : memTargetsAlias src.target dst.target = true
       · simp only [hAl, hOvlCond hAl, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
@@ -4321,7 +4258,10 @@ theorem validateDagNeChannelReduce_sound
   have hDimsEq := guardOk_ok_dag hDimsEq
   simp only [Bool.and_eq_true, beq_iff_eq] at hDimsEq
   rcases hDimsEq with ⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, hOutC⟩, hOutH⟩, hOutW⟩
-  obtain ⟨dwW, hDwReg, hVal3⟩ := except_bind_ok_dag hVal2
+  obtain ⟨tgtCfg, hTgtReg, hVal2a⟩ := except_bind_ok_dag hVal2
+  obtain ⟨_, hTgtEq, hVal2b⟩ := except_bind_ok_dag hVal2a
+  have hTgtEq := beq_iff_eq.mp (guardOk_ok_dag hTgtEq)
+  obtain ⟨dwW, hDwReg, hVal3⟩ := except_bind_ok_dag hVal2b
   obtain ⟨chanCount, hChanDec, hVal4⟩ := except_bind_ok_dag hVal3
   obtain ⟨_, hChanEq, hVal5⟩ := except_bind_ok_dag hVal4; have hChanEq := beq_iff_eq.mp (guardOk_ok_dag hChanEq)
   obtain ⟨neComW, hNeComReg, hVal6⟩ := except_bind_ok_dag hVal5
@@ -4415,13 +4355,13 @@ theorem validateDagNeChannelReduce_sound
   · unfold Machine.stepNeChannelReduce
     cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
     | none =>
-      simp only [hKnown, hDims, hDwReg, hChanDec, hChanEq, hNeComReg, hKindDec, hWideDec,
+      simp only [hKnown, hDims, hTgtReg, hTgtEq, hDwReg, hChanDec, hChanEq, hNeComReg, hKindDec, hWideDec,
         hNeTileReg, hOcgDec, hOcg3, hTh, hKindDec2, hDecSrc, hDecDst, hSrcDstDisj, hDecSrcSt,
         hDecDstSt, hL2Ok, hReadSrc, hAllRead, bne_self_eq_false, Bool.or_self, Bool.not_true,
         Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure, hWb', stages']
     | some s2 =>
       have hv := hSrc2Val s2 hs2
-      simp only [hKnown, hDims, hDwReg, hChanDec, hChanEq, hNeComReg, hKindDec, hWideDec,
+      simp only [hKnown, hDims, hTgtReg, hTgtEq, hDwReg, hChanDec, hChanEq, hNeComReg, hKindDec, hWideDec,
         hNeTileReg, hOcgDec, hOcg3, hTh, hv, hKindDec2, hDecSrc, hDecDst, hSrcDstDisj, hDecSrcSt,
         hDecDstSt, hL2Ok, hReadSrc, hAllRead, bne_self_eq_false, Bool.or_self, Bool.not_true,
         Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure, hWb', stages']

@@ -984,6 +984,16 @@ private def checkVerifiedReductionsHighOpsAndDags (parallel : Bool) : Except Str
 
   runChecks parallel checks
 
+/-- Find the file byte offset of the payload word for `regAddr` in task `taskIdx`. -/
+private def findRegFileOffsetAt (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) :
+    Except String Nat := do
+  let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
+  let tasks ← decodeTaskStream info.target text
+  let some t := tasks[taskIdx]? | throw s!"missing task {taskIdx}"
+  let some w := t.writes.find? (·.byteAddr == regAddr)
+    | throw s!"task {taskIdx}: register {toHex regAddr} not found"
+  pure (info.textSection.offset.toNat + w.payloadOffset)
+
 private def checkVerifiedReductionsNegativeAndTamper : Except String Unit := do
   -- Fail-closed rejections under strictVerified=true
   expectStrictRejected "reject-ne-mean-c16385" (mkReduceGraph .h16 .mean #[1] 16385 1 2)
@@ -991,11 +1001,21 @@ private def checkVerifiedReductionsNegativeAndTamper : Except String Unit := do
   expectStrictRejected "reject-h-reduce-wgt1" (mkReduceGraph .h16 .sum #[2] 4 3 8)
   expectStrictRejected "reject-l1-c-wgt1" (mkReduceGraph .h16 .l1 #[1] 4 3 8)
   expectStrictRejected "reject-neg-eps" (mkReduceGraph .h16 .rsqrtMeanSquare #[3] 4 3 8 0xbc00)
+  -- PE reduce multi-pass `sC > 384` hardware SRAM limit
+  expectStrictRejected "reject-pe-multipass-sc385-sh2" (mkReduceGraph .h16 .sum #[2, 3] 385 2 8)
+  expectStrictRejected "reject-pe-multipass-sc385-w520" (mkReduceGraph .h16 .sum #[3] 385 1 520)
+  -- Positive boundary checks: single-pass `sC = 385, sH = 1, W = 512` and multi-pass `sC = 384`
+  let _ ← checkStrictMultiE2E "allow-pe-singlepass-sc385-w512"
+    (mkReduceGraph .h16 .sum #[3] 385 1 512) 1707 (checkRun := false)
+  let _ ← checkStrictMultiE2E "allow-pe-multipass-sc384-sh2"
+    (mkReduceGraph .h16 .sum #[2, 3] 384 2 8) 1708 (checkRun := false)
 
   -- Direct HWX tamper tests on reduction registers
   -- Setup 1: PE reduce `.mean` (`[1, 4, 3, 8]` `#[3]`, DMA mode with `sN = 3 > 1`)
   let (anePeMean, _, cmPeMean) ← checkStrictMultiE2E "tamper-setup-pe-mean"
     (mkReduceGraph .h16 .mean #[3] 4 3 8) 1701 (checkRun := false)
+  let dPeMean : TensorDims := { c := 4, h := 3, w := 8 }
+  let inSurfPeMean : Surface UInt16 := surfaceOf dPeMean (mkTensor dPeMean 1701)
 
   -- Tamper A: `regPeOp` on `.peReduce .mean` (change reducer 0 -> 2)
   let peOpOff ← findRegFileOffset cmPeMean.hwx cmPeMean.info regPeOp
@@ -1011,6 +1031,15 @@ private def checkVerifiedReductionsNegativeAndTamper : Except String Unit := do
   expectErrorContains "tamper-pe-reduce-regPeRedScale" "PE reduce kind mismatch"
     (validateMultiDagHwx anePeMean badPeScHwx badPeScInfo true)
 
+  -- Tamper B2/B3: non-positive `regPeRedScale` (`0x00000000` and `-1.0f = 0xbf800000`)
+  for (lbl, badVal) in #[("zero", (0x00000000 : UInt32)), ("neg", (0xbf800000 : UInt32))] do
+    let hwxBad ← putU32LE cmPeMean.hwx peScOff badVal
+    let infoBad ← validateHwx hwxBad
+    expectErrorContains s!"tamper-pe-reduce-regPeRedScale-{lbl}-validateDag" "non-positive peRedScale"
+      (validateMultiDagHwx anePeMean hwxBad infoBad true)
+    expectErrorContains s!"tamper-pe-reduce-regPeRedScale-{lbl}-runProgram" "non-positive peRedScale"
+      (Machine.runProgram hwxBad infoBad #[inSurfPeMean])
+
   -- Tamper C: `regSrc1DmaNStride` on `.peReduce .mean` (`sN = 3 > 1` in DMA mode)
   let nStrOff ← findRegFileOffset cmPeMean.hwx cmPeMean.info regSrc1DmaNStride
   let badNStrHwx ← putU32LE cmPeMean.hwx nStrOff 128
@@ -1021,12 +1050,20 @@ private def checkVerifiedReductionsNegativeAndTamper : Except String Unit := do
   -- Setup 2: PE reduce `.rsqrtMeanSquare` with `eps = 0x1c00`
   let (anePeEps, _, cmPeEps) ← checkStrictMultiE2E "tamper-setup-pe-eps"
     (mkReduceGraph .h16 .rsqrtMeanSquare #[3] 4 3 8 0x1c00) 1702 (checkRun := false)
-  -- Tamper D: `regPeEps` (patch eps to 0x3c00 = 1.0)
+  let inSurfPeEps : Surface UInt16 := surfaceOf dPeMean (mkTensor dPeMean 1702)
+  -- Tamper D: `regPeEps` (patch eps to 1.0f = 0x3f800000)
   let peEpsOff ← findRegFileOffset cmPeEps.hwx cmPeEps.info regPeEps
-  let badPeEpsHwx ← putU32LE cmPeEps.hwx peEpsOff 0x3c00
+  let badPeEpsHwx ← putU32LE cmPeEps.hwx peEpsOff 0x3f800000
   let badPeEpsInfo ← validateHwx badPeEpsHwx
   expectErrorContains "tamper-pe-reduce-regPeEps" "PE reduce kind mismatch"
     (validateMultiDagHwx anePeEps badPeEpsHwx badPeEpsInfo true)
+  -- Tamper D2: negative `regPeEps` (`-1.0f = 0xbf800000`)
+  let negPeEpsHwx ← putU32LE cmPeEps.hwx peEpsOff 0xbf800000
+  let negPeEpsInfo ← validateHwx negPeEpsHwx
+  expectErrorContains "tamper-pe-reduce-regPeEps-neg-validateDag" "negative peEps"
+    (validateMultiDagHwx anePeEps negPeEpsHwx negPeEpsInfo true)
+  expectErrorContains "tamper-pe-reduce-regPeEps-neg-runProgram" "negative peEps"
+    (Machine.runProgram negPeEpsHwx negPeEpsInfo #[inSurfPeEps])
 
   -- Setup 3: PE reduce `.max`
   let (anePeMax, _, cmPeMax) ← checkStrictMultiE2E "tamper-setup-pe-max"
@@ -1061,6 +1098,8 @@ private def checkVerifiedReductionsNegativeAndTamper : Except String Unit := do
   -- Setup 6: NE channel reduce `.mean` (`[1, 6, 3, 8]` `#[1]`)
   let (aneNeMean, _, cmNeMean) ← checkStrictMultiE2E "tamper-setup-ne-mean"
     (mkReduceGraph .h16 .mean #[1] 6 3 8) 1706 (checkRun := false)
+  let dNeMean : TensorDims := { c := 6, h := 3, w := 8 }
+  let inSurfNeMean : Surface UInt16 := surfaceOf dNeMean (mkTensor dNeMean 1706)
   -- Tamper H: `regNeOp` on `.neChannelReduce .mean` (flip sum/mean op -> max op)
   let neOpOff ← findRegFileOffset cmNeMean.hwx cmNeMean.info regNeOp
   let badNeOpHwx ← putU32LE cmNeMean.hwx neOpOff nePoolMaxOpValue
@@ -1074,6 +1113,15 @@ private def checkVerifiedReductionsNegativeAndTamper : Except String Unit := do
   let badNeScInfo ← validateHwx badNeScHwx
   expectErrorContains "tamper-ne-chan-reduce-regNeScale" "NE channel reduce kind mismatch"
     (validateMultiDagHwx aneNeMean badNeScHwx badNeScInfo true)
+
+  -- Tamper I2: `regTargetCfg` on `.neChannelReduce .mean` tampered to `0`
+  let neTgtOff ← findRegFileOffset cmNeMean.hwx cmNeMean.info regTargetCfg
+  let badNeTgtHwx ← putU32LE cmNeMean.hwx neTgtOff 0
+  let badNeTgtInfo ← validateHwx badNeTgtHwx
+  expectErrorContains "tamper-ne-chan-reduce-regTargetCfg-validateDag" "targetCfg"
+    (validateMultiDagHwx aneNeMean badNeTgtHwx badNeTgtInfo true)
+  expectErrorContains "tamper-ne-chan-reduce-regTargetCfg-runProgram" "targetCfg"
+    (Machine.runProgram badNeTgtHwx badNeTgtInfo #[inSurfNeMean])
 
   -- Tamper J: `regPeTile` with `k=5, m=1` (`0x15`) on compiled strict-verified PE reduce task
   let peTileOff ← findRegFileOffset cmPeAll.hwx cmPeAll.info regPeTile
@@ -1102,11 +1150,100 @@ private def checkVerifiedReductionsNegativeAndTamper : Except String Unit := do
   expectErrorContains "tamper-pe-reduce-regPeTile-k4-runProgram" "peTile k=4 out of range 5..9"
     (Machine.runProgram badPeTileKHwx badPeTileKInfo #[inSurfPeAll])
 
-  -- Positive unit checks for `choosePeReduceTilingForL2` guaranteeing `m = 0` in both L2 and DMA fallback
+  -- Tamper L: PE reduce DMA staging strides (`regSrc1ChanStride`, `regSrc1RowBytesA`, `regSrc1RowBytesB`)
+  for (lbl, regAddr, needle, badVal) in #[
+      ("src1ChanStride", regSrc1ChanStride, "src1ChanStride", (32 : UInt32)),
+      ("src1RowBytesA", regSrc1RowBytesA, "src1RowBytesA", (32 : UInt32)),
+      ("src1RowBytesB", regSrc1RowBytesB, "src1RowBytesB", (64 : UInt32))] do
+    let off ← findRegFileOffset cmPeAll.hwx cmPeAll.info regAddr
+    let badHwx ← putU32LE cmPeAll.hwx off badVal
+    let badInfo ← validateHwx badHwx
+    expectErrorContains s!"tamper-pe-reduce-{lbl}-validateDag" needle
+      (validateMultiDagHwx anePeAll badHwx badInfo true)
+    expectErrorContains s!"tamper-pe-reduce-{lbl}-runProgram" needle
+      (Machine.runProgram badHwx badInfo #[inSurfPeAll])
+
+  -- Tamper M: PE reduce multi-tile `W > 2^k` with `TH > 1` (`mkReduceGraph .h16 .sum #[2, 3] 1 2 520`)
+  let (anePeW520, _, cmPeW520) ← checkStrictMultiE2E "pe-reduce-w520-e2e"
+    (mkReduceGraph .h16 .sum #[2, 3] 1 2 520) 1709 (checkRun := true)
+  let thOff520 ← findRegFileOffset cmPeW520.hwx cmPeW520.info regTH
+  let origTh520 ← readU32LE cmPeW520.hwx thOff520
+  if origTh520 != 1 then
+    throw s!"pe-reduce-w520-e2e: expected compiled TH=1 for W=520, got {origTh520}"
+  let badTh520Hwx ← putU32LE cmPeW520.hwx thOff520 2
+  let badTh520Info ← validateHwx badTh520Hwx
+  let dPeW520 : TensorDims := { c := 1, h := 2, w := 520 }
+  let inSurfPeW520 : Surface UInt16 := surfaceOf dPeW520 (mkTensor dPeW520 1709)
+  expectErrorContains "tamper-pe-reduce-w520-th2-validateDag" "multi-tile W=520"
+    (validateMultiDagHwx anePeW520 badTh520Hwx badTh520Info true)
+  expectErrorContains "tamper-pe-reduce-w520-th2-runProgram" "multi-tile W=520"
+    (Machine.runProgram badTh520Hwx badTh520Info #[inSurfPeW520])
+  expectErrorContains "tamper-pe-reduce-w520-th2-runProgramConcurrent" "multi-tile W=520"
+    (runProgramConcurrent badTh520Hwx badTh520Info #[inSurfPeW520] (seqTrace 1))
+  let badTh520Text ← readSlice badTh520Hwx badTh520Info.textSection.offset.toNat badTh520Info.textSection.size.toNat
+  let badTh520Tasks ← decodeTaskStream badTh520Info.target badTh520Text
+  let some badTh520Task := badTh520Tasks[0]?
+    | throw "tamper-pe-reduce-w520-th2: missing task 0"
+  expectErrorContains "tamper-pe-reduce-w520-th2-decodePeReduceOp" "multi-tile W=520"
+    (decodePeReduceOp badTh520Info badTh520Task.writes)
+
+  -- Unit check: `Machine.decodePeReduceTile` rejects multi-pass `sC = 385, sH = 2`
+  let peAllText ← readSlice cmPeAll.hwx cmPeAll.info.textSection.offset.toNat cmPeAll.info.textSection.size.toNat
+  let peAllTasks ← decodeTaskStream cmPeAll.info.target peAllText
+  let some peAllTask := peAllTasks[0]?
+    | throw "unit-decodePeReduceTile-sc385: missing task 0"
+  expectErrorContains "unit-decodePeReduceTile-sc385" "multi-pass sC=385 > 384"
+    (Machine.decodePeReduceTile peAllTask.writes 385 2 1 8 1)
+
+  -- Tamper N: Multi-task tamper tests at `taskId = 1` (`abs -> peReduce` and `abs -> neChannelReduce`)
+  let gAbsPe : SSAGraph CoreOp := {
+    target := .h16
+    inputs := #[(0, "x", mkTy 4 3 8)]
+    nodes := #[
+      { name := "a", op := .elemUnary .abs, inputs := #[0], outputs := #[(1, mkTy 4 3 8)] },
+      { name := "r", op := .reduce .mean #[3] true 0, inputs := #[1], outputs := #[(2, mkTy 4 3 1)] }
+    ]
+    outputs := #[2]
+  }
+  let (aneAbsPe, _, cmAbsPe) ← checkStrictMultiE2E "tamper-setup-dag-abs-pe" gAbsPe 1710 (checkRun := false)
+  let t1PeOpOff ← findRegFileOffsetAt cmAbsPe.hwx cmAbsPe.info 1 regPeOp
+  let badT1PeOpHwx ← putU32LE cmAbsPe.hwx t1PeOpOff 2
+  let badT1PeOpInfo ← validateHwx badT1PeOpHwx
+  expectErrorContains "tamper-task1-pe-reduce-regPeOp" "PE reduce"
+    (validateMultiDagHwx aneAbsPe badT1PeOpHwx badT1PeOpInfo true)
+
+  let gAbsNe : SSAGraph CoreOp := {
+    target := .h16
+    inputs := #[(0, "x", mkTy 6 3 8)]
+    nodes := #[
+      { name := "a", op := .elemUnary .abs, inputs := #[0], outputs := #[(1, mkTy 6 3 8)] },
+      { name := "r", op := .reduce .mean #[1] true 0, inputs := #[1], outputs := #[(2, mkTy 1 3 8)] }
+    ]
+    outputs := #[2]
+  }
+  let (aneAbsNe, _, cmAbsNe) ← checkStrictMultiE2E "tamper-setup-dag-abs-ne" gAbsNe 1711 (checkRun := false)
+  let t1NeScOff ← findRegFileOffsetAt cmAbsNe.hwx cmAbsNe.info 1 regNeScale
+  let badT1NeScHwx ← putU32LE cmAbsNe.hwx t1NeScOff 0x3c00
+  let badT1NeScInfo ← validateHwx badT1NeScHwx
+  expectErrorContains "tamper-task1-ne-chan-reduce-regNeScale" "NE channel reduce kind mismatch"
+    (validateMultiDagHwx aneAbsNe badT1NeScHwx badT1NeScInfo true)
+
+  -- Positive & negative unit checks for `choosePeReduceTilingForL2`
   let axHw := peReduceAxes 4 8 false true
   let planL2 ← choosePeReduceTilingForL2 .h16 8 axHw true false []
   if planL2.k != 9 || min (9 - planL2.k) (Vane.Tiling.ceilLog2 planL2.tileHeight) != 0 then
     throw s!"choosePeReduceTilingForL2 (srcIsL2): expected k=9 and m=0, got k={planL2.k}, th={planL2.tileHeight}"
+  let planL2W520 ← choosePeReduceTilingForL2 .h16 520 axHw true false []
+  if planL2W520.tileHeight != 1 then
+    throw s!"choosePeReduceTilingForL2 (srcIsL2, W=520): expected th=1, got th={planL2W520.tileHeight}"
+  let planDmaW520 ← choosePeReduceTilingForL2 .h16 520 axHw false false []
+  if planDmaW520.tileHeight != 1 then
+    throw s!"choosePeReduceTilingForL2 (DMA, W=520): expected th=1, got th={planDmaW520.tileHeight}"
+  let axSc385 := peReduceAxes 385 2 false true
+  expectErrorContains "choosePeReduceTilingForL2-l2-sc385-sh2" "sC=385 > 384"
+    (choosePeReduceTilingForL2 .h16 8 axSc385 true false [])
+  expectErrorContains "choosePeReduceTilingForL2-dma-sc385-sh2" "no legal"
+    (choosePeReduceTilingForL2 .h16 8 axSc385 false false [])
   let axDmaFall := peReduceAxes 128 8 false true
   let planDmaFall ← choosePeReduceTilingForL2 .h16 512 axDmaFall false false
     [{ base := 0, bytes := l2CapacityBytes - 131072 }]

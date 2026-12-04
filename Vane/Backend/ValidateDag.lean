@@ -474,17 +474,6 @@ def validatePeRedDstReg (inDims outDims : TensorDims) (rc rh : Bool)
       port := { layout := .chw, base := dst.base, chanStride := surfPlane outDims, rowStride := surfRow outDims }
     }
 
-/-- Decode optional L2 staging range for a PE reduce source port. -/
-def decodePeRedSrcStage (ws : Array DecodedWrite) (th : Nat) (tgt : Machine.MemTarget) :
-    Except String (Option Machine.L2Range) :=
-  match tgt with
-  | .l2 => pure none
-  | _ => do
-    let lo := (← Machine.reg ws regSrc1Base "source port L2 staging base").toNat
-    let row := (← Machine.reg ws regSrc1RowStride "source port L2 staging row stride").toNat
-    let size := alignUp (th * row) 64
-    some <$> Machine.checkStageRange lo size "source port"
-
 /-- Decode optional L2 staging range for a PE reduce result port. -/
 def decodePeRedDstStage (ws : Array DecodedWrite) (tgt : Machine.MemTarget) :
     Except String (Option Machine.L2Range) :=
@@ -515,7 +504,7 @@ def validateDagPeReduce (info : HwxInfo) (out0 : ValidatedSurface) (taskId : Nat
   guardOk (mode == peCommonReduceValue)
     s!"DAG validator (task {taskId}): PE reduce peCommon mode != 0x50"
   let th ← Machine.decodeTh ws sH
-  Machine.checkPeReduceTile ws
+  let peK ← Machine.decodePeReduceTile ws sC sH sD w th
   checkDisabledSrc2 ws
   let dKind ← Machine.decodePeReduceKind ws
   guardOk (dKind == kind)
@@ -536,7 +525,7 @@ def validateDagPeReduce (info : HwxInfo) (out0 : ValidatedSurface) (taskId : Nat
       dst.base + dst.extent sN sC <= src.base ||
       src.base + src.extent sN sC sH sD w <= dst.base)
     s!"DAG validator (task {taskId}): PE reduce overlapping same-task source and result"
-  let srcStage? ← decodePeRedSrcStage ws th src.target
+  let srcStage? ← Machine.decodePeRedSrcStage ws sC sD w th peK src.target
   let dstStage? ← decodePeRedDstStage ws dst.target
   let l2Accs : List Machine.L2Access :=
     (match src.target with
@@ -561,6 +550,9 @@ def validateDagNeChannelReduce (info : HwxInfo) (out0 : ValidatedSurface) (taskI
   guardOk (cin == inDims.c && h == inDims.h && w == inDims.w &&
       outDims.c == 1 && outDims.h == inDims.h && outDims.w == inDims.w)
     s!"DAG validator (task {taskId}): NE channel reduce dims ({cin}x{h}x{w}) != expected ({inDims.c}x{inDims.h}x{inDims.w})"
+  let tgtCfg ← Machine.reg ws regTargetCfg "targetCfg"
+  guardOk (tgtCfg == targetCfgValue info.target)
+    s!"DAG validator (task {taskId}): NE channel reduce targetCfg != {toHex (targetCfgValue info.target).toNat}"
   let dwWord ← Machine.reg ws regDwGroups "dwGroups"
   let chanCount := (← decodeFieldChecked neChanReduceGroupsLayout dwWord "chanCount").toNat
   guardOk (chanCount == cin)
