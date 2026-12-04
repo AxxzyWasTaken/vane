@@ -1174,6 +1174,61 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           outputs := lnOuts
         }
 
+      | "RMSNormalization" | "SimplifiedLayerNormalization" =>
+        if inps.size != 2 || inps[1]!.isEmpty then
+          throw s!"{ctx}: {nd.opType} requires 2 inputs (X, Scale)"
+        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+        let axis := nd.attrInt "axis" (-1)
+        let eps := nd.attrFloat "epsilon" 1e-5
+        let rank := xTy.shape.size
+        let ax := if axis < 0 then axis + (rank : Int) else axis
+        if rank == 3 then
+          if ax != 2 then
+            throw s!"{ctx}: 3D {nd.opType} axis {axis} not supported (expected -1 or 2)"
+        else if rank == 2 then
+          if ax != 1 then
+            throw s!"{ctx}: 2D {nd.opType} axis {axis} not supported (expected -1 or 1)"
+        else if rank == 4 then
+          match ax with
+          | 1 =>
+            if xTy.shape[2]! != 1 || xTy.shape[3]! != 1 then
+              throw s!"{ctx}: 4D {nd.opType} with axis=1 normalizes over [C,H,W]={xTy.shape.extract 1 4 |>.toList}, which is only supported when H=1 and W=1 (got H={xTy.shape[2]!}, W={xTy.shape[3]!}); use axis=-1 (W) or reshape/transpose so the normalized axis is last"
+          | 3 => pure ()
+          | _ =>
+            throw s!"{ctx}: {nd.opType} axis {axis} not supported (supported: C [axis=1 with H=W=1] or W [axis=3/-1])"
+        else
+          throw s!"{ctx}: {nd.opType} requires 4D, 3D, or 2D input, got rank {rank}"
+        let redShape := xTy.shape.set! ax.toNat 1
+        let (scVid, vm1, tm1, nds1, nid1, sfc1, sfs1) ←
+          match lookupAssoc valOf inps[1]! with
+          | some sv => pure (sv, valOf, tyOf, nodes, nextId, sfUsed, sfCounted)
+          | none => materializeFloatConst inps[1]! consts valOf tyOf nodes nextId sfUsed sfCounted ctx
+        valOf := vm1; tyOf := tm1; nodes := nds1; nextId := nid1; sfUsed := sfc1; sfCounted := sfs1
+        let yVid := nextId; nextId := nextId + 1
+        let mut rnOuts : Array (ValueId × TensorType) := #[(yVid, xTy)]
+        tyOf := tyOf.push (yVid, xTy)
+        valOf := setAssoc valOf out0 yVid
+        -- ONNX opset-23 `RMSNormalization` defines 1 output `Y`; ONNX Runtime
+        -- `SimplifiedLayerNormalization` adds an optional 2nd output `inv_std_var` (`1 / rms`).
+        if nd.opType == "RMSNormalization" then
+          if nd.outputs.size > 1 && !(nd.outputs.extract 1 nd.outputs.size).all String.isEmpty then
+            throw s!"{ctx}: RMSNormalization expects 1 output, got {nd.outputs.size}"
+        else
+          if nd.outputs.size > 2 && !(nd.outputs.extract 2 nd.outputs.size).all String.isEmpty then
+            throw s!"{ctx}: SimplifiedLayerNormalization expects at most 2 outputs (Y[, inv_std_var]), got {nd.outputs.size}"
+          if nd.outputs.size >= 2 && !nd.outputs[1]!.isEmpty then
+            let redTy : TensorType := { shape := redShape, dtype := xTy.dtype }
+            let isVid := nextId; nextId := nextId + 1
+            rnOuts := rnOuts.push (isVid, redTy)
+            tyOf := tyOf.push (isVid, redTy)
+            valOf := setAssoc valOf nd.outputs[1]! isVid
+        nodes := nodes.push {
+          name := lbl
+          op := .rmsNorm axis eps true
+          inputs := #[xVid, scVid]
+          outputs := rnOuts
+        }
+
       | "Split" =>
         if inps.size < 1 then throw s!"{ctx}: Split missing data input"
         if nd.outputs.isEmpty then throw s!"{ctx}: Split requires at least 1 output"
