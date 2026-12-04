@@ -1676,6 +1676,603 @@ theorem decodeNePoolOp_extract {info : HwxInfo}
   exact ⟨hKn, cin, hin, win, cout, hout, wout, kh, kw, sy, sx, pt, pl, th, kind, src, dst, srcStage?, dstStage?,
     hDims, hCfg, hTh, hSrc, hDst, hSS, hDS, hPure.symm⟩
 
+theorem decodePeReduceDims_extract {ws : Array DecodedWrite}
+    {sN sC sH sD w : Nat}
+    (hOk : decodePeReduceDims ws = .ok (sN, sC, sH, sD, w)) :
+    ∃ wWin winU wHin hinU wCin wDin dinU wBatchN batchNU,
+      ws.find? (fun x => x.byteAddr == regWin) = some wWin ∧
+      decodeFieldChecked (dim16Layout "Win") wWin.value "val" = .ok winU ∧ w = winU.toNat ∧
+      ws.find? (fun x => x.byteAddr == regHin) = some wHin ∧
+      decodeFieldChecked (dim16Layout "Hin") wHin.value "val" = .ok hinU ∧ sH = hinU.toNat ∧
+      ws.find? (fun x => x.byteAddr == regCin) = some wCin ∧ sC = wCin.value.toNat ∧
+      ws.find? (fun x => x.byteAddr == regDin) = some wDin ∧
+      decodeFieldChecked (dim16Layout "Din") wDin.value "val" = .ok dinU ∧ sD = dinU.toNat ∧
+      ws.find? (fun x => x.byteAddr == regBatchN) = some wBatchN ∧
+      decodeFieldChecked (dim16Layout "BatchN") wBatchN.value "val" = .ok batchNU ∧ sN = batchNU.toNat := by
+  unfold decodePeReduceDims at hOk
+  obtain ⟨vW, hW, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨winU, hWin, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨vH, hH, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨hinU, hHin, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨vC, hC, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨vD, hD, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨dinU, hDin, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨vN, hN, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨batchNU, hBatchN, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hOk
+  rcases hOk with ⟨rfl, rfl, rfl, rfl, rfl⟩
+  obtain ⟨wWin, hfWin, rfl⟩ := reg_eq_find hW
+  obtain ⟨wHin, hfHin, rfl⟩ := reg_eq_find hH
+  obtain ⟨wCin, hfCin, rfl⟩ := reg_eq_find hC
+  obtain ⟨wDin, hfDin, rfl⟩ := reg_eq_find hD
+  obtain ⟨wBatchN, hfBatchN, rfl⟩ := reg_eq_find hN
+  exact ⟨wWin, winU, wHin, hinU, wCin, wDin, dinU, wBatchN, batchNU,
+    hfWin, hWin, rfl, hfHin, hHin, rfl, hfCin, rfl, hfDin, hDin, rfl, hfBatchN, hBatchN, rfl⟩
+
+theorem decodePeRedSrcPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
+    {sN sC sH sD w : Nat} {p : PeRedSrcPort}
+    (hOk : decodePeRedSrcPort info ws sN sC sH sD w = .ok p) :
+    ∃ cfgW mode,
+      ws.find? (fun x => x.byteAddr == regSrc1Cfg) = some cfgW ∧
+      decodeFieldChecked (portCfgMultiLayout "src1Cfg") cfgW.value "mode" = .ok mode ∧
+      (mode = portModeL2 →
+        p.target = .l2 ∧ p.isL2 = true ∧
+        ∃ wB, ws.find? (fun x => x.byteAddr == regSrc1Base) = some wB ∧ p.base = wB.value.toNat ∧
+        (sC > 1 → ∃ wC, ws.find? (fun x => x.byteAddr == regSrc1ChanStride) = some wC ∧ p.cStride = wC.value.toNat) ∧
+        (sC ≤ 1 → p.cStride = 0) ∧
+        (sH > 1 → ∃ wH, ws.find? (fun x => x.byteAddr == regSrc1RowStride) = some wH ∧ p.hStride = wH.value.toNat) ∧
+        (sH ≤ 1 → p.hStride = 0) ∧
+        (sD > 1 → ∃ wD, ws.find? (fun x => x.byteAddr == regSrc1RowBytesA) = some wD ∧ p.dStride = wD.value.toNat) ∧
+        (sD ≤ 1 → p.dStride = 0) ∧
+        (sN > 1 → ∃ wN, ws.find? (fun x => x.byteAddr == regSrc1RowBytesB) = some wN ∧ p.nStride = wN.value.toNat) ∧
+        (sN ≤ 1 → p.nStride = 0)) ∧
+      (mode ≠ portModeL2 →
+        mode = portModeDma ∧ p.target ≠ .l2 ∧ p.isL2 = false ∧
+        (sH > 1 → ∃ wH, ws.find? (fun x => x.byteAddr == regSrc1DmaRowStride) = some wH ∧ p.hStride = wH.value.toNat) ∧
+        (sH ≤ 1 → p.hStride = 0) ∧
+        (sC > 1 → ∃ wC, ws.find? (fun x => x.byteAddr == regSrc1DmaPlaneStride) = some wC ∧ p.cStride = wC.value.toNat) ∧
+        (sC ≤ 1 → p.cStride = 0) ∧
+        (sD > 1 → ∃ wD, ws.find? (fun x => x.byteAddr == regSrc1DmaDStride) = some wD ∧ p.dStride = wD.value.toNat) ∧
+        (sD ≤ 1 → p.dStride = 0) ∧
+        (sN > 1 → ∃ wN, ws.find? (fun x => x.byteAddr == regSrc1DmaNStride) = some wN ∧ p.nStride = wN.value.toNat) ∧
+        (sN ≤ 1 → p.nStride = 0) ∧
+        ∃ wLo wHi slot tgt,
+          ws.find? (fun x => x.byteAddr == regSrc1BaseLo) = some wLo ∧
+          ws.find? (fun x => x.byteAddr == regSrc1BaseHi) = some wHi ∧
+          wLo.barSlot = some slot ∧ wHi.barSlot = some slot ∧
+          resolveBarTarget info slot = .ok tgt ∧
+          p.base = (wHi.value.toNat <<< 32) ||| wLo.value.toNat ∧
+          match tgt with
+          | .surface s => p.target = .inputSurf s.sect.addr s.span.toNat
+          | .scratch sc => p.target = .scratch sc.size.toNat
+          | _ => False) := by
+  unfold decodePeRedSrcPort at hOk
+  obtain ⟨cfgVal, hCfg, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨cfgW, hfCfg, rfl⟩ := reg_eq_find hCfg
+  obtain ⟨mode, hMode, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  refine ⟨cfgW, mode, hfCfg, hMode, ?_, ?_⟩
+  · intro hL2; subst hL2
+    simp only [BEq.refl, ↓reduceIte] at hOk
+    obtain ⟨bV, hB, hOk⟩ := ex_bind_mf hOk
+    have ⟨_, hOk⟩ := ex_ite_err hOk
+    have hAxis : ∀ {ext addr : Nat} {nm : String} {sv : Nat},
+        (if ext > 1 then do
+            let sv := (← reg ws addr nm).toNat
+            if sv < 2 * alignUp w 8 || sv % 16 != 0 then
+              .error s!"PE reduce source port: L2 {nm} ({sv}) must be >= {2 * alignUp w 8} and multiple of 16"
+            else pure sv
+          else
+            if (ws.find? (·.byteAddr == addr)).isSome then
+              .error s!"PE reduce source port: L2 axis with extent=1 must omit {nm} ({toHex addr})"
+            else pure 0) = .ok sv →
+        (ext > 1 → ∃ wx, ws.find? (fun x => x.byteAddr == addr) = some wx ∧ sv = wx.value.toNat) ∧
+        (ext ≤ 1 → sv = 0) := by
+      intro ext addr nm sv hA
+      by_cases hgt : ext > 1
+      · simp only [hgt, ↓reduceIte] at hA
+        obtain ⟨v, hv, hA⟩ := ex_bind_mf hA
+        obtain ⟨wx, hfw, rfl⟩ := reg_eq_find hv
+        split at hA
+        · cases hA
+        · cases hA; exact ⟨fun _ => ⟨wx, hfw, rfl⟩, fun hle => by omega⟩
+      · simp only [hgt, ↓reduceIte] at hA
+        split at hA
+        · cases hA
+        · cases hA; exact ⟨fun h => absurd h hgt, fun _ => rfl⟩
+    obtain ⟨cS, hCS, hOk⟩ := ex_bind_mf hOk
+    obtain ⟨hS, hHS, hOk⟩ := ex_bind_mf hOk
+    obtain ⟨dS, hDS, hOk⟩ := ex_bind_mf hOk
+    obtain ⟨nS, hNS, hOk⟩ := ex_bind_mf hOk
+    have ⟨_, hOk⟩ := ex_ite_prop_err hOk
+    cases hOk
+    obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
+    have hC := hAxis hCS; have hH := hAxis hHS; have hD := hAxis hDS; have hN := hAxis hNS
+    exact ⟨rfl, rfl, wB, hfB, rfl, hC.1, hC.2, hH.1, hH.2, hD.1, hD.2, hN.1, hN.2⟩
+  · intro hNe
+    have hL2F : (mode == portModeL2) = false := beq_eq_false_iff_ne.mpr hNe
+    simp only [hL2F, Bool.false_eq_true, ↓reduceIte] at hOk
+    by_cases hDma : mode = portModeDma
+    · subst hDma
+      simp only [BEq.refl, ↓reduceIte] at hOk
+      obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+      have ⟨_, hOk⟩ := ex_ite_err hOk
+      cases hfLo : ws.find? (fun x => x.byteAddr == regSrc1BaseLo) with
+      | none => simp [hfLo] at hOk
+      | some wLo =>
+        simp only [hfLo] at hOk
+        cases hfHi : ws.find? (fun x => x.byteAddr == regSrc1BaseHi) with
+        | none => simp [hfHi] at hOk
+        | some wHi =>
+          simp only [hfHi] at hOk
+          cases hSLo : wLo.barSlot with
+          | none => simp [hSLo] at hOk
+          | some slot =>
+            simp only [hSLo] at hOk
+            have ⟨hSHiNe, hOk⟩ := ex_ite_err hOk
+            have hSHi : wHi.barSlot = some slot := by simpa using hSHiNe
+            have ⟨_, hOk⟩ := ex_ite_err hOk
+            have hAxis : ∀ {ext addr : Nat} {nm : String} {sv : Nat},
+                (if ext > 1 then do
+                    let sv := (← reg ws addr nm).toNat
+                    if sv < alignUp (2 * w) 64 || sv % 64 != 0 then
+                      .error s!"PE reduce source port: DMA {nm} ({sv}) must be >= {alignUp (2 * w) 64} and 64-byte aligned"
+                    else pure sv
+                  else
+                    if (ws.find? (·.byteAddr == addr)).isSome then
+                      .error s!"PE reduce source port: DMA axis with extent=1 must omit {nm} ({toHex addr})"
+                    else pure 0) = .ok sv →
+                (ext > 1 → ∃ wx, ws.find? (fun x => x.byteAddr == addr) = some wx ∧ sv = wx.value.toNat) ∧
+                (ext ≤ 1 → sv = 0) := by
+              intro ext addr nm sv hA
+              by_cases hgt : ext > 1
+              · simp only [hgt, ↓reduceIte] at hA
+                obtain ⟨v, hv, hA⟩ := ex_bind_mf hA
+                obtain ⟨wx, hfw, rfl⟩ := reg_eq_find hv
+                split at hA
+                · cases hA
+                · cases hA; exact ⟨fun _ => ⟨wx, hfw, rfl⟩, fun hle => by omega⟩
+              · simp only [hgt, ↓reduceIte] at hA
+                split at hA
+                · cases hA
+                · cases hA; exact ⟨fun h => absurd h hgt, fun _ => rfl⟩
+            obtain ⟨hS, hHS, hOk⟩ := ex_bind_mf hOk
+            obtain ⟨cS, hCS, hOk⟩ := ex_bind_mf hOk
+            obtain ⟨dS, hDS, hOk⟩ := ex_bind_mf hOk
+            obtain ⟨nS, hNS, hOk⟩ := ex_bind_mf hOk
+            obtain ⟨tgt, hRes, hOk⟩ := ex_bind_mf hOk
+            have hH := hAxis hHS; have hC := hAxis hCS; have hD := hAxis hDS; have hN := hAxis hNS
+            cases tgt with
+            | surface s =>
+              have ⟨_, hOk⟩ := ex_ite_err hOk; have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk
+              exact ⟨rfl, (fun hc => by cases hc), rfl, hH.1, hH.2, hC.1, hC.2, hD.1, hD.2, hN.1, hN.2,
+                wLo, wHi, slot, .surface s, rfl, rfl, hSLo, hSHi, hRes, rfl, rfl⟩
+            | scratch sc =>
+              have ⟨_, hOk⟩ := ex_ite_err hOk; have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk
+              exact ⟨rfl, (fun hc => by cases hc), rfl, hH.1, hH.2, hC.1, hC.2, hD.1, hD.2, hN.1, hN.2,
+                wLo, wHi, slot, .scratch sc, rfl, rfl, hSLo, hSHi, hRes, rfl, rfl⟩
+            | kernel _ => cases hOk
+            | configZero => cases hOk
+    · have hDmaF : (mode == portModeDma) = false := beq_eq_false_iff_ne.mpr hDma
+      simp [hDmaF, unsupported] at hOk
+
+theorem decodePeRedDstPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
+    {sN sC : Nat} {p : PeRedDstPort}
+    (hOk : decodePeRedDstPort info ws sN sC = .ok p) :
+    ∃ cfgW mode,
+      ws.find? (fun x => x.byteAddr == regResCfg) = some cfgW ∧
+      decodeFieldChecked resCfgMultiLayout cfgW.value "mode" = .ok mode ∧
+      (mode = portModeL2 →
+        p.target = .l2 ∧ p.isL2 = true ∧
+        ∃ wB, ws.find? (fun x => x.byteAddr == regResBase) = some wB ∧ p.base = wB.value.toNat) ∧
+      (mode ≠ portModeL2 →
+        mode = portModeDma ∧ p.target ≠ .l2 ∧ p.isL2 = false ∧
+        (sC > 1 → ∃ wC, ws.find? (fun x => x.byteAddr == regResDmaPlaneStride) = some wC ∧ p.cStride = wC.value.toNat) ∧
+        (sC ≤ 1 → p.cStride = 0) ∧
+        (sN > 1 → ∃ wN, ws.find? (fun x => x.byteAddr == regResDmaNStride) = some wN ∧ p.nStride = wN.value.toNat) ∧
+        (sN ≤ 1 → p.nStride = 0) ∧
+        ∃ wLo wHi slot tgt,
+          ws.find? (fun x => x.byteAddr == regResBaseLo) = some wLo ∧
+          ws.find? (fun x => x.byteAddr == regResBaseHi) = some wHi ∧
+          wLo.barSlot = some slot ∧ wHi.barSlot = some slot ∧
+          resolveBarTarget info slot = .ok tgt ∧
+          p.base = (wHi.value.toNat <<< 32) ||| wLo.value.toNat ∧
+          match tgt with
+          | .surface s => p.target = .outputSurf s.sect.addr s.span.toNat
+          | .scratch sc => p.target = .scratch sc.size.toNat
+          | _ => False) := by
+  unfold decodePeRedDstPort at hOk
+  obtain ⟨cfgVal, hCfg, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨cfgW, hfCfg, rfl⟩ := reg_eq_find hCfg
+  obtain ⟨mode, hMode, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  refine ⟨cfgW, mode, hfCfg, hMode, ?_, ?_⟩
+  · intro hL2; subst hL2
+    simp only [BEq.refl, ↓reduceIte] at hOk
+    obtain ⟨bV, hB, hOk⟩ := ex_bind_mf hOk
+    obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
+    have ⟨_, hOk⟩ := ex_ite_err hOk
+    have ⟨_, hOk⟩ := ex_ite_err hOk
+    by_cases hCgt : sC > 1 <;> simp only [hCgt, ↓reduceIte] at hOk
+    · obtain ⟨vC, _, hOk⟩ := ex_bind_mf hOk
+      cases hCc : (vC.toNat != 16)
+      · simp only [hCc, Bool.false_eq_true, ↓reduceIte] at hOk
+        obtain ⟨cS, hEqC, hOk⟩ := ex_bind_mf hOk; cases hEqC
+        by_cases hNgt : sN > 1 <;> simp only [hNgt, ↓reduceIte] at hOk
+        · obtain ⟨vN, _, hOk⟩ := ex_bind_mf hOk
+          cases hNc : (vN.toNat != sC * 16)
+          · simp only [hNc, Bool.false_eq_true, ↓reduceIte] at hOk
+            obtain ⟨nS, hEqN, hOk⟩ := ex_bind_mf hOk; cases hEqN
+            have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk; exact ⟨rfl, rfl, wB, hfB, rfl⟩
+          · simp only [hNc, ↓reduceIte] at hOk; obtain ⟨_, hE, _⟩ := ex_bind_mf hOk; cases hE
+        · cases hNf : (ws.find? (fun x : DecodedWrite => x.byteAddr == regResRowBytesB)).isSome
+          · simp only [hNf, Bool.false_eq_true, ↓reduceIte] at hOk
+            obtain ⟨nS, hEqN, hOk⟩ := ex_bind_mf hOk; cases hEqN
+            have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk; exact ⟨rfl, rfl, wB, hfB, rfl⟩
+          · simp only [hNf, ↓reduceIte] at hOk; obtain ⟨_, hE, _⟩ := ex_bind_mf hOk; cases hE
+      · simp only [hCc, ↓reduceIte] at hOk; obtain ⟨_, hE, _⟩ := ex_bind_mf hOk; cases hE
+    · cases hCf : (ws.find? (fun x : DecodedWrite => x.byteAddr == regResChanStride)).isSome
+      · simp only [hCf, Bool.false_eq_true, ↓reduceIte] at hOk
+        obtain ⟨cS, hEqC, hOk⟩ := ex_bind_mf hOk; cases hEqC
+        by_cases hNgt : sN > 1 <;> simp only [hNgt, ↓reduceIte] at hOk
+        · obtain ⟨vN, _, hOk⟩ := ex_bind_mf hOk
+          cases hNc : (vN.toNat != sC * 16)
+          · simp only [hNc, Bool.false_eq_true, ↓reduceIte] at hOk
+            obtain ⟨nS, hEqN, hOk⟩ := ex_bind_mf hOk; cases hEqN
+            have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk; exact ⟨rfl, rfl, wB, hfB, rfl⟩
+          · simp only [hNc, ↓reduceIte] at hOk; obtain ⟨_, hE, _⟩ := ex_bind_mf hOk; cases hE
+        · cases hNf : (ws.find? (fun x : DecodedWrite => x.byteAddr == regResRowBytesB)).isSome
+          · simp only [hNf, Bool.false_eq_true, ↓reduceIte] at hOk
+            obtain ⟨nS, hEqN, hOk⟩ := ex_bind_mf hOk; cases hEqN
+            have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk; exact ⟨rfl, rfl, wB, hfB, rfl⟩
+          · simp only [hNf, ↓reduceIte] at hOk; obtain ⟨_, hE, _⟩ := ex_bind_mf hOk; cases hE
+      · simp only [hCf, ↓reduceIte] at hOk; obtain ⟨_, hE, _⟩ := ex_bind_mf hOk; cases hE
+  · intro hNe
+    have hL2F : (mode == portModeL2) = false := beq_eq_false_iff_ne.mpr hNe
+    simp only [hL2F, Bool.false_eq_true, ↓reduceIte] at hOk
+    by_cases hDma : mode = portModeDma
+    · subst hDma
+      simp only [BEq.refl, ↓reduceIte] at hOk
+      obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+      have ⟨_, hOk⟩ := ex_ite_err hOk
+      obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+      have ⟨_, hOk⟩ := ex_ite_err hOk
+      cases hfLo : ws.find? (fun x => x.byteAddr == regResBaseLo) with
+      | none => simp [hfLo] at hOk
+      | some wLo =>
+        simp only [hfLo] at hOk
+        cases hfHi : ws.find? (fun x => x.byteAddr == regResBaseHi) with
+        | none => simp [hfHi] at hOk
+        | some wHi =>
+          simp only [hfHi] at hOk
+          cases hSLo : wLo.barSlot with
+          | none => simp [hSLo] at hOk
+          | some slot =>
+            simp only [hSLo] at hOk
+            have ⟨hSHiNe, hOk⟩ := ex_ite_err hOk
+            have hSHi : wHi.barSlot = some slot := by simpa using hSHiNe
+            have ⟨_, hOk⟩ := ex_ite_err hOk
+            have ⟨_, hOk⟩ := ex_ite_err hOk
+            by_cases hCgt : sC > 1 <;> simp only [hCgt, ↓reduceIte] at hOk
+            · obtain ⟨vC, hvC, hOk⟩ := ex_bind_mf hOk
+              obtain ⟨wC, hfwC, rfl⟩ := reg_eq_find hvC
+              cases hCc : (wC.value.toNat < 64 || wC.value.toNat % 64 != 0)
+              · simp only [hCc, Bool.false_eq_true, ↓reduceIte] at hOk
+                obtain ⟨cS, hEqC, hOk⟩ := ex_bind_mf hOk; cases hEqC
+                have hC1 : sC > 1 → ∃ wC', ws.find? (fun x => x.byteAddr == regResDmaPlaneStride) = some wC' ∧ wC.value.toNat = wC'.value.toNat := fun _ => ⟨wC, hfwC, rfl⟩
+                have hC0 : sC ≤ 1 → wC.value.toNat = 0 := fun h => by omega
+                by_cases hNgt : sN > 1 <;> simp only [hNgt, ↓reduceIte] at hOk
+                · obtain ⟨vN, hvN, hOk⟩ := ex_bind_mf hOk
+                  obtain ⟨wN, hfwN, rfl⟩ := reg_eq_find hvN
+                  cases hNc : (wN.value.toNat < 64 || wN.value.toNat % 64 != 0)
+                  · simp only [hNc, Bool.false_eq_true, ↓reduceIte] at hOk
+                    obtain ⟨nS, hEqN, hOk⟩ := ex_bind_mf hOk; cases hEqN
+                    have ⟨_, hOk⟩ := ex_ite_err hOk
+                    obtain ⟨tgt, hRes, hOk⟩ := ex_bind_mf hOk
+                    cases tgt with
+                    | surface s =>
+                      have ⟨_, hOk⟩ := ex_ite_err hOk; have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk
+                      exact ⟨rfl, (fun hc => by cases hc), rfl, hC1, hC0, (fun _ => ⟨wN, hfwN, rfl⟩), (fun h => by omega),
+                        wLo, wHi, slot, .surface s, rfl, rfl, hSLo, hSHi, hRes, rfl, rfl⟩
+                    | scratch sc =>
+                      have ⟨_, hOk⟩ := ex_ite_err hOk; have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk
+                      exact ⟨rfl, (fun hc => by cases hc), rfl, hC1, hC0, (fun _ => ⟨wN, hfwN, rfl⟩), (fun h => by omega),
+                        wLo, wHi, slot, .scratch sc, rfl, rfl, hSLo, hSHi, hRes, rfl, rfl⟩
+                    | kernel _ => cases hOk
+                    | configZero => cases hOk
+                  · simp only [hNc, ↓reduceIte] at hOk; obtain ⟨_, hE, _⟩ := ex_bind_mf hOk; cases hE
+                · cases hNf : (ws.find? (fun x : DecodedWrite => x.byteAddr == regResDmaNStride)).isSome
+                  · simp only [hNf, Bool.false_eq_true, ↓reduceIte] at hOk
+                    obtain ⟨nS, hEqN, hOk⟩ := ex_bind_mf hOk; cases hEqN
+                    have ⟨_, hOk⟩ := ex_ite_err hOk
+                    obtain ⟨tgt, hRes, hOk⟩ := ex_bind_mf hOk
+                    cases tgt with
+                    | surface s =>
+                      have ⟨_, hOk⟩ := ex_ite_err hOk; have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk
+                      exact ⟨rfl, (fun hc => by cases hc), rfl, hC1, hC0, (fun h => absurd h hNgt), (fun _ => rfl),
+                        wLo, wHi, slot, .surface s, rfl, rfl, hSLo, hSHi, hRes, rfl, rfl⟩
+                    | scratch sc =>
+                      have ⟨_, hOk⟩ := ex_ite_err hOk; have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk
+                      exact ⟨rfl, (fun hc => by cases hc), rfl, hC1, hC0, (fun h => absurd h hNgt), (fun _ => rfl),
+                        wLo, wHi, slot, .scratch sc, rfl, rfl, hSLo, hSHi, hRes, rfl, rfl⟩
+                    | kernel _ => cases hOk
+                    | configZero => cases hOk
+                  · simp only [hNf, ↓reduceIte] at hOk; obtain ⟨_, hE, _⟩ := ex_bind_mf hOk; cases hE
+              · simp only [hCc, ↓reduceIte] at hOk; obtain ⟨_, hE, _⟩ := ex_bind_mf hOk; cases hE
+            · cases hCf : (ws.find? (fun x : DecodedWrite => x.byteAddr == regResDmaPlaneStride)).isSome
+              · simp only [hCf, Bool.false_eq_true, ↓reduceIte] at hOk
+                obtain ⟨cS, hEqC, hOk⟩ := ex_bind_mf hOk; cases hEqC
+                have hC1 : sC > 1 → ∃ wC', ws.find? (fun x => x.byteAddr == regResDmaPlaneStride) = some wC' ∧ (0 : Nat) = wC'.value.toNat := fun h => absurd h hCgt
+                have hC0 : sC ≤ 1 → (0 : Nat) = 0 := fun _ => rfl
+                by_cases hNgt : sN > 1 <;> simp only [hNgt, ↓reduceIte] at hOk
+                · obtain ⟨vN, hvN, hOk⟩ := ex_bind_mf hOk
+                  obtain ⟨wN, hfwN, rfl⟩ := reg_eq_find hvN
+                  cases hNc : (wN.value.toNat < 64 || wN.value.toNat % 64 != 0)
+                  · simp only [hNc, Bool.false_eq_true, ↓reduceIte] at hOk
+                    obtain ⟨nS, hEqN, hOk⟩ := ex_bind_mf hOk; cases hEqN
+                    have ⟨_, hOk⟩ := ex_ite_err hOk
+                    obtain ⟨tgt, hRes, hOk⟩ := ex_bind_mf hOk
+                    cases tgt with
+                    | surface s =>
+                      have ⟨_, hOk⟩ := ex_ite_err hOk; have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk
+                      exact ⟨rfl, (fun hc => by cases hc), rfl, hC1, hC0, (fun _ => ⟨wN, hfwN, rfl⟩), (fun h => by omega),
+                        wLo, wHi, slot, .surface s, rfl, rfl, hSLo, hSHi, hRes, rfl, rfl⟩
+                    | scratch sc =>
+                      have ⟨_, hOk⟩ := ex_ite_err hOk; have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk
+                      exact ⟨rfl, (fun hc => by cases hc), rfl, hC1, hC0, (fun _ => ⟨wN, hfwN, rfl⟩), (fun h => by omega),
+                        wLo, wHi, slot, .scratch sc, rfl, rfl, hSLo, hSHi, hRes, rfl, rfl⟩
+                    | kernel _ => cases hOk
+                    | configZero => cases hOk
+                  · simp only [hNc, ↓reduceIte] at hOk; obtain ⟨_, hE, _⟩ := ex_bind_mf hOk; cases hE
+                · cases hNf : (ws.find? (fun x : DecodedWrite => x.byteAddr == regResDmaNStride)).isSome
+                  · simp only [hNf, Bool.false_eq_true, ↓reduceIte] at hOk
+                    obtain ⟨nS, hEqN, hOk⟩ := ex_bind_mf hOk; cases hEqN
+                    have ⟨_, hOk⟩ := ex_ite_err hOk
+                    obtain ⟨tgt, hRes, hOk⟩ := ex_bind_mf hOk
+                    cases tgt with
+                    | surface s =>
+                      have ⟨_, hOk⟩ := ex_ite_err hOk; have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk
+                      exact ⟨rfl, (fun hc => by cases hc), rfl, hC1, hC0, (fun h => absurd h hNgt), (fun _ => rfl),
+                        wLo, wHi, slot, .surface s, rfl, rfl, hSLo, hSHi, hRes, rfl, rfl⟩
+                    | scratch sc =>
+                      have ⟨_, hOk⟩ := ex_ite_err hOk; have ⟨_, hOk⟩ := ex_ite_prop_err hOk; cases hOk
+                      exact ⟨rfl, (fun hc => by cases hc), rfl, hC1, hC0, (fun h => absurd h hNgt), (fun _ => rfl),
+                        wLo, wHi, slot, .scratch sc, rfl, rfl, hSLo, hSHi, hRes, rfl, rfl⟩
+                    | kernel _ => cases hOk
+                    | configZero => cases hOk
+                  · simp only [hNf, ↓reduceIte] at hOk; obtain ⟨_, hE, _⟩ := ex_bind_mf hOk; cases hE
+              · simp only [hCf, ↓reduceIte] at hOk; obtain ⟨_, hE, _⟩ := ex_bind_mf hOk; cases hE
+    · have hDmaF : (mode == portModeDma) = false := beq_eq_false_iff_ne.mpr hDma
+      simp [hDmaF, unsupported] at hOk
+
+theorem decodePeReduceOp_extract {info : HwxInfo}
+    {ws : Array DecodedWrite} {op : DecodedTaskOp}
+    (hOk : decodePeReduceOp info ws = .ok op) :
+    ws.find? (fun w => !peReduceRegs.contains w.byteAddr) = none ∧
+    ∃ sN sC sH sD w th kind src dst srcStage? dstStage?,
+      decodePeReduceDims ws = .ok (sN, sC, sH, sD, w) ∧
+      decodeTh ws sH = .ok th ∧
+      decodePeRedSrcPort info ws sN sC sH sD w = .ok src ∧
+      decodePeRedDstPort info ws sN sC = .ok dst ∧
+      (src.target = .l2 → srcStage? = none) ∧
+      (∀ r, srcStage? = some r →
+        src.target ≠ .l2 ∧
+        ∃ wB wR,
+          ws.find? (fun x => x.byteAddr == regSrc1Base) = some wB ∧
+          ws.find? (fun x => x.byteAddr == regSrc1RowStride) = some wR ∧
+          r.lo = wB.value.toNat ∧
+          r.hi = wB.value.toNat + alignUp (th * wR.value.toNat) 64) ∧
+      (dst.target = .l2 → dstStage? = none) ∧
+      (∀ r, dstStage? = some r →
+        dst.target ≠ .l2 ∧
+        ∃ wB,
+          ws.find? (fun x => x.byteAddr == regResBase) = some wB ∧
+          r.lo = wB.value.toNat ∧
+          r.hi = wB.value.toNat + 2048) ∧
+      op = .peReduce sN sC sH sD w kind src dst srcStage? dstStage? := by
+  unfold decodePeReduceOp at hOk
+  extract_lets -underBinder +onlyGivenNames jpKn at hOk
+  have hKnEx : ws.find? (fun w => !peReduceRegs.contains w.byteAddr) = none ∧ jpKn () = .ok op := by
+    cases hkn : ws.find? (fun w => !peReduceRegs.contains w.byteAddr) with
+    | some w => rw [hkn] at hOk; simp [unsupported, bind, Except.bind] at hOk
+    | none => rw [hkn] at hOk; exact ⟨rfl, hOk⟩
+  obtain ⟨hKn, hOk⟩ := hKnEx
+  dsimp -zeta only [jpKn] at hOk
+  obtain ⟨⟨sN, sC, sH, sD, w⟩, hDims, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  obtain ⟨th, hTh, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨⟨⟩, _, hOk⟩ := ex_bind_mf hOk
+  extract_lets -underBinder +onlyGivenNames jpS2 at hOk
+  have hOk1 : jpS2 () = .ok op := by
+    cases hs2 : ws.find? (fun x => x.byteAddr == regSrc2Cfg) with
+    | none => simpa [hs2] using hOk
+    | some s2 =>
+      simp only [hs2] at hOk
+      cases hne : (s2.value != src2CfgValue) with
+      | true => simp [hne, unsupported, bind, Except.bind] at hOk
+      | false => simpa [hne] using hOk
+  dsimp -zeta only [jpS2] at hOk1
+  obtain ⟨kind, _, hOk1⟩ := ex_bind_mf hOk1
+  obtain ⟨src, hSrc, hOk1⟩ := ex_bind_mf hOk1
+  obtain ⟨dst, hDst, hOk1⟩ := ex_bind_mf hOk1
+  extract_lets -underBinder +onlyGivenNames jpDisj at hOk1
+  have hOk2 : jpDisj () = .ok op := by
+    split at hOk1
+    · exact (ex_ite_err hOk1).2
+    · exact hOk1
+  dsimp -zeta only [jpDisj] at hOk2
+  extract_lets -underBinder +onlyGivenNames jpSS at hOk2
+  have hSSEx : ∃ srcStage?,
+      (src.target = .l2 → srcStage? = none) ∧
+      (∀ r : L2Range, srcStage? = some r → src.target ≠ .l2 ∧
+        ∃ wB wR, ws.find? (fun x => x.byteAddr == regSrc1Base) = some wB ∧
+          ws.find? (fun x => x.byteAddr == regSrc1RowStride) = some wR ∧
+          r.lo = wB.value.toNat ∧ r.hi = wB.value.toNat + alignUp (th * wR.value.toNat) 64) ∧
+      jpSS srcStage? = .ok op := by
+    cases ht : src.target with
+    | l2 =>
+      rw [ht] at hOk2; dsimp only at hOk2
+      obtain ⟨ss, hEq, hOk2⟩ := ex_bind_mf hOk2; cases hEq
+      exact ⟨none, (fun _ => rfl), (fun _ hc => by cases hc), hOk2⟩
+    | inputSurf _ _ | outputSurf _ _ | scratch _ =>
+      rw [ht] at hOk2; dsimp only at hOk2
+      obtain ⟨bV, hB, hOk2⟩ := ex_bind_mf hOk2; try dsimp only at hOk2
+      obtain ⟨rV, hR, hOk2⟩ := ex_bind_mf hOk2; try dsimp only at hOk2
+      obtain ⟨ss, hMap, hOk2⟩ := ex_bind_mf hOk2
+      obtain ⟨r0, hChk, hEq⟩ := ex_map_ok hMap; subst hEq
+      have hR0 := checkStageRange_ok hChk; subst hR0
+      obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
+      obtain ⟨wR, hfR, rfl⟩ := reg_eq_find hR
+      exact ⟨some ⟨wB.value.toNat, wB.value.toNat + alignUp (th * wR.value.toNat) 64⟩,
+        (fun hc => by cases hc),
+        (fun r hr => by
+          cases hr
+          exact ⟨(fun hc => by cases hc), wB, wR, hfB, hfR, rfl, rfl⟩),
+        hOk2⟩
+  obtain ⟨srcStage?, hSSL2, hSSSome, hOk2⟩ := hSSEx
+  dsimp -zeta only [jpSS] at hOk2
+  extract_lets -underBinder +onlyGivenNames jpDS at hOk2
+  have hDSEx : ∃ dstStage?,
+      (dst.target = .l2 → dstStage? = none) ∧
+      (∀ r : L2Range, dstStage? = some r → dst.target ≠ .l2 ∧
+        ∃ wB, ws.find? (fun x => x.byteAddr == regResBase) = some wB ∧
+          r.lo = wB.value.toNat ∧ r.hi = wB.value.toNat + 2048) ∧
+      jpDS dstStage? = .ok op := by
+    cases ht : dst.target with
+    | l2 =>
+      rw [ht] at hOk2; dsimp only at hOk2
+      obtain ⟨ds, hEq, hOk2⟩ := ex_bind_mf hOk2; cases hEq
+      exact ⟨none, (fun _ => rfl), (fun _ hc => by cases hc), hOk2⟩
+    | inputSurf _ _ | outputSurf _ _ | scratch _ =>
+      rw [ht] at hOk2; dsimp only at hOk2
+      obtain ⟨bV, hB, hOk2⟩ := ex_bind_mf hOk2; try dsimp only at hOk2
+      obtain ⟨ds, hMap, hOk2⟩ := ex_bind_mf hOk2
+      obtain ⟨r0, hChk, hEq⟩ := ex_map_ok hMap; subst hEq
+      have hR0 := checkStageRange_ok hChk; subst hR0
+      obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
+      exact ⟨some ⟨wB.value.toNat, wB.value.toNat + 2048⟩,
+        (fun hc => by cases hc),
+        (fun r hr => by
+          cases hr
+          exact ⟨(fun hc => by cases hc), wB, hfB, rfl, rfl⟩),
+        hOk2⟩
+  obtain ⟨dstStage?, hDSL2, hDSSome, hOk2⟩ := hDSEx
+  dsimp -zeta only [jpDS] at hOk2
+  try dsimp only at hOk2
+  obtain ⟨⟨⟩, _, hPure⟩ := ex_bind_mf hOk2
+  simp only [pure, Except.pure, Except.ok.injEq] at hPure
+  exact ⟨hKn, sN, sC, sH, sD, w, th, kind, src, dst, srcStage?, dstStage?,
+    hDims, hTh, hSrc, hDst, hSSL2, hSSSome, hDSL2, hDSSome, hPure.symm⟩
+
+theorem decodeNeChannelReduceDims_extract {ws : Array DecodedWrite}
+    {cin h w : Nat}
+    (hOk : decodeNeChannelReduceDims ws = .ok (cin, h, w)) :
+    ∃ wWin winU wHin hinU wCin,
+      ws.find? (fun x => x.byteAddr == regWin) = some wWin ∧
+      decodeFieldChecked (dim16Layout "Win") wWin.value "val" = .ok winU ∧ w = winU.toNat ∧
+      ws.find? (fun x => x.byteAddr == regHin) = some wHin ∧
+      decodeFieldChecked (dim16Layout "Hin") wHin.value "val" = .ok hinU ∧ h = hinU.toNat ∧
+      ws.find? (fun x => x.byteAddr == regCin) = some wCin ∧ cin = wCin.value.toNat := by
+  unfold decodeNeChannelReduceDims at hOk
+  obtain ⟨vW, hW, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨winU, hWin, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨vH, hH, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨hinU, hHin, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨vC, hC, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  obtain ⟨wWin, hfWin, rfl⟩ := reg_eq_find hW
+  obtain ⟨wHin, hfHin, rfl⟩ := reg_eq_find hH
+  obtain ⟨wCin, hfCin, rfl⟩ := reg_eq_find hC
+  cases hb : ws.find? (fun x => x.byteAddr == regBatchN) with
+  | none =>
+    simp only [hb, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hOk
+    rcases hOk with ⟨rfl, rfl, rfl⟩
+    exact ⟨wWin, winU, wHin, hinU, wCin, hfWin, hWin, rfl, hfHin, hHin, rfl, hfCin, rfl⟩
+  | some wb =>
+    simp only [hb] at hOk
+    have ⟨_, hOk⟩ := ex_ite_err hOk
+    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hOk
+    rcases hOk with ⟨rfl, rfl, rfl⟩
+    exact ⟨wWin, winU, wHin, hinU, wCin, hfWin, hWin, rfl, hfHin, hHin, rfl, hfCin, rfl⟩
+
+theorem decodeNeChannelReduceOp_extract {info : HwxInfo}
+    {ws : Array DecodedWrite} {op : DecodedTaskOp}
+    (hOk : decodeNeChannelReduceOp info ws = .ok op) :
+    ws.find? (fun w => !neChannelReduceRegs.contains w.byteAddr) = none ∧
+    ∃ cin h w th kind src dst srcStage? dstStage?,
+      decodeNeChannelReduceDims ws = .ok (cin, h, w) ∧
+      decodeTh ws h = .ok th ∧
+      decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+        regSrc1Base regSrc1ChanStride regSrc1RowStride
+        regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+        cin h w "source port" = .ok src ∧
+      decodeResMemPort info ws 1 h w "result port" = .ok dst ∧
+      decodeSrcStage ws true src h th regSrc1Base regSrc1RowStride "source port" = .ok srcStage? ∧
+      decodeResStage ws true dst 1 w th "result port" = .ok dstStage? ∧
+      op = .neChannelReduce cin h w kind src dst srcStage? dstStage? := by
+  unfold decodeNeChannelReduceOp at hOk
+  extract_lets -underBinder +onlyGivenNames jpKn at hOk
+  have hKnEx : ws.find? (fun w => !neChannelReduceRegs.contains w.byteAddr) = none ∧ jpKn () = .ok op := by
+    cases hkn : ws.find? (fun w => !neChannelReduceRegs.contains w.byteAddr) with
+    | some w => rw [hkn] at hOk; simp [unsupported, bind, Except.bind] at hOk
+    | none => rw [hkn] at hOk; exact ⟨rfl, hOk⟩
+  obtain ⟨hKn, hOk⟩ := hKnEx
+  dsimp -zeta only [jpKn] at hOk
+  obtain ⟨⟨cin, h, w⟩, hDims, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  have ⟨_, hOk⟩ := ex_ite_err hOk
+  obtain ⟨th, hTh, hOk⟩ := ex_bind_mf hOk
+  extract_lets -underBinder +onlyGivenNames jpS2 at hOk
+  have hOk1 : jpS2 () = .ok op := by
+    cases hs2 : ws.find? (fun x => x.byteAddr == regSrc2Cfg) with
+    | none => simpa [hs2] using hOk
+    | some s2 =>
+      simp only [hs2] at hOk
+      cases hne : (s2.value != src2CfgValue) with
+      | true => simp [hne, unsupported, bind, Except.bind] at hOk
+      | false => simpa [hne] using hOk
+  dsimp -zeta only [jpS2] at hOk1
+  obtain ⟨kind, _, hOk1⟩ := ex_bind_mf hOk1
+  obtain ⟨src, hSrc, hOk1⟩ := ex_bind_mf hOk1
+  obtain ⟨dst, hDst, hOk1⟩ := ex_bind_mf hOk1
+  obtain ⟨⟨⟩, _, hOk1⟩ := ex_bind_mf hOk1
+  obtain ⟨srcStage?, hSS, hOk1⟩ := ex_bind_mf hOk1
+  obtain ⟨dstStage?, hDS, hOk1⟩ := ex_bind_mf hOk1
+  obtain ⟨⟨⟩, _, hPure⟩ := ex_bind_mf hOk1
+  simp only [pure, Except.pure, Except.ok.injEq] at hPure
+  exact ⟨hKn, cin, h, w, th, kind, src, dst, srcStage?, dstStage?,
+    hDims, hTh, hSrc, hDst, hSS, hDS, hPure.symm⟩
+
 -- ============================================================================
 -- 5. Per-Task Footprint Containment (`decodeTaskOp_footprint_sound`)
 -- ============================================================================

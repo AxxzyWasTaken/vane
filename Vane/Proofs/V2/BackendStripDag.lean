@@ -994,6 +994,8 @@ private theorem validateStripNodeTask_sound
   | nePool _ _ _ _ _ _ _ _ _ _ _ => cases hBody
   | cSlice _ _ _ _ _ => cases hBody
   | cConcat _ _ _ _ => cases hBody
+  | peReduce _ _ _ _ _ _ _ => cases hBody
+  | neChannelReduce _ _ _ _ _ => cases hBody
 
 private theorem validateStripStep_sound
     {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
@@ -1061,6 +1063,8 @@ private theorem validateStripStep_sound
     | nePool _ _ _ _ _ _ _ _ _ _ _ => exact hNdV.2.2.2.1
     | cSlice _ _ _ _ _ => exact hNdV.2.2.2.1
     | cConcat _ _ _ _ => exact hNdV.2.2.2.1
+    | peReduce _ _ _ _ _ _ _ => exact hNdV.2.2.2.1
+    | neChannelReduce _ _ _ _ _ => exact hNdV.2.2.2.1
   have hFreshV := lookupDagVal_none_of_shape_none_sd hDom hFreshS
   obtain ⟨outT, st', hOutLoHi, hOutHiLe, hOutH, hEval, hStep, hDstV, hOuts', hDstM, _, hOutPres, hFrame⟩ :=
     validateStripNodeTask_sound hFullGt1 hNodupB hNdV hInv hBody
@@ -1308,6 +1312,8 @@ private theorem validateStripLoop_sound
               | nePool _ _ _ _ _ _ _ _ _ _ _ => exact hnd.2.2.2.1
               | cSlice _ _ _ _ _ => exact hnd.2.2.2.1
               | cConcat _ _ _ _ => exact hnd.2.2.2.1
+              | peReduce _ _ _ _ _ _ _ => exact hnd.2.2.2.1
+              | neChannelReduce _ _ _ _ _ => exact hnd.2.2.2.1
             have hFreshV := lookupDagVal_none_of_shape_none_sd hD hFreshNd
             have hvE'Cons : ∃ val', vE' = (nd.outId, val') :: vE := by
               cases nd with
@@ -1378,6 +1384,24 @@ private theorem validateStripLoop_sound
                 cases hl : lookupDagConcatInputs vE oD.h oD.w inIds inDs with
                 | none => simp [hl] at h1
                 | some ts => simp only [hl] at h1; cases h1; exact ⟨_, rfl⟩
+              | peReduce inId outId inD oD rc rh kind =>
+                unfold evalDagNode at h1
+                cases hl : lookupDagVal vE inId with
+                | none => simp [hl] at h1
+                | some dv =>
+                  rcases dv with ⟨d, tv⟩; simp only [hl] at h1
+                  split at h1
+                  · cases h1; exact ⟨_, rfl⟩
+                  · cases h1
+              | neChannelReduce inId outId inD oD kind =>
+                unfold evalDagNode at h1
+                cases hl : lookupDagVal vE inId with
+                | none => simp [hl] at h1
+                | some dv =>
+                  rcases dv with ⟨d, tv⟩; simp only [hl] at h1
+                  split at h1
+                  · cases h1; exact ⟨_, rfl⟩
+                  · cases h1
             rcases hvE'Cons with ⟨val', rfl⟩
             have hD' : ∀ k, (lookupDagVal ((nd.outId, val') :: vE) k).isSome =
                 (lookupShape ((nd.outId, nd.outDims) :: sE) k).isSome := fun k => by
@@ -2034,6 +2058,8 @@ private theorem evalDagNodes_preserves_lookup_sd :
         | nePool _ _ _ _ _ _ _ _ _ _ _ => exact hnd.2.2.2.1
         | cSlice _ _ _ _ _ => exact hnd.2.2.2.1
         | cConcat _ _ _ _ => exact hnd.2.2.2.1
+        | peReduce _ _ _ _ _ _ _ => exact hnd.2.2.2.1
+        | neChannelReduce _ _ _ _ _ => exact hnd.2.2.2.1
       have hFreshV := lookupDagVal_none_of_shape_none_sd hD hFreshNd
       have hvE'Cons : ∃ val', vE' = (nd.outId, val') :: vE := by
         cases nd with
@@ -2086,6 +2112,16 @@ private theorem evalDagNodes_preserves_lookup_sd :
           cases hlu : lookupDagConcatInputs vE outD.h outD.w inIds inDs with
           | none => simp [hlu] at h1
           | some ts => simp only [hlu] at h1; cases h1; exact ⟨_, rfl⟩
+        | peReduce inId outId inD outD rc rh kind =>
+          unfold evalDagNode at h1
+          cases hlu : lookupDagVal vE inId with
+          | none => simp [hlu] at h1
+          | some dv => rcases dv with ⟨d, tv⟩; simp only [hlu] at h1; split at h1 <;> first | (cases h1; exact ⟨_, rfl⟩) | cases h1
+        | neChannelReduce inId outId inD outD kind =>
+          unfold evalDagNode at h1
+          cases hlu : lookupDagVal vE inId with
+          | none => simp [hlu] at h1
+          | some dv => rcases dv with ⟨d, tv⟩; simp only [hlu] at h1; split at h1 <;> first | (cases h1; exact ⟨_, rfl⟩) | cases h1
       obtain ⟨val', rfl⟩ := hvE'Cons
       have hD' : ∀ k', (lookupDagVal ((nd.outId, val') :: vE) k').isSome =
           (lookupShape ((nd.outId, nd.outDims) :: sE) k').isSome := fun k' => by
@@ -2367,6 +2403,8 @@ private theorem validateMultiStripSteps_sound
       | nePool _ _ _ _ _ _ _ _ _ _ _ => exact hNdV.2.2.2.1
       | cSlice _ _ _ _ _ => exact hNdV.2.2.2.1
       | cConcat _ _ _ _ => exact hNdV.2.2.2.1
+      | peReduce _ _ _ _ _ _ _ => exact hNdV.2.2.2.1
+      | neChannelReduce _ _ _ _ _ => exact hNdV.2.2.2.1
     have hFreshV := lookupDagVal_none_of_shape_none_sd hDom hFreshS
     let vEnv1 : DagEnv := (nd.outId, ⟨nd.outDims, outT⟩) :: vEnv
     have hEvRest : evalDagNodes vEnv1 nds = some vEnvFull := by

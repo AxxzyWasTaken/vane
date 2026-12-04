@@ -31,9 +31,63 @@ open Vane.Ane
 open Vane.Spec.Machine
 
 /-- Pure exact fp16 reciprocal `1 / n` (zero `Float`), matching
-    `floatToF16CanonicalZero (1.0 / Float.ofNat n)` for all `1 ≤ n ≤ 120`. -/
+    `floatToF16CanonicalZero (1.0 / Float.ofNat n)` for all `1 ≤ n ≤ 16384`. -/
 def invF16 (n : Nat) : UInt16 :=
   F16Exact.round16 (F16Exact.inv11 n)
+
+/-- Pure exact 24-bit binary32 reciprocal `1 / n` as `F16Exact` (zero `Float`), matching
+    `F16Exact.ofF32Bits (floatToF32Bits (1.0 / Float.ofNat n))` bit-for-bit for all `1 ≤ n ≤ 2^48`. -/
+def invF32Exact (n : Nat) : F16Exact :=
+  if n == 0 then ⟨false, 0, 0⟩
+  else
+    let b := Nat.log2 n
+    if n == 2 ^ b then ⟨false, 8388608, -(b : Int) - 23⟩
+    else
+      let num := 2 ^ (b + 24)
+      let q := (2 * num + n) / (2 * n)
+      if q == 16777216 then ⟨false, 8388608, -(b : Int) - 23⟩
+      else ⟨false, q, -(b : Int) - 24⟩
+
+/-- Pure zero-`Float` `PeReduceKind` descriptor for `(op, count, eps)` matching
+    `Vane.Pool.buildPeReduceTaskMulti` and `Machine.decodePeReduceKind`. -/
+def peReduceKindOf (op : ReduceOp) (count : Nat) (eps : UInt16) : PeReduceKind :=
+  let reducer : Nat := match op with
+    | .max => 2
+    | .min => 3
+    | _ => 0
+  let preOp : Nat := match op with
+    | .l1 => 0x1c
+    | .sumSquare | .l2 | .rsqrtSumSquare | .rsqrtMeanSquare => 0x01
+    | _ => 0
+  let postOp : Nat := match op with
+    | .invSum => 1
+    | .rsqrtSumSquare | .rsqrtMeanSquare => 2
+    | .l2 => 3
+    | _ => 0
+  let scale? : Option F16Exact := if op.usesScale then some (invF32Exact count) else none
+  let eps? : Option F16Exact :=
+    if op.usesEps && (eps &&& 0x7fff) != 0 then
+      (F16Exact.ofF32Bits (f16ToF32Bits eps)).toOption
+    else none
+  { reducer := reducer, preOp := preOp, postOp := postOp, scale? := scale?, eps? := eps? }
+
+/-- Pure zero-`Float` tensor evaluator for `.peReduce` matching all 5 cases of
+    `peReduceAxes inDims.c inDims.h rc rh`. -/
+def peReduceEvalTensor (inDims outDims : TensorDims) (rc rh : Bool) (kind : PeReduceKind)
+    (t : Tensor UInt16 inDims) : Tensor UInt16 outDims :=
+  let ax := peReduceAxes inDims.c inDims.h rc rh
+  fun ch r _ =>
+    let readIn (h d x : Nat) : UInt16 :=
+      let (inC, inH) : Nat × Nat :=
+        match rc, rh with
+        | false, false => (ch.val, r.val)
+        | false, true => (ch.val, h)
+        | true, false => (h, r.val)
+        | true, true => if inDims.c > inDims.h then (h, d) else (d, h)
+      if hc : inC < inDims.c ∧ inH < inDims.h ∧ x < inDims.w then
+        t ⟨inC, hc.1⟩ ⟨inH, hc.2.1⟩ ⟨x, hc.2.2⟩
+      else 0x0000
+    evalPeReduceCell ax.sH ax.sD inDims.w kind readIn
 
 /-- Total channel count of a list of input tensor dimensions for C-axis concatenation. -/
 def cConcatSumC : List TensorDims → Nat
@@ -177,6 +231,15 @@ inductive DagAneNode where
       (outId : ValueId)
       (inDims : List TensorDims)
       (outDims : TensorDims)
+  | peReduce
+      (inId outId : ValueId)
+      (inDims outDims : TensorDims)
+      (rc rh : Bool)
+      (kind : PeReduceKind)
+  | neChannelReduce
+      (inId outId : ValueId)
+      (inDims outDims : TensorDims)
+      (kind : NeChannelReduceKind)
   deriving Repr, BEq, DecidableEq
 
 /-- Output `ValueId` defined by a `DagAneNode`. -/
@@ -188,6 +251,8 @@ def DagAneNode.outId : DagAneNode → ValueId
   | .nePool _ outId _ _ _ _ _ _ _ _ _ => outId
   | .cSlice _ outId _ _ _ => outId
   | .cConcat _ outId _ _ => outId
+  | .peReduce _ outId _ _ _ _ _ => outId
+  | .neChannelReduce _ outId _ _ _ => outId
 
 /-- Output 3D dimensions of a `DagAneNode`. -/
 def DagAneNode.outDims : DagAneNode → TensorDims
@@ -198,6 +263,8 @@ def DagAneNode.outDims : DagAneNode → TensorDims
   | .nePool _ _ _ outDims _ _ _ _ _ _ _ => outDims
   | .cSlice _ _ _ outDims _ => outDims
   | .cConcat _ _ _ outDims => outDims
+  | .peReduce _ _ _ outDims _ _ _ => outDims
+  | .neChannelReduce _ _ _ outDims _ => outDims
 
 /-- Input `ValueId`s read by a `DagAneNode`. -/
 def DagAneNode.inIds : DagAneNode → List ValueId
@@ -208,6 +275,8 @@ def DagAneNode.inIds : DagAneNode → List ValueId
   | .nePool inId _ _ _ _ _ _ _ _ _ _ => [inId]
   | .cSlice inId _ _ _ _ => [inId]
   | .cConcat inIds _ _ _ => inIds
+  | .peReduce inId _ _ _ _ _ _ => [inId]
+  | .neChannelReduce inId _ _ _ _ => [inId]
 
 /-- Spec-owned descriptor of an unstripped multi-task (`N ≥ 1`) PE + NE Act + NE Conv `AneProgram` DAG. -/
 structure DagAneDesc where
@@ -299,6 +368,22 @@ def DagAneNode.Valid (env : List (ValueId × TensorDims)) : DagAneNode → Prop
       lookupShape env p.1 = some p.2 ∧
       0 < p.2.c ∧ p.2.h = outDims.h ∧ p.2.w = outDims.w) ∧
     cConcatSumC inDims = outDims.c
+  | .peReduce inId outId inDims outDims rc rh _ =>
+    0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w ∧
+    lookupShape env outId = none ∧
+    lookupShape env inId = some inDims ∧
+    0 < inDims.c ∧ 0 < inDims.h ∧ 0 < inDims.w ∧
+    inDims.c ≤ 65535 ∧ inDims.h ≤ 65535 ∧ inDims.w ≤ 65535 ∧
+    outDims.c = (if rc then 1 else inDims.c) ∧
+    outDims.h = (if rh then 1 else inDims.h) ∧
+    outDims.w = 1
+  | .neChannelReduce inId outId inDims outDims _ =>
+    0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w ∧
+    lookupShape env outId = none ∧
+    lookupShape env inId = some inDims ∧
+    0 < inDims.c ∧ 0 < inDims.h ∧ 0 < inDims.w ∧
+    inDims.c ≤ 65535 ∧
+    outDims.c = 1 ∧ outDims.h = inDims.h ∧ outDims.w = inDims.w
 
 /-- Structural well-formedness of a topological node list, threading `env` to `envOut`. -/
 def DagNodesValid : List (ValueId × TensorDims) → List DagAneNode → List (ValueId × TensorDims) → Prop
@@ -487,6 +572,46 @@ def extractDagNode (env : List (ValueId × TensorDims)) (nd : IRNode AneOp) :
                     (outId, outDims) :: env)
                 else none
               | _, _ => none
+            | none => none
+          | _ => none
+        | .pe (.reduce op axes eps) _ =>
+          match nd.inputs.toList with
+          | [inId] =>
+            match lookupShape env inId with
+            | some inDims =>
+              let epsOk : Bool := !op.usesEps ||
+                (f16IsFinite eps && !((eps &&& 0x8000) != 0 && (eps &&& 0x7fff) != 0))
+              let expOutC := if axes.reduceC then 1 else inDims.c
+              let expOutH := if axes.reduceH then 1 else inDims.h
+              if !axes.isEmpty && (axes.reduceW || inDims.w == 1) && epsOk &&
+                 inDims.c <= 65535 && inDims.h <= 65535 && inDims.w <= 65535 &&
+                 outDims.c == expOutC && outDims.h == expOutH && outDims.w == 1 then
+                let count := (if axes.reduceC then inDims.c else 1) *
+                  (if axes.reduceH then inDims.h else 1) * inDims.w
+                let kind := peReduceKindOf op count eps
+                some (.peReduce inId outId inDims outDims axes.reduceC axes.reduceH kind,
+                  (outId, outDims) :: env)
+              else none
+            | none => none
+          | _ => none
+        | .neAct (.channelReduce op) _ _ =>
+          match nd.inputs.toList with
+          | [inId] =>
+            match lookupShape env inId with
+            | some inDims =>
+              let kind? : Option NeChannelReduceKind := match op with
+                | .max => some .max
+                | .min => some .min
+                | .sum => some (.sum 0x3c00)
+                | .mean => if inDims.c <= 16384 then some (.sum (invF16 inDims.c)) else none
+                | _ => none
+              match kind? with
+              | some kind =>
+                if inDims.c <= 65535 &&
+                   outDims.c == 1 && outDims.h == inDims.h && outDims.w == inDims.w then
+                  some (.neChannelReduce inId outId inDims outDims kind, (outId, outDims) :: env)
+                else none
+              | none => none
             | none => none
           | _ => none
         | .dmaView desc lbl =>
@@ -829,6 +954,29 @@ def evalDagNode (env : DagEnv) : DagAneNode → Option DagEnv
       let outT : Tensor UInt16 outDims := fun ch r col =>
         evalConcatPixel outDims.h outDims.w ts ch.val r col
       some ((outId, ⟨outDims, outT⟩) :: env)
+    | none => none
+  | .peReduce inId outId inDims outDims rc rh kind =>
+    match lookupDagVal env inId with
+    | some ⟨d, t⟩ =>
+      if h : d = inDims then
+        let t' : Tensor UInt16 inDims := h ▸ t
+        let outT := peReduceEvalTensor inDims outDims rc rh kind t'
+        some ((outId, ⟨outDims, outT⟩) :: env)
+      else none
+    | none => none
+  | .neChannelReduce inId outId inDims outDims kind =>
+    match lookupDagVal env inId with
+    | some ⟨d, t⟩ =>
+      if h : d = inDims then
+        let t' : Tensor UInt16 inDims := h ▸ t
+        let readIn (ch y x : Nat) : UInt16 :=
+          if hc : ch < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+            t' ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+          else 0x0000
+        let outT : Tensor UInt16 outDims := fun _ r col =>
+          evalNeChannelReducePixel inDims.c kind readIn r.val col.val
+        some ((outId, ⟨outDims, outT⟩) :: env)
+      else none
     | none => none
 
 /-- Evaluate a list of `DagAneNode`s sequentially in `env`. -/
@@ -1231,6 +1379,64 @@ private theorem extractDagNode_valid {env : List (ValueId × TensorDims)} {nd : 
                 · cases h
               · cases h
             · cases h
+          · -- peReduce
+            rename_i op axes eps _ _
+            split at h
+            · rename_i inId _
+              split at h
+              · rename_i inDims hin
+                dsimp only at h
+                by_cases hcond :
+                  (!axes.isEmpty && (axes.reduceW || inDims.w == 1) &&
+                    (!op.usesEps || (f16IsFinite eps && !((eps &&& 0x8000) != 0 && (eps &&& 0x7fff) != 0))) &&
+                    inDims.c <= 65535 && inDims.h <= 65535 && inDims.w <= 65535 &&
+                    outDims.c == (if axes.reduceC then 1 else inDims.c) &&
+                    outDims.h == (if axes.reduceH then 1 else inDims.h) && outDims.w == 1) = true
+                · simp only [hcond, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
+                  rcases h with ⟨rfl, rfl⟩
+                  have hinPos := lookupShape_pos_of_all hall hin
+                  simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
+                  rcases hcond with ⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, hcMax⟩, hhMax⟩, hwMax⟩, hoc⟩, hoh⟩, how⟩
+                  refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin,
+                    hinPos.1, hinPos.2.1, hinPos.2.2, hcMax, hhMax, hwMax, hoc, hoh, how⟩, rfl, ?_⟩
+                  intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                  · exact houtPos
+                  · exact hall p hm'
+                · simp only [hcond] at h; cases h
+              · cases h
+            · cases h
+          · -- neChannelReduce
+            rename_i op _ _ _
+            split at h
+            · rename_i inId _
+              split at h
+              · rename_i inDims hin
+                dsimp only at h
+                cases hkind : (match op with
+                  | .max => some NeChannelReduceKind.max
+                  | .min => some .min
+                  | .sum => some (.sum 0x3c00)
+                  | .mean => if inDims.c <= 16384 then some (.sum (invF16 inDims.c)) else none
+                  | _ => none) with
+                | none => rw [hkind] at h; cases h
+                | some kind =>
+                  rw [hkind] at h
+                  by_cases hcond :
+                    (inDims.c <= 65535 &&
+                     outDims.c == 1 && outDims.h == inDims.h && outDims.w == inDims.w) = true
+                  · simp only [hcond, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
+                    rcases h with ⟨rfl, rfl⟩
+                    have hinPos := lookupShape_pos_of_all hall hin
+                    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
+                    rcases hcond with ⟨⟨⟨hcMax, hoc⟩, hoh⟩, how⟩
+                    refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin,
+                      hinPos.1, hinPos.2.1, hinPos.2.2, hcMax, hoc, hoh, how⟩, rfl, ?_⟩
+                    intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                    · exact houtPos
+                    · exact hall p hm'
+                  · simp only [hcond] at h; cases h
+              · cases h
+            · cases h
           · -- dmaView (cConcat or cSlice)
             rename_i desc lbl _
             split at h
@@ -1564,6 +1770,41 @@ theorem evalDagNode_valid {sEnv : List (ValueId × TensorDims)} {vEnv : DagEnv} 
       evalConcatPixel outDims.h outDims.w ts ch.val r col
     refine ⟨(outId, ⟨outDims, outT⟩) :: vEnv, ?_, ?_⟩
     · simp only [evalDagNode, hts]; rfl
+    · intro v d hl
+      dsimp only [DagAneNode.outId, DagAneNode.outDims] at hl
+      unfold lookupShape at hl
+      unfold lookupDagVal
+      by_cases hEq : outId == v
+      · simp only [hEq, ↓reduceIte, Option.some.injEq] at hl ⊢
+        subst hl; exact ⟨outT, rfl⟩
+      · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl ⊢
+        exact hm v d hl
+  | peReduce inId outId inDims outDims rc rh kind =>
+    rcases hv with ⟨_, _, _, _, hin, _⟩
+    obtain ⟨t, ht⟩ := hm inId inDims hin
+    let outT := peReduceEvalTensor inDims outDims rc rh kind t
+    refine ⟨(outId, ⟨outDims, outT⟩) :: vEnv, ?_, ?_⟩
+    · simp only [evalDagNode, ht, ↓reduceDIte]; rfl
+    · intro v d hl
+      dsimp only [DagAneNode.outId, DagAneNode.outDims] at hl
+      unfold lookupShape at hl
+      unfold lookupDagVal
+      by_cases hEq : outId == v
+      · simp only [hEq, ↓reduceIte, Option.some.injEq] at hl ⊢
+        subst hl; exact ⟨outT, rfl⟩
+      · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl ⊢
+        exact hm v d hl
+  | neChannelReduce inId outId inDims outDims kind =>
+    rcases hv with ⟨_, _, _, _, hin, _⟩
+    obtain ⟨t, ht⟩ := hm inId inDims hin
+    let readIn (ch y x : Nat) : UInt16 :=
+      if hc : ch < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+        t ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+      else 0x0000
+    let outT : Tensor UInt16 outDims := fun _ r col =>
+      evalNeChannelReducePixel inDims.c kind readIn r.val col.val
+    refine ⟨(outId, ⟨outDims, outT⟩) :: vEnv, ?_, ?_⟩
+    · simp only [evalDagNode, ht, ↓reduceDIte]; rfl
     · intro v d hl
       dsimp only [DagAneNode.outId, DagAneNode.outDims] at hl
       unfold lookupShape at hl

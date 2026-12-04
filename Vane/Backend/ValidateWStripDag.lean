@@ -100,6 +100,8 @@ def checkWStripNodeEligible (wFull : Nat) (nd : DagAneNode) : Except String Unit
   | .nePool .. => .error "W-strip DAG validator: nePool is not eligible for W-strip"
   | .cSlice .. => .error "W-strip DAG validator: cSlice is not eligible for W-strip"
   | .cConcat .. => .error "W-strip DAG validator: cConcat is not eligible for W-strip"
+  | .peReduce .. => .error "W-strip DAG validator: peReduce is not eligible for W-strip"
+  | .neChannelReduce .. => .error "W-strip DAG validator: neChannelReduce is not eligible for W-strip"
 
 /-- Specialize a W-strip-eligible `DagAneNode` to strip width `curW`. -/
 def stripNodeW (curW : Nat) : DagAneNode → DagAneNode

@@ -594,7 +594,9 @@ def choosePeReduceTilingForL2
   let wAligned := alignUp w 8
   let resSz := if resIsL2 then 0 else 2048
   if srcIsL2 then
-    let k := min 9 (max 5 (ceilLog2 wAligned))
+    -- Force k = 9 (zero L2 cost since srcSz = 0) so m = min (9 - k) (ceilLog2 th) = 0;
+    -- m > 0 packs 2^m rows into the 11-bit PE tree and diverges from 24-bit sH accumulation.
+    let k := 9
     match placeTwoTemps occupied 0 resSz true resIsL2 with
     | some (_, rb, pk) =>
       return { k := k, tileHeight := ax.sH, direct := !resIsL2, srcStageBase := 0, resStageBase := rb, l2TaskPeak := pk }
@@ -612,13 +614,15 @@ def choosePeReduceTilingForL2
       let srcSz := alignUp (th * u) dmaLineBytes
       placeTwoTemps occupied srcSz resSz false resIsL2
 
+    -- Cap maxTh to 1 whenever k < 9 so m = min (9 - k) (ceilLog2 th) is always 0.
+    let maxTh := if k == 9 then ax.sH else min ax.sH 1
     let found? : Option (Nat × Nat × Nat × Nat) := Id.run do
-      if let some (sb, rb, pk) := tryTh ax.sH then
-        return some (ax.sH, sb, rb, pk)
-      if ax.sH <= 1 then
+      if let some (sb, rb, pk) := tryTh maxTh then
+        return some (maxTh, sb, rb, pk)
+      if maxTh <= 1 then
         return none
       let mut lo := 1
-      let mut hi := ax.sH - 1
+      let mut hi := maxTh - 1
       let mut b : Option (Nat × Nat × Nat × Nat) := none
       while lo <= hi do
         let mid := (lo + hi) / 2

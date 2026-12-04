@@ -1210,6 +1210,589 @@ private theorem stepNePool_eq_decode_and_micro
       have hl2Eq := writeBuf_nonL2_l2 hNeL2 hWr
       rw [← poisonRanges_append, ← hl2Eq]
 
+private theorem stepPeReduce_micro_body
+    {sN sC sH sD w : Nat} {kind : PeReduceKind}
+    {src : PeRedSrcPort} {dst : PeRedDstPort} {srcStage? dstStage? : Option L2Range}
+    {st st1 : ProgState} {srcBuf : Surface UInt16}
+    (hsN0 : 0 < sN) (hsC0 : 0 < sC) (hsH0 : 0 < sH) (hsD0 : 0 < sD) (hw0 : 0 < w)
+    (hsSrc : peRedSrcStridesOk src sN sC sH sD w)
+    (hsDst : peRedDstStridesOk dst sN sC)
+    (hSSl2 : src.target = .l2 → srcStage? = none)
+    (hDSl2 : dst.target = .l2 → dstStage? = none)
+    (hSSlt : ∀ r, srcStage? = some r → r.lo < r.hi)
+    (hDSlt : ∀ r, dstStage? = some r → r.lo < r.hi)
+    (hSrcNoOut : ∀ a s, src.target ≠ .outputSurf a s)
+    (hDstNoIn : ∀ a s, dst.target ≠ .inputSurf a s)
+    (hL2 : checkIntraTaskL2
+      ((match src.target with
+        | .l2 => [{ range := { lo := src.base, hi := src.base + src.extent sN sC sH sD w }, isWrite := false }]
+        | _ => []) ++
+       (srcStage?.map fun r => { range := r, isWrite := true : L2Access }).toList ++
+       (match dst.target with
+        | .l2 => [{ range := { lo := dst.base, hi := dst.base + dst.extent sN sC }, isWrite := true }]
+        | _ => []) ++
+       (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList) = .ok ())
+    (hRd : st.readBuf src.target = .ok srcBuf)
+    (hAll : (!(List.range sN).all fun n => (List.range sC).all fun c =>
+        (List.range sH).all fun h => (List.range sD).all fun d =>
+        (List.range w).all fun x => (srcBuf.getD (src.offset n c h d x / 2) none).isSome) = false)
+    (hWr : st.writePeRedBuf dst sN sC (fun n c =>
+        some (evalPeReduceCell sH sD w kind fun h d x =>
+          (srcBuf.getD (src.offset n c h d x / 2) none).getD 0x0000)) = .ok st1) :
+    DecodedTaskOpWf (.peReduce sN sC sH sD w kind src dst srcStage? dstStage?) ∧
+      ∀ (ops : Array DecodedTaskOp) (t : Nat) (mst : MicroProgState),
+        ops[t]? = some (.peReduce sN sC sH sD w kind src dst srcStage? dstStage?) → mst.prog = st →
+        ∃ mst', evalMicroTrace (machineMicroStep ops) [.s1 t, .s2 t, .c t, .r t] mst = .ok mst' ∧
+          mst'.prog = { st1 with l2 := poisonRanges st1.l2 (srcStage?.toList ++ dstStage?.toList) } := by
+  refine ⟨⟨hsN0, hsC0, hsH0, hsD0, hw0, hsSrc, hsDst, hSSl2, hDSl2, hSSlt, hDSlt,
+    hSrcNoOut, hDstNoIn, hL2⟩, ?_⟩
+  intro ops t mst hOps hProg
+  subst hProg
+  have hAllEq : allCoords (sN * sC) (sH * sD) w (fun nc hd x =>
+      (if nc < sN * sC ∧ hd < sH * sD ∧ x < w then
+        srcBuf.getD (src.offset (nc / sC) (nc % sC) (hd / sD) (hd % sD) x / 2) none
+       else none).isSome) =
+      ((List.range sN).all fun n => (List.range sC).all fun c =>
+        (List.range sH).all fun h => (List.range sD).all fun d =>
+        (List.range w).all fun x => (srcBuf.getD (src.offset n c h d x / 2) none).isSome) := by
+    rw [allCoords_5d_eq]
+    apply allCoords_congr; intro nc hnc hd hhd x hx; simp [hnc, hhd, hx]
+  have hAllFalse : (!allCoords (sN * sC) (sH * sD) w (fun nc hd x =>
+      (if nc < sN * sC ∧ hd < sH * sD ∧ x < w then
+        srcBuf.getD (src.offset (nc / sC) (nc % sC) (hd / sD) (hd % sD) x / 2) none
+       else none).isSome)) = false := by
+    rw [hAllEq]; exact hAll
+  simp only [evalMicroTrace, bind, Except.bind, machineMicroStep, MicroOp.task, hOps, hRd,
+    hAllFalse, Bool.false_eq_true, ↓reduceIte, BEq.refl]
+  have hOutValEq : ∀ n < sN, ∀ c < sC,
+      (if n < sN ∧ c < sC then
+        some (evalPeReduceCell sH sD w kind fun h d x =>
+          (if n * sC + c < sN * sC ∧ h * sD + d < sH * sD ∧ x < w then
+            srcBuf.getD (src.offset ((n * sC + c) / sC) ((n * sC + c) % sC) ((h * sD + d) / sD) ((h * sD + d) % sD) x / 2) none
+           else none).getD 0x0000)
+       else none) =
+      some (evalPeReduceCell sH sD w kind fun h d x =>
+        (srcBuf.getD (src.offset n c h d x / 2) none).getD 0x0000) := by
+    intro n hn c hc
+    simp only [hn, hc, and_self, ↓reduceIte]
+    apply congrArg some
+    apply evalPeReduceCell_read_congr
+    intro h hh d hd x hx
+    have hncLt : n * sC + c < sN * sC := by
+      have hm : (n + 1) * sC ≤ sN * sC := Nat.mul_le_mul_right _ hn
+      rw [Nat.add_mul, Nat.one_mul] at hm; omega
+    have hhdLt : h * sD + d < sH * sD := by
+      have hm : (h + 1) * sD ≤ sH * sD := Nat.mul_le_mul_right _ hh
+      rw [Nat.add_mul, Nat.one_mul] at hm; omega
+    have hdiv1 : (n * sC + c) / sC = n := by
+      rw [Nat.mul_comm, Nat.mul_add_div hsC0, Nat.div_eq_of_lt hc, Nat.add_zero]
+    have hmod1 : (n * sC + c) % sC = c := by
+      rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hc]
+    have hdiv2 : (h * sD + d) / sD = h := by
+      rw [Nat.mul_comm, Nat.mul_add_div hsD0, Nat.div_eq_of_lt hd, Nat.add_zero]
+    have hmod2 : (h * sD + d) % sD = d := by
+      rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hd]
+    simp [hncLt, hhdLt, hx, hdiv1, hmod1, hdiv2, hmod2]
+  cases hDt : dst.target with
+  | l2 =>
+    have hDSnone : dstStage? = none := hDSl2 hDt
+    unfold ProgState.writePeRedBuf at hWr
+    rw [hDt] at hWr
+    simp only [Except.ok.injEq] at hWr
+    subst hWr
+    refine ⟨_, rfl, ?_⟩
+    simp only [hDSnone, Option.toList_none, List.append_nil]
+    congr 1
+    rw [writePeRedDstRegion_val_congr _ _ _ _ _ hsN0 hsC0 hOutValEq,
+      ← writePeRedDstRegion_poisonRanges_comm srcStage?.toList mst.prog.l2 hsDst hsN0 hsC0]
+    intro r hr
+    cases hsr : srcStage? with
+    | none => rw [hsr] at hr; cases hr
+    | some r0 =>
+      rw [hsr] at hr; simp only [Option.toList_some, List.mem_singleton] at hr; subst hr
+      have hd := checkIntraTaskL2_pairs hL2
+        (l1 := match src.target with
+          | .l2 => [{ range := { lo := src.base, hi := src.base + src.extent sN sC sH sD w }, isWrite := false }]
+          | _ => [])
+        (l2 := { range := { lo := dst.base, hi := dst.base + dst.extent sN sC }, isWrite := true } ::
+               (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList)
+        (a := { range := r, isWrite := true })
+        (b := { range := { lo := dst.base, hi := dst.base + dst.extent sN sC }, isWrite := true })
+        (by simp [hsr, hDt, List.append_assoc])
+        (List.mem_cons_self ..) (Or.inl rfl)
+      unfold L2Range.disjoint at hd; simp only [Bool.or_eq_true, decide_eq_true_eq] at hd
+      exact hd
+  | inputSurf a sp | outputSurf a sp | scratch sp =>
+    have hNeL2 : dst.target ≠ .l2 := by rw [hDt]; intro hc; cases hc
+    let vOut : Nat → Nat → Option UInt16 := fun n c =>
+      if n < sN ∧ c < sC then
+        some (evalPeReduceCell sH sD w kind fun h d x =>
+          (if n * sC + c < sN * sC ∧ h * sD + d < sH * sD ∧ x < w then
+            srcBuf.getD (src.offset ((n * sC + c) / sC) ((n * sC + c) % sC) ((h * sD + d) / sD) ((h * sD + d) % sD) x / 2) none
+           else none).getD 0x0000)
+      else none
+    have hValWr : mst.prog.writePeRedBuf dst sN sC vOut = .ok st1 := by
+      rw [writePeRedBuf_val_congr mst.prog dst sN sC hsN0 hsC0 hOutValEq, hWr]
+    have hW2 := writePeRedBuf_with_l2 mst.prog
+      (poisonRanges (poisonRanges mst.prog.l2 srcStage?.toList) dstStage?.toList)
+      hNeL2 sN sC vOut
+    rw [hValWr] at hW2
+    simp only [Except.map] at hW2
+    simp only [BEq.refl, ↓reduceIte, vOut] at hW2 ⊢
+    rw [hW2]
+    refine ⟨_, rfl, ?_⟩
+    have hl2Eq := writePeRedBuf_nonL2_l2 hNeL2 hWr
+    rw [← poisonRanges_append, ← hl2Eq]
+
+private theorem stepPeReduce_after_s2
+    {info : HwxInfo} {ws : Array DecodedWrite} {st st' : ProgState}
+    {sN sC sH sD w th : Nat}
+    (hsN0 : 0 < sN) (hsC0 : 0 < sC) (hsH0 : 0 < sH) (hsD0 : 0 < sD) (hw0 : 0 < w)
+    (hStep : ((do
+        let kind ← decodePeReduceKind ws
+        let src ← decodePeRedSrcPort info ws sN sC sH sD w
+        let dst ← decodePeRedDstPort info ws sN sC
+        if memTargetsAlias src.target dst.target then
+          let sLo := src.base
+          let sHi := sLo + src.extent sN sC sH sD w
+          let dLo := dst.base
+          let dHi := dLo + dst.extent sN sC
+          if !(dHi <= sLo || sHi <= dLo) then
+            .error s!"PE reduce task: overlapping same-task source [{sLo}, {sHi}) and result [{dLo}, {dHi})"
+        let srcStage? ← match src.target with
+          | .l2 => pure none
+          | _ =>
+            let lo := (← reg ws regSrc1Base "source port L2 staging base").toNat
+            let row := (← reg ws regSrc1RowStride "source port L2 staging row stride").toNat
+            let size := alignUp (th * row) 64
+            some <$> checkStageRange lo size "source port"
+        let dstStage? ← match dst.target with
+          | .l2 => pure none
+          | _ =>
+            let lo := (← reg ws regResBase "result port L2 staging base").toNat
+            some <$> checkStageRange lo 2048 "result port"
+        let l2Accs : List L2Access :=
+          (match src.target with
+           | .l2 => [{ range := { lo := src.base, hi := src.base + src.extent sN sC sH sD w }, isWrite := false }]
+           | _ => []) ++
+          (srcStage?.map fun r => { range := r, isWrite := true : L2Access }).toList ++
+          (match dst.target with
+           | .l2 => [{ range := { lo := dst.base, hi := dst.base + dst.extent sN sC }, isWrite := true }]
+           | _ => []) ++
+          (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList
+        checkIntraTaskL2 l2Accs
+        let srcBuf ← st.readBuf src.target
+        let readOpt (n c h d x : Nat) : Option UInt16 := srcBuf.getD (src.offset n c h d x / 2) none
+        if !(List.range sN).all (fun n => (List.range sC).all fun c =>
+             (List.range sH).all fun h => (List.range sD).all fun d =>
+             (List.range w).all fun x => (readOpt n c h d x).isSome) then
+          .error "input element read by the task holds no value"
+        let st' ← st.writePeRedBuf dst sN sC fun n c =>
+          let readIn (h d x : Nat) : UInt16 := (readOpt n c h d x).getD 0x0000
+          some (evalPeReduceCell sH sD w kind readIn)
+        pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }) : Except String ProgState) = .ok st') :
+    ∃ op, ((do
+        let kind ← decodePeReduceKind ws
+        let src ← decodePeRedSrcPort info ws sN sC sH sD w
+        let dst ← decodePeRedDstPort info ws sN sC
+        if memTargetsAlias src.target dst.target then
+          let sLo := src.base
+          let sHi := sLo + src.extent sN sC sH sD w
+          let dLo := dst.base
+          let dHi := dLo + dst.extent sN sC
+          if !(dHi <= sLo || sHi <= dLo) then
+            .error s!"PE reduce task: overlapping same-task source [{sLo}, {sHi}) and result [{dLo}, {dHi})"
+        let srcStage? ← match src.target with
+          | .l2 => pure none
+          | _ =>
+            let lo := (← reg ws regSrc1Base "source port L2 staging base").toNat
+            let row := (← reg ws regSrc1RowStride "source port L2 staging row stride").toNat
+            let size := alignUp (th * row) 64
+            some <$> checkStageRange lo size "source port"
+        let dstStage? ← match dst.target with
+          | .l2 => pure none
+          | _ =>
+            let lo := (← reg ws regResBase "result port L2 staging base").toNat
+            some <$> checkStageRange lo 2048 "result port"
+        let l2Accs : List L2Access :=
+          (match src.target with
+           | .l2 => [{ range := { lo := src.base, hi := src.base + src.extent sN sC sH sD w }, isWrite := false }]
+           | _ => []) ++
+          (srcStage?.map fun r => { range := r, isWrite := true : L2Access }).toList ++
+          (match dst.target with
+           | .l2 => [{ range := { lo := dst.base, hi := dst.base + dst.extent sN sC }, isWrite := true }]
+           | _ => []) ++
+          (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList
+        checkIntraTaskL2 l2Accs
+        pure (DecodedTaskOp.peReduce sN sC sH sD w kind src dst srcStage? dstStage?)) : Except String DecodedTaskOp) = .ok op ∧
+      DecodedTaskOpWf op ∧
+      ∀ (ops : Array DecodedTaskOp) (t : Nat) (mst : MicroProgState),
+        ops[t]? = some op → mst.prog = st →
+        ∃ mst', evalMicroTrace (machineMicroStep ops) [.s1 t, .s2 t, .c t, .r t] mst = .ok mst' ∧
+          mst'.prog = st' := by
+  obtain ⟨kind, hKind, hStep⟩ := ex_bind_mf hStep
+  rw [hKind]; dsimp -zeta only [bind, Except.bind]
+  obtain ⟨src, hSrc, hStep⟩ := ex_bind_mf hStep
+  rw [hSrc]; dsimp -zeta only [bind, Except.bind]
+  obtain ⟨dst, hDst, hStep⟩ := ex_bind_mf hStep
+  rw [hDst]; dsimp -zeta only [bind, Except.bind]
+  have ⟨hsSrc, hSrcNoOut⟩ := decodePeRedSrcPort_props hSrc
+  have ⟨hsDst, hDstNoIn⟩ := decodePeRedDstPort_props hDst
+  extract_lets -underBinder +onlyGivenNames jpDisj at hStep
+  have hDisj : (memTargetsAlias src.target dst.target = true →
+      (!(dst.base + dst.extent sN sC ≤ src.base || src.base + src.extent sN sC sH sD w ≤ dst.base)) = false) ∧
+      jpDisj () = .ok st' := by
+    cases ha : memTargetsAlias src.target dst.target with
+    | false =>
+      simp only [ha, Bool.false_eq_true, ↓reduceIte] at hStep
+      exact ⟨(fun hc => by cases hc), hStep⟩
+    | true =>
+      simp only [ha, ↓reduceIte] at hStep
+      have ⟨hnd, hStep'⟩ := ex_ite_err hStep
+      exact ⟨(fun _ => hnd), hStep'⟩
+  obtain ⟨hDisjCond, hStep⟩ := hDisj
+  dsimp -zeta only [jpDisj] at hStep
+  extract_lets -underBinder +onlyGivenNames jpSS at hStep
+  have hSS : ∃ srcStage?,
+      (src.target = .l2 → srcStage? = none) ∧
+      (∀ r : L2Range, srcStage? = some r → r.lo < r.hi) ∧
+      (src.target ≠ .l2 → ∃ bV rV,
+        reg ws regSrc1Base "source port L2 staging base" = .ok bV ∧
+        reg ws regSrc1RowStride "source port L2 staging row stride" = .ok rV ∧
+        (some <$> checkStageRange bV.toNat (alignUp (th * rV.toNat) 64) "source port") = .ok srcStage?) ∧
+      jpSS srcStage? = .ok st' := by
+    cases hSt : src.target with
+    | l2 =>
+      rw [hSt] at hStep; dsimp only at hStep
+      obtain ⟨ss, hEq, hStep⟩ := ex_bind_mf hStep; cases hEq
+      exact ⟨none, (fun _ => rfl), (fun _ hc => by cases hc), (fun hne => absurd rfl hne), hStep⟩
+    | inputSurf _ _ | outputSurf _ _ | scratch _ =>
+      rw [hSt] at hStep; dsimp only at hStep
+      obtain ⟨bV, hB, hStep⟩ := ex_bind_mf hStep; try dsimp only at hStep
+      obtain ⟨rV, hR, hStep⟩ := ex_bind_mf hStep; try dsimp only at hStep
+      obtain ⟨ss, hMap, hStep⟩ := ex_bind_mf hStep
+      obtain ⟨r0, hChk, rfl⟩ := ex_map_ok hMap
+      exact ⟨some r0, (fun hc => by cases hc), (fun r hr => by cases hr; exact checkStageRange_props hChk),
+        (fun _ => ⟨bV, rV, hB, hR, hMap⟩), hStep⟩
+  obtain ⟨srcStage?, hSSl2, hSSlt, hSSNonL2, hStep⟩ := hSS
+  dsimp -zeta only [jpSS] at hStep
+  extract_lets -underBinder +onlyGivenNames jpDS at hStep
+  have hDS : ∃ dstStage?,
+      (dst.target = .l2 → dstStage? = none) ∧
+      (∀ r : L2Range, dstStage? = some r → r.lo < r.hi) ∧
+      (dst.target ≠ .l2 → ∃ bV,
+        reg ws regResBase "result port L2 staging base" = .ok bV ∧
+        (some <$> checkStageRange bV.toNat 2048 "result port") = .ok dstStage?) ∧
+      jpDS dstStage? = .ok st' := by
+    cases hDt : dst.target with
+    | l2 =>
+      rw [hDt] at hStep; dsimp only at hStep
+      obtain ⟨ds, hEq, hStep⟩ := ex_bind_mf hStep; cases hEq
+      exact ⟨none, (fun _ => rfl), (fun _ hc => by cases hc), (fun hne => absurd rfl hne), hStep⟩
+    | inputSurf _ _ | outputSurf _ _ | scratch _ =>
+      rw [hDt] at hStep; dsimp only at hStep
+      obtain ⟨bV, hB, hStep⟩ := ex_bind_mf hStep; try dsimp only at hStep
+      obtain ⟨ds, hMap, hStep⟩ := ex_bind_mf hStep
+      obtain ⟨r0, hChk, rfl⟩ := ex_map_ok hMap
+      exact ⟨some r0, (fun hc => by cases hc), (fun r hr => by cases hr; exact checkStageRange_props hChk),
+        (fun _ => ⟨bV, hB, hMap⟩), hStep⟩
+  obtain ⟨dstStage?, hDSl2, hDSlt, hDSNonL2, hStep⟩ := hDS
+  dsimp -zeta only [jpDS] at hStep
+  try dsimp only at hStep
+  obtain ⟨⟨⟩, hL2, hStep⟩ := ex_bind_mf hStep
+  obtain ⟨srcBuf, hRd, hStep⟩ := ex_bind_mf hStep
+  have ⟨hAll, hStep⟩ := ex_ite_err hStep
+  obtain ⟨st1, hWr, hPure⟩ := ex_bind_mf hStep
+  cases hPure
+  refine ⟨.peReduce sN sC sH sD w kind src dst srcStage? dstStage?, ?_,
+    stepPeReduce_micro_body hsN0 hsC0 hsH0 hsD0 hw0 hsSrc hsDst
+      hSSl2 hDSl2 hSSlt hDSlt hSrcNoOut hDstNoIn hL2 hRd hAll hWr⟩
+  extract_lets -underBinder +onlyGivenNames jpDisjG
+  have hG1 : jpDisjG () = .ok (.peReduce sN sC sH sD w kind src dst srcStage? dstStage?) →
+      (if memTargetsAlias src.target dst.target = true then
+        if (!(dst.base + dst.extent sN sC ≤ src.base || src.base + src.extent sN sC sH sD w ≤ dst.base)) = true then
+          (Except.error s!"PE reduce task: overlapping same-task source [{src.base}, {src.base + src.extent sN sC sH sD w}) and result [{dst.base}, {dst.base + dst.extent sN sC})") >>= jpDisjG
+        else jpDisjG ()
+      else jpDisjG ()) = .ok (.peReduce sN sC sH sD w kind src dst srcStage? dstStage?) := by
+    intro h
+    cases ha : memTargetsAlias src.target dst.target with
+    | false => simpa [ha] using h
+    | true => simp only [↓reduceIte, hDisjCond ha, Bool.false_eq_true]; exact h
+  apply hG1
+  dsimp -zeta only [jpDisjG]
+  extract_lets -underBinder +onlyGivenNames jpSSG
+  suffices hG2 : jpSSG srcStage? = .ok (.peReduce sN sC sH sD w kind src dst srcStage? dstStage?) by
+    cases hSt : src.target with
+    | l2 =>
+      have hss := hSSl2 hSt; subst hss
+      simpa [hSt, pure, Except.pure, bind, Except.bind] using hG2
+    | inputSurf _ _ | outputSurf _ _ | scratch _ =>
+      obtain ⟨bV, rV, hB, hR, hMap⟩ := hSSNonL2 (by rw [hSt]; intro hc; cases hc)
+      simpa [hSt, bind, Except.bind, hB, hR, hMap] using hG2
+  dsimp -zeta only [jpSSG]
+  extract_lets -underBinder +onlyGivenNames jpDSG
+  suffices hG3 : jpDSG dstStage? = .ok (.peReduce sN sC sH sD w kind src dst srcStage? dstStage?) by
+    cases hDt : dst.target with
+    | l2 =>
+      have hds := hDSl2 hDt; subst hds
+      simpa [hDt, pure, Except.pure, bind, Except.bind] using hG3
+    | inputSurf _ _ | outputSurf _ _ | scratch _ =>
+      obtain ⟨bV, hB, hMap⟩ := hDSNonL2 (by rw [hDt]; intro hc; cases hc)
+      simpa [hDt, bind, Except.bind, hB, hMap] using hG3
+  dsimp -zeta only [jpDSG]
+  dsimp only; rw [hL2]; rfl
+
+private theorem stepPeReduce_eq_decode_and_micro
+    {info : HwxInfo} {ws : Array DecodedWrite} {st st' : ProgState}
+    (hStep : stepPeReduce info ws st = .ok st') :
+    ∃ op, decodePeReduceOp info ws = .ok op ∧ DecodedTaskOpWf op ∧
+      ∀ (ops : Array DecodedTaskOp) (t : Nat) (mst : MicroProgState),
+        ops[t]? = some op → mst.prog = st →
+        ∃ mst', evalMicroTrace (machineMicroStep ops) [.s1 t, .s2 t, .c t, .r t] mst = .ok mst' ∧
+          mst'.prog = st' := by
+  unfold stepPeReduce at hStep
+  unfold decodePeReduceOp
+  cases hkn : ws.find? (fun w => !peReduceRegs.contains w.byteAddr) with
+  | some w =>
+    simp only [hkn, unsupported] at hStep
+    obtain ⟨_, hErr, _⟩ := ex_bind_mf hStep
+    cases hErr
+  | none =>
+    simp only [hkn] at hStep ⊢
+    obtain ⟨⟨sN, sC, sH, sD, w⟩, hDims, hStep⟩ := ex_bind_mf hStep
+    rw [hDims]; dsimp only [bind, Except.bind]
+    obtain ⟨tCfg, hTCfg, hStep⟩ := ex_bind_mf hStep
+    rw [hTCfg]; dsimp only [bind, Except.bind]
+    have ⟨hTCfg0, hStep⟩ := ex_ite_err hStep
+    simp only [hTCfg0, Bool.false_eq_true, ↓reduceIte]
+    obtain ⟨peCom, hPeCom, hStep⟩ := ex_bind_mf hStep
+    rw [hPeCom]; dsimp only [bind, Except.bind]
+    obtain ⟨peMode, hPeMode, hStep⟩ := ex_bind_mf hStep
+    rw [hPeMode]; dsimp only [bind, Except.bind]
+    have ⟨hPeModeOk, hStep⟩ := ex_ite_err hStep
+    simp only [hPeModeOk, Bool.false_eq_true, ↓reduceIte]
+    obtain ⟨th, hTh, hStep⟩ := ex_bind_mf hStep
+    rw [hTh]; dsimp only [bind, Except.bind]
+    obtain ⟨⟨⟩, hPeTile, hStep⟩ := ex_bind_mf hStep
+    rw [hPeTile]; dsimp only [bind, Except.bind]
+    have ⟨hsN0, hsC0, hsH0, hsD0, hw0⟩ := decodePeReduceDims_pos hDims
+    cases hs2 : ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
+    | none =>
+      simp only [hs2] at hStep ⊢
+      exact stepPeReduce_after_s2 hsN0 hsC0 hsH0 hsD0 hw0 hStep
+    | some s2 =>
+      simp only [hs2] at hStep ⊢
+      have ⟨hne, hStep⟩ := ex_ite_err hStep
+      simp only [hne, Bool.false_eq_true, ↓reduceIte]
+      exact stepPeReduce_after_s2 hsN0 hsC0 hsH0 hsD0 hw0 hStep
+
+private theorem stepNeChannelReduce_eq_decode_and_micro
+    {info : HwxInfo} {ws : Array DecodedWrite} {st st' : ProgState}
+    (hStep : stepNeChannelReduce info ws st = .ok st') :
+    ∃ op, decodeNeChannelReduceOp info ws = .ok op ∧ DecodedTaskOpWf op ∧
+      ∀ (ops : Array DecodedTaskOp) (t : Nat) (mst : MicroProgState),
+        ops[t]? = some op → mst.prog = st →
+        ∃ mst', evalMicroTrace (machineMicroStep ops) [.s1 t, .s2 t, .c t, .r t] mst = .ok mst' ∧
+          mst'.prog = st' := by
+  unfold stepNeChannelReduce at hStep
+  unfold decodeNeChannelReduceOp
+  cases hkn : ws.find? (fun w => !neChannelReduceRegs.contains w.byteAddr) with
+  | some w =>
+    simp only [hkn, unsupported] at hStep
+    obtain ⟨_, hErr, _⟩ := ex_bind_mf hStep
+    cases hErr
+  | none =>
+    simp only [hkn] at hStep ⊢
+    obtain ⟨⟨cin, h, w⟩, hDims, hStep⟩ := ex_bind_mf hStep
+    rw [hDims]; dsimp only [bind, Except.bind]
+    obtain ⟨wDw, hDw, hStep⟩ := ex_bind_mf hStep
+    rw [hDw]; dsimp only [bind, Except.bind]
+    obtain ⟨cc, hCc, hStep⟩ := ex_bind_mf hStep
+    rw [hCc]; dsimp only [bind, Except.bind]
+    have ⟨hCcEq, hStep⟩ := ex_ite_err hStep
+    simp only [hCcEq, Bool.false_eq_true, ↓reduceIte]
+    obtain ⟨neCom, hNeCom, hStep⟩ := ex_bind_mf hStep
+    rw [hNeCom]; dsimp only [bind, Except.bind]
+    obtain ⟨kindC, hKindC, hStep⟩ := ex_bind_mf hStep
+    rw [hKindC]; dsimp only [bind, Except.bind]
+    obtain ⟨wide, hWide, hStep⟩ := ex_bind_mf hStep
+    rw [hWide]; dsimp only [bind, Except.bind]
+    have ⟨hKW, hStep⟩ := ex_ite_err hStep
+    simp only [hKW, Bool.false_eq_true, ↓reduceIte]
+    obtain ⟨wNT, hNT, hStep⟩ := ex_bind_mf hStep
+    rw [hNT]; dsimp only [bind, Except.bind]
+    obtain ⟨ocg, hOcg, hStep⟩ := ex_bind_mf hStep
+    rw [hOcg]; dsimp only [bind, Except.bind]
+    have ⟨hOcg3, hStep⟩ := ex_ite_err hStep
+    simp only [hOcg3, Bool.false_eq_true, ↓reduceIte]
+    obtain ⟨th, hTh, hStep⟩ := ex_bind_mf hStep
+    rw [hTh]; dsimp only [bind, Except.bind]
+    have hS2 : (match ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
+        | some s2 => if (s2.value != src2CfgValue) = true then unsupported "enabled second source port" else pure ()
+        | none => pure ()) = .ok () ∧
+        (do
+          let kind ← decodeNeChannelReduceKind ws
+          let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+            regSrc1Base regSrc1ChanStride regSrc1RowStride
+            regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+            cin h w "source port"
+          let dst ← decodeResMemPort info ws 1 h w "result port"
+          checkSrcDstDisjoint src cin h w dst 1 h w "NE channel reduce task"
+          let srcStage? ← decodeSrcStage ws true src h th regSrc1Base regSrc1RowStride "source port"
+          let dstStage? ← decodeResStage ws true dst 1 w th "result port"
+          checkIntraTaskL2 (poolL2Accesses src cin h w dst 1 h w srcStage? dstStage?)
+          let srcBuf ← st.readBuf src.target
+          let readOpt (ch y x : Nat) : Option UInt16 := srcBuf.getD (src.port.offset ch y x / 2) none
+          if !allCoords cin h w (fun ch y x => (readOpt ch y x).isSome) then
+            .error "input element read by the task holds no value"
+          let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
+          let st' ← st.writeBuf dst.target dst.port 1 h w fun _ oy ox =>
+            some (evalNeChannelReducePixel cin kind readIn oy ox)
+          pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }) = .ok st' := by
+      cases hs2 : ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
+      | none => simp only [hs2] at hStep ⊢; exact ⟨rfl, hStep⟩
+      | some s2 =>
+        simp only [hs2] at hStep ⊢
+        have ⟨hne, hStep'⟩ := ex_ite_err hStep
+        simp only [hne, Bool.false_eq_true, ↓reduceIte]
+        exact ⟨rfl, hStep'⟩
+    obtain ⟨hS2Ok, hStep⟩ := hS2
+    obtain ⟨kind, hKind, hStep⟩ := ex_bind_mf hStep
+    obtain ⟨src, hSrc, hStep⟩ := ex_bind_mf hStep
+    obtain ⟨dst, hDst, hStep⟩ := ex_bind_mf hStep
+    obtain ⟨⟨⟩, hSD, hStep⟩ := ex_bind_mf hStep
+    obtain ⟨srcStage?, hSS, hStep⟩ := ex_bind_mf hStep
+    obtain ⟨dstStage?, hDS, hStep⟩ := ex_bind_mf hStep
+    obtain ⟨⟨⟩, hL2, hStep⟩ := ex_bind_mf hStep
+    have hDecOk : (do
+          if let some s2 := ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) then
+            if s2.value != src2CfgValue then unsupported "enabled second source port"
+          let kind ← decodeNeChannelReduceKind ws
+          let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+            regSrc1Base regSrc1ChanStride regSrc1RowStride
+            regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+            cin h w "source port"
+          let dst ← decodeResMemPort info ws 1 h w "result port"
+          checkSrcDstDisjoint src cin h w dst 1 h w "NE channel reduce task"
+          let srcStage? ← decodeSrcStage ws true src h th regSrc1Base regSrc1RowStride "source port"
+          let dstStage? ← decodeResStage ws true dst 1 w th "result port"
+          checkIntraTaskL2 (poolL2Accesses src cin h w dst 1 h w srcStage? dstStage?)
+          pure (DecodedTaskOp.neChannelReduce cin h w kind src dst srcStage? dstStage?)) =
+        .ok (.neChannelReduce cin h w kind src dst srcStage? dstStage?) := by
+      have hRest : (do
+          let kind ← decodeNeChannelReduceKind ws
+          let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+            regSrc1Base regSrc1ChanStride regSrc1RowStride
+            regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+            cin h w "source port"
+          let dst ← decodeResMemPort info ws 1 h w "result port"
+          checkSrcDstDisjoint src cin h w dst 1 h w "NE channel reduce task"
+          let srcStage? ← decodeSrcStage ws true src h th regSrc1Base regSrc1RowStride "source port"
+          let dstStage? ← decodeResStage ws true dst 1 w th "result port"
+          checkIntraTaskL2 (poolL2Accesses src cin h w dst 1 h w srcStage? dstStage?)
+          pure (DecodedTaskOp.neChannelReduce cin h w kind src dst srcStage? dstStage?)) =
+        .ok (.neChannelReduce cin h w kind src dst srcStage? dstStage?) := by
+        rw [hKind]; dsimp only [bind, Except.bind]
+        rw [hSrc]; dsimp only [bind, Except.bind]
+        rw [hDst]; dsimp only [bind, Except.bind]
+        rw [hSD]; dsimp only [bind, Except.bind]
+        rw [hSS]; dsimp only [bind, Except.bind]
+        rw [hDS]; dsimp only [bind, Except.bind]
+        rw [hL2]; rfl
+      cases hs2 : ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
+      | none => exact hRest
+      | some s2 =>
+        rw [hs2] at hS2Ok
+        have hne : (s2.value != src2CfgValue) = false := by
+          cases hb : (s2.value != src2CfgValue) with
+          | false => rfl
+          | true => simp [hb, unsupported] at hS2Ok
+        simp only [hne, Bool.false_eq_true, ↓reduceIte]; exact hRest
+    have ⟨hcin0, hh0, hw0⟩ := decodeNeChannelReduceDims_pos hDims
+    have ⟨hsSrc, hSrcNoOut⟩ := decodeSrcMemPort_props hSrc
+    have ⟨hsDst, hDstNoIn⟩ := decodeResMemPort_props hDst
+    have ⟨hSSl2, _, hSSlt⟩ := decodeSrcStage_props hSS
+    have ⟨hDSl2, _, hDSlt⟩ := decodeResStage_props hDS
+    refine ⟨.neChannelReduce cin h w kind src dst srcStage? dstStage?,
+      hDecOk,
+      ⟨hcin0, hh0, hw0, hsSrc, hsDst, hSSl2, hDSl2, hSSlt, hDSlt,
+        hSrcNoOut, hDstNoIn, hL2⟩, ?_⟩
+    intro ops t mst hOps hProg
+    subst hProg
+    obtain ⟨srcBuf, hRd, hStep⟩ := ex_bind_mf hStep
+    have ⟨hAll, hStep⟩ := ex_ite_err hStep
+    obtain ⟨st1, hWr, hPure⟩ := ex_bind_mf hStep
+    cases hPure
+    have hAllEq : allCoords cin h w (fun ch y x =>
+        (if ch < cin ∧ y < h ∧ x < w then srcBuf.getD (src.port.offset ch y x / 2) none else none).isSome) =
+        allCoords cin h w (fun ch y x => (srcBuf.getD (src.port.offset ch y x / 2) none).isSome) := by
+      apply allCoords_congr; intro ch hch y hy x hx; simp [hch, hy, hx]
+    have hAllFalse : (!allCoords cin h w (fun ch y x =>
+        (if ch < cin ∧ y < h ∧ x < w then srcBuf.getD (src.port.offset ch y x / 2) none else none).isSome)) = false := by
+      rw [hAllEq]; exact hAll
+    simp only [evalMicroTrace, bind, Except.bind, machineMicroStep, MicroOp.task, hOps, hRd,
+      hAllFalse, Bool.false_eq_true, ↓reduceIte, BEq.refl]
+    have hOutValEq : ∀ ch < 1, ∀ oy < h, ∀ ox < w,
+        (if ch < 1 ∧ oy < h ∧ ox < w then
+          some (evalNeChannelReducePixel cin kind
+            (fun c y x => (if c < cin ∧ y < h ∧ x < w then srcBuf.getD (src.port.offset c y x / 2) none else none).getD 0x0000)
+            oy ox)
+         else none) =
+        some (evalNeChannelReducePixel cin kind
+          (fun c y x => (srcBuf.getD (src.port.offset c y x / 2) none).getD 0x0000)
+          oy ox) := by
+      intro ch hch oy hoy ox hox
+      simp only [hch, hoy, hox, and_self, ↓reduceIte]
+      congr 1
+      apply evalNeChannelReducePixel_read_congr
+      intro c hc; simp [hc, hoy, hox]
+    cases hDt : dst.target with
+    | l2 =>
+      have hDSnone : dstStage? = none := hDSl2 hDt
+      rw [hDt] at hWr
+      simp only [ProgState.writeBuf, Except.ok.injEq] at hWr
+      subst hWr
+      refine ⟨_, rfl, ?_⟩
+      simp only [hDSnone, Option.toList_none, List.append_nil]
+      congr 1
+      rw [writeRegion_val_congr _ _ _ _ _ _ hOutValEq,
+        ← writeRegion_poisonRanges_comm srcStage?.toList mst.prog.l2 hsDst (by omega) hh0 hw0]
+      intro r hr
+      cases hsr : srcStage? with
+      | none => rw [hsr] at hr; cases hr
+      | some r0 =>
+        rw [hsr] at hr; simp only [Option.toList_some, List.mem_singleton] at hr; subst hr
+        have hd := checkIntraTaskL2_pairs hL2 (l1 := (l2AccessOfRegion src cin h w false).toList)
+          (l2 := { range := { lo := dst.port.base, hi := dst.port.base + dst.port.extent 1 h w }, isWrite := true } ::
+                 (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList)
+          (a := { range := r, isWrite := true })
+          (b := { range := { lo := dst.port.base, hi := dst.port.base + dst.port.extent 1 h w }, isWrite := true })
+          (by simp [poolL2Accesses, hsr, l2AccessOfRegion, hDt, List.append_assoc])
+          (List.mem_cons_self ..) (Or.inl rfl)
+        unfold L2Range.disjoint at hd; simp only [Bool.or_eq_true, decide_eq_true_eq] at hd
+        exact hd
+    | inputSurf a sp | outputSurf a sp | scratch sp =>
+      have hNeL2 : dst.target ≠ .l2 := by rw [hDt]; intro hc; cases hc
+      let vOut : Nat → Nat → Nat → Option UInt16 := fun ch oy ox =>
+        if ch < 1 ∧ oy < h ∧ ox < w then
+          some (evalNeChannelReducePixel cin kind
+            (fun c y x => (if c < cin ∧ y < h ∧ x < w then srcBuf.getD (src.port.offset c y x / 2) none else none).getD 0x0000)
+            oy ox)
+        else none
+      have hValWr : mst.prog.writeBuf dst.target dst.port 1 h w vOut = .ok st1 := by
+        rw [writeBuf_val_congr mst.prog dst.target dst.port 1 h w hOutValEq, hWr]
+      have hW2 := writeBuf_with_l2 mst.prog
+        (poisonRanges (poisonRanges mst.prog.l2 srcStage?.toList) dstStage?.toList)
+        hNeL2 dst.port 1 h w vOut
+      rw [hValWr] at hW2
+      simp only [Except.map] at hW2
+      rw [hDt] at hW2
+      simp only [BEq.refl, ↓reduceIte, vOut] at hW2 ⊢
+      rw [hW2]
+      refine ⟨_, rfl, ?_⟩
+      have hl2Eq := writeBuf_nonL2_l2 hNeL2 hWr
+      rw [← poisonRanges_append, ← hl2Eq]
+
 private theorem stepTask_eq_decode_and_micro
     {hwx : ByteArray} {info : HwxInfo} {totalTasks taskId : Nat}
     {task : DecodedTask} {st st' : ProgState}
@@ -1409,9 +1992,9 @@ private theorem stepTask_eq_decode_and_micro
             · rename_i hsq; simp only [hsq, ↓reduceIte]; exact stepOneSrc_eq_decode_and_micro hStep
             · cases hStep
   · exact stepPePool_eq_decode_and_micro hStep
-  · cases hStep
+  · exact stepPeReduce_eq_decode_and_micro hStep
   · exact stepNePool_eq_decode_and_micro hStep
-  · cases hStep
+  · exact stepNeChannelReduce_eq_decode_and_micro hStep
   · cases hStep
 
 private theorem evalMicroTrace_append_mf {σ : Type} (sem : MicroOp → σ → Except String σ)

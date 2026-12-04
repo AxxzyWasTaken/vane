@@ -6,6 +6,8 @@ import Vane.Proofs.V2.MachineFootprint.VerifyNeView
 import Vane.Proofs.V2.MachineFootprint.VerifyNeConv
 import Vane.Proofs.V2.MachineFootprint.VerifyPePool
 import Vane.Proofs.V2.MachineFootprint.VerifyNePool
+import Vane.Proofs.V2.MachineFootprint.VerifyPeReduce
+import Vane.Proofs.V2.MachineFootprint.VerifyNeChannelReduce
 
 /-!
 # Machine ↔ Verify Footprint Soundness & Concrete Concurrent Refinement
@@ -56,6 +58,8 @@ private def TaskVerifiedBy (n : Nat) (info : HwxInfo) (kBytes? : Option ByteArra
     | .peOp => verifyPeTaskMulti n hpNe hpPe info task = .ok fp
     | .pePool => verifyPePoolTaskMulti n hpNe hpPe info task = .ok fp
     | .nePool => verifyNePoolTaskMulti n hpNe hpPe info task = .ok fp
+    | .peReduce => verifyPeReduceTaskMulti n hpNe hpPe info task = .ok fp
+    | .neChannelReduce => verifyNeChannelReduceTaskMulti n hpNe hpPe info task = .ok fp
     | _ => True
 
 /-- Per-task footprint containment: any task statically decoded by `decodeTaskOp` and verified
@@ -178,7 +182,13 @@ private theorem decodeTaskOp_footprint_sound
   | nePool =>
     rw [hc] at hDec hVer
     exact verifyNePoolTaskMulti_footprint hVer hDec
-  | neMatmul | peReduce | neChannelReduce | unknown =>
+  | peReduce =>
+    rw [hc] at hDec hVer
+    exact verifyPeReduceTaskMulti_footprint hVer hDec
+  | neChannelReduce =>
+    rw [hc] at hDec hVer
+    exact verifyNeChannelReduceTaskMulti_footprint hVer hDec
+  | neMatmul | unknown =>
     rw [hc] at hDec; simp [unsupported] at hDec
 
 private abbrev VerifyLoopState :=
@@ -262,7 +272,13 @@ private theorem verifyLoopStep_ok {n : Nat} {info : HwxInfo} {kBytes? : Option B
   | nePool =>
     rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
     exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
-  | neMatmul | peReduce | neChannelReduce =>
+  | peReduce =>
+    rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
+    exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
+  | neChannelReduce =>
+    rw [hc] at h; obtain ⟨fp, hV, hP⟩ := ex_bind_mf h; cases hP
+    exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; exact hV⟩
+  | neMatmul =>
     rw [hc] at h; obtain ⟨fp, _, hP⟩ := ex_bind_mf h; cases hP
     exact ⟨_, fp, rfl, rfl, s.2.2.2.2.2.2.2.2.2.1, s.2.2.2.2.2.2.2.2.2.2.1, by rw [hc]; trivial⟩
   | unknown =>
