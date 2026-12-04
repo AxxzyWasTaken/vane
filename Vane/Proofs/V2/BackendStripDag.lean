@@ -811,8 +811,8 @@ private theorem validateStripNodeTask_sound
           obtain ⟨_, hNoSh, hOne⟩ := ex_bind_sd hBodyAfterTbl
           have hNoSh := beq_iff_eq.mp (guardOk_sd hNoSh)
           obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
-            validateDagOneSrc_sound hStripPos hInv.1 hSrcM hOne (tbl.eval expPreScale none)
-          have hFunEq : (fun ch oy col => tbl.eval expPreScale none (sliceTensor dims t outLo outHi hHiDim ch oy col)) =
+            validateDagOneSrc_sound hStripPos hInv.1 hSrcM hOne (fun u => tbl.eval expPreScale none u false)
+          have hFunEq : (fun ch oy col => tbl.eval expPreScale none (sliceTensor dims t outLo outHi hHiDim ch oy col) false) =
               sliceTensor dims outT outLo outHi hHiDim :=
             funext fun ch => funext fun oy => funext fun col =>
               lutTable_eval_eq_op hOpV (hSh ▸ hExp)
@@ -841,8 +841,8 @@ private theorem validateStripNodeTask_sound
           have hSb := guardOk_sd hSb; simp only [Bool.and_eq_true, beq_iff_eq] at hSb
           rcases hSb with ⟨hSbEq, hSbFin⟩
           obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
-            validateDagOneSrc_sound hStripPos hInv.1 hSrcM hOne (tbl.eval expPreScale (some expShift))
-          have hFunEq : (fun ch oy col => tbl.eval expPreScale (some expShift) (sliceTensor dims t outLo outHi hHiDim ch oy col)) =
+            validateDagOneSrc_sound hStripPos hInv.1 hSrcM hOne (fun u => tbl.eval expPreScale (some expShift) u false)
+          have hFunEq : (fun ch oy col => tbl.eval expPreScale (some expShift) (sliceTensor dims t outLo outHi hHiDim ch oy col) false) =
               sliceTensor dims outT outLo outHi hHiDim :=
             funext fun ch => funext fun oy => funext fun col =>
               lutTable_eval_eq_op hOpV (hSh ▸ hExp)

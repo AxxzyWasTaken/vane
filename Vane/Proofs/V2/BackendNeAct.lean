@@ -865,13 +865,18 @@ private theorem neNorm_lutPost (c0 negOut : Bool) (res : ExtF16) (hWf : ExtF16.W
     · simp only [h]
       exact hOut
 
+private theorem resSigned_wf (c1 c2 s : Bool) (r : ExtF16) (h : ExtF16.Wf r) :
+    ExtF16.Wf (if c1 = true then if c2 = true then { r with sign := s } else r else r) :=
+  ite_wf (ite_wf h h) h
+
 /-- Every output of `LutTable.eval` is a fixed point of `neNorm`. -/
 theorem neNorm_lutTable_eval (t : LutTable) (preScale : UInt16)
-    (inputShift? : Option UInt16) (u : UInt16) :
-    neNorm (t.eval preScale inputShift? u) = t.eval preScale inputShift? u := by
+    (inputShift? : Option UInt16) (u : UInt16) (fromConv : Bool := false) :
+    neNorm (t.eval preScale inputShift? u fromConv) = t.eval preScale inputShift? u fromConv := by
   unfold LutTable.eval
   dsimp only
   apply neNorm_lutPost
+  apply resSigned_wf
   have hLerp : ∀ (i1 i2 : Nat) (fr : ExtF16),
       ExtF16.Wf (if fr.mant == 0 then f16ToExt (t.ys.getD i1 0x0000)
         else extAdd (f16ToExt (t.ys.getD i1 0x0000))
@@ -918,12 +923,23 @@ theorem neNorm_lutTable_eval (t : LutTable) (preScale : UInt16)
     exact ite_snd_wf (hLerp _ _ _) (ite_snd_wf (f16ToExt_wf _) (hLerp _ _ _))
   exact extZero_wf
 
-/-- `LutTable.eval` depends on its input `u` only through `neNorm u`. -/
+/-- `LutTable.eval` is invariant under `neNorm` on any non-NaN input
+    (`neNorm u = if u == 0x8000 then 0x0000 else u`). -/
 theorem lutTable_eval_neNorm (t : LutTable) (preScale : UInt16)
-    (inputShift? : Option UInt16) (u : UInt16) :
-    t.eval preScale inputShift? (neNorm u) = t.eval preScale inputShift? u := by
-  unfold LutTable.eval
-  cases inputShift? <;> simp only [neNorm_neNorm_neact]
+    (inputShift? : Option UInt16) {u : UInt16}
+    (h : neNorm u = if u == 0x8000 then 0x0000 else u)
+    (fromConv : Bool := false) :
+    t.eval preScale inputShift? (neNorm u) fromConv = t.eval preScale inputShift? u fromConv := by
+  rw [h]
+  by_cases h0 : (u == 0x8000) = true
+  · have hu : u = 0x8000 := beq_iff_eq.mp h0
+    subst hu
+    unfold LutTable.eval
+    simp only [beq_self_eq_true, ↓reduceIte,
+      show neNorm 0x0000 = 0x0000 from rfl, show neNorm 0x8000 = 0x0000 from rfl,
+      show f16ToExt 0x0000 = extZero from rfl, show f16ToExt 0x8000 = extZero from rfl,
+      show f16ToExtRaw 0x0000 = extZero from rfl, show f16ToExtRaw 0x8000 = extZero from rfl]
+  · simp [h0]
 
 private theorem extToF16_subnorm (s : Bool) (m : Nat) (e : Int)
     (hm : m ≠ 0) (he1 : ¬(e + 25 ≥ 31)) (he2 : ¬(e + 25 ≥ 1)) (hsh : ¬((-24 - e).toNat > 12)) :
@@ -1606,17 +1622,30 @@ private theorem extToF16_neg_f16ToExt {x : UInt16}
     · split <;> rfl
   rw [hExtEq, extToF16_f16ToExt, hXorN]
 
+private theorem f16ToExt_neNorm_eq (u : UInt16) : f16ToExt (neNorm u) = f16ToExt u := by
+  unfold f16ToExt
+  rw [neNorm_neNorm_neact]
+
+private theorem lutTable_eval_preScale_one_none (t : LutTable) (u : UInt16) (fromConv : Bool) :
+    t.eval 0x3c00 none u fromConv = t.eval 0x3c00 none u true := by
+  cases fromConv
+  · unfold LutTable.eval
+    simp only [Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, f16ToExt_neNorm_eq]
+  · rfl
+
 /-- Reduction lemma: for every valid exact `PwlLut` (`mode ∈ {0x0001, 0x0021}`, normalized words,
     `ls ∈ {0, +1, -1}`, `rs ∈ {0, +1}`), general `LutTable.eval` on `pwlToLutTable p` with
-    `preScale = 0x3c00` and `inputShift? = none` agrees bit-for-bit with `PwlLut.eval`. -/
+    `preScale = 0x3c00` and `inputShift? = none` agrees bit-for-bit with `PwlLut.eval` for both
+    `fromConv = false` and `fromConv = true`. -/
 private theorem lutTable_eval_pwl_eq {p : PwlLut}
     (hMode : p.mode = 0x0001 ∨ p.mode = 0x0021)
     (hOutLo : neNorm p.outLo = p.outLo) (hOutHi : neNorm p.outHi = p.outHi)
     (hLo : neNorm p.lo = p.lo) (hHi : neNorm p.hi = p.hi) (hF0 : neNorm p.f0 = p.f0)
     (hLs : p.ls = 0x0000 ∨ p.ls = 0x3c00 ∨ p.ls = 0xbc00)
     (hRs : p.rs = 0x0000 ∨ p.rs = 0x3c00)
-    (u : UInt16) :
-    (pwlToLutTable p).eval 0x3c00 none u = p.eval u := by
+    (u : UInt16) (fromConv : Bool) :
+    (pwlToLutTable p).eval 0x3c00 none u fromConv = p.eval u := by
+  rw [lutTable_eval_preScale_one_none]
   unfold LutTable.eval PwlLut.eval pwlToLutTable
   simp only [beq_self_eq_true, ↓reduceIte]
   have hSymBase :
@@ -1652,8 +1681,7 @@ private theorem lutTable_eval_pwl_eq {p : PwlLut}
        else if (p.mode &&& 0xe0) == 0x60 then
          if ((f16ToExt (neNorm u)).sign && ((f16ToExt (neNorm u)).isInf || (f16ToExt (neNorm u)).mant != 0)) = true
          then (extAbs (f16ToExt (neNorm u)), true) else (f16ToExt (neNorm u), false)
-       else if (p.mode &&& 0xe0) == 0x80 then
-         (f16ToExt (neNorm u), !((f16ToExt (neNorm u)).sign && ((f16ToExt (neNorm u)).isInf || (f16ToExt (neNorm u)).mant != 0)))
+       else if (p.mode &&& 0xe0) == 0x80 then (f16ToExt (neNorm u), false)
        else if (p.mode &&& 0xe0) == 0xa0 then
          if ((f16ToExt (neNorm u)).sign && ((f16ToExt (neNorm u)).isInf || (f16ToExt (neNorm u)).mant != 0)) = true
          then (extAbs (f16ToExt (neNorm u)), false) else (f16ToExt (neNorm u), true)
@@ -1665,12 +1693,14 @@ private theorem lutTable_eval_pwl_eq {p : PwlLut}
       rw [extAbs_f16ToExt, neNorm_neNorm_neact]
   have hNotC0 : ((p.mode &&& 0xe0) == 0xc0) = false := by
     rcases hSymBase with ⟨hs, _, _⟩ | ⟨hs, _, _⟩ <;> rw [hs] <;> rfl
+  have hNot80 : ((p.mode &&& 0xe0) == 0x80) = false := by
+    rcases hSymBase with ⟨hs, _, _⟩ | ⟨hs, _, _⟩ <;> rw [hs] <;> rfl
   have hBase1 : (p.mode &&& 0x1f) = 0x01 := by
     rcases hSymBase with ⟨_, hb, _⟩ | ⟨_, hb, _⟩ <;> exact hb
   simp only [hNotC0, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
   rw [hXpEq]
   dsimp only
-  simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte, hBase1, beq_self_eq_true]
+  simp only [hNot80, Bool.false_and, Bool.false_eq_true, ↓reduceIte, hBase1, beq_self_eq_true]
   change extToF16 (if (extCmp (f16ToExt x) (f16ToExt p.lo) != Ordering.gt) = true then f16ToExt p.outLo
       else if (extCmp (f16ToExt x) (f16ToExt p.hi) != Ordering.lt) = true then f16ToExt p.outHi
       else if (!((f16ToExt x).isInf) && (f16ToExt x).mant == 0) = true then
@@ -1845,14 +1875,14 @@ private theorem lutTable_eval_eq_op_pwl {op : NeActOpDesc} {tbl : Machine.LutTab
     (hValid : op.Valid)
     (hMap : (expectedPwlLut? op).map (fun pwl => (pwlToLutTable pwl, (0x3c00 : UInt16), (none : Option UInt16))) =
       some (tbl, preScale, shift?)) (u : UInt16) :
-    tbl.eval preScale shift? u = op.eval u := by
+    tbl.eval preScale shift? u false = op.eval u := by
   cases hp : expectedPwlLut? op with
   | none => simp [hp] at hMap
   | some pwl =>
     simp only [hp, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hMap
     rcases hMap with ⟨rfl, rfl, rfl⟩
     have ⟨hM, hOL, hOH, hL, hH, hF0, hLs, hRs⟩ := expectedPwlLut_props hValid hp
-    rw [lutTable_eval_pwl_eq hM hOL hOH hL hH hF0 hLs hRs u]
+    rw [lutTable_eval_pwl_eq hM hOL hOH hL hH hF0 hLs hRs u false]
     exact pwlLut_eval_eq_op hValid hp u
 
 private theorem lutTable_eval_eq_opPostConv_pwl {op : NeActOpDesc} {tbl : Machine.LutTable}
@@ -1860,23 +1890,24 @@ private theorem lutTable_eval_eq_opPostConv_pwl {op : NeActOpDesc} {tbl : Machin
     (hValid : op.Valid)
     (hMap : (expectedPwlLut? op).map (fun pwl => (pwlToLutTable pwl, (0x3c00 : UInt16), (none : Option UInt16))) =
       some (tbl, preScale, shift?)) (u : UInt16) :
-    tbl.eval preScale none u = op.eval u := by
+    tbl.eval preScale none u true = op.eval u := by
   cases hp : expectedPwlLut? op with
   | none => simp [hp] at hMap
   | some pwl =>
     simp only [hp, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hMap
     rcases hMap with ⟨rfl, rfl, rfl⟩
     have ⟨hM, hOL, hOH, hL, hH, hF0, hLs, hRs⟩ := expectedPwlLut_props hValid hp
-    rw [lutTable_eval_pwl_eq hM hOL hOH hL hH hF0 hLs hRs u]
+    rw [lutTable_eval_pwl_eq hM hOL hOH hL hH hF0 hLs hRs u true]
     exact pwlLut_eval_eq_op hValid hp u
 
-/-- General LUT evaluation soundness for standalone `neAct`: for every LUT-backed `NeActOpDesc`
-    (all 8 exact PWL ops + all 15 smooth/transcendental ops), `LutTable.eval` on the validated
-    `(tbl, preScale, shift?)` agrees bit-for-bit with `NeActOpDesc.eval` for every `u : UInt16`. -/
+/-- General LUT evaluation soundness for standalone `neAct` (`fromConv := false`): for every
+    LUT-backed `NeActOpDesc` (all 8 exact PWL ops + all 15 smooth/transcendental ops),
+    `LutTable.eval` on the validated `(tbl, preScale, shift?)` agrees bit-for-bit with
+    `NeActOpDesc.eval` for every `u : UInt16`. -/
 theorem lutTable_eval_eq_op {op : NeActOpDesc} {tbl : Machine.LutTable}
     {preScale : UInt16} {shift? : Option UInt16}
     (hValid : op.Valid) (hExp : expectedLutConfig? op = some (tbl, preScale, shift?)) (u : UInt16) :
-    tbl.eval preScale shift? u = op.eval u := by
+    tbl.eval preScale shift? u false = op.eval u := by
   cases op with
   | generalLut t ps sh =>
     simp only [expectedLutConfig?, Option.some.injEq, Prod.mk.injEq] at hExp
@@ -1886,12 +1917,12 @@ theorem lutTable_eval_eq_op {op : NeActOpDesc} {tbl : Machine.LutTable}
   | relu6 | clip _ _ | abs | sign | threshold _ | thresholdedRelu _ | clampMax _ | clampMin _ =>
     exact lutTable_eval_eq_op_pwl hValid hExp u
 
-/-- General LUT evaluation soundness for fused `neConv + LUT` (`inputShift? = none`): agrees
-    bit-for-bit with `NeActOpDesc.evalPostConv` for every `u : UInt16`. -/
+/-- General LUT evaluation soundness for fused `neConv + LUT` (`inputShift? = none`,
+    `fromConv := true`): agrees bit-for-bit with `NeActOpDesc.evalPostConv` for every `u : UInt16`. -/
 theorem lutTable_eval_eq_opPostConv {op : NeActOpDesc} {tbl : Machine.LutTable}
     {preScale : UInt16} {shift? : Option UInt16}
     (hValid : op.Valid) (hExp : expectedLutConfig? op = some (tbl, preScale, shift?)) (u : UInt16) :
-    tbl.eval preScale none u = op.evalPostConv u := by
+    tbl.eval preScale none u true = op.evalPostConv u := by
   cases op with
   | generalLut t ps sh =>
     simp only [expectedLutConfig?, Option.some.injEq, Prod.mk.injEq] at hExp
@@ -2025,7 +2056,7 @@ private theorem validateSingleNeActHwx_sound_desc
       obtain ⟨_, hNoSh, hOne⟩ := except_bind_ok' hValAfterTbl
       have hNoSh := beq_iff_eq.mp (guardOk_ok' hNoSh)
       obtain ⟨y, hyRun, hyElem⟩ := validateOneSrc_sound info task.writes Machine.neActLutRegs desc.dims
-        hOne (tbl.eval expPreScale none) x
+        hOne (fun u => tbl.eval expPreScale none u false) x
       refine ⟨y, ?_, fun ch r col => by
         rw [hyElem ch r col, lutTable_eval_eq_op hValid.2.2.2 (hSh ▸ hExp)]⟩
       unfold Machine.runNeAct
@@ -2050,7 +2081,7 @@ private theorem validateSingleNeActHwx_sound_desc
       have hSb := guardOk_ok' hSb; simp only [Bool.and_eq_true, beq_iff_eq] at hSb
       rcases hSb with ⟨hSbEq, hSbFin⟩
       obtain ⟨y, hyRun, hyElem⟩ := validateOneSrc_sound info task.writes Machine.neActLutShiftRegs desc.dims
-        hOne (tbl.eval expPreScale (some expShift)) x
+        hOne (fun u => tbl.eval expPreScale (some expShift) u false) x
       refine ⟨y, ?_, fun ch r col => by
         rw [hyElem ch r col, lutTable_eval_eq_op hValid.2.2.2 (hSh ▸ hExp)]⟩
       unfold Machine.runNeAct

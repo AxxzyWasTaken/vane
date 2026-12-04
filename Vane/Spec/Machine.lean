@@ -629,6 +629,28 @@ def f16ToExt (u : UInt16) : ExtF16 :=
     else
       { sign := sign, isInf := false, mant := 1024 + frac, exp := (expRaw : Int) - 25 }
 
+/-- Decode a raw fp16 bit pattern without `neNorm`, treating `expRaw == 31` (`±Inf`/NaN) as
+    a normal significand `1024 + frac` with exponent `31 - 25 = 6` (matching standalone NE
+    pre-LUT scale hardware). -/
+def f16ToExtRaw (u : UInt16) : ExtF16 :=
+  if (u &&& 0x7fff) == 0 then extZero
+  else
+    let sign := (u &&& 0x8000) != 0
+    let expRaw := ((u >>> 10) &&& 0x1f).toNat
+    let frac := (u &&& 0x3ff).toNat
+    if expRaw == 0 then
+      let msb := Nat.log2 frac
+      let shift := 10 - msb
+      { sign := sign, isInf := false, mant := frac <<< shift, exp := -24 - (shift : Int) }
+    else
+      { sign := sign, isInf := false, mant := 1024 + frac, exp := (expRaw : Int) - 25 }
+
+/-- Clamp a finite `ExtF16` overflowing fp16 exponent (`exp ≥ 6`, i.e. `expRaw ≥ 31`) to `±Inf`. -/
+def clampExt (x : ExtF16) : ExtF16 :=
+  if x.isInf || x.mant == 0 then x
+  else if x.exp ≥ 6 then extInf x.sign
+  else x
+
 /-- Normalize `(sign, m, e)` to an 11-bit significand `ExtF16` with ties-away-from-zero rounding. -/
 def normRtaz (sign : Bool) (m : Nat) (e : Int) : ExtF16 :=
   if m == 0 then extZero
@@ -801,19 +823,30 @@ def decodeLutBytes (kBytes : ByteArray) (lutOff : Nat) : Except String LutTable 
     else false
   if !kOk then
     unsupported s!"LUT mode base {toHex base.toNat} with k = {toHex k.toNat}"
+  if (base == 0x05 || base == 0x06 || base == 0x09) && !(f16Ord lo ≥ f16Ord 0x0000) then
+    unsupported s!"LUT mode base {toHex base.toNat} requires lo >= 0 (got {toHex lo.toNat})"
   pure { lo := lo, hi := hi, outLo := outLo, outHi := outHi, ys := ys,
          ls := ls, li := li, rs := rs, ri := ri, k := k, mode := mode }
 
-/-- Bit-exact zero-`Float` evaluation of a general 128-byte NE LUT (verified 0 / 3,407,872
-    standalone + 0 / 26,880 fused bit diffs on Apple M4 H16 and M5 H17 silicon). -/
-def LutTable.eval (t : LutTable) (preScale : UInt16) (inputShift? : Option UInt16) (u : UInt16) : UInt16 :=
-  -- 1. Optional input shift (standalone only)
-  let xRaw : UInt16 := match inputShift? with
-    | none => neNorm u
-    | some sh => q15ToFp16 (macAdd (biasToQ15 (neNorm u)) (biasToQ15 (neNorm sh)))
-  -- 2. Pre-LUT scale (0x4910)
-  let x0 := f16ToExt xRaw
-  let x := if preScale == 0x3c00 then x0 else extMul x0 (f16ToExt preScale)
+/-- Bit-exact zero-`Float` evaluation of a general 128-byte NE LUT (verified 0/65,536 bit diffs
+    on Apple M4 H16 and M5 H17 silicon for both standalone `fromConv = false` and fused
+    convolution `fromConv = true`). -/
+def LutTable.eval (t : LutTable) (preScale : UInt16) (inputShift? : Option UInt16) (u : UInt16)
+    (fromConv : Bool := false) : UInt16 :=
+  -- 1 & 2. Optional input shift + pre-LUT scale (0x4910)
+  let x : ExtF16 :=
+    if fromConv then
+      let x0 := f16ToExt (neNorm u)
+      if preScale == 0x3c00 then x0 else clampExt (extMul x0 (f16ToExt preScale))
+    else
+      match inputShift? with
+      | some sh =>
+        let xRaw := q15ToFp16 (macAdd (biasToQ15 (neNorm u)) (biasToQ15 (neNorm sh)))
+        let x0 := f16ToExt xRaw
+        if preScale == 0x3c00 then x0 else clampExt (extMul x0 (f16ToExt preScale))
+      | none =>
+        if preScale == 0x3c00 then f16ToExt u
+        else clampExt (extMul (f16ToExtRaw u) (f16ToExtRaw preScale))
   -- 3. Symmetry flags
   let sym := t.mode &&& 0xe0
   let base := t.mode &&& 0x1f
@@ -825,7 +858,7 @@ def LutTable.eval (t : LutTable) (preScale : UInt16) (inputShift? : Option UInt1
       if sym == 0x00 then (x, false)
       else if sym == 0x20 then (extAbs x, false)
       else if sym == 0x60 then if isNeg then (extAbs x, true) else (x, false)
-      else if sym == 0x80 then (x, !isNeg)
+      else if sym == 0x80 then (x, false)
       else if sym == 0xa0 then if isNeg then (extAbs x, false) else (x, true)
       else (x, false)
     -- 4. Bounds clamp & grid evaluation
@@ -920,8 +953,14 @@ def LutTable.eval (t : LutTable) (preScale : UInt16) (inputShift? : Option UInt1
             else { val with exp := val.exp + q }
         else
           extZero
-    -- 5. Output conversion + sign flip
-    let out := extToF16 res
+    -- 5. Output conversion + sign override (`sym == 0x80`) / sign flip
+    let resSigned : ExtF16 :=
+      if sym == 0x80 then
+        if res.isInf || res.mant != 0 then
+          { res with sign := !isNeg }
+        else res
+      else res
+    let out := extToF16 resSigned
     if negOut && out != 0x0000 then out ^^^ 0x8000 else out
 
 /-- Exact piecewise-linear 128-byte NE LUT (`k = 0x40`, `mode ∈ {0x0001, 0x0021}`,
@@ -1039,7 +1078,7 @@ def runNeAct (hwx : ByteArray) (info : HwxInfo) (inputs : Array (Surface UInt16)
       unsupported s!"NE LUT pre-LUT scale {toHex preScale.toNat} is not finite normalized fp16"
     let tbl ← decodeLutTable hwx info ws
     if noShift == 1 then
-      runOneSrc info ws inputs neActLutRegs (tbl.eval preScale none)
+      runOneSrc info ws inputs neActLutRegs (fun u => tbl.eval preScale none u false)
     else
       if (← decodeFieldChecked neActShiftEnLayout (← reg ws regNeActShiftEn "neActShiftEn") "enable") != 1 then
         unsupported "NE LUT input shift enabled without neActShiftEn = 1"
@@ -1047,7 +1086,7 @@ def runNeAct (hwx : ByteArray) (info : HwxInfo) (inputs : Array (Surface UInt16)
       let shiftBits := shiftVal.toUInt16
       if !neIsFiniteNorm shiftBits then
         unsupported s!"NE LUT input shift {toHex shiftBits.toNat} is not finite normalized fp16"
-      runOneSrc info ws inputs neActLutShiftRegs (tbl.eval preScale (some shiftBits))
+      runOneSrc info ws inputs neActLutShiftRegs (fun u => tbl.eval preScale (some shiftBits) u false)
   else
     unsupported "NE activation neOp mode"
 
@@ -1073,13 +1112,13 @@ instance : Fp16Codec UInt16 where
 - Native fp16 NE convolutions (`stepNeConv`, `wide3x3 = 0`) execute bit-exact signed Q15.16 MAC
   accumulation in hardware `(ci, convPhaseTapSlots)` order over decoded `__KERN_0` chunks (both
   uncompressed dense and zero-skipping sparse) with optional bias (`biasInKernel` or `scalarBias`)
-  and optional fused ReLU or exact 128-byte PWL LUT (`decodePwlLut`).
+  and optional fused ReLU or 128-byte NE LUT (`decodeLutBytes`).
 -/
 
 /-- Post-MAC fused activation on the fp16-rounded NE MAC result (`neConvPostOp`). -/
 def neConvPostOp (relu : Bool) (lut? : Option LutTable) (neScale : UInt16) (u : UInt16) : UInt16 :=
   match lut? with
-  | some tbl => tbl.eval neScale none u
+  | some tbl => tbl.eval neScale none u true
   | none => if relu then neRelu u else u
 
 /-- Ceiling integer division (spec-owned helper). -/
@@ -2533,7 +2572,7 @@ def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
         unsupported s!"NE LUT pre-LUT scale {toHex preScale.toNat} is not finite normalized fp16"
       let tbl ← decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
       if noShift == 1 then
-        stepOneSrc info ws neActLutRegs true (tbl.eval preScale none) st
+        stepOneSrc info ws neActLutRegs true (fun u => tbl.eval preScale none u false) st
       else
         if (← decodeFieldChecked neActShiftEnLayout (← reg ws regNeActShiftEn "neActShiftEn") "enable") != 1 then
           unsupported "NE LUT input shift enabled without neActShiftEn = 1"
@@ -2541,7 +2580,7 @@ def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
         let shiftBits := shiftVal.toUInt16
         if !neIsFiniteNorm shiftBits then
           unsupported s!"NE LUT input shift {toHex shiftBits.toNat} is not finite normalized fp16"
-        stepOneSrc info ws neActLutShiftRegs true (tbl.eval preScale (some shiftBits)) st
+        stepOneSrc info ws neActLutShiftRegs true (fun u => tbl.eval preScale (some shiftBits) u false) st
     else
       unsupported "NE activation neOp mode"
   | .neConv =>

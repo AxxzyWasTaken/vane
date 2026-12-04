@@ -1253,7 +1253,7 @@ private theorem stepTask_eq_decode_and_micro
           unsupported s!"NE LUT pre-LUT scale {toHex preScale.toNat} is not finite normalized fp16"
         let tbl ← decodeLutTableAt hwx info task.writes taskId (taskId + 1 == totalTasks)
         if noShift == 1 then
-          stepOneSrc info task.writes neActLutRegs true (tbl.eval preScale none) st
+          stepOneSrc info task.writes neActLutRegs true (fun u => tbl.eval preScale none u false) st
         else
           if (← decodeFieldChecked neActShiftEnLayout (← reg task.writes regNeActShiftEn "neActShiftEn") "enable") != 1 then
             unsupported "NE LUT input shift enabled without neActShiftEn = 1"
@@ -1261,7 +1261,7 @@ private theorem stepTask_eq_decode_and_micro
           let shiftBits := shiftVal.toUInt16
           if !neIsFiniteNorm shiftBits then
             unsupported s!"NE LUT input shift {toHex shiftBits.toNat} is not finite normalized fp16"
-          stepOneSrc info task.writes neActLutShiftRegs true (tbl.eval preScale (some shiftBits)) st
+          stepOneSrc info task.writes neActLutShiftRegs true (fun u => tbl.eval preScale (some shiftBits) u false) st
       else
         unsupported "NE activation neOp mode") = .ok st'),
       ∃ op, (do
@@ -1294,7 +1294,7 @@ private theorem stepTask_eq_decode_and_micro
             unsupported s!"NE LUT pre-LUT scale {toHex preScale.toNat} is not finite normalized fp16"
           let tbl ← decodeLutTableAt hwx info task.writes taskId (taskId + 1 == totalTasks)
           if noShift == 1 then
-            decodeOneSrcOp info task.writes neActLutRegs true (tbl.eval preScale none)
+            decodeOneSrcOp info task.writes neActLutRegs true (fun u => tbl.eval preScale none u false)
           else
             if (← decodeFieldChecked neActShiftEnLayout (← reg task.writes regNeActShiftEn "neActShiftEn") "enable") != 1 then
               unsupported "NE LUT input shift enabled without neActShiftEn = 1"
@@ -1302,7 +1302,7 @@ private theorem stepTask_eq_decode_and_micro
             let shiftBits := shiftVal.toUInt16
             if !neIsFiniteNorm shiftBits then
               unsupported s!"NE LUT input shift {toHex shiftBits.toNat} is not finite normalized fp16"
-            decodeOneSrcOp info task.writes neActLutShiftRegs true (tbl.eval preScale (some shiftBits))
+            decodeOneSrcOp info task.writes neActLutShiftRegs true (fun u => tbl.eval preScale (some shiftBits) u false)
         else
           unsupported "NE activation neOp mode") = .ok op ∧ DecodedTaskOpWf op ∧
         ∀ (ops : Array DecodedTaskOp) (t : Nat) (mst : MicroProgState),

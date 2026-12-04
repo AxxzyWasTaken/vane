@@ -6,10 +6,18 @@ import Vane.Spec.PeAneDesc
 /-!
 # Shared single-node standalone NE activation `AneProgram` descriptor and semantics (spec-owned)
 
-Leaf specification module defining `NeActOpDesc` across all 10 modelled standalone NE activation
-operations (`copy`, `relu`, `relu6`, `clip`, `abs`, `sign`, `threshold`, `thresholdedRelu`,
-`clampMax`, `clampMin`), pure mathematical fp16 semantics `NeActOpDesc.eval`, the decidable
-single-node extractor `extractSingleNeActAne?`, and `neActAneSem`.
+Leaf specification module defining `NeActOpDesc` across all 25 modelled standalone NE activation
+operations:
+- 10 exact PWL operations (`copy`, `relu`, `relu6`, `clip`, `abs`, `sign`, `threshold`,
+  `thresholdedRelu`, `clampMax`, `clampMin`) with independent closed-form fp16 specifications;
+- 15 `.generalLut` operations (`leakyRelu`, `hardSigmoid`, `elu`, `tanh`, `scaledTanh`, `erf`,
+  `sigmoid`, `gelu`, `silu`, `exp2`, `exp`, `sqrt`, `rsqrt`, `inverse`, `log2`) formally verified
+  bit-exact against Vane's compiled 128-byte ANE LUT table (`decodeLutBytes (buildLutTable spec)`),
+  pinned via `Vane/Lut.lean` in `spec-pins.sha256`.
+
+Defines `NeActOpDesc.eval` (standalone, `fromConv := false`), `NeActOpDesc.evalPostConv` (fused
+post-convolution, `fromConv := true`), the decidable single-node extractor `extractSingleNeActAne?`,
+and `neActAneSem`.
 
 Reuses `Tensor`, `surfRow`, `surfPlane`, `surfSpan`, `surfOffset`, `elem`, `surfaceOf`, and
 `parseDims4D?` from `Vane.Spec.PeAneDesc` with zero duplication, and does not import
@@ -63,9 +71,10 @@ def NeActOpDesc.inputShift? : NeActOpDesc → Option UInt16
   | .generalLut _ _ shift? => shift?
   | _ => none
 
-/-- Pure mathematical fp16 semantics of each standalone NE activation operation,
-    stated directly in terms of `neNorm`/`f16Ord` for the 10 exact ops and `LutTable.eval`
-    for general 128-byte LUT ops. -/
+/-- Pure fp16 semantics of each standalone NE activation operation (`fromConv := false`):
+    independent closed-form `neNorm`/`f16Ord` formulas for the 10 PWL ops, and bit-exact
+    evaluation via `LutTable.eval` against Vane's compiled 128-byte ANE LUT table
+    (`decodeLutBytes (buildLutTable spec)`) for the 15 `.generalLut` ops. -/
 def NeActOpDesc.eval : NeActOpDesc → UInt16 → UInt16
   | .copy, u => neNorm u
   | .relu, u => neRelu u
@@ -89,12 +98,13 @@ def NeActOpDesc.eval : NeActOpDesc → UInt16 → UInt16
   | .clampMin v, u =>
     let x := neNorm u
     if f16Ord x ≥ f16Ord v then v else x
-  | .generalLut tbl preScale shift?, u => tbl.eval preScale shift? u
+  | .generalLut tbl preScale shift?, u => tbl.eval preScale shift? u false
 
-/-- Post-convolution fp16 semantics of a fused NE LUT activation (evaluating `.generalLut` with
-    `inputShift? = none`, because any input shift is already folded into the conv bias). -/
+/-- Post-convolution fp16 semantics of a fused NE LUT activation (`fromConv := true`, evaluating
+    `.generalLut` with `inputShift? = none`, because any input shift is already folded into the
+    conv bias before Q15.16 MAC). -/
 def NeActOpDesc.evalPostConv : NeActOpDesc → UInt16 → UInt16
-  | .generalLut tbl preScale _, u => tbl.eval preScale none u
+  | .generalLut tbl preScale _, u => tbl.eval preScale none u true
   | op, u => op.eval u
 
 /-- Parameter well-formedness invariant for `NeActOpDesc`. -/

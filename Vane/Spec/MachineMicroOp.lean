@@ -260,7 +260,7 @@ def decodeTaskOp (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
         unsupported s!"NE LUT pre-LUT scale {toHex preScale.toNat} is not finite normalized fp16"
       let tbl ← decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
       if noShift == 1 then
-        decodeOneSrcOp info ws neActLutRegs true (tbl.eval preScale none)
+        decodeOneSrcOp info ws neActLutRegs true (fun u => tbl.eval preScale none u false)
       else
         if (← decodeFieldChecked neActShiftEnLayout (← reg ws regNeActShiftEn "neActShiftEn") "enable") != 1 then
           unsupported "NE LUT input shift enabled without neActShiftEn = 1"
@@ -268,7 +268,7 @@ def decodeTaskOp (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
         let shiftBits := shiftVal.toUInt16
         if !neIsFiniteNorm shiftBits then
           unsupported s!"NE LUT input shift {toHex shiftBits.toNat} is not finite normalized fp16"
-        decodeOneSrcOp info ws neActLutShiftRegs true (tbl.eval preScale (some shiftBits))
+        decodeOneSrcOp info ws neActLutShiftRegs true (fun u => tbl.eval preScale (some shiftBits) u false)
     else
       unsupported "NE activation neOp mode"
   | .neConv =>

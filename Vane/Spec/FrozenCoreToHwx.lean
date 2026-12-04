@@ -7,14 +7,14 @@ import Vane.Spec.CoreFp16Sem
 import Vane.Spec.DagAneDesc
 
 /-!
-# Frozen End-to-End CoreIR → CoreFuse → LayoutSelect → compileAneProgram → HWX Specification
+# Frozen End-to-End CoreIR → LayoutSelect → compileAneProgram → HWX Specification
 
 States:
 1. `S_lowerCoreToAne`: single-stage soundness of `Vane.Backend.LayoutSelect.lowerCoreToAne`
    against `coreFp16Sem` and `dagAneSem`;
 2. `S_e2e_core_to_hwx`: unbroken end-to-end compilation soundness from `WellFormed` L1b
-   `SSAGraph CoreOp`, through `dce → viewSimplify → fuseSiluCore → lowerCoreToAne →
-   compileAneProgram`, to decoded ANE `.hwx` execution under `Vane.Spec.Machine.runProgram`.
+   `SSAGraph CoreOp`, through `dce → viewSimplify → lowerCoreToAne → compileAneProgram`,
+   to decoded ANE `.hwx` execution under `Vane.Spec.Machine.runProgram`.
 -/
 
 namespace Vane.Spec
@@ -47,7 +47,7 @@ def S_lowerCoreToAne : Prop :=
                 hsh ▸ hDim ▸ flatIdx4D_lt (dagAneOutDims aneProg hDag) ch r col⟩
 
 /-- Frozen end-to-end soundness statement from L1b `SSAGraph CoreOp` through
-    `dce → viewSimplify → fuseSiluCore → lowerCoreToAne → compileAneProgram` to
+    `dce → viewSimplify → lowerCoreToAne → compileAneProgram` to
     decoded ANE `.hwx` execution under `Vane.Spec.Machine.runProgram`. -/
 def S_e2e_core_to_hwx : Prop :=
   ∀ (g0 : SSAGraph CoreOp) (fuel : Nat) (opts : LayoutSelectOptions)

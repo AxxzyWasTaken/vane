@@ -7,8 +7,12 @@ import Vane.Spec.NeActAneDesc
 # Shared multi-task PE + NE Act DAG `AneProgram` descriptor and semantics (spec-owned)
 
 Leaf specification module defining `DagNodeOp`, `DagAneInput`, `DagAneNode`, `DagAneDesc`, the
-decidable multi-task DAG extractor `extractDagAne?`, and the pure mathematical DAG evaluator
-`DagAneDesc.eval` / `dagAneSem` (independent of HWX, L2 SRAM, BAR 3 scratch, and `PwlLut.eval`).
+decidable multi-task DAG extractor `extractDagAne?`, and the pure DAG evaluator `DagAneDesc.eval` /
+`dagAneSem` (independent of HWX, L2 SRAM, and BAR 3 scratch). For NE LUT activations, the 10 PWL
+ops (`copy`, `relu`, `relu6`, `clip`, `abs`, `sign`, `threshold`, `thresholdedRelu`, `clampMax`,
+`clampMin`) have independent closed-form specifications, whereas the 15 `.generalLut` ops are
+formally verified bit-exact against Vane's compiled 128-byte ANE LUT table
+(`decodeLutBytes (buildLutTable spec)`).
 
 Does not import `Vane.Backend.SyncAndEmit`, so `Vane.Backend.ValidateDag` and
 `Vane.Spec.FrozenBackendDag` share the exact same descriptor and extractor with zero duplication.
@@ -43,7 +47,9 @@ def f16BytesToWords (bs : ByteArray) : Array UInt16 :=
     let hi := bs[2 * i.val + 1]'(by omega)
     lo.toUInt16 ||| (hi.toUInt16 <<< 8)
 
-/-- Spec-owned fused post-convolution activation descriptor (`none`, `relu`, or exact PWL LUT). -/
+/-- Spec-owned fused post-convolution activation descriptor (`none`, `relu`, or any modelled
+    128-byte NE LUT: the 8 closed-form PWL LUT ops or the 15 `.generalLut` ops verified bit-exact
+    against `decodeLutBytes (buildLutTable spec)`). -/
 inductive ConvActDesc where
   | none
   | relu
@@ -101,7 +107,8 @@ def effectiveConvBias? (cout : Nat) (bias? : Option (Array UInt16)) (act : ConvA
         if bs.size != cout then none
         else (shiftBiasWordsList? shiftBits bs.toList).map fun ws => some ws.toArray
 
-/-- Extract a modelled `ConvActDesc` from a `ConvActivation` (`none`, `relu`, or exact PWL LUT). -/
+/-- Extract a modelled `ConvActDesc` from a `ConvActivation` (`none`, `relu`, or any modelled
+    128-byte NE LUT: closed-form PWL or `.generalLut`). -/
 def extractConvAct? : ConvActivation → Option ConvActDesc
   | .none => some .none
   | .relu => some .relu
@@ -667,7 +674,7 @@ def dagAneDesc (prog : AneProgram) (h : DagAneProgram prog) : DagAneDesc :=
   (extractDagAne? prog).get h
 
 -- ============================================================================
--- Pure Mathematical DAG Evaluator (Independent of HWX, L2, BAR 3, and PwlLut)
+-- Pure DAG Evaluator (Independent of HWX, L2, and BAR 3)
 -- ============================================================================
 
 /-- Dependent tuple of input tensors indexed by graph-input position. -/

@@ -680,7 +680,7 @@ theorem neNorm_neActOpDesc {op : NeActOpDesc} (hv : op.Valid) (u : UInt16) :
     split
     · exact neNorm_of_isFiniteNormF16 hv
     · exact neNorm_neNorm u
-  | generalLut tbl preScale shift? => exact neNorm_lutTable_eval tbl preScale shift? u
+  | generalLut tbl preScale shift? => exact neNorm_lutTable_eval tbl preScale shift? u false
 
 private theorem scaleRna_norm_bounds {m : Nat} (hm : m ≠ 0) :
     1024 ≤ scaleRna m (10 - (Nat.log2 m : Int)) ∧
@@ -992,7 +992,7 @@ theorem neNorm_convActDesc {act : ConvActDesc} (hv : act.Valid) {u : UInt16}
   | relu => exact neNorm_neRelu u
   | lut actOp =>
     cases actOp with
-    | generalLut tbl preScale _ => exact neNorm_lutTable_eval tbl preScale none u
+    | generalLut tbl preScale _ => exact neNorm_lutTable_eval tbl preScale none u true
     | copy | relu | relu6 | clip _ _ | abs | sign | threshold _ | thresholdedRelu _
     | clampMax _ | clampMin _ => exact neNorm_neActOpDesc hv.1 u
 
@@ -2942,8 +2942,8 @@ private theorem validateDagStep_sound
           obtain ⟨_, hNoSh, hOne⟩ := except_bind_ok_dag hBodyAfterTbl
           have hNoSh := beq_iff_eq.mp (guardOk_ok_dag hNoSh)
           obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
-            validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne (tbl.eval expPreScale none)
-          have hFunEq : (fun ch r col => tbl.eval expPreScale none (t ch r col)) =
+            validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne (fun u => tbl.eval expPreScale none u false)
+          have hFunEq : (fun ch r col => tbl.eval expPreScale none (t ch r col) false) =
               (fun ch r col => evalDagUnaryOp (.neAct actOp) (t ch r col)) :=
             funext fun ch => funext fun r => funext fun col =>
               lutTable_eval_eq_op hOpV (hSh ▸ hExp) (t ch r col)
@@ -2973,8 +2973,8 @@ private theorem validateDagStep_sound
           have hSb := guardOk_ok_dag hSb; simp only [Bool.and_eq_true, beq_iff_eq] at hSb
           rcases hSb with ⟨hSbEq, hSbFin⟩
           obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
-            validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne (tbl.eval expPreScale (some expShift))
-          have hFunEq : (fun ch r col => tbl.eval expPreScale (some expShift) (t ch r col)) =
+            validateDagOneSrc_sound ⟨hc0, hh0, hw0⟩ hInv.1 hSrcM hOne (fun u => tbl.eval expPreScale (some expShift) u false)
+          have hFunEq : (fun ch r col => tbl.eval expPreScale (some expShift) (t ch r col) false) =
               (fun ch r col => evalDagUnaryOp (.neAct actOp) (t ch r col)) :=
             funext fun ch => funext fun r => funext fun col =>
               lutTable_eval_eq_op hOpV (hSh ▸ hExp) (t ch r col)

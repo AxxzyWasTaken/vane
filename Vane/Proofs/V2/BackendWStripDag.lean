@@ -346,10 +346,11 @@ theorem peF16Chain_neNorm (inScale bias scale : Option F16Exact) {u : UInt16}
     exact f16Exact_round16_chainApply_zero inScale bias scale false true (-24)
   · simp [h0]
 
-theorem neActOpDesc_eval_neNorm (op : NeActOpDesc) (u : UInt16) :
+theorem neActOpDesc_eval_neNorm (op : NeActOpDesc) {u : UInt16} (h : isF16NaN u = false) :
     op.eval (neNorm u) = op.eval u := by
   cases op with
-  | generalLut tbl preScale shift? => exact lutTable_eval_neNorm tbl preScale shift? u
+  | generalLut tbl preScale shift? =>
+    exact lutTable_eval_neNorm tbl preScale shift? (neNorm_eq_of_not_nan h) false
   | _ => simp only [NeActOpDesc.eval, neRelu, neNorm_neNorm]
 
 theorem evalDagUnaryOp_neNorm (op : DagNodeOp) {u : UInt16} (h : isF16NaN u = false) :
@@ -358,7 +359,7 @@ theorem evalDagUnaryOp_neNorm (op : DagNodeOp) {u : UInt16} (h : isF16NaN u = fa
   | peAbs => exact peF16Unary_neNorm .abs h
   | peSquare => exact peF16Unary_neNorm .square h
   | peChain inScale bias scale => exact peF16Chain_neNorm _ _ _ h
-  | neAct actOp => exact neActOpDesc_eval_neNorm actOp u
+  | neAct actOp => exact neActOpDesc_eval_neNorm actOp h
 
 private theorem f16Exact_round16_roundOut_eq (a b : F16Exact)
     (h : F16Exact.round16 a = F16Exact.round16 b) :

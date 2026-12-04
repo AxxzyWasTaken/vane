@@ -11,10 +11,13 @@ Leaf specification module defining:
 1. The exact 4D `TensorVal UInt16` (`[1, C, H, W]`) ↔ 3D `Tensor UInt16 d` bridge;
 2. The concrete hardware-exact fp16 compute evaluator `coreFp16EvalCompute` and
    `coreFp16Sem : OpSemantics CoreOp UInt16` (built via `mkCoreSemantics`, so `CoreViewLawful`
-   holds automatically and `SiluFusionLaw` holds trivially);
+   holds automatically). For NE LUT activations (standalone `CoreOp.lut` and fused `CoreOp.conv`),
+   the 10 PWL ops have independent closed-form specifications, whereas the 15 `.generalLut` ops
+   are formally verified bit-exact against Vane's compiled 128-byte ANE LUT table
+   (`decodeLutBytes (buildLutTable spec)`);
 3. The decidable CoreIR DAG descriptor `CoreDagDesc` and extractor `extractCoreDag?` covering
    1..3 fp16 positive-4D inputs, 1 non-aliased fp16 output, and all hardware-modelled PE unary,
-   PE binary (with per-axis broadcast), and standalone NE activation CoreOps.
+   PE binary (with per-axis broadcast), standalone NE activation, NE conv, pool, and C-view CoreOps.
 
 Does not import `Vane.Backend.LayoutSelect` or `Vane.Backend.SyncAndEmit`.
 -/

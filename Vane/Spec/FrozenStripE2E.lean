@@ -11,10 +11,10 @@ States:
    `cm.verifySummary.total = aneIn.graph.nodes.size` to
    `cm.verifySummary.total = aneOut.stripCount * aneIn.graph.nodes.size`
    (`aneOut.stripAxis = 2`, `aneOut.stripCount ≥ 1`).
-2. `S_e2e_core_to_hwx_strip_concurrent`: unbroken end-to-end CoreIR → CoreFuse → LayoutSelect →
-   compileAneProgram (with Spatial H-Strip Splitting) → concrete 4-micro-op concurrent HWX
-   execution soundness under `runProgramConcurrent` over every complete concurrent hardware trace
-   permitted by `verifyHwxTasksWithFootprints`.
+2. `S_e2e_core_to_hwx_strip_concurrent`: unbroken end-to-end CoreIR → dce → viewSimplify →
+   LayoutSelect → compileAneProgram (with Spatial H-Strip Splitting) → concrete 4-micro-op
+   concurrent HWX execution soundness under `runProgramConcurrent` over every complete concurrent
+   hardware trace permitted by `verifyHwxTasksWithFootprints`.
 -/
 
 namespace Vane.Spec
@@ -44,8 +44,8 @@ def S_c2_strip_dag : Prop :=
           (col : Fin (dagAneOutDims aneIn h).w),
           elem (dagAneOutDims aneIn h) y ch r col = some (dagAneSem aneIn h xs ch r col)
 
-/-- Frozen end-to-end CoreIR → CoreFuse → LayoutSelect → compileAneProgram (with Spatial H-Strip
-    Splitting) → concrete 4-micro-op concurrent HWX execution soundness. -/
+/-- Frozen end-to-end CoreIR → dce → viewSimplify → LayoutSelect → compileAneProgram (with Spatial
+    H-Strip Splitting) → concrete 4-micro-op concurrent HWX execution soundness. -/
 def S_e2e_core_to_hwx_strip_concurrent : Prop :=
   ∀ (g0 : SSAGraph CoreOp) (fuel : Nat) (opts : LayoutSelectOptions)
     (stripMode : StripMode) (allowW : Bool)
@@ -77,8 +77,9 @@ def S_e2e_core_to_hwx_strip_concurrent : Prop :=
                 some (yCore.data ⟨flatIdx4D (coreDagOutDims g2 hCore) ch.val r.val col.val,
                   hsh ▸ flatIdx4D_lt (coreDagOutDims g2 hCore) ch r col⟩)
 
-/-- Fail-closed end-to-end CoreIR → CoreFuse → LayoutSelect → compileAneProgram → concrete
-    4-micro-op concurrent HWX execution soundness under `strictVerified = true` (`--strict-verified`).
+/-- Fail-closed end-to-end CoreIR → dce → viewSimplify → LayoutSelect → compileAneProgram →
+    concrete 4-micro-op concurrent HWX execution soundness under `strictVerified = true`
+    (`--strict-verified`).
     Supports multi-output packed surfaces (`outputs.size ≥ 1`), SOK channel-split (`Cout > 512`),
     spatial H-strips (`stripAxis = 2`), sequence W-strips (`stripAxis = 3`, guarded by
     `aneOut.stripAxis = 3 → EnvNonNaN env`), and aliased-BO buffer donations
