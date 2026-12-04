@@ -78,7 +78,7 @@ private def expectValidateRejected (label wantSubstr : String)
 
 /-- Full Target 4 end-to-end check on `g0`:
     1. `validateGraph g0`
-    2. `g2 := fuseSiluCore (viewSimplify (dce g0) fuel)`
+    2. `g2 := viewSimplify (dce g0) fuel`
     3. Assert `CoreDagGraph g2`
     4. `lowerCoreToAne g2 opts = .ok aneProg`
     5. `compileAneProgram aneProg .off true = .ok (_, cm)` with `total == nodes.size`
@@ -88,7 +88,7 @@ private def checkE2E (label : String) (g0 : SSAGraph CoreOp) (seed : Nat)
     (opts : LayoutSelectOptions := {}) (fuel : Nat := 0) :
     Except String CompiledMachineProgram := do
   validateGraph g0
-  let g2 := fuseSiluCore (viewSimplify (dce g0) fuel)
+  let g2 := viewSimplify (dce g0) fuel
   if hCore : CoreDagGraph g2 then
     let aneProg ← lowerCoreToAne g2 opts
     let (_, cm) ← compileAneProgram aneProg .off true
@@ -291,9 +291,9 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
     pure ()
   ))
 
-  -- 6. Out-of-scope CoreIR passthrough (`conv`, `matmul`, `silu`, `div`, `log`, `softplus`,
-  --    multi-output, non-fp16 dtype) has zero regressions
-  tasks := tasks.push (fun () => checkOk "v2-core2hwx positive: out-of-scope CoreIR passthrough (conv, silu, div, log, softplus, multi-out, non-fp16)" (do
+  -- 6. Out-of-scope CoreIR passthrough (`div`, `log`, `softplus`, multi-output, non-fp16 dtype)
+  --    has zero regressions (while `silu` is now in-scope)
+  tasks := tasks.push (fun () => checkOk "v2-core2hwx positive: out-of-scope CoreIR passthrough (div, log, softplus, multi-out, non-fp16) and silu modelled" (do
     let ty := mkTy 4 3 8
     let gSilu : SSAGraph CoreOp := {
       target := .h17
@@ -301,7 +301,7 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
       nodes := #[{ name := "silu", op := .lut (.lut .silu), inputs := #[0], outputs := #[(1, ty)] }]
       outputs := #[1]
     }
-    if (extractCoreDag? gSilu).isSome then throw "expected extractCoreDag? gSilu = none"
+    if (extractCoreDag? gSilu).isNone then throw "expected extractCoreDag? gSilu = some"
     let aneSilu ← lowerCoreToAne gSilu
     let _ ← compileAneProgram aneSilu .off true
 
@@ -335,7 +335,7 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
     let aneSp ← lowerCoreToAne gSoftplus
     let _ ← compileAneProgram aneSp .off true
 
-    -- Out-of-scope convs: non-exact fused LUT (`gelu`) and 9x9 non-native kernel
+    -- Fused conv+gelu is now modelled; 9x9 non-native kernel remains out-of-scope
     let wBytes := ByteArray.mk (Array.replicate (4 * 4 * 2) 0)
     let gConvGelu : SSAGraph CoreOp := {
       target := .h17
@@ -346,7 +346,7 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
       ]
       outputs := #[2]
     }
-    if (extractCoreDag? gConvGelu).isSome then throw "expected extractCoreDag? gConvGelu = none"
+    if (extractCoreDag? gConvGelu).isNone then throw "expected extractCoreDag? gConvGelu = some"
     let aneConvGelu ← lowerCoreToAne gConvGelu
     let _ ← compileAneProgram aneConvGelu .off true
 
@@ -512,12 +512,12 @@ def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
     }
     expectValidateRejected "wrong-out-vid" "output ValueId mismatch" gChain2 aneBadOutVid
 
-    -- (i) Out-of-scope AneOp injected (`lut .sigmoid`)
+    -- (i) Out-of-scope AneOp injected (`neMatmul`)
     let aneOutOfScope : AneProgram := {
       aneNeg with
       graph := {
         aneNeg.graph with
-        nodes := aneNeg.graph.nodes.map fun nd => { nd with op := .neAct (.act (.lut .sigmoid)) none 1 }
+        nodes := aneNeg.graph.nodes.map fun nd => { nd with op := .neMatmul 1 4 4 4 }
       }
     }
     expectValidateRejected "out-of-scope-op" "not a modelled fp16 PE/NE-Act/Conv/Pool/C-View DAG" gNeg aneOutOfScope

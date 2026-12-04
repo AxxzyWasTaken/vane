@@ -336,7 +336,7 @@ private theorem action_of_microStep
         let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
         let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
         if oc < cout ∧ oy < hout ∧ ox < wout then
-          some (neConvPostOp kern.relu kern.pwl?
+          some (neConvPostOp kern.relu kern.lut? kern.neScale
             (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
         else none
       cases hDt : dst.target with

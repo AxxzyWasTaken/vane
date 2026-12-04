@@ -1,17 +1,16 @@
 import Vane.Spec.FrozenCoreToHwx
 import Vane.Proofs.CoreIR
 import Vane.Proofs.ViewSimplify
-import Vane.Proofs.V2.CoreFuse
 import Vane.Proofs.V2.BackendDag
 
 /-!
-# Target 4 Soundness Proof — End-to-End CoreIR → CoreFuse → LayoutSelect → compileAneProgram → HWX
+# Target 4 Soundness Proof — End-to-End CoreIR → LayoutSelect → compileAneProgram → HWX
 
 Proves:
-1. `coreFp16Sem_viewLaw : CoreViewLawful coreFp16Sem` and `coreFp16Sem_siluLaw : SiluFusionLaw coreFp16Sem`.
+1. `coreFp16Sem_viewLaw : CoreViewLawful coreFp16Sem`.
 2. `validateCoreToAne_sound` & `lowerCoreToAne_sound : Vane.Spec.S_lowerCoreToAne`.
 3. `e2e_core_to_hwx_sound : Vane.Spec.S_e2e_core_to_hwx` and `s_e2e_core_to_hwx_unfolded`
-   (composing `evalGraph_dce`, `evalGraph_viewSimplify`, `s_fuseSiluCore_unfolded`,
+   (composing `evalGraph_dce`, `evalGraph_viewSimplify`,
    `lowerCoreToAne_sound`, and `backend_dag_sound`).
 
 Zero proofs of `Vane.Backend.LayoutSelect.lowerCoreToAneRaw` body; zero float reasoning.
@@ -37,12 +36,6 @@ open Vane.Proofs
 
 theorem coreFp16Sem_viewLaw : CoreViewLawful coreFp16Sem :=
   mkCoreSemantics_lawful coreFp16EvalCompute coreFp16EvalCompute_len
-
-theorem coreFp16Sem_siluLaw : SiluFusionLaw coreFp16Sem := by
-  intro x s y sigTy outTy _ hsig _
-  unfold coreFp16Sem mkCoreSemantics at hsig
-  dsimp only [coreFp16EvalCompute] at hsig
-  split at hsig <;> simp [extractNeActOp?] at hsig
 
 -- ============================================================================
 -- 2. Small Decidability & Lookup Helpers
@@ -206,6 +199,7 @@ private def CoreEnvTyped (sEnv : List (ValueId × TensorDims)) (cEnv : Env UInt1
 
 private def CoreConstEnvTyped (constEnv : CoreConstEnv) (cEnv : Env UInt16) : Prop :=
   ∀ v sh ws, lookupCoreConst constEnv v = some (sh, ws) →
+    ws.size = shapeProd sh ∧
     ∃ t, cEnv v = some t ∧ t.shape = sh ∧
       ∀ (idx : Fin (shapeProd t.shape)), t.data idx = ws.getD idx.val 0x0000
 
@@ -246,28 +240,30 @@ private def CoreNodeSatisfied (cEnvFinal : Env UInt16) : DagAneNode → Prop
             ((tensorValToTensor xDims txVal hx).bget hbx ch r col)
             ((tensorValToTensor zDims tzVal hz).bget hbz ch r col)
   | .neConv cIn cOut inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
-    ∃ (txVal tyVal : TensorVal UInt16)
-      (hx : txVal.shape = [1, inDims.c, inDims.h, inDims.w])
-      (hy : tyVal.shape = [1, outDims.c, outDims.h, outDims.w]),
-      cEnvFinal cIn = some txVal ∧
-      cEnvFinal cOut = some tyVal ∧
-      ∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
-        let cinW := if isDw then 1 else inDims.c
-        let taps := kh * kw
-        let tx := tensorValToTensor inDims txVal hx
-        let readIn (c y x : Nat) : UInt16 :=
-          if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
-            tx ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
-          else 0x0000
-        let weightAt (oc ci tp : Nat) : UInt16 :=
-          weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
-        let biasAt (oc : Nat) : UInt16 :=
-          match bias? with
-          | none => 0x0000
-          | some b => b.getD oc 0x0000
-        tensorValToTensor outDims tyVal hy ch r col =
-          act.eval (evalNeConvPixel inDims.h inDims.w cinW kh kw sy sx pt pl isDw
-            readIn weightAt biasAt ch.val r.val col.val)
+    ∃ (effBias? : Option (Array UInt16)),
+      effectiveConvBias? outDims.c bias? act = some effBias? ∧
+      ∃ (txVal tyVal : TensorVal UInt16)
+        (hx : txVal.shape = [1, inDims.c, inDims.h, inDims.w])
+        (hy : tyVal.shape = [1, outDims.c, outDims.h, outDims.w]),
+        cEnvFinal cIn = some txVal ∧
+        cEnvFinal cOut = some tyVal ∧
+        ∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
+          let cinW := if isDw then 1 else inDims.c
+          let taps := kh * kw
+          let tx := tensorValToTensor inDims txVal hx
+          let readIn (c y x : Nat) : UInt16 :=
+            if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+              tx ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+            else 0x0000
+          let weightAt (oc ci tp : Nat) : UInt16 :=
+            weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
+          let biasAt (oc : Nat) : UInt16 :=
+            match effBias? with
+            | none => 0x0000
+            | some b => b.getD oc 0x0000
+          tensorValToTensor outDims tyVal hy ch r col =
+            act.eval (evalNeConvPixel inDims.h inDims.w cinW kh kw sy sx pt pl isDw
+              readIn weightAt biasAt ch.val r.val col.val)
   | .pePool cIn cOut inDims outDims kh kw sy sx pt pl kind =>
     ∃ (txVal tyVal : TensorVal UInt16)
       (hx : txVal.shape = [1, inDims.c, inDims.h, inDims.w])
@@ -457,6 +453,39 @@ private theorem conv_weight_idx_lt {cout cinW kh kw oc ci tp : Nat}
   rw [Nat.mul_assoc] at h4
   omega
 
+private theorem constPayloadToF16Words?_size {p : ConstPayload} {dt : DType} {nElems : Nat}
+    {ws : Array UInt16} (h : constPayloadToF16Words? p dt nElems = some ws) :
+    ws.size = nElems := by
+  unfold constPayloadToF16Words? at h
+  cases p with
+  | fp16 bytes =>
+    cases dt with
+    | fp16 =>
+      dsimp only at h
+      split at h
+      · rename_i hsz
+        simp only [Option.some.injEq] at h; subst h
+        have hsz' : bytes.size = 2 * nElems := beq_iff_eq.mp hsz
+        simp only [f16BytesToWords, Array.size_ofFn, hsz']; omega
+      · cases h
+    | _ => simp at h
+  | f32 vals =>
+    cases dt with
+    | f32 =>
+      dsimp only at h
+      split at h
+      · cases h
+      · split at h
+        · split at h
+          · rename_i bytes _ hsz
+            simp only [Option.some.injEq] at h; subst h
+            have hsz' : bytes.size = 2 * nElems := beq_iff_eq.mp hsz
+            simp only [f16BytesToWords, Array.size_ofFn, hsz']; omega
+          · cases h
+        · cases h
+    | _ => simp at h
+  | _ => cases dt <;> simp at h
+
 private theorem extractCoreDagNode_step
     {sEnv sEnv' : List (ValueId × TensorDims)} {constEnv constEnv' : CoreConstEnv}
     {nd : IRNode CoreOp} {cn? : Option DagAneNode}
@@ -572,7 +601,7 @@ private theorem extractCoreDagNode_step
                           · simp only [heq, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hlv
                             rcases hlv with ⟨rfl, rfl⟩
                             have hvEq : v = outId := (beq_iff_eq.mp heq).symm; subst hvEq
-                            refine ⟨tyVal, by simp [Env.set], htyShRaw, fun idx => ?_⟩
+                            refine ⟨constPayloadToF16Words?_size hcw, tyVal, by simp [Env.set], htyShRaw, fun idx => ?_⟩
                             subst hopEval; rfl
                           · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
                             rw [hPresC v sh ws hlv]; exact hctyped v sh ws hlv
@@ -858,41 +887,45 @@ private theorem extractCoreDagNode_step
                                         by_cases hwShEq : wShape = [outDims.c, if isDw then 1 else inDims.c, kh, kw]
                                         · have hwBneF : (wShape != [outDims.c, if isDw then 1 else inDims.c, kh, kw]) = false := by
                                             simp [bne, hwShEq]
-                                          simp only [hwBneF, Bool.false_eq_true, ↓reduceIte,
-                                            Option.some.injEq, Prod.mk.injEq] at hext
-                                          rcases hext with ⟨rfl, rfl, rfl⟩
-                                          obtain ⟨txVal, htxEnv, htxSh⟩ := htyped xId inDims hxSh
-                                          obtain ⟨twVal, htwEnv, htwSh, htwData⟩ := hctyped wId wShape wWords hwLu
-                                          simp only [lookupAll, htxEnv, htwEnv] at hlu
-                                          cases hlu
-                                          have hinPos := lookupShape_pos hall hxSh
-                                          have hpX : parseDims4DList? [1, inDims.c, inDims.h, inDims.w] = some inDims :=
-                                            parseDims4DList_of_pos hinPos
-                                          have htwSh' : twVal.shape = [outDims.c, if isDw then 1 else inDims.c, kh, kw] :=
-                                            htwSh.trans hwShEq
-                                          change coreFp16EvalCompute (.conv kh kw sh sw pads groups false act)
-                                            [txVal, twVal] [outTy] = some [tyVal] at hopEval
-                                          simp only [coreFp16EvalCompute, Bool.false_eq_true, ↓reduceIte,
-                                            evalCoreConvVal, coreConvWBShapeOk, hBneFp16, htxSh, hpX, hdims, hact, hGeom,
-                                            htwSh', beq_self_eq_true, Bool.and_self, ↓reduceDIte,
-                                            Option.some.injEq, List.cons.injEq, and_true] at hopEval
-                                          refine ⟨hall', hTyped', hCTyped', hPresS, hPresC, rfl, rfl, hfreshS, ?_, ?_⟩
-                                          · refine ⟨txVal, tyVal, htxSh, htySh, ?_, ?_, fun ch r col => ?_⟩
-                                            · rw [hcEnv'Eq, hPresS xId inDims hxSh]; exact htxEnv
-                                            · simp [bindOutputs, Env.set]
-                                            · subst hopEval
-                                              dsimp only [tensorValToTensor]
-                                              rw [tensorToTensorVal_data_flatIdx4D]
-                                              exact congrArg actDesc.eval (evalNeConvPixel_congr rfl
-                                                (fun ci hci tp htp _ => by
-                                                  have hlt : (ch.val * (if isDw then 1 else inDims.c) + ci) * (kh * kw) + tp <
-                                                      shapeProd [outDims.c, if isDw then 1 else inDims.c, kh, kw] :=
-                                                    conv_weight_idx_lt ch.isLt hci htp
-                                                  simp only [hlt, ↓reduceDIte, htwData])
-                                                (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl) (fun _ _ _ _ _ _ => rfl))
-                                          · intro v hv
-                                            simp only [DagAneNode.inIds, List.mem_singleton] at hv
-                                            subst hv; simp [hxSh]
+                                          simp only [hwBneF, Bool.false_eq_true, ↓reduceIte] at hext
+                                          cases hEff : effectiveConvBias? outDims.c none actDesc with
+                                          | none => simp [hEff] at hext
+                                          | some effBias? =>
+                                            simp only [hEff, Option.isSome_some, ↓reduceIte,
+                                              Option.some.injEq, Prod.mk.injEq] at hext
+                                            rcases hext with ⟨rfl, rfl, rfl⟩
+                                            obtain ⟨txVal, htxEnv, htxSh⟩ := htyped xId inDims hxSh
+                                            obtain ⟨_, twVal, htwEnv, htwSh, htwData⟩ := hctyped wId wShape wWords hwLu
+                                            simp only [lookupAll, htxEnv, htwEnv] at hlu
+                                            cases hlu
+                                            have hinPos := lookupShape_pos hall hxSh
+                                            have hpX : parseDims4DList? [1, inDims.c, inDims.h, inDims.w] = some inDims :=
+                                              parseDims4DList_of_pos hinPos
+                                            have htwSh' : twVal.shape = [outDims.c, if isDw then 1 else inDims.c, kh, kw] :=
+                                              htwSh.trans hwShEq
+                                            change coreFp16EvalCompute (.conv kh kw sh sw pads groups false act)
+                                              [txVal, twVal] [outTy] = some [tyVal] at hopEval
+                                            simp only [coreFp16EvalCompute, Bool.false_eq_true, ↓reduceIte,
+                                              evalCoreConvVal, coreConvWBShapeOk, hBneFp16, htxSh, hpX, hdims, hact, hGeom,
+                                              htwSh', beq_self_eq_true, Bool.and_self, ↓reduceDIte, Option.map_none,
+                                              hEff, Option.some.injEq, List.cons.injEq, and_true] at hopEval
+                                            refine ⟨hall', hTyped', hCTyped', hPresS, hPresC, rfl, rfl, hfreshS, ?_, ?_⟩
+                                            · refine ⟨effBias?, hEff, txVal, tyVal, htxSh, htySh, ?_, ?_, fun ch r col => ?_⟩
+                                              · rw [hcEnv'Eq, hPresS xId inDims hxSh]; exact htxEnv
+                                              · simp [bindOutputs, Env.set]
+                                              · subst hopEval
+                                                dsimp only [tensorValToTensor]
+                                                rw [tensorToTensorVal_data_flatIdx4D]
+                                                exact congrArg actDesc.eval (evalNeConvPixel_congr rfl
+                                                  (fun ci hci tp htp _ => by
+                                                    have hlt : (ch.val * (if isDw then 1 else inDims.c) + ci) * (kh * kw) + tp <
+                                                        shapeProd [outDims.c, if isDw then 1 else inDims.c, kh, kw] :=
+                                                      conv_weight_idx_lt ch.isLt hci htp
+                                                    simp only [hlt, ↓reduceDIte, htwData])
+                                                  (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl) (fun _ _ _ _ _ _ => rfl))
+                                            · intro v hv
+                                              simp only [DagAneNode.inIds, List.mem_singleton] at hv
+                                              subst hv; simp [hxSh]
                                         · have hwBneT : (wShape != [outDims.c, if isDw then 1 else inDims.c, kh, kw]) = true := by
                                             simp [bne, hwShEq]
                                           simp [hwBneT] at hext
@@ -928,47 +961,65 @@ private theorem extractCoreDagNode_step
                                               simp only [hbLu] at hext
                                               by_cases hbShEq : bShape = [outDims.c]
                                               · have hbBneF : (bShape != [outDims.c]) = false := by simp [bne, hbShEq]
-                                                simp only [hbBneF, Bool.false_eq_true, ↓reduceIte,
-                                                  Option.some.injEq, Prod.mk.injEq] at hext
-                                                rcases hext with ⟨rfl, rfl, rfl⟩
-                                                obtain ⟨txVal, htxEnv, htxSh⟩ := htyped xId inDims hxSh
-                                                obtain ⟨twVal, htwEnv, htwSh, htwData⟩ := hctyped wId wShape wWords hwLu
-                                                obtain ⟨tbVal, htbEnv, htbSh, htbData⟩ := hctyped bId bShape bWords hbLu
-                                                simp only [lookupAll, htxEnv, htwEnv, htbEnv] at hlu
-                                                cases hlu
-                                                have hinPos := lookupShape_pos hall hxSh
-                                                have hpX : parseDims4DList? [1, inDims.c, inDims.h, inDims.w] = some inDims :=
-                                                  parseDims4DList_of_pos hinPos
-                                                have htwSh' : twVal.shape = [outDims.c, if isDw then 1 else inDims.c, kh, kw] :=
-                                                  htwSh.trans hwShEq
-                                                have htbSh' : tbVal.shape = [outDims.c] := htbSh.trans hbShEq
-                                                change coreFp16EvalCompute (.conv kh kw sh sw pads groups true act)
-                                                  [txVal, twVal, tbVal] [outTy] = some [tyVal] at hopEval
-                                                simp only [coreFp16EvalCompute, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-                                                  evalCoreConvVal, coreConvWBShapeOk, hBneFp16, htxSh, hpX, hdims, hact, hGeom,
-                                                  htwSh', htbSh', beq_self_eq_true, Bool.and_self, ↓reduceDIte,
-                                                  Option.some.injEq, List.cons.injEq, and_true] at hopEval
-                                                refine ⟨hall', hTyped', hCTyped', hPresS, hPresC, rfl, rfl, hfreshS, ?_, ?_⟩
-                                                · refine ⟨txVal, tyVal, htxSh, htySh, ?_, ?_, fun ch r col => ?_⟩
-                                                  · rw [hcEnv'Eq, hPresS xId inDims hxSh]; exact htxEnv
-                                                  · simp [bindOutputs, Env.set]
-                                                  · subst hopEval
-                                                    dsimp only [tensorValToTensor]
-                                                    rw [tensorToTensorVal_data_flatIdx4D]
-                                                    exact congrArg actDesc.eval (evalNeConvPixel_congr
-                                                      (by
-                                                        have hltB : ch.val < shapeProd [outDims.c] := by
-                                                          rw [shapeProd_1d_eq]; exact ch.isLt
-                                                        simp only [hltB, ↓reduceDIte, htbData])
-                                                      (fun ci hci tp htp _ => by
-                                                        have hlt : (ch.val * (if isDw then 1 else inDims.c) + ci) * (kh * kw) + tp <
-                                                            shapeProd [outDims.c, if isDw then 1 else inDims.c, kh, kw] :=
-                                                          conv_weight_idx_lt ch.isLt hci htp
-                                                        simp only [hlt, ↓reduceDIte, htwData])
-                                                      (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl) (fun _ _ _ _ _ _ => rfl))
-                                                · intro v hv
-                                                  simp only [DagAneNode.inIds, List.mem_singleton] at hv
-                                                  subst hv; simp [hxSh]
+                                                simp only [hbBneF, Bool.false_eq_true, ↓reduceIte] at hext
+                                                cases hEff : effectiveConvBias? outDims.c (some bWords) actDesc with
+                                                | none => simp [hEff] at hext
+                                                | some effBias? =>
+                                                  simp only [hEff, Option.isSome_some, ↓reduceIte,
+                                                    Option.some.injEq, Prod.mk.injEq] at hext
+                                                  rcases hext with ⟨rfl, rfl, rfl⟩
+                                                  obtain ⟨txVal, htxEnv, htxSh⟩ := htyped xId inDims hxSh
+                                                  obtain ⟨_, twVal, htwEnv, htwSh, htwData⟩ := hctyped wId wShape wWords hwLu
+                                                  obtain ⟨hbSz, tbVal, htbEnv, htbSh, htbData⟩ := hctyped bId bShape bWords hbLu
+                                                  simp only [lookupAll, htxEnv, htwEnv, htbEnv] at hlu
+                                                  cases hlu
+                                                  have hinPos := lookupShape_pos hall hxSh
+                                                  have hpX : parseDims4DList? [1, inDims.c, inDims.h, inDims.w] = some inDims :=
+                                                    parseDims4DList_of_pos hinPos
+                                                  have htwSh' : twVal.shape = [outDims.c, if isDw then 1 else inDims.c, kh, kw] :=
+                                                    htwSh.trans hwShEq
+                                                  cases tbVal with | mk tbSh tbData =>
+                                                  dsimp only at htbSh htbData
+                                                  have htbSh' : tbSh = [outDims.c] := htbSh.trans hbShEq
+                                                  subst htbSh'
+                                                  have hbSz' : bWords.size = outDims.c := by
+                                                    rw [hbSz, hbShEq, shapeProd_1d_eq]
+                                                  change coreFp16EvalCompute (.conv kh kw sh sw pads groups true act)
+                                                    [txVal, twVal, ⟨[outDims.c], tbData⟩] [outTy] = some [tyVal] at hopEval
+                                                  simp only [coreFp16EvalCompute, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+                                                    evalCoreConvVal, coreConvWBShapeOk, hBneFp16, htxSh, hpX, hdims, hact, hGeom,
+                                                    htwSh', beq_self_eq_true, Bool.and_self, ↓reduceDIte, Option.map_some] at hopEval
+                                                  rw [show (Array.ofFn (n := outDims.c) fun i =>
+                                                      if hi : i.val < shapeProd [outDims.c] then
+                                                        tbData ⟨i.val, hi⟩
+                                                      else 0x0000) = bWords by
+                                                    apply Array.ext
+                                                    · simp [hbSz']
+                                                    · intro i hi1 hi2
+                                                      have hiLt : i < outDims.c := by simpa using hi1
+                                                      have hiSh : i < shapeProd [outDims.c] := by
+                                                        rw [shapeProd_1d_eq]; exact hiLt
+                                                      simp only [Array.getElem_ofFn, hiSh, ↓reduceDIte]
+                                                      rw [htbData ⟨i, hiSh⟩]
+                                                      simp [Array.getD_eq_getD_getElem?, hi2]] at hopEval
+                                                  simp only [hEff, Option.some.injEq, List.cons.injEq, and_true] at hopEval
+                                                  refine ⟨hall', hTyped', hCTyped', hPresS, hPresC, rfl, rfl, hfreshS, ?_, ?_⟩
+                                                  · refine ⟨effBias?, hEff, txVal, tyVal, htxSh, htySh, ?_, ?_, fun ch r col => ?_⟩
+                                                    · rw [hcEnv'Eq, hPresS xId inDims hxSh]; exact htxEnv
+                                                    · simp [bindOutputs, Env.set]
+                                                    · subst hopEval
+                                                      dsimp only [tensorValToTensor]
+                                                      rw [tensorToTensorVal_data_flatIdx4D]
+                                                      exact congrArg actDesc.eval (evalNeConvPixel_congr rfl
+                                                        (fun ci hci tp htp _ => by
+                                                          have hlt : (ch.val * (if isDw then 1 else inDims.c) + ci) * (kh * kw) + tp <
+                                                              shapeProd [outDims.c, if isDw then 1 else inDims.c, kh, kw] :=
+                                                            conv_weight_idx_lt ch.isLt hci htp
+                                                          simp only [hlt, ↓reduceDIte, htwData])
+                                                        (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl) (fun _ _ _ _ _ _ => rfl))
+                                                  · intro v hv
+                                                    simp only [DagAneNode.inIds, List.mem_singleton] at hv
+                                                    subst hv; simp [hxSh]
                                               · have hbBneT : (bShape != [outDims.c]) = true := by simp [bne, hbShEq]
                                                 simp [hbBneT] at hext
                                           · have hwBneT : (wShape != [outDims.c, if isDw then 1 else inDims.c, kh, kw]) = true := by
@@ -1369,9 +1420,9 @@ private theorem coreNodeSatisfied_of_agree {cEnv1 cEnv2 : Env UInt16} {cn : DagA
     · rw [hIn cZ (by simp [DagAneNode.inIds])]; exact h2
     · rw [hOut]; exact h3
   | neConv cIn cOut inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
-    rcases hsat with ⟨txVal, tyVal, hx, hy, h1, h2, heq⟩
+    rcases hsat with ⟨effBias?, hEff, txVal, tyVal, hx, hy, h1, h2, heq⟩
     simp only [DagAneNode.outId] at hOut
-    refine ⟨txVal, tyVal, hx, hy, ?_, ?_, heq⟩
+    refine ⟨effBias?, hEff, txVal, tyVal, hx, hy, ?_, ?_, heq⟩
     · rw [hIn cIn (by simp [DagAneNode.inIds])]; exact h1
     · rw [hOut]; exact h2
   | pePool cIn cOut inDims outDims kh kw sy sx pt pl kind =>
@@ -1526,18 +1577,28 @@ private theorem peBinOp_eq_of_beq {a b : PeBinOp} (h : (a == b) = true) : a = b 
   cases a <;> cases b <;> first | rfl | exact absurd h (by decide)
 
 private theorem neActOpDesc_eq_of_beq {a b : NeActOpDesc} (h : (a == b) = true) : a = b := by
-  cases a <;> cases b <;>
-    simp only [BEq.beq, instBEqNeActOpDesc.beq] at h <;>
-    first
-    | rfl
-    | cases h
-    | (split at h
-       · rename_i hct
-         first
-         | (cases hct; done)
-         | (simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-            first | (rcases h with ⟨rfl, rfl⟩; rfl) | (subst h; rfl))
-       · cases h)
+  cases a with
+  | generalLut t1 p1 s1 =>
+    cases b with
+    | generalLut t2 p2 s2 =>
+      change (t1 == t2 && (p1 == p2 && s1 == s2)) = true at h
+      simp only [Bool.and_eq_true, beq_iff_eq] at h
+      rcases h with ⟨rfl, rfl, rfl⟩
+      rfl
+    | _ => cases h
+  | _ =>
+    cases b <;>
+      simp only [BEq.beq, instBEqNeActOpDesc.beq] at h <;>
+      first
+      | rfl
+      | cases h
+      | (split at h
+         · rename_i hct
+           first
+           | (cases hct; done)
+           | (simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+              first | (rcases h with ⟨rfl, rfl⟩; rfl) | (subst h; rfl))
+         · cases h)
 
 private theorem dagNodeOp_eq_of_beq {a b : DagNodeOp} (h : (a == b) = true) : a = b := by
   cases a with
@@ -2028,52 +2089,58 @@ private theorem validateDagNodes_sound :
             | some val =>
               rcases val with ⟨dIn, tIn⟩
               simp only [hluV] at hEv1
-              split at hEv1
-              · rename_i hdEq
-                subst hdEq
-                cases hEv1
-                intro aVid cVid hIsRel d t hlv
-                rw [isRelated_iff] at hIsRel
-                unfold lookupDagVal at hlv
-                by_cases heq : aOut == aVid
-                · have hAVidEq : aVid = aOut := (beq_iff_eq.mp heq).symm
-                  subst hAVidEq
-                  simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlv
-                  cases hlv
-                  rcases List.mem_append.mp hIsRel with hNew | hOld
-                  · rw [List.mem_map] at hNew
-                    rcases hNew with ⟨cOut, hcOutMem, hPair⟩
-                    injection hPair with _ hCOutEq
-                    subst hCOutEq
-                    rw [List.mem_map] at hcOutMem
-                    rcases hcOutMem with ⟨cn, hcnFilt, hcnOut⟩
-                    rw [List.mem_filter] at hcnFilt
-                    rcases hcnFilt with ⟨hcnMem, hcnPred⟩
-                    obtain ⟨cIn, hInRel, hCnEq⟩ := matchesCoreNeConv_spec hcnPred
-                    have hCnSat := hSat cn hcnMem
-                    rw [hCnEq] at hCnSat
-                    rcases hCnSat with ⟨txVal, tyVal, hxSh, hySh, hTxEnv, hTyEnv, hCoreEq⟩
-                    obtain ⟨cValIn, hInSh, hInEnv, hInEq⟩ := hRel aIn cIn hInRel dIn tIn hluV
-                    have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv)
-                    subst hTxEq
-                    refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
-                    rw [hCoreEq ch r col]
-                    exact congrArg aAct.eval (evalNeConvPixel_congr rfl (fun _ _ _ _ _ => rfl)
-                      (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl) fun ci _ y hy x hx => by
-                        by_cases hch : (if aIsDw then ch.val else ci) < dIn.c
-                        · simp only [hch, hy, hx, and_self, ↓reduceDIte]
-                          exact hInEq ⟨_, hch⟩ ⟨y, hy⟩ ⟨x, hx⟩
-                        · simp [hch])
-                  · exact absurd hOld (hNotInRel cVid)
-                · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
-                  rcases List.mem_append.mp hIsRel with hNew | hOld
-                  · rw [List.mem_map] at hNew
-                    rcases hNew with ⟨_, _, hPair⟩
-                    injection hPair with hAOutEq _
-                    dsimp only [DagAneNode.outId] at hAOutEq
-                    subst hAOutEq; simp at heq
-                  · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
-              · cases hEv1
+              cases hEff : effectiveConvBias? aOutDims.c aBias? aAct with
+              | none => simp [hEff] at hEv1
+              | some effBias? =>
+                simp only [hEff] at hEv1
+                split at hEv1
+                · rename_i hdEq
+                  subst hdEq
+                  cases hEv1
+                  intro aVid cVid hIsRel d t hlv
+                  rw [isRelated_iff] at hIsRel
+                  unfold lookupDagVal at hlv
+                  by_cases heq : aOut == aVid
+                  · have hAVidEq : aVid = aOut := (beq_iff_eq.mp heq).symm
+                    subst hAVidEq
+                    simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlv
+                    cases hlv
+                    rcases List.mem_append.mp hIsRel with hNew | hOld
+                    · rw [List.mem_map] at hNew
+                      rcases hNew with ⟨cOut, hcOutMem, hPair⟩
+                      injection hPair with _ hCOutEq
+                      subst hCOutEq
+                      rw [List.mem_map] at hcOutMem
+                      rcases hcOutMem with ⟨cn, hcnFilt, hcnOut⟩
+                      rw [List.mem_filter] at hcnFilt
+                      rcases hcnFilt with ⟨hcnMem, hcnPred⟩
+                      obtain ⟨cIn, hInRel, hCnEq⟩ := matchesCoreNeConv_spec hcnPred
+                      have hCnSat := hSat cn hcnMem
+                      rw [hCnEq] at hCnSat
+                      rcases hCnSat with ⟨effBias?', hEff', txVal, tyVal, hxSh, hySh, hTxEnv, hTyEnv, hCoreEq⟩
+                      have hEffEq : effBias?' = effBias? := Option.some.inj (hEff'.symm.trans hEff)
+                      subst hEffEq
+                      obtain ⟨cValIn, hInSh, hInEnv, hInEq⟩ := hRel aIn cIn hInRel dIn tIn hluV
+                      have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv)
+                      subst hTxEq
+                      refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
+                      rw [hCoreEq ch r col]
+                      exact congrArg aAct.eval (evalNeConvPixel_congr rfl (fun _ _ _ _ _ => rfl)
+                        (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl) fun ci _ y hy x hx => by
+                          by_cases hch : (if aIsDw then ch.val else ci) < dIn.c
+                          · simp only [hch, hy, hx, and_self, ↓reduceDIte]
+                            exact hInEq ⟨_, hch⟩ ⟨y, hy⟩ ⟨x, hx⟩
+                          · simp [hch])
+                    · exact absurd hOld (hNotInRel cVid)
+                  · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+                    rcases List.mem_append.mp hIsRel with hNew | hOld
+                    · rw [List.mem_map] at hNew
+                      rcases hNew with ⟨_, _, hPair⟩
+                      injection hPair with hAOutEq _
+                      dsimp only [DagAneNode.outId] at hAOutEq
+                      subst hAOutEq; simp at heq
+                    · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
+                · cases hEv1
         | pePool aIn aOut aInDims aOutDims aKh aKw aSy aSx aPt aPl aKind =>
           unfold findMatchingCoreNodes at hFind; dsimp only at hFind
           split at hFind
@@ -3144,7 +3211,7 @@ private theorem e2e_core_to_hwx_donated_aux
   rw [hElemEq, h1]
 
 /-- Unbroken end-to-end compilation soundness from `WellFormed` L1b `SSAGraph CoreOp`,
-    through `dce → viewSimplify → fuseSiluCore → lowerCoreToAne → compileAneProgram`,
+    through `dce → viewSimplify → lowerCoreToAne → compileAneProgram`,
     to decoded ANE `.hwx` execution under `Vane.Spec.Machine.runProgram`. -/
 theorem e2e_core_to_hwx_sound : Vane.Spec.S_e2e_core_to_hwx := by
   intro g0 fuel opts stripMode allowW aneProg aneOut cm hwf0 g2 hCore hLower hComp hTot env yCore hEval0
@@ -3152,13 +3219,9 @@ theorem e2e_core_to_hwx_sound : Vane.Spec.S_e2e_core_to_hwx := by
   have hwf_dce : WellFormed g_dce := wellFormed_dce g0 hwf0
   have hev_dce : evalGraphOutputs coreFp16Sem g_dce env = some [yCore] :=
     evalGraph_dce coreFp16Sem g0 hwf0 env [yCore] hEval0
-  let g1 := viewSimplify g_dce fuel
   have hvs := evalGraph_viewSimplify coreFp16Sem coreFp16Sem_viewLaw fuel
-  have hwf1 : WellFormed g1 := hvs.1 g_dce hwf_dce
-  have hev1 : evalGraphOutputs coreFp16Sem g1 env = some [yCore] :=
-    hvs.2 g_dce hwf_dce env [yCore] hev_dce
   have hev2 : evalGraphOutputs coreFp16Sem g2 env = some [yCore] :=
-    s_fuseSiluCore_unfolded coreFp16Sem coreFp16Sem_siluLaw g1 hwf1 env [yCore] hev1
+    hvs.2 g_dce hwf_dce env [yCore] hev_dce
   cases hDon : aneProg.donations.isEmpty with
   | true =>
     obtain ⟨hDag, hDim, hLow⟩ := lowerCoreToAne_sound g2 opts aneProg hCore hLower hDon
@@ -3186,7 +3249,7 @@ theorem s_e2e_core_to_hwx_unfolded :
       (stripMode : StripMode) (allowW : Bool)
       (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram),
       WellFormed g0 →
-      let g2 := fuseSiluCore (viewSimplify (dce g0) fuel)
+      let g2 := viewSimplify (dce g0) fuel
       (hCore : CoreDagGraph g2) →
       lowerCoreToAne g2 opts = .ok aneProg →
       compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm) →

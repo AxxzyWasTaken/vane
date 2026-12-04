@@ -240,21 +240,35 @@ def decodeTaskOp (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
     if (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "ocg") != 0 then
       unsupported "NE activation neTile ocg != 0"
     let neOp ← reg ws regNeOp "neOp"
-    if (← decodeFieldChecked neActOpLayout neOp "noShift") != 1 then
-      unsupported "NE activation with input shift enabled"
+    let noShift ← decodeFieldChecked neActOpLayout neOp "noShift"
     let relu ← decodeFieldChecked neActOpLayout neOp "relu"
     let lut ← decodeFieldChecked neActOpLayout neOp "lut"
     if relu == 1 && lut == 1 then
       unsupported "NE activation with both relu and lut enabled"
-    if (← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val") != fp16OneBits then
-      unsupported "NE activation pre-LUT scale != 1.0"
+    let neScaleVal ← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val"
     if lut == 0 && relu == 0 then
+      if noShift != 1 then unsupported "non-LUT NE activation with input shift enabled"
+      if neScaleVal != fp16OneBits then unsupported "NE activation pre-LUT scale != 1.0"
       decodeOneSrcOp info ws neActRegs true neNorm
     else if lut == 0 && relu == 1 then
+      if noShift != 1 then unsupported "NE relu activation with input shift enabled"
+      if neScaleVal != fp16OneBits then unsupported "NE activation pre-LUT scale != 1.0"
       decodeOneSrcOp info ws neActRegs true neRelu
     else if lut == 1 && relu == 0 then
-      let pwl ← decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
-      decodeOneSrcOp info ws neActLutRegs true pwl.eval
+      let preScale := neScaleVal.toUInt16
+      if !neIsFiniteNorm preScale then
+        unsupported s!"NE LUT pre-LUT scale {toHex preScale.toNat} is not finite normalized fp16"
+      let tbl ← decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
+      if noShift == 1 then
+        decodeOneSrcOp info ws neActLutRegs true (tbl.eval preScale none)
+      else
+        if (← decodeFieldChecked neActShiftEnLayout (← reg ws regNeActShiftEn "neActShiftEn") "enable") != 1 then
+          unsupported "NE LUT input shift enabled without neActShiftEn = 1"
+        let shiftVal ← decodeFieldChecked scalarBiasLayout (← reg ws regScalarBias "scalarBias") "val"
+        let shiftBits := shiftVal.toUInt16
+        if !neIsFiniteNorm shiftBits then
+          unsupported s!"NE LUT input shift {toHex shiftBits.toNat} is not finite normalized fp16"
+        decodeOneSrcOp info ws neActLutShiftRegs true (tbl.eval preScale (some shiftBits))
     else
       unsupported "NE activation neOp mode"
   | .neConv =>
@@ -431,7 +445,7 @@ def machineMicroStep (ops : Array DecodedTaskOp) (m : MicroOp) (s : MicroProgSta
         let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
         let outVal (oc oy ox : Nat) : Option UInt16 :=
           if oc < cout ∧ oy < hout ∧ ox < wout then
-            some (neConvPostOp kern.relu kern.pwl?
+            some (neConvPostOp kern.relu kern.lut? kern.neScale
               (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
           else none
         match dst.target with
@@ -659,7 +673,7 @@ def S_e2e_core_to_hwx_machine_concurrent : Prop :=
     (stripMode : StripMode) (allowW : Bool)
     (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram),
     WellFormed g0 →
-    let g2 := fuseSiluCore (viewSimplify (dce g0) fuel)
+    let g2 := viewSimplify (dce g0) fuel
     (hCore : CoreDagGraph g2) →
     lowerCoreToAne g2 opts = .ok aneProg →
     compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm) →

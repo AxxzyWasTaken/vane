@@ -740,22 +740,22 @@ private theorem validateStripNodeTask_sound
       obtain ⟨_, hNoShDec, hBody⟩ := ex_bind_sd hBody
       obtain ⟨_, hReluDec, hBody⟩ := ex_bind_sd hBody
       obtain ⟨_, hLutDec, hBody⟩ := ex_bind_sd hBody
-      obtain ⟨_, hNoSh, hBody⟩ := ex_bind_sd hBody; have hNoSh := beq_iff_eq.mp (guardOk_sd hNoSh)
       obtain ⟨_, hScReg, hBody⟩ := ex_bind_sd hBody
       obtain ⟨_, hScDec, hBody⟩ := ex_bind_sd hBody
-      obtain ⟨_, hSc, hBody⟩ := ex_bind_sd hBody; have hSc := beq_iff_eq.mp (guardOk_sd hSc)
       have hClsNeOrView : classifyTask task = .neAct ∨ classifyTask task = .neView := by
         cases actOp <;> simp only [Bool.or_eq_true] at hClsRaw
         · rcases hClsRaw with h1 | h2
           · exact Or.inl (taskKind_eq_of_beq h1)
           · exact Or.inr (taskKind_eq_of_beq h2)
         all_goals exact Or.inl (taskKind_eq_of_beq hClsRaw)
-      cases hExp : expectedPwlLut? actOp with
+      cases hExp : expectedLutConfig? actOp with
       | none =>
         simp only [hExp] at hBody
-        obtain ⟨_, hBits, hOne⟩ := ex_bind_sd hBody
+        obtain ⟨_, hBits, hBody⟩ := ex_bind_sd hBody
         have hBits := guardOk_sd hBits; simp only [Bool.and_eq_true, beq_iff_eq] at hBits
-        rcases hBits with ⟨hLut0, hReluEq⟩
+        rcases hBits with ⟨⟨hNoSh, hLut0⟩, hReluEq⟩
+        obtain ⟨_, hSc, hOne⟩ := ex_bind_sd hBody
+        have hSc := beq_iff_eq.mp (guardOk_sd hSc)
         cases hop : actOp with
         | copy =>
           simp only [hop] at hReluEq
@@ -790,32 +790,74 @@ private theorem validateStripNodeTask_sound
               Bool.not_true, Bool.or_self, Bool.and_self, Bool.false_eq_true,
               show ((1 : UInt32) == 0) = false from rfl, show ((0 : UInt32) == 1) = false from rfl,
               Bool.and_false, ↓reduceIte, bind, Except.bind]; exact hStep
-        | relu6 | clip _ _ | abs | sign | threshold _ | thresholdedRelu _ | clampMax _ | clampMin _ =>
-          simp [hop, expectedPwlLut?] at hExp
-      | some expPwl =>
+        | relu6 | clip _ _ | abs | sign | threshold _ | thresholdedRelu _ | clampMax _ | clampMin _
+        | generalLut _ _ _ =>
+          simp [hop, expectedLutConfig?, expectedPwlLut?] at hExp
+      | some cfg =>
+        rcases cfg with ⟨expTbl, expPreScale, expShift?⟩
         simp only [hExp] at hBody
         obtain ⟨_, hBits, hBody⟩ := ex_bind_sd hBody
         have hBits := guardOk_sd hBits; simp only [Bool.and_eq_true, beq_iff_eq] at hBits
         rcases hBits with ⟨hLut1, hRelu0⟩
-        obtain ⟨pwl, hLutTbl, hBody⟩ := ex_bind_sd hBody
-        obtain ⟨_, hPwlEq, hOne⟩ := ex_bind_sd hBody
-        have hPwlEq := beq_iff_eq.mp (guardOk_sd hPwlEq); subst hPwlEq
-        obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
-          validateDagOneSrc_sound hStripPos hInv.1 hSrcM hOne pwl.eval
-        have hFunEq : (fun ch oy col => pwl.eval (sliceTensor dims t outLo outHi hHiDim ch oy col)) =
-            sliceTensor dims outT outLo outHi hHiDim :=
-          funext fun ch => funext fun oy => funext fun col =>
-            pwlLut_eval_eq_op hOpV hExp (t ch ⟨outLo + oy.val, by have := oy.isLt; dsimp only at this; omega⟩ col)
-        rw [hFunEq] at hDstM
-        refine ⟨outT, st', hOutLoHi, hOutHiLe, hDimH, hEval, ?_, hDstV, hOuts', hDstM, hNormOut, hOutPres, hFrame⟩
-        unfold Machine.stepTask
-        rcases hClsNeOrView with hCls | hCls <;>
-        · simp only [hNodupB, hCls, hDwReg, hDwDec, hPgi, hNcReg, hKindDec, hWideDec,
-            hNcOk.1, hNcOk.2, hNtReg, hOcgDec, hOcg, hOpReg, hNoShDec, hNoSh, hReluDec,
-            hLutDec, hLut1, hRelu0, hScReg, hScDec, hSc, hLutTbl, bne_self_eq_false, beq_self_eq_true,
-            Bool.not_true, Bool.or_self, Bool.and_self, Bool.false_eq_true,
-            show ((1 : UInt32) == 0) = false from rfl, show ((0 : UInt32) == 1) = false from rfl,
-            Bool.false_and, ↓reduceIte, bind, Except.bind]; exact hStep
+        obtain ⟨_, hSc, hBody⟩ := ex_bind_sd hBody
+        have hSc := guardOk_sd hSc; simp only [Bool.and_eq_true, beq_iff_eq] at hSc
+        rcases hSc with ⟨hScEq, hScFin⟩
+        obtain ⟨tbl, hLutTbl, hBody⟩ := ex_bind_sd hBody
+        obtain ⟨_, hTblEq, hBodyAfterTbl⟩ := ex_bind_sd hBody
+        have hTblEq := beq_iff_eq.mp (guardOk_sd hTblEq); subst hTblEq
+        cases hSh : expShift? with
+        | none =>
+          simp only [hSh] at hBodyAfterTbl
+          obtain ⟨_, hNoSh, hOne⟩ := ex_bind_sd hBodyAfterTbl
+          have hNoSh := beq_iff_eq.mp (guardOk_sd hNoSh)
+          obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
+            validateDagOneSrc_sound hStripPos hInv.1 hSrcM hOne (tbl.eval expPreScale none)
+          have hFunEq : (fun ch oy col => tbl.eval expPreScale none (sliceTensor dims t outLo outHi hHiDim ch oy col)) =
+              sliceTensor dims outT outLo outHi hHiDim :=
+            funext fun ch => funext fun oy => funext fun col =>
+              lutTable_eval_eq_op hOpV (hSh ▸ hExp)
+                (t ch ⟨outLo + oy.val, by have := oy.isLt; dsimp only at this; omega⟩ col)
+          rw [hFunEq] at hDstM
+          refine ⟨outT, st', hOutLoHi, hOutHiLe, hDimH, hEval, ?_, hDstV, hOuts', hDstM, hNormOut, hOutPres, hFrame⟩
+          unfold Machine.stepTask
+          rcases hClsNeOrView with hCls | hCls <;>
+          · simp only [hNodupB, hCls, hDwReg, hDwDec, hPgi, hNcReg, hKindDec, hWideDec,
+              hNcOk.1, hNcOk.2, hNtReg, hOcgDec, hOcg, hOpReg, hNoShDec, hNoSh, hReluDec,
+              hLutDec, hLut1, hRelu0, hScReg, hScDec, hScEq, hScFin, hLutTbl, bne_self_eq_false,
+              beq_self_eq_true, Bool.not_true, Bool.or_self, Bool.and_self, Bool.false_eq_true,
+              show ((1 : UInt32) == 0) = false from rfl, show ((0 : UInt32) == 1) = false from rfl,
+              Bool.false_and, ↓reduceIte, bind, Except.bind]; exact hStep
+        | some expShift =>
+          simp only [hSh] at hBodyAfterTbl
+          obtain ⟨_, hNoSh, hBodyAfterTbl⟩ := ex_bind_sd hBodyAfterTbl
+          have hNoSh := beq_iff_eq.mp (guardOk_sd hNoSh)
+          obtain ⟨_, hSeReg, hBodyAfterTbl⟩ := ex_bind_sd hBodyAfterTbl
+          obtain ⟨_, hSeDec, hBodyAfterTbl⟩ := ex_bind_sd hBodyAfterTbl
+          obtain ⟨_, hSe1, hBodyAfterTbl⟩ := ex_bind_sd hBodyAfterTbl
+          have hSe1 := beq_iff_eq.mp (guardOk_sd hSe1)
+          obtain ⟨_, hSbReg, hBodyAfterTbl⟩ := ex_bind_sd hBodyAfterTbl
+          obtain ⟨_, hSbDec, hBodyAfterTbl⟩ := ex_bind_sd hBodyAfterTbl
+          obtain ⟨_, hSb, hOne⟩ := ex_bind_sd hBodyAfterTbl
+          have hSb := guardOk_sd hSb; simp only [Bool.and_eq_true, beq_iff_eq] at hSb
+          rcases hSb with ⟨hSbEq, hSbFin⟩
+          obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
+            validateDagOneSrc_sound hStripPos hInv.1 hSrcM hOne (tbl.eval expPreScale (some expShift))
+          have hFunEq : (fun ch oy col => tbl.eval expPreScale (some expShift) (sliceTensor dims t outLo outHi hHiDim ch oy col)) =
+              sliceTensor dims outT outLo outHi hHiDim :=
+            funext fun ch => funext fun oy => funext fun col =>
+              lutTable_eval_eq_op hOpV (hSh ▸ hExp)
+                (t ch ⟨outLo + oy.val, by have := oy.isLt; dsimp only at this; omega⟩ col)
+          rw [hFunEq] at hDstM
+          refine ⟨outT, st', hOutLoHi, hOutHiLe, hDimH, hEval, ?_, hDstV, hOuts', hDstM, hNormOut, hOutPres, hFrame⟩
+          unfold Machine.stepTask
+          rcases hClsNeOrView with hCls | hCls <;>
+          · simp only [hNodupB, hCls, hDwReg, hDwDec, hPgi, hNcReg, hKindDec, hWideDec,
+              hNcOk.1, hNcOk.2, hNtReg, hOcgDec, hOcg, hOpReg, hNoShDec, hNoSh, hReluDec,
+              hLutDec, hLut1, hRelu0, hScReg, hScDec, hScEq, hScFin, hLutTbl, hSeReg, hSeDec, hSe1,
+              hSbReg, hSbDec, hSbEq, hSbFin, bne_self_eq_false, beq_self_eq_true, Bool.not_true,
+              Bool.or_self, Bool.and_self, Bool.false_eq_true,
+              show ((1 : UInt32) == 0) = false from rfl, show ((0 : UInt32) == 1) = false from rfl,
+              Bool.false_and, ↓reduceIte, bind, Except.bind]; exact hStep
   | binary xId zId outId xDims zDims outDims binOp rev =>
     rcases hNdV with ⟨hc0, hh0, hw0, _, _, _, houtEq, hbx, hbz⟩
     obtain ⟨_, hSpat, hBody1⟩ := ex_bind_sd hBody
@@ -872,7 +914,10 @@ private theorem validateStripNodeTask_sound
     simp only [hNodupB, hCls, hPeComReg, hModeDec, hModeEq,
       Bool.not_true, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte, bind, Except.bind]; exact hStep
   | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
-    rcases hNdV with ⟨hc0, hh0, hw0, _, _, _, _, _, _, _, _, _, _, _, _, _, hDwC, _, _, _, _, hActV⟩
+    rcases hNdV with ⟨hc0, hh0, hw0, _, _, _, _, _, _, _, _, _, _, _, _, _, hDwC, _, _, _, _, hActV, hEffSome⟩
+    cases hEff : effectiveConvBias? outDims.c bias? act with
+    | none => simp [hEff] at hEffSome
+    | some effBias? =>
     obtain ⟨_, hSpat, hBody1⟩ := ex_bind_sd hBody
     have hSpat := guardOk_sd hSpat; simp only [Bool.and_eq_true, beq_iff_eq] at hSpat
     rcases hSpat with ⟨⟨⟨⟨⟨hInH, hInW⟩, hOutH⟩, hOutW⟩, rfl⟩, rfl⟩
@@ -910,7 +955,7 @@ private theorem validateStripNodeTask_sound
     obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
       validateDagNeConv_sound (inDims := { inDims with h := inHi - inLo })
         (outDims := { outDims with h := outHi - outLo })
-        hOutStripPos (Or.inl rfl) (Or.inl rfl) hDwCS hActV hInv.1 hSrcM hConv'
+        hOutStripPos (Or.inl rfl) (Or.inl rfl) hDwCS hActV hEff hInv.1 hSrcM hConv'
     let cinW := if isDw then 1 else inDims.c
     let taps := kh * kw
     let readGlobal (c y x : Nat) : UInt16 :=
@@ -920,7 +965,7 @@ private theorem validateStripNodeTask_sound
     let weightAt (oc ci tp : Nat) : UInt16 :=
       weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
     let biasAt (oc : Nat) : UInt16 :=
-      match (generalizing := false) bias? with
+      match (generalizing := false) effBias? with
       | none => 0x0000
       | some b => b.getD oc 0x0000
     let outT : Tensor UInt16 outDims := fun ch r col =>
@@ -928,7 +973,7 @@ private theorem validateStripNodeTask_sound
         readGlobal weightAt biasAt ch.val r.val col.val)
     have hEval : evalDagNode vEnv (.neConv inId outId inDims outDims kh kw 1 1 pt pl isDw weights bias? act) =
         some ((outId, ⟨outDims, outT⟩) :: vEnv) := by
-      simp only [evalDagNode, htLookup, ↓reduceDIte]; rfl
+      simp only [evalDagNode, htLookup, hEff, ↓reduceDIte]; rfl
     rcases hDstM with ⟨dstBuf, hReadDst, hDstElem⟩
     have hDstM' : RegionMatches st' dst { outDims with h := outHi - outLo }
         (sliceTensor outDims outT outLo outHi hOutHiDim) :=
@@ -1297,7 +1342,9 @@ private theorem validateStripLoop_sound
                 | some dv =>
                   rcases dv with ⟨d, tv⟩; simp only [hl] at h1
                   split at h1
-                  · cases h1; exact ⟨_, rfl⟩
+                  · split at h1
+                    · cases h1; exact ⟨_, rfl⟩
+                    · cases h1
                   · cases h1
               | pePool inId outId inD oD kh kw sy sx pt pl kind =>
                 unfold evalDagNode at h1
@@ -2014,7 +2061,11 @@ private theorem evalDagNodes_preserves_lookup_sd :
           unfold evalDagNode at h1
           cases hlu : lookupDagVal vE inId with
           | none => simp [hlu] at h1
-          | some dv => rcases dv with ⟨d, tv⟩; simp only [hlu] at h1; split at h1 <;> first | (cases h1; exact ⟨_, rfl⟩) | cases h1
+          | some dv =>
+            rcases dv with ⟨d, tv⟩; simp only [hlu] at h1
+            split at h1
+            · split at h1 <;> first | (cases h1; exact ⟨_, rfl⟩) | cases h1
+            · cases h1
         | pePool inId outId inD outD kh kw sy sx pt pl kind =>
           unfold evalDagNode at h1
           cases hlu : lookupDagVal vE inId with
@@ -3288,11 +3339,8 @@ theorem e2e_core_to_hwx_strip_concurrent_sound : Vane.Spec.S_e2e_core_to_hwx_str
     evalGraph_dce coreFp16Sem g0 hwf0 env [yCore] hEval0
   let g1 := viewSimplify g_dce fuel
   have hvs := evalGraph_viewSimplify coreFp16Sem coreFp16Sem_viewLaw fuel
-  have hwf1 : WellFormed g1 := hvs.1 g_dce hwf_dce
-  have hev1 : evalGraphOutputs coreFp16Sem g1 env = some [yCore] :=
-    hvs.2 g_dce hwf_dce env [yCore] hev_dce
   have hev2 : evalGraphOutputs coreFp16Sem g2 env = some [yCore] :=
-    s_fuseSiluCore_unfolded coreFp16Sem coreFp16Sem_siluLaw g1 hwf1 env [yCore] hev1
+    hvs.2 g_dce hwf_dce env [yCore] hev_dce
   cases hDon : aneProg.donations.isEmpty with
   | true =>
     obtain ⟨hDag, hDim, hLow⟩ := lowerCoreToAne_sound g2 opts aneProg hCore hLower hDon
@@ -3325,7 +3373,7 @@ theorem s_e2e_core_to_hwx_strip_concurrent_unfolded :
       (stripMode : StripMode) (allowW : Bool)
       (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram),
       WellFormed g0 →
-      let g2 := fuseSiluCore (viewSimplify (dce g0) fuel)
+      let g2 := viewSimplify (dce g0) fuel
       (hCore : CoreDagGraph g2) →
       lowerCoreToAne g2 opts = .ok aneProg →
       compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm) →
@@ -3407,17 +3455,13 @@ private theorem e2e_strict_core_pipeline
     {g0 : SSAGraph CoreOp} {fuel : Nat} {env : Env UInt16} {ysCore : List (TensorVal UInt16)}
     (hwf0 : WellFormed g0)
     (hEval0 : evalGraphOutputs coreFp16Sem g0 env = some ysCore) :
-    evalGraphOutputs coreFp16Sem (fuseSiluCore (viewSimplify (dce g0) fuel)) env = some ysCore := by
+    evalGraphOutputs coreFp16Sem (viewSimplify (dce g0) fuel) env = some ysCore := by
   let g_dce := dce g0
   have hwf_dce : WellFormed g_dce := wellFormed_dce g0 hwf0
   have hev_dce : evalGraphOutputs coreFp16Sem g_dce env = some ysCore :=
     evalGraph_dce coreFp16Sem g0 hwf0 env ysCore hEval0
-  let g1 := viewSimplify g_dce fuel
   have hvs := evalGraph_viewSimplify coreFp16Sem coreFp16Sem_viewLaw fuel
-  have hwf1 : WellFormed g1 := hvs.1 g_dce hwf_dce
-  have hev1 : evalGraphOutputs coreFp16Sem g1 env = some ysCore :=
-    hvs.2 g_dce hwf_dce env ysCore hev_dce
-  exact s_fuseSiluCore_unfolded coreFp16Sem coreFp16Sem_siluLaw g1 hwf1 env ysCore hev1
+  exact hvs.2 g_dce hwf_dce env ysCore hev_dce
 
 private theorem e2e_strict_map_outputs
     {g2 : SSAGraph CoreOp} {aneProg : AneProgram}
@@ -3524,7 +3568,7 @@ private theorem e2e_strict_verified_concurrent_aux
     (stripMode : StripMode) (allowW : Bool)
     (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram)
     (hwf0 : WellFormed g0) (hStrict : opts.strictVerified = true)
-    (hg2 : g2 = fuseSiluCore (viewSimplify (dce g0) fuel))
+    (hg2 : g2 = viewSimplify (dce g0) fuel)
     (hLower : lowerCoreToAne g2 opts = .ok aneProg)
     (hComp : compileAneProgram aneProg stripMode allowW true = .ok (aneOut, cm)) :
     ∃ (hCore : MultiCoreDagGraph g2) (summary : TaskVerifySummary)
@@ -3584,7 +3628,7 @@ private theorem e2e_strict_verified_concurrent_aux
     NO `stripAxis` hypothesis, and NO task-count hypothesis. -/
 theorem e2e_strict_verified_concurrent_sound : Vane.Spec.S_e2e_strict_verified_concurrent :=
   fun g0 fuel opts stripMode allowW aneProg aneOut cm hwf0 hStrict hLower hComp =>
-    e2e_strict_verified_concurrent_aux g0 (fuseSiluCore (viewSimplify (dce g0) fuel)) fuel
+    e2e_strict_verified_concurrent_aux g0 (viewSimplify (dce g0) fuel) fuel
       opts stripMode allowW aneProg aneOut cm hwf0 hStrict rfl hLower hComp
 
 /-- Unfolded monomorphic form of `e2e_strict_verified_concurrent_sound`
@@ -3595,7 +3639,7 @@ theorem s_e2e_strict_verified_concurrent_unfolded :
       (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram),
       WellFormed g0 →
       opts.strictVerified = true →
-      let g2 := fuseSiluCore (viewSimplify (dce g0) fuel)
+      let g2 := viewSimplify (dce g0) fuel
       lowerCoreToAne g2 opts = .ok aneProg →
       compileAneProgram aneProg stripMode allowW true = .ok (aneOut, cm) →
       ∃ (hCore : MultiCoreDagGraph g2) (summary : TaskVerifySummary)

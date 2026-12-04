@@ -512,7 +512,7 @@ private theorem stepNeConv_eq_decode_and_micro
           let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
           let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
           let st' ← st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
-            some (neConvPostOp kern.relu kern.pwl?
+            some (neConvPostOp kern.relu kern.lut? kern.neScale
               (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
           pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }) = .ok st' := by
       cases hs2 : ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
@@ -570,7 +570,7 @@ private theorem stepNeConv_eq_decode_and_micro
           let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
           let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
           let st' ← st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
-            some (neConvPostOp kern.relu kern.pwl?
+            some (neConvPostOp kern.relu kern.lut? kern.neScale
               (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
           pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }) = .ok st' := by
       cases hwdw : ws.find? (fun w : DecodedWrite => w.byteAddr == regDwGroups) with
@@ -735,13 +735,13 @@ private theorem stepNeConv_eq_decode_and_micro
       hAllFalse, Bool.false_eq_true, ↓reduceIte, BEq.refl]
     have hOutValEq : ∀ oc < cout, ∀ oy < hout, ∀ ox < wout,
         (if oc < cout ∧ oy < hout ∧ ox < wout then
-          some (neConvPostOp kern.relu kern.pwl?
+          some (neConvPostOp kern.relu kern.lut? kern.neScale
             (evalNeConvPixel hin win (if isDw then 1 else cin) kh kw sy sx pt pl isDw
               (fun ch y x => (if ch < cin ∧ y < hin ∧ x < win then srcBuf.getD (src.port.offset ch y x / 2) none else none).getD 0x0000)
               (fun oc ci tp => kern.weights.getD ((oc * (if isDw then 1 else cin) + ci) * (kh * kw) + tp) 0x0000)
               (fun oc => kern.bias.getD oc 0x0000) oc oy ox))
          else none) =
-        some (neConvPostOp kern.relu kern.pwl?
+        some (neConvPostOp kern.relu kern.lut? kern.neScale
           (evalNeConvPixel hin win (if isDw then 1 else cin) kh kw sy sx pt pl isDw
             (fun ch y x => (srcBuf.getD (src.port.offset ch y x / 2) none).getD 0x0000)
             (fun oc ci tp => kern.weights.getD ((oc * (if isDw then 1 else cin) + ci) * (kh * kw) + tp) 0x0000)
@@ -782,7 +782,7 @@ private theorem stepNeConv_eq_decode_and_micro
       have hNeL2 : dst.target ≠ .l2 := by rw [hDt]; intro hc; cases hc
       let vOut : Nat → Nat → Nat → Option UInt16 := fun oc oy ox =>
         if oc < cout ∧ oy < hout ∧ ox < wout then
-          some (neConvPostOp kern.relu kern.pwl?
+          some (neConvPostOp kern.relu kern.lut? kern.neScale
             (evalNeConvPixel hin win (if isDw then 1 else cin) kh kw sy sx pt pl isDw
               (fun ch y x => (if ch < cin ∧ y < hin ∧ x < win then srcBuf.getD (src.port.offset ch y x / 2) none else none).getD 0x0000)
               (fun oc ci tp => kern.weights.getD ((oc * (if isDw then 1 else cin) + ci) * (kh * kw) + tp) 0x0000)
@@ -1233,21 +1233,35 @@ private theorem stepTask_eq_decode_and_micro
       if (← decodeFieldChecked neTileLayout (← reg task.writes regNeTile "neTile") "ocg") != 0 then
         unsupported "NE activation neTile ocg != 0"
       let neOp ← reg task.writes regNeOp "neOp"
-      if (← decodeFieldChecked neActOpLayout neOp "noShift") != 1 then
-        unsupported "NE activation with input shift enabled"
+      let noShift ← decodeFieldChecked neActOpLayout neOp "noShift"
       let relu ← decodeFieldChecked neActOpLayout neOp "relu"
       let lut ← decodeFieldChecked neActOpLayout neOp "lut"
       if relu == 1 && lut == 1 then
         unsupported "NE activation with both relu and lut enabled"
-      if (← decodeFieldChecked neScaleLayout (← reg task.writes regNeScale "neScale") "val") != fp16OneBits then
-        unsupported "NE activation pre-LUT scale != 1.0"
+      let neScaleVal ← decodeFieldChecked neScaleLayout (← reg task.writes regNeScale "neScale") "val"
       if lut == 0 && relu == 0 then
+        if noShift != 1 then unsupported "non-LUT NE activation with input shift enabled"
+        if neScaleVal != fp16OneBits then unsupported "NE activation pre-LUT scale != 1.0"
         stepOneSrc info task.writes neActRegs true neNorm st
       else if lut == 0 && relu == 1 then
+        if noShift != 1 then unsupported "NE relu activation with input shift enabled"
+        if neScaleVal != fp16OneBits then unsupported "NE activation pre-LUT scale != 1.0"
         stepOneSrc info task.writes neActRegs true neRelu st
       else if lut == 1 && relu == 0 then
-        let pwl ← decodeLutTableAt hwx info task.writes taskId (taskId + 1 == totalTasks)
-        stepOneSrc info task.writes neActLutRegs true pwl.eval st
+        let preScale := neScaleVal.toUInt16
+        if !neIsFiniteNorm preScale then
+          unsupported s!"NE LUT pre-LUT scale {toHex preScale.toNat} is not finite normalized fp16"
+        let tbl ← decodeLutTableAt hwx info task.writes taskId (taskId + 1 == totalTasks)
+        if noShift == 1 then
+          stepOneSrc info task.writes neActLutRegs true (tbl.eval preScale none) st
+        else
+          if (← decodeFieldChecked neActShiftEnLayout (← reg task.writes regNeActShiftEn "neActShiftEn") "enable") != 1 then
+            unsupported "NE LUT input shift enabled without neActShiftEn = 1"
+          let shiftVal ← decodeFieldChecked scalarBiasLayout (← reg task.writes regScalarBias "scalarBias") "val"
+          let shiftBits := shiftVal.toUInt16
+          if !neIsFiniteNorm shiftBits then
+            unsupported s!"NE LUT input shift {toHex shiftBits.toNat} is not finite normalized fp16"
+          stepOneSrc info task.writes neActLutShiftRegs true (tbl.eval preScale (some shiftBits)) st
       else
         unsupported "NE activation neOp mode") = .ok st'),
       ∃ op, (do
@@ -1260,21 +1274,35 @@ private theorem stepTask_eq_decode_and_micro
         if (← decodeFieldChecked neTileLayout (← reg task.writes regNeTile "neTile") "ocg") != 0 then
           unsupported "NE activation neTile ocg != 0"
         let neOp ← reg task.writes regNeOp "neOp"
-        if (← decodeFieldChecked neActOpLayout neOp "noShift") != 1 then
-          unsupported "NE activation with input shift enabled"
+        let noShift ← decodeFieldChecked neActOpLayout neOp "noShift"
         let relu ← decodeFieldChecked neActOpLayout neOp "relu"
         let lut ← decodeFieldChecked neActOpLayout neOp "lut"
         if relu == 1 && lut == 1 then
           unsupported "NE activation with both relu and lut enabled"
-        if (← decodeFieldChecked neScaleLayout (← reg task.writes regNeScale "neScale") "val") != fp16OneBits then
-          unsupported "NE activation pre-LUT scale != 1.0"
+        let neScaleVal ← decodeFieldChecked neScaleLayout (← reg task.writes regNeScale "neScale") "val"
         if lut == 0 && relu == 0 then
+          if noShift != 1 then unsupported "non-LUT NE activation with input shift enabled"
+          if neScaleVal != fp16OneBits then unsupported "NE activation pre-LUT scale != 1.0"
           decodeOneSrcOp info task.writes neActRegs true neNorm
         else if lut == 0 && relu == 1 then
+          if noShift != 1 then unsupported "NE relu activation with input shift enabled"
+          if neScaleVal != fp16OneBits then unsupported "NE activation pre-LUT scale != 1.0"
           decodeOneSrcOp info task.writes neActRegs true neRelu
         else if lut == 1 && relu == 0 then
-          let pwl ← decodeLutTableAt hwx info task.writes taskId (taskId + 1 == totalTasks)
-          decodeOneSrcOp info task.writes neActLutRegs true pwl.eval
+          let preScale := neScaleVal.toUInt16
+          if !neIsFiniteNorm preScale then
+            unsupported s!"NE LUT pre-LUT scale {toHex preScale.toNat} is not finite normalized fp16"
+          let tbl ← decodeLutTableAt hwx info task.writes taskId (taskId + 1 == totalTasks)
+          if noShift == 1 then
+            decodeOneSrcOp info task.writes neActLutRegs true (tbl.eval preScale none)
+          else
+            if (← decodeFieldChecked neActShiftEnLayout (← reg task.writes regNeActShiftEn "neActShiftEn") "enable") != 1 then
+              unsupported "NE LUT input shift enabled without neActShiftEn = 1"
+            let shiftVal ← decodeFieldChecked scalarBiasLayout (← reg task.writes regScalarBias "scalarBias") "val"
+            let shiftBits := shiftVal.toUInt16
+            if !neIsFiniteNorm shiftBits then
+              unsupported s!"NE LUT input shift {toHex shiftBits.toNat} is not finite normalized fp16"
+            decodeOneSrcOp info task.writes neActLutShiftRegs true (tbl.eval preScale (some shiftBits))
         else
           unsupported "NE activation neOp mode") = .ok op ∧ DecodedTaskOpWf op ∧
         ∀ (ops : Array DecodedTaskOp) (t : Nat) (mst : MicroProgState),
@@ -1294,13 +1322,11 @@ private theorem stepTask_eq_decode_and_micro
     have ⟨h2, hS⟩ := ex_ite_err hS
     obtain ⟨neOp, hNO, hS⟩ := ex_bind_mf hS
     obtain ⟨ns, hNs, hS⟩ := ex_bind_mf hS
-    have ⟨h3, hS⟩ := ex_ite_err hS
     obtain ⟨relu, hRelu, hS⟩ := ex_bind_mf hS
     obtain ⟨lut, hLut, hS⟩ := ex_bind_mf hS
     have ⟨h4, hS⟩ := ex_ite_err hS
     obtain ⟨wSc, hSc, hS⟩ := ex_bind_mf hS
     obtain ⟨scv, hScv, hS⟩ := ex_bind_mf hS
-    have ⟨h5, hS⟩ := ex_ite_err hS
     rw [hDw]; dsimp only [bind, Except.bind]; rw [hPgi]; dsimp only [bind, Except.bind]
     simp only [h1, Bool.false_eq_true, ↓reduceIte]
     rw [hNC]; dsimp only [bind, Except.bind]; rw [hKind]; dsimp only [bind, Except.bind]
@@ -1309,22 +1335,44 @@ private theorem stepTask_eq_decode_and_micro
     rw [hNT]; dsimp only [bind, Except.bind]; rw [hOcg]; dsimp only [bind, Except.bind]
     simp only [h2, Bool.false_eq_true, ↓reduceIte]
     rw [hNO]; dsimp only [bind, Except.bind]; rw [hNs]; dsimp only [bind, Except.bind]
-    simp only [h3, Bool.false_eq_true, ↓reduceIte]
     rw [hRelu]; dsimp only [bind, Except.bind]; rw [hLut]; dsimp only [bind, Except.bind]
     simp only [h4, Bool.false_eq_true, ↓reduceIte]
     rw [hSc]; dsimp only [bind, Except.bind]; rw [hScv]; dsimp only [bind, Except.bind]
-    simp only [h5, Bool.false_eq_true, ↓reduceIte]
     split at hS
-    · rename_i h6; simp only [h6, ↓reduceIte]; exact stepOneSrc_eq_decode_and_micro hS
+    · rename_i h6; simp only [h6, ↓reduceIte]
+      have ⟨h6a, hS⟩ := ex_ite_err hS
+      have ⟨h6b, hS⟩ := ex_ite_err hS
+      simp only [h6a, h6b, Bool.false_eq_true, ↓reduceIte]
+      exact stepOneSrc_eq_decode_and_micro hS
     · rename_i h6; simp only [h6]
       split at hS
-      · rename_i h7; simp only [h7, ↓reduceIte]; exact stepOneSrc_eq_decode_and_micro hS
+      · rename_i h7; simp only [h7, ↓reduceIte]
+        have ⟨h7a, hS⟩ := ex_ite_err hS
+        have ⟨h7b, hS⟩ := ex_ite_err hS
+        simp only [h7a, h7b, Bool.false_eq_true, ↓reduceIte]
+        exact stepOneSrc_eq_decode_and_micro hS
       · rename_i h7; simp only [h7]
         split at hS
         · rename_i h8; simp only [h8, ↓reduceIte]
-          obtain ⟨pwl, hPwl, hS⟩ := ex_bind_mf hS
-          rw [hPwl]; dsimp only [bind, Except.bind]
-          exact stepOneSrc_eq_decode_and_micro hS
+          have ⟨h8a, hS⟩ := ex_ite_err hS
+          simp only [h8a, Bool.false_eq_true, ↓reduceIte]
+          obtain ⟨tbl, hTbl, hS⟩ := ex_bind_mf hS
+          rw [hTbl]; dsimp only [bind, Except.bind]
+          split at hS
+          · rename_i hNs1; simp only [hNs1, ↓reduceIte]
+            exact stepOneSrc_eq_decode_and_micro hS
+          · rename_i hNs1; simp only [hNs1]
+            obtain ⟨wEn, hEn, hS⟩ := ex_bind_mf hS
+            obtain ⟨enV, hEnV, hS⟩ := ex_bind_mf hS
+            have ⟨hEn1, hS⟩ := ex_ite_err hS
+            obtain ⟨wSb, hSb, hS⟩ := ex_bind_mf hS
+            obtain ⟨sbV, hSbV, hS⟩ := ex_bind_mf hS
+            have ⟨hSbFin, hS⟩ := ex_ite_err hS
+            rw [hEn]; dsimp only [bind, Except.bind]; rw [hEnV]; dsimp only [bind, Except.bind]
+            simp only [hEn1, Bool.false_eq_true, ↓reduceIte]
+            rw [hSb]; dsimp only [bind, Except.bind]; rw [hSbV]; dsimp only [bind, Except.bind]
+            simp only [hSbFin, Bool.false_eq_true, ↓reduceIte]
+            exact stepOneSrc_eq_decode_and_micro hS
         · cases hS
   cases hCl : classifyTask task <;> rw [hCl] at hStep <;> dsimp only at hStep ⊢
   · exact stepNeConv_eq_decode_and_micro hStep

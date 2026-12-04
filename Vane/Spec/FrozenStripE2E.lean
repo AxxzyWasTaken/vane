@@ -51,7 +51,7 @@ def S_e2e_core_to_hwx_strip_concurrent : Prop :=
     (stripMode : StripMode) (allowW : Bool)
     (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram),
     WellFormed g0 →
-    let g2 := fuseSiluCore (viewSimplify (dce g0) fuel)
+    let g2 := viewSimplify (dce g0) fuel
     (hCore : CoreDagGraph g2) →
     lowerCoreToAne g2 opts = .ok aneProg →
     compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm) →
@@ -91,7 +91,7 @@ def S_e2e_strict_verified_concurrent : Prop :=
     (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram),
     WellFormed g0 →
     opts.strictVerified = true →
-    let g2 := fuseSiluCore (viewSimplify (dce g0) fuel)
+    let g2 := viewSimplify (dce g0) fuel
     lowerCoreToAne g2 opts = .ok aneProg →
     compileAneProgram aneProg stripMode allowW true = .ok (aneOut, cm) →
     ∃ (hCore : MultiCoreDagGraph g2) (summary : TaskVerifySummary)

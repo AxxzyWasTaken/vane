@@ -217,14 +217,21 @@ def evalCoreConvVal (kh kw sy sx : Nat) (pads : Array Nat) (groups : Nat)
             let weightAt (oc ci tp : Nat) : UInt16 :=
               let idx := (oc * cinW + ci) * (kh * kw) + tp
               if hi : idx < shapeProd w.shape then w.data ⟨idx, hi⟩ else 0x0000
-            let biasAt (oc : Nat) : UInt16 :=
-              match b? with
-              | none => 0x0000
-              | some b => if hi : oc < shapeProd b.shape then b.data ⟨oc, hi⟩ else 0x0000
-            let outT : Tensor UInt16 outD := fun ch r col =>
-              actDesc.eval (evalNeConvPixel inD.h inD.w cinW kh kw sy sx pt pl isDw
-                readIn weightAt biasAt ch.val r.val col.val)
-            some [tensorToTensorVal outD outT]
+            let bWords? : Option (Array UInt16) :=
+              b?.map fun b =>
+                Array.ofFn (n := outD.c) fun i =>
+                  if hi : i.val < shapeProd b.shape then b.data ⟨i.val, hi⟩ else 0x0000
+            match effectiveConvBias? outD.c bWords? actDesc with
+            | none => none
+            | some effBias? =>
+              let biasAt (oc : Nat) : UInt16 :=
+                match effBias? with
+                | none => 0x0000
+                | some b => b.getD oc 0x0000
+              let outT : Tensor UInt16 outD := fun ch r col =>
+                actDesc.eval (evalNeConvPixel inD.h inD.w cinW kh kw sy sx pt pl isDw
+                  readIn weightAt biasAt ch.val r.val col.val)
+              some [tensorToTensorVal outD outT]
           else none
         else none
       | none => none
@@ -357,7 +364,10 @@ private theorem evalCoreConvVal_len (kh kw sy sx : Nat) (pads : Array Nat) (grou
     · split at h
       · split at h
         · split at h
-          · cases h; rfl
+          · dsimp only at h
+            split at h
+            · cases h
+            · cases h; rfl
           · cases h
         · cases h
       · cases h
@@ -514,14 +524,18 @@ def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv
                       if wShape != [outDims.c, cinW, kh, kw] then none
                       else match bId? with
                         | none =>
-                          some (some (.neConv xId outId inDims outDims kh kw sh sw pt pl isDw
-                            wWords none actDesc), (outId, outDims) :: env, cEnv)
+                          if (effectiveConvBias? outDims.c none actDesc).isSome then
+                            some (some (.neConv xId outId inDims outDims kh kw sh sw pt pl isDw
+                              wWords none actDesc), (outId, outDims) :: env, cEnv)
+                          else none
                         | some bId =>
                           match lookupCoreConst cEnv bId with
                           | some (bShape, bWords) =>
                             if bShape != [outDims.c] then none
-                            else some (some (.neConv xId outId inDims outDims kh kw sh sw pt pl isDw
-                              wWords (some bWords) actDesc), (outId, outDims) :: env, cEnv)
+                            else if (effectiveConvBias? outDims.c (some bWords) actDesc).isSome then
+                              some (some (.neConv xId outId inDims outDims kh kw sh sw pt pl isDw
+                                wWords (some bWords) actDesc), (outId, outDims) :: env, cEnv)
+                            else none
                           | none => none
                   | _, _ => none
             | .pool kind kh kw sh sw pad excl =>

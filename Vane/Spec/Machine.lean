@@ -483,181 +483,9 @@ def neRelu (u : UInt16) : UInt16 :=
   let x := neNorm u
   if (x &&& 0x8000) != 0 then 0x0000 else x
 
-/-- Exact piecewise-linear 128-byte NE LUT (`k = 0x40`, `mode ∈ {0x0001, 0x0021}`,
-    `li = ri = 0`, `ls ∈ {0, +1, -1}`, `rs ∈ {0, +1}`, constant sample table `y[0..32] = f0`). -/
-structure PwlLut where
-  lo : UInt16
-  hi : UInt16
-  outLo : UInt16
-  outHi : UInt16
-  f0 : UInt16
-  ls : UInt16
-  rs : UInt16
-  mode : UInt16
-  deriving Repr, DecidableEq
-
-/-- Bit-exact evaluation of an exact PWL NE LUT on an fp16 input word. -/
-def PwlLut.eval (t : PwlLut) (u : UInt16) : UInt16 :=
-  let x0 := neNorm u
-  let x := if t.mode == 0x0021 then x0 &&& 0x7fff else x0
-  if f16Ord x ≤ f16Ord t.lo then t.outLo
-  else if f16Ord x ≥ f16Ord t.hi then t.outHi
-  else if x == 0x0000 then t.f0
-  else
-    let slope := if (x &&& 0x8000) != 0 then t.ls else t.rs
-    if slope == 0x0000 then 0x0000
-    else if slope == 0x3c00 then x
-    else x ^^^ 0x8000
-
-/-- Decode and validate a 128-byte exact PWL LUT from `__KERN_0` at `lutOff`. -/
-def decodePwlLut (kBytes : ByteArray) (lutOff : Nat) : Except String PwlLut := do
-  if lutOff + 128 > kBytes.size then
-    .error s!"LUT: range [{lutOff}, {lutOff + 128}) exceeds __KERN_0 size {kBytes.size}"
-  let rd (i : Nat) : Except String UInt16 := readU16LE kBytes (lutOff + 2 * i)
-  let lo ← rd 0
-  let hi ← rd 1
-  let outLo ← rd 2
-  let outHi ← rd 3
-  let f0 ← rd 4
-  let ls ← rd 37
-  let li ← rd 38
-  let rs ← rd 39
-  let ri ← rd 40
-  let k ← rd 41
-  let mode ← rd 42
-  if k != 0x0040 then
-    unsupported s!"LUT scale k = {toHex k.toNat} (only exact PWL k = 0x40 is modelled)"
-  if mode != 0x0001 && mode != 0x0021 then
-    unsupported s!"LUT mode = {toHex mode.toNat} (only exact PWL modes 0x0001 and 0x0021 are modelled)"
-  if li != 0 || ri != 0 then
-    unsupported s!"LUT intercepts li = {toHex li.toNat}, ri = {toHex ri.toNat} (only zero intercepts are modelled)"
-  if ls != 0x0000 && ls != 0x3c00 && ls != 0xbc00 then
-    unsupported s!"LUT left slope ls = {toHex ls.toNat} (only 0, +1, -1 are modelled)"
-  if rs != 0x0000 && rs != 0x3c00 then
-    unsupported s!"LUT right slope rs = {toHex rs.toNat} (only 0, +1 are modelled)"
-  for i in [5 : 37] do
-    let y ← rd i
-    if y != f0 then
-      unsupported s!"LUT sample word {i} ({toHex y.toNat}) differs from f0 ({toHex f0.toNat})"
-  for i in [43 : 64] do
-    let r ← rd i
-    if r != 0 then
-      .error s!"LUT reserved word {i} is non-zero ({toHex r.toNat})"
-  if neNorm lo != lo || neNorm hi != hi || neNorm outLo != outLo || neNorm outHi != outHi ||
-      neNorm f0 != f0 then
-    unsupported "LUT boundary/output words must be normalized fp16 values"
-  if f16Ord lo > f16Ord hi then
-    .error s!"LUT lo ({toHex lo.toNat}) > hi ({toHex hi.toNat})"
-  if lo == hi && outLo != outHi then
-    .error s!"LUT lo == hi ({toHex lo.toNat}) with outLo ({toHex outLo.toNat}) != outHi ({toHex outHi.toNat})"
-  pure { lo := lo, hi := hi, outLo := outLo, outHi := outHi, f0 := f0, ls := ls, rs := rs, mode := mode }
-
-/-- Every register a single-task non-LUT standalone NE activation task may write. -/
-def neActRegs : List Nat := [
-  regWin, regHin, regCin, regWout, regHout, regCout, regBatchN, regDwGroups, regTH,
-  regNeCommon, regNeTile, regTargetCfg,
-  regSrc1Cfg, regSrc2Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
-  regSrc1RowBytesA, regSrc1RowBytesB,
-  regResCfg, regResBase, regResChanStride, regResRowStride, regResRowBytesA, regResRowBytesB,
-  regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi,
-  regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1Fmt,
-  regResDep, regResBaseLo, regResBaseHi, regResDmaRowStride, regResDmaPlaneStride, regResFmt,
-  regNeOp, regNeScale, regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-
-/-- Every register a single-task LUT standalone NE activation task may write. -/
-def neActLutRegs : List Nat :=
-  neActRegs ++ [regNeCfg, regLutCfg, regLutSize, regLutBaseLo, regLutBaseHi]
-
-/-- Decode and validate the 128-byte `__KERN_0` LUT descriptor and table for a standalone NE
-    activation task. -/
-def decodeLutTable (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWrite) :
-    Except String PwlLut := do
-  if (← reg ws regNeCfg "neCfg") != neActCfgValue then
-    unsupported "NE LUT neCfg mismatch"
-  let lutCfg ← reg ws regLutCfg "lutCfg"
-  if (← decodeFieldChecked chunkSlotLayout lutCfg "enable") != 1 ||
-     (← decodeFieldChecked chunkSlotLayout lutCfg "on20") != 1 ||
-     (← decodeFieldChecked chunkSlotLayout lutCfg "task") != 0 then
-    unsupported "unsupported NE LUT lutCfg"
-  if (← reg ws regLutSize "lutSize") != 128 then
-    unsupported "NE LUT size != 128"
-  let some wLo := ws.find? (·.byteAddr == regLutBaseLo) | .error "LUT: missing lutBaseLo register"
-  let some wHi := ws.find? (·.byteAddr == regLutBaseHi) | .error "LUT: missing lutBaseHi register"
-  let some slot := wLo.barSlot | .error "LUT: lutBaseLo carries no BAR slot"
-  if wHi.barSlot != some slot then .error "LUT: lutBaseLo/Hi BAR slot mismatch"
-  let kSec ← match ← resolveBarTarget info slot with
-    | .kernel k => pure k
-    | _ => unsupported "LUT BAR slot does not target __KERN_0"
-  if !info.relocPatchOffsets.contains wLo.payloadOffset.toUInt32 then
-    .error "LUT: missing Mach-O relocation for lutBaseLo"
-  let lutOff := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
-  if lutOff % 64 != 0 then .error s!"LUT: offset {lutOff} is not 64-byte aligned"
-  if lutOff + 128 > kSec.size.toNat then
-    .error s!"LUT: range [{lutOff}, {lutOff + 128}) exceeds __KERN_0 size {kSec.size}"
-  let kBytes ← readSlice hwx kSec.offset.toNat kSec.size.toNat
-  decodePwlLut kBytes lutOff
-
-/-- Run a standalone single-task NE activation program on raw fp16 word surfaces. -/
-def runNeAct (hwx : ByteArray) (info : HwxInfo) (inputs : Array (Surface UInt16)) :
-    Except String (Array (Surface UInt16)) := do
-  let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
-  let tasks ← decodeTaskStream info.target text
-  let some task := tasks[0]? | .error "program has no task"
-  if tasks.size != 1 then unsupported s!"{tasks.size} tasks (only a single task is modelled)"
-  let ws := task.writes
-  if !(ws.map (·.byteAddr)).toList.Nodup then .error "duplicate register write"
-  if classifyTask task != .neAct then unsupported "task is not a standalone NE activation task"
-  if (← decodeFieldChecked dwGroupsLayout (← reg ws regDwGroups "dwGroups") "perGroupIn") != 1 then
-    unsupported "NE activation dwGroups perGroupIn != 1"
-  let neCom ← reg ws regNeCommon "neCommon"
-  if (← decodeFieldChecked neCommonLayout neCom "kind") != 0 ||
-     (← decodeFieldChecked neCommonLayout neCom "wide3x3") != 0 then
-    unsupported "NE activation neCommon kind != 0 or wide3x3 != 0"
-  if (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "ocg") != 0 then
-    unsupported "NE activation neTile ocg != 0"
-  let neOp ← reg ws regNeOp "neOp"
-  if (← decodeFieldChecked neActOpLayout neOp "noShift") != 1 then
-    unsupported "NE activation with input shift enabled"
-  let relu ← decodeFieldChecked neActOpLayout neOp "relu"
-  let lut ← decodeFieldChecked neActOpLayout neOp "lut"
-  if relu == 1 && lut == 1 then
-    unsupported "NE activation with both relu and lut enabled"
-  if (← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val") != fp16OneBits then
-    unsupported "NE activation pre-LUT scale != 1.0"
-  if lut == 0 && relu == 0 then
-    runOneSrc info ws inputs neActRegs neNorm
-  else if lut == 0 && relu == 1 then
-    runOneSrc info ws inputs neActRegs neRelu
-  else if lut == 1 && relu == 0 then
-    let pwl ← decodeLutTable hwx info ws
-    runOneSrc info ws inputs neActLutRegs pwl.eval
-  else
-    unsupported "NE activation neOp mode"
-
-instance : Fp16Codec UInt16 where
-  ofF16 := id
-  toF16 := id
-
-/-! ## Multi-task machine model (PE + NE Act + NE Conv over Input/Output Surfaces, L2 SRAM, and BAR 3 Scratch)
-
-### Model Assumptions & Scope
-- `runProgram` executes decoded tasks sequentially in task-stream order without modelling
-  inter-task wait/handoff bits, `depKind`/`depDist`, `liveL2Mask`, or task headers; those
-  synchronization and framing invariants remain verified independently by `Vane.Verify`.
-- DMA-mode ports (`portModeDma`) still stage tiles through L2 SRAM on hardware (`src1Stage`,
-  `src2Stage`, `resStage`). `stepOneSrc`, `stepTwoSrc`, and `stepNeConv` decode those exact L2
-  staging footprints (matching `Vane.Verify`), enforce intra-task L2 write disjointness (allowing
-  read-read sharing such as `add(v, v)`), reject same-task source/result overlaps in any
-  shared memory target (L2, BAR 3 scratch, or output surface), and poison every DMA staging
-  range in `ProgState.l2` to `none`.
-- Standalone `neAct .copy` in multi-task streams emits the standard task header word 4 and
-  classifies as `.neView` (rather than `.neAct`); `stepTask` accepts both `.neAct` and
-  `.neView` while `neCommonLayout` rejects transpose bits (`kind != 0`).
-- Native fp16 NE convolutions (`stepNeConv`, `wide3x3 = 0`) execute bit-exact signed Q15.16 MAC
-  accumulation in hardware `(ci, convPhaseTapSlots)` order over decoded `__KERN_0` chunks (both
-  uncompressed dense and zero-skipping sparse) with optional bias (`biasInKernel` or `scalarBias`)
-  and optional fused ReLU or exact 128-byte PWL LUT (`decodePwlLut`).
--/
+/-- `true` iff `h` is a finite, normalized fp16 bit pattern (zero `Float`). -/
+def neIsFiniteNorm (h : UInt16) : Bool :=
+  f16IsFinite h && neNorm h == h
 
 /-! ### Bit-Exact Q15.16 NE MAC Arithmetic (`wide3x3 = 0`, H16 & H17) -/
 
@@ -766,10 +594,492 @@ def q15ToFp16 (a : MacAcc) : UInt16 :=
       else
         sign ||| (exp.toUInt16 <<< 10) ||| (mant - 1024).toUInt16
 
+/-! ### Extended-Exponent fp16 (`ExtF16`) and General 128-byte NE LUT Semantics (H16 & H17) -/
+
+/-- Extended-exponent 11-bit fp16 representation (zero `Float`):
+    - Zero: `sign = false, isInf = false, mant = 0, exp = 0` (`extZero`)
+    - Infinity: `sign = s, isInf = true, mant = 0, exp = 0` (`extInf s`)
+    - Finite non-zero: `(-1)^sign * mant * 2^exp` with `mant ∈ [1024, 2047]` and unbounded `exp : Int`. -/
+structure ExtF16 where
+  sign : Bool
+  isInf : Bool
+  mant : Nat
+  exp : Int
+  deriving Repr, BEq, DecidableEq
+
+def extZero : ExtF16 := { sign := false, isInf := false, mant := 0, exp := 0 }
+
+def extInf (s : Bool) : ExtF16 := { sign := s, isInf := true, mant := 0, exp := 0 }
+
+def extIsZero (x : ExtF16) : Bool := !x.isInf && x.mant == 0
+
+/-- Decode a raw fp16 bit pattern (via `neNorm`) into `ExtF16`. -/
+def f16ToExt (u : UInt16) : ExtF16 :=
+  let u := neNorm u
+  if u == 0 then extZero
+  else
+    let sign := (u &&& 0x8000) != 0
+    let expRaw := ((u >>> 10) &&& 0x1f).toNat
+    let frac := (u &&& 0x3ff).toNat
+    if expRaw == 31 then extInf sign
+    else if expRaw == 0 then
+      let msb := Nat.log2 frac
+      let shift := 10 - msb
+      { sign := sign, isInf := false, mant := frac <<< shift, exp := -24 - (shift : Int) }
+    else
+      { sign := sign, isInf := false, mant := 1024 + frac, exp := (expRaw : Int) - 25 }
+
+/-- Normalize `(sign, m, e)` to an 11-bit significand `ExtF16` with ties-away-from-zero rounding. -/
+def normRtaz (sign : Bool) (m : Nat) (e : Int) : ExtF16 :=
+  if m == 0 then extZero
+  else
+    let msb := Nat.log2 m
+    if msb ≤ 10 then
+      let shift := 10 - msb
+      { sign := sign, isInf := false, mant := m <<< shift, exp := e - (shift : Int) }
+    else
+      let shift := msb - 10
+      let half := (1 : Nat) <<< (shift - 1)
+      let q := (m + half) >>> shift
+      let eOut := e + (shift : Int)
+      if q ≥ 2048 then
+        { sign := sign, isInf := false, mant := q >>> 1, exp := eOut + 1 }
+      else
+        { sign := sign, isInf := false, mant := q, exp := eOut }
+
+/-- Encode an `ExtF16` back to a normalized fp16 word (ties-away-from-zero subnormal rounding). -/
+def extToF16 (x : ExtF16) : UInt16 :=
+  if x.isInf then
+    if x.sign then 0xfc00 else 0x7c00
+  else if x.mant == 0 then
+    0x0000
+  else
+    let signBit : UInt16 := if x.sign then 0x8000 else 0x0000
+    let expRaw : Int := x.exp + 25
+    if expRaw ≥ 31 then
+      signBit ||| 0x7c00
+    else if expRaw ≥ 1 then
+      signBit ||| ((expRaw.toNat.toUInt16) <<< 10) ||| ((x.mant - 1024).toUInt16)
+    else
+      let shift : Nat := (-24 - x.exp).toNat
+      if shift > 12 then
+        0x0000
+      else
+        let half := (1 : Nat) <<< (shift - 1)
+        let q := (x.mant + half) >>> shift
+        if q == 0 then 0x0000
+        else if q ≥ 1024 then signBit ||| 0x0400
+        else signBit ||| q.toUInt16
+
+def extAbs (x : ExtF16) : ExtF16 := { x with sign := false }
+
+def extNeg (x : ExtF16) : ExtF16 :=
+  if !x.isInf && x.mant == 0 then extZero else { x with sign := !x.sign }
+
+/-- Standard total order on `ExtF16` over `[-Inf, ..., 0, ..., +Inf]`. -/
+def extCmp (a b : ExtF16) : Ordering :=
+  let az := extIsZero a
+  let bz := extIsZero b
+  if az && bz then .eq
+  else if az then if b.sign then .gt else .lt
+  else if bz then if a.sign then .lt else .gt
+  else if a.sign != b.sign then if a.sign then .lt else .gt
+  else
+    let magOrd : Ordering :=
+      if a.isInf && b.isInf then .eq
+      else if a.isInf then .gt
+      else if b.isInf then .lt
+      else match compare a.exp b.exp with
+        | .eq => compare a.mant b.mant
+        | o => o
+    if a.sign then magOrd.swap else magOrd
+
+/-- Extended-exponent fp16 multiply with ties-away-from-zero rounding (`0 * ±Inf = 0`). -/
+def extMul (a b : ExtF16) : ExtF16 :=
+  let sign := a.sign != b.sign
+  if a.isInf || b.isInf then
+    if (!a.isInf && a.mant == 0) || (!b.isInf && b.mant == 0) then extZero
+    else extInf sign
+  else if a.mant == 0 || b.mant == 0 then extZero
+  else normRtaz sign (a.mant * b.mant) (a.exp + b.exp)
+
+/-- Extended-exponent fp16 addition with ties-away-from-zero rounding (`+Inf + -Inf = 0`). -/
+def extAdd (a b : ExtF16) : ExtF16 :=
+  if a.isInf || b.isInf then
+    if a.isInf && b.isInf && a.sign != b.sign then extZero
+    else if a.isInf then a
+    else b
+  else if a.mant == 0 then b
+  else if b.mant == 0 then a
+  else
+    let (a, b) := if a.exp ≥ b.exp then (a, b) else (b, a)
+    let diff := (a.exp - b.exp).toNat
+    if diff > 40 then a
+    else
+      let ma := a.mant <<< diff
+      let mb := b.mant
+      if a.sign == b.sign then normRtaz a.sign (ma + mb) b.exp
+      else if ma == mb then extZero
+      else if ma > mb then normRtaz a.sign (ma - mb) b.exp
+      else normRtaz b.sign (mb - ma) b.exp
+
+def extSub (a b : ExtF16) : ExtF16 := extAdd a (extNeg b)
+
+def intToExt (n : Int) : ExtF16 :=
+  if n == 0 then extZero else normRtaz (n < 0) n.natAbs 0
+
+/-- Split a non-negative finite `ExtF16` into `(intPart, fracPart)`. -/
+def splitUnsigned (u : ExtF16) : Nat × ExtF16 :=
+  if u.mant == 0 then (0, extZero)
+  else if u.exp ≥ 0 then (u.mant <<< u.exp.toNat, extZero)
+  else
+    let sh := (-u.exp).toNat
+    if sh ≥ 64 then (0, u)
+    else
+      let intPart := u.mant >>> sh
+      let rem := u.mant &&& (((1 : Nat) <<< sh) - 1)
+      (intPart, normRtaz false rem u.exp)
+
+/-- General 128-byte NE LUT table decoded from `__KERN_0`. -/
+structure LutTable where
+  lo : UInt16
+  hi : UInt16
+  outLo : UInt16
+  outHi : UInt16
+  ys : Array UInt16
+  ls : UInt16
+  li : UInt16
+  rs : UInt16
+  ri : UInt16
+  k : UInt16
+  mode : UInt16
+  deriving Repr, BEq, DecidableEq
+
+/-- Decode and validate a general 128-byte NE LUT from `kBytes` at `lutOff`. -/
+def decodeLutBytes (kBytes : ByteArray) (lutOff : Nat) : Except String LutTable := do
+  if lutOff + 128 > kBytes.size then
+    .error s!"LUT: range [{lutOff}, {lutOff + 128}) exceeds __KERN_0 size {kBytes.size}"
+  let rd (i : Nat) : Except String UInt16 := readU16LE kBytes (lutOff + 2 * i)
+  let lo ← rd 0
+  let hi ← rd 1
+  let outLo ← rd 2
+  let outHi ← rd 3
+  let mut ys : Array UInt16 := Array.mkEmpty 33
+  for i in [:33] do
+    let y ← rd (4 + i)
+    if neNorm y != y then
+      unsupported s!"LUT sample word {4 + i} ({toHex y.toNat}) must be a normalized fp16 value"
+    ys := ys.push y
+  let ls ← rd 37
+  let li ← rd 38
+  let rs ← rd 39
+  let ri ← rd 40
+  let k ← rd 41
+  let mode ← rd 42
+  for i in [43 : 64] do
+    let r ← rd i
+    if r != 0 then
+      .error s!"LUT reserved word {i} is non-zero ({toHex r.toNat})"
+  if neNorm lo != lo || neNorm hi != hi || neNorm outLo != outLo || neNorm outHi != outHi ||
+     neNorm ls != ls || neNorm li != li || neNorm rs != rs || neNorm ri != ri then
+    unsupported "LUT boundary/output/slope/intercept words must be normalized fp16 values"
+  if f16Ord lo > f16Ord hi then
+    .error s!"LUT lo ({toHex lo.toNat}) > hi ({toHex hi.toNat})"
+  if lo == hi && outLo != outHi then
+    .error s!"LUT lo == hi ({toHex lo.toNat}) with outLo ({toHex outLo.toNat}) != outHi ({toHex outHi.toNat})"
+  if (mode &&& 0xff00) != 0 then
+    unsupported s!"LUT mode {toHex mode.toNat} has non-zero upper byte"
+  let sym := mode &&& 0xe0
+  let base := mode &&& 0x1f
+  if sym != 0x00 && sym != 0x20 && sym != 0x60 && sym != 0x80 && sym != 0xa0 && sym != 0xc0 then
+    unsupported s!"LUT symmetry flags {toHex sym.toNat} (mode={toHex mode.toNat})"
+  let kOk : Bool :=
+    if base == 0x01 then k == 0x0040
+    else if base == 0x05 || base == 0x06 then k.toNat ≤ 4
+    else if base == 0x07 || base == 0x09 then k.toNat ≤ 5
+    else if base == 0x00 || base == 0x02 || base == 0x11 || base == 0x0a then k.toNat ≤ 15
+    else false
+  if !kOk then
+    unsupported s!"LUT mode base {toHex base.toNat} with k = {toHex k.toNat}"
+  pure { lo := lo, hi := hi, outLo := outLo, outHi := outHi, ys := ys,
+         ls := ls, li := li, rs := rs, ri := ri, k := k, mode := mode }
+
+/-- Bit-exact zero-`Float` evaluation of a general 128-byte NE LUT (verified 0 / 3,407,872
+    standalone + 0 / 26,880 fused bit diffs on Apple M4 H16 and M5 H17 silicon). -/
+def LutTable.eval (t : LutTable) (preScale : UInt16) (inputShift? : Option UInt16) (u : UInt16) : UInt16 :=
+  -- 1. Optional input shift (standalone only)
+  let xRaw : UInt16 := match inputShift? with
+    | none => neNorm u
+    | some sh => q15ToFp16 (macAdd (biasToQ15 (neNorm u)) (biasToQ15 (neNorm sh)))
+  -- 2. Pre-LUT scale (0x4910)
+  let x0 := f16ToExt xRaw
+  let x := if preScale == 0x3c00 then x0 else extMul x0 (f16ToExt preScale)
+  -- 3. Symmetry flags
+  let sym := t.mode &&& 0xe0
+  let base := t.mode &&& 0x1f
+  let isNeg := x.sign && (x.isInf || x.mant != 0)
+  if sym == 0xc0 && isNeg then
+    0x0000
+  else
+    let (xp, negOut) : ExtF16 × Bool :=
+      if sym == 0x00 then (x, false)
+      else if sym == 0x20 then (extAbs x, false)
+      else if sym == 0x60 then if isNeg then (extAbs x, true) else (x, false)
+      else if sym == 0x80 then (x, !isNeg)
+      else if sym == 0xa0 then if isNeg then (extAbs x, false) else (x, true)
+      else (x, false)
+    -- 4. Bounds clamp & grid evaluation
+    let lo := f16ToExt t.lo
+    let hi := f16ToExt t.hi
+    let outLo := f16ToExt t.outLo
+    let outHi := f16ToExt t.outHi
+    let lerpDir (iBase iNext : Nat) (frac : ExtF16) : ExtF16 :=
+      let y0 := f16ToExt (t.ys.getD iBase 0x0000)
+      if frac.mant == 0 then y0
+      else
+        let y1 := f16ToExt (t.ys.getD iNext 0x0000)
+        extAdd y0 (extMul frac (extSub y1 y0))
+    let res : ExtF16 :=
+      if extCmp xp lo != .gt then outLo
+      else if extCmp xp hi != .lt then outHi
+      else
+        let xpNeg := xp.sign && (xp.isInf || xp.mant != 0)
+        let xpZero := !xp.isInf && xp.mant == 0
+        let ls := f16ToExt t.ls
+        let li := f16ToExt t.li
+        let rs := f16ToExt t.rs
+        let ri := f16ToExt t.ri
+        let kInt : Int := t.k.toNat
+        if base == 0x01 then
+          if xpZero then f16ToExt (t.ys.getD 0 0x0000)
+          else if xpNeg then extAdd (extMul ls xp) li
+          else extAdd (extMul rs xp) ri
+        else if base == 0x00 then
+          if xpNeg then extAdd (extMul ls xp) li
+          else if xp.isInf then extAdd (extMul rs xp) ri
+          else
+            let (idx, frac) := splitUnsigned { xp with exp := xp.exp + kInt }
+            if idx ≥ 32 then extAdd (extMul rs xp) ri
+            else lerpDir idx (idx + 1) frac
+        else if base == 0x02 then
+          if !xpNeg then extAdd (extMul rs xp) ri
+          else if xp.isInf then extAdd (extMul ls xp) li
+          else
+            let (idx, frac) := splitUnsigned { extAbs xp with exp := xp.exp + kInt }
+            if idx ≥ 32 then extAdd (extMul ls xp) li
+            else lerpDir (32 - idx) (31 - idx) frac
+        else if base == 0x11 then
+          if xp.isInf then
+            if xpNeg then extAdd (extMul ls xp) li else extAdd (extMul rs xp) ri
+          else
+            let (idx, frac) := splitUnsigned { extAbs xp with exp := xp.exp + kInt }
+            if idx ≥ 16 then
+              if xpNeg then extAdd (extMul ls xp) li else extAdd (extMul rs xp) ri
+            else if xpZero then f16ToExt (t.ys.getD 16 0x0000)
+            else if !xpNeg then lerpDir (16 + idx) (17 + idx) frac
+            else lerpDir (16 - idx) (15 - idx) frac
+        else if base == 0x05 || base == 0x06 then
+          if xpZero || xpNeg then outLo
+          else if xp.isInf then (if base == 0x05 then extInf false else extZero)
+          else
+            let e : Int := xp.exp + 11
+            let (mExp, q) := if e % 2 == 0 then (-11 + kInt, e / 2) else (-10 + kInt, (e - 1) / 2)
+            let (idx, frac) := splitUnsigned { sign := false, isInf := false, mant := xp.mant, exp := mExp }
+            let val := lerpDir idx (idx + 1) frac
+            if val.isInf || val.mant == 0 then val
+            else { val with exp := if base == 0x05 then val.exp + q else val.exp - q }
+        else if base == 0x07 then
+          if xpZero then extInf false
+          else if xp.isInf then extZero
+          else
+            let e : Int := xp.exp + 11
+            let (idx, frac) := splitUnsigned { sign := false, isInf := false, mant := xp.mant, exp := -11 + kInt }
+            let val := lerpDir idx (idx + 1) frac
+            if val.isInf || val.mant == 0 then val
+            else { val with exp := val.exp - e }
+        else if base == 0x09 then
+          if xpZero || xpNeg then outLo
+          else if xp.isInf then extInf false
+          else
+            let e : Int := xp.exp + 11
+            let (idx, frac) := splitUnsigned { sign := false, isInf := false, mant := xp.mant, exp := -11 + kInt }
+            let lv := lerpDir idx (idx + 1) frac
+            extAdd (intToExt e) lv
+        else if base == 0x0a then
+          if xpZero then f16ToExt (t.ys.getD 0 0x0000)
+          else if xp.isInf then (if xpNeg then extZero else extInf false)
+          else
+            let (idxAll, frac) := splitUnsigned { extAbs xp with exp := xp.exp + kInt }
+            let qMag : Int := idxAll / 32
+            let remIdx := idxAll % 32
+            let (q, val) :=
+              if !xpNeg then (qMag, lerpDir remIdx (remIdx + 1) frac)
+              else if remIdx == 0 && frac.mant == 0 then (-qMag, f16ToExt (t.ys.getD 0 0x0000))
+              else (-qMag - 1, lerpDir (32 - remIdx) (31 - remIdx) frac)
+            if val.isInf || val.mant == 0 then val
+            else { val with exp := val.exp + q }
+        else
+          extZero
+    -- 5. Output conversion + sign flip
+    let out := extToF16 res
+    if negOut && out != 0x0000 then out ^^^ 0x8000 else out
+
+/-- Exact piecewise-linear 128-byte NE LUT (`k = 0x40`, `mode ∈ {0x0001, 0x0021}`,
+    `li = ri = 0`, `ls ∈ {0, +1, -1}`, `rs ∈ {0, +1}`, constant sample table `y[0..32] = f0`). -/
+structure PwlLut where
+  lo : UInt16
+  hi : UInt16
+  outLo : UInt16
+  outHi : UInt16
+  f0 : UInt16
+  ls : UInt16
+  rs : UInt16
+  mode : UInt16
+  deriving Repr, DecidableEq
+
+/-- Bit-exact evaluation of an exact PWL NE LUT on an fp16 input word. -/
+def PwlLut.eval (t : PwlLut) (u : UInt16) : UInt16 :=
+  let x0 := neNorm u
+  let x := if t.mode == 0x0021 then x0 &&& 0x7fff else x0
+  if f16Ord x ≤ f16Ord t.lo then t.outLo
+  else if f16Ord x ≥ f16Ord t.hi then t.outHi
+  else if x == 0x0000 then t.f0
+  else
+    let slope := if (x &&& 0x8000) != 0 then t.ls else t.rs
+    if slope == 0x0000 then 0x0000
+    else if slope == 0x3c00 then x
+    else x ^^^ 0x8000
+
+/-- Every register a single-task non-LUT standalone NE activation task may write. -/
+def neActRegs : List Nat := [
+  regWin, regHin, regCin, regWout, regHout, regCout, regBatchN, regDwGroups, regTH,
+  regNeCommon, regNeTile, regTargetCfg,
+  regSrc1Cfg, regSrc2Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+  regSrc1RowBytesA, regSrc1RowBytesB,
+  regResCfg, regResBase, regResChanStride, regResRowStride, regResRowBytesA, regResRowBytesB,
+  regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi,
+  regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1Fmt,
+  regResDep, regResBaseLo, regResBaseHi, regResDmaRowStride, regResDmaPlaneStride, regResFmt,
+  regNeOp, regNeScale, regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
+
+/-- Every register a single-task LUT standalone NE activation task (without input shift) may write. -/
+def neActLutRegs : List Nat :=
+  neActRegs ++ [regNeCfg, regLutCfg, regLutSize, regLutBaseLo, regLutBaseHi]
+
+/-- Every register a single-task LUT standalone NE activation task with input shift (`noShift = 0`)
+    may write. -/
+def neActLutShiftRegs : List Nat :=
+  neActLutRegs ++ [regNeActShiftEn, regScalarBias]
+
+/-- Decode and validate the 128-byte `__KERN_0` LUT descriptor and table for a standalone NE
+    activation task. -/
+def decodeLutTable (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWrite) :
+    Except String LutTable := do
+  if (← reg ws regNeCfg "neCfg") != neActCfgValue then
+    unsupported "NE LUT neCfg mismatch"
+  let lutCfg ← reg ws regLutCfg "lutCfg"
+  if (← decodeFieldChecked chunkSlotLayout lutCfg "enable") != 1 ||
+     (← decodeFieldChecked chunkSlotLayout lutCfg "on20") != 1 ||
+     (← decodeFieldChecked chunkSlotLayout lutCfg "task") != 0 then
+    unsupported "unsupported NE LUT lutCfg"
+  if (← reg ws regLutSize "lutSize") != 128 then
+    unsupported "NE LUT size != 128"
+  let some wLo := ws.find? (·.byteAddr == regLutBaseLo) | .error "LUT: missing lutBaseLo register"
+  let some wHi := ws.find? (·.byteAddr == regLutBaseHi) | .error "LUT: missing lutBaseHi register"
+  let some slot := wLo.barSlot | .error "LUT: lutBaseLo carries no BAR slot"
+  if wHi.barSlot != some slot then .error "LUT: lutBaseLo/Hi BAR slot mismatch"
+  let kSec ← match ← resolveBarTarget info slot with
+    | .kernel k => pure k
+    | _ => unsupported "LUT BAR slot does not target __KERN_0"
+  if !info.relocPatchOffsets.contains wLo.payloadOffset.toUInt32 then
+    .error "LUT: missing Mach-O relocation for lutBaseLo"
+  let lutOff := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
+  if lutOff % 64 != 0 then .error s!"LUT: offset {lutOff} is not 64-byte aligned"
+  if lutOff + 128 > kSec.size.toNat then
+    .error s!"LUT: range [{lutOff}, {lutOff + 128}) exceeds __KERN_0 size {kSec.size}"
+  let kBytes ← readSlice hwx kSec.offset.toNat kSec.size.toNat
+  decodeLutBytes kBytes lutOff
+
+/-- Run a standalone single-task NE activation program on raw fp16 word surfaces. -/
+def runNeAct (hwx : ByteArray) (info : HwxInfo) (inputs : Array (Surface UInt16)) :
+    Except String (Array (Surface UInt16)) := do
+  let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
+  let tasks ← decodeTaskStream info.target text
+  let some task := tasks[0]? | .error "program has no task"
+  if tasks.size != 1 then unsupported s!"{tasks.size} tasks (only a single task is modelled)"
+  let ws := task.writes
+  if !(ws.map (·.byteAddr)).toList.Nodup then .error "duplicate register write"
+  if classifyTask task != .neAct then unsupported "task is not a standalone NE activation task"
+  if (← decodeFieldChecked dwGroupsLayout (← reg ws regDwGroups "dwGroups") "perGroupIn") != 1 then
+    unsupported "NE activation dwGroups perGroupIn != 1"
+  let neCom ← reg ws regNeCommon "neCommon"
+  if (← decodeFieldChecked neCommonLayout neCom "kind") != 0 ||
+     (← decodeFieldChecked neCommonLayout neCom "wide3x3") != 0 then
+    unsupported "NE activation neCommon kind != 0 or wide3x3 != 0"
+  if (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "ocg") != 0 then
+    unsupported "NE activation neTile ocg != 0"
+  let neOp ← reg ws regNeOp "neOp"
+  let noShift ← decodeFieldChecked neActOpLayout neOp "noShift"
+  let relu ← decodeFieldChecked neActOpLayout neOp "relu"
+  let lut ← decodeFieldChecked neActOpLayout neOp "lut"
+  if relu == 1 && lut == 1 then
+    unsupported "NE activation with both relu and lut enabled"
+  let neScaleVal ← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val"
+  if lut == 0 && relu == 0 then
+    if noShift != 1 then unsupported "non-LUT NE activation with input shift enabled"
+    if neScaleVal != fp16OneBits then unsupported "NE activation pre-LUT scale != 1.0"
+    runOneSrc info ws inputs neActRegs neNorm
+  else if lut == 0 && relu == 1 then
+    if noShift != 1 then unsupported "NE relu activation with input shift enabled"
+    if neScaleVal != fp16OneBits then unsupported "NE activation pre-LUT scale != 1.0"
+    runOneSrc info ws inputs neActRegs neRelu
+  else if lut == 1 && relu == 0 then
+    let preScale := neScaleVal.toUInt16
+    if !neIsFiniteNorm preScale then
+      unsupported s!"NE LUT pre-LUT scale {toHex preScale.toNat} is not finite normalized fp16"
+    let tbl ← decodeLutTable hwx info ws
+    if noShift == 1 then
+      runOneSrc info ws inputs neActLutRegs (tbl.eval preScale none)
+    else
+      if (← decodeFieldChecked neActShiftEnLayout (← reg ws regNeActShiftEn "neActShiftEn") "enable") != 1 then
+        unsupported "NE LUT input shift enabled without neActShiftEn = 1"
+      let shiftVal ← decodeFieldChecked scalarBiasLayout (← reg ws regScalarBias "scalarBias") "val"
+      let shiftBits := shiftVal.toUInt16
+      if !neIsFiniteNorm shiftBits then
+        unsupported s!"NE LUT input shift {toHex shiftBits.toNat} is not finite normalized fp16"
+      runOneSrc info ws inputs neActLutShiftRegs (tbl.eval preScale (some shiftBits))
+  else
+    unsupported "NE activation neOp mode"
+
+instance : Fp16Codec UInt16 where
+  ofF16 := id
+  toF16 := id
+
+/-! ## Multi-task machine model (PE + NE Act + NE Conv over Input/Output Surfaces, L2 SRAM, and BAR 3 Scratch)
+
+### Model Assumptions & Scope
+- `runProgram` executes decoded tasks sequentially in task-stream order without modelling
+  inter-task wait/handoff bits, `depKind`/`depDist`, `liveL2Mask`, or task headers; those
+  synchronization and framing invariants remain verified independently by `Vane.Verify`.
+- DMA-mode ports (`portModeDma`) still stage tiles through L2 SRAM on hardware (`src1Stage`,
+  `src2Stage`, `resStage`). `stepOneSrc`, `stepTwoSrc`, and `stepNeConv` decode those exact L2
+  staging footprints (matching `Vane.Verify`), enforce intra-task L2 write disjointness (allowing
+  read-read sharing such as `add(v, v)`), reject same-task source/result overlaps in any
+  shared memory target (L2, BAR 3 scratch, or output surface), and poison every DMA staging
+  range in `ProgState.l2` to `none`.
+- Standalone `neAct .copy` in multi-task streams emits the standard task header word 4 and
+  classifies as `.neView` (rather than `.neAct`); `stepTask` accepts both `.neAct` and
+  `.neView` while `neCommonLayout` rejects transpose bits (`kind != 0`).
+- Native fp16 NE convolutions (`stepNeConv`, `wide3x3 = 0`) execute bit-exact signed Q15.16 MAC
+  accumulation in hardware `(ci, convPhaseTapSlots)` order over decoded `__KERN_0` chunks (both
+  uncompressed dense and zero-skipping sparse) with optional bias (`biasInKernel` or `scalarBias`)
+  and optional fused ReLU or exact 128-byte PWL LUT (`decodePwlLut`).
+-/
+
 /-- Post-MAC fused activation on the fp16-rounded NE MAC result (`neConvPostOp`). -/
-def neConvPostOp (relu : Bool) (pwl? : Option PwlLut) (u : UInt16) : UInt16 :=
-  match pwl? with
-  | some pwl => pwl.eval u
+def neConvPostOp (relu : Bool) (lut? : Option LutTable) (neScale : UInt16) (u : UInt16) : UInt16 :=
+  match lut? with
+  | some tbl => tbl.eval neScale none u
   | none => if relu then neRelu u else u
 
 /-- Ceiling integer division (spec-owned helper). -/
@@ -1251,9 +1561,9 @@ def decodeResMemPort (info : HwxInfo) (ws : Array DecodedWrite)
 /-- Multi-task standalone NE LUT decoder checking `regNeCfg`, `regKernelStage`
     (`sparse = 0, kernEn = 1, kernCfg = 1, isLast, stage = taskId + 1`),
     `regLutCfg` (`enable = 1, on20 = 1, task = taskId`), `regLutSize = 128`,
-    BAR `.kernel`, Mach-O relocation, 64B alignment, bounds, and `decodePwlLut`. -/
+    BAR `.kernel`, Mach-O relocation, 64B alignment, bounds, and `decodeLutBytes`. -/
 def decodeLutTableAt (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWrite)
-    (taskId : Nat) (isLast : Bool) : Except String PwlLut := do
+    (taskId : Nat) (isLast : Bool) : Except String LutTable := do
   if (← reg ws regNeCfg "neCfg") != neActCfgValue then
     unsupported "NE LUT neCfg mismatch"
   let ksWord ← reg ws regKernelStage "kernelStage"
@@ -1284,7 +1594,7 @@ def decodeLutTableAt (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWrite
   if lutOff + 128 > kSec.size.toNat then
     .error s!"LUT: range [{lutOff}, {lutOff + 128}) exceeds __KERN_0 size {kSec.size}"
   let kBytes ← readSlice hwx kSec.offset.toNat kSec.size.toNat
-  decodePwlLut kBytes lutOff
+  decodeLutBytes kBytes lutOff
 
 /-- Hardware fp16 PE unary op on a raw fp16 word. -/
 def peF16Unary (op : UnaryOp) (u : UInt16) : UInt16 :=
@@ -1390,7 +1700,8 @@ structure DecodedNeConvKernel where
   weights : Array UInt16
   bias : Array UInt16
   relu : Bool
-  pwl? : Option PwlLut
+  lut? : Option LutTable
+  neScale : UInt16
   deriving Repr, BEq, DecidableEq
 
 /-- Decode the 16-slot sparse mask vectors in `[vPos, bodyEnd)` recursively (total). -/
@@ -1470,8 +1781,14 @@ def decodeNeConvKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWri
   let biasInKernel := biasInKernelU32 == 1
   let isRelu := reluU32 == 1
   let hasLut := lutU32 == 1
-  if (← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val") != fp16OneBits then
-    unsupported "NE conv neScale != 1.0 or non-zero pexp"
+  let neScaleVal ← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val"
+  let neScaleBits := neScaleVal.toUInt16
+  if !hasLut then
+    if neScaleVal != fp16OneBits then
+      unsupported "NE conv neScale != 1.0 or non-zero pexp"
+  else
+    if !neIsFiniteNorm neScaleBits then
+      unsupported s!"NE conv fused LUT neScale {toHex neScaleBits.toNat} is not finite normalized fp16"
   let scalarBiasMode := !isDw && cout == 1
   let scalarBiasBits : UInt16 ←
     if scalarBiasMode then
@@ -1565,7 +1882,7 @@ def decodeNeConvKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWri
   let mut weightSeen : Array Bool := Array.replicate totalWeights false
   let mut biasArr : Array UInt16 := Array.replicate cout (if scalarBiasMode then scalarBiasBits else 0x0000)
   let mut biasSeen : Array Bool := Array.replicate cout (!biasInKernel)
-  let mut pwl? : Option PwlLut := none
+  let mut lut? : Option LutTable := none
   for g in [:groups] do
     let blocks := convGroupBlocks isDw cout f effOcg g
     if !blocks.isEmpty then
@@ -1587,11 +1904,11 @@ def decodeNeConvKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWri
             throw s!"NE conv: replicated chunk slot {sj} bytes differ from primary slot {s0}"
       let mut pos := chunkStart
       if hasLut then
-        let pwl ← decodePwlLut kBytes pos
-        match pwl? with
-        | none => pwl? := some pwl
-        | some pwl0 =>
-          if pwl != pwl0 then
+        let tbl ← decodeLutBytes kBytes pos
+        match lut? with
+        | none => lut? := some tbl
+        | some tbl0 =>
+          if tbl != tbl0 then
             throw s!"NE conv: fused LUT in group {g} differs from earlier group"
         pos := pos + 128
       for (o0, n) in blocks do
@@ -1660,9 +1977,9 @@ def decodeNeConvKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWri
     .error "NE conv: incomplete weight coverage across kernel chunks"
   if !biasSeen.all id then
     .error "NE conv: incomplete bias coverage across kernel chunks"
-  if hasLut && pwl?.isNone then
-    .error "NE conv: lut enabled but no PWL LUT decoded"
-  pure { weights := weightsArr, bias := biasArr, relu := isRelu, pwl? := pwl? }
+  if hasLut && lut?.isNone then
+    .error "NE conv: lut enabled but no LUT decoded"
+  pure { weights := weightsArr, bias := biasArr, relu := isRelu, lut? := lut?, neScale := neScaleBits }
 
 /-- Decode the 6 NE conv dimension registers `(Cin, Hin, Win, Cout, Hout, Wout)` and optional `BatchN = 1`. -/
 def decodeNeConvDims (ws : Array DecodedWrite) :
@@ -1797,7 +2114,7 @@ def stepNeConv (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
   let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
   let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
   let st' ← st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
-    some (neConvPostOp kern.relu kern.pwl?
+    some (neConvPostOp kern.relu kern.lut? kern.neScale
       (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
   pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }
 
@@ -2196,21 +2513,35 @@ def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
     if (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "ocg") != 0 then
       unsupported "NE activation neTile ocg != 0"
     let neOp ← reg ws regNeOp "neOp"
-    if (← decodeFieldChecked neActOpLayout neOp "noShift") != 1 then
-      unsupported "NE activation with input shift enabled"
+    let noShift ← decodeFieldChecked neActOpLayout neOp "noShift"
     let relu ← decodeFieldChecked neActOpLayout neOp "relu"
     let lut ← decodeFieldChecked neActOpLayout neOp "lut"
     if relu == 1 && lut == 1 then
       unsupported "NE activation with both relu and lut enabled"
-    if (← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val") != fp16OneBits then
-      unsupported "NE activation pre-LUT scale != 1.0"
+    let neScaleVal ← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val"
     if lut == 0 && relu == 0 then
+      if noShift != 1 then unsupported "non-LUT NE activation with input shift enabled"
+      if neScaleVal != fp16OneBits then unsupported "NE activation pre-LUT scale != 1.0"
       stepOneSrc info ws neActRegs true neNorm st
     else if lut == 0 && relu == 1 then
+      if noShift != 1 then unsupported "NE relu activation with input shift enabled"
+      if neScaleVal != fp16OneBits then unsupported "NE activation pre-LUT scale != 1.0"
       stepOneSrc info ws neActRegs true neRelu st
     else if lut == 1 && relu == 0 then
-      let pwl ← decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
-      stepOneSrc info ws neActLutRegs true pwl.eval st
+      let preScale := neScaleVal.toUInt16
+      if !neIsFiniteNorm preScale then
+        unsupported s!"NE LUT pre-LUT scale {toHex preScale.toNat} is not finite normalized fp16"
+      let tbl ← decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
+      if noShift == 1 then
+        stepOneSrc info ws neActLutRegs true (tbl.eval preScale none) st
+      else
+        if (← decodeFieldChecked neActShiftEnLayout (← reg ws regNeActShiftEn "neActShiftEn") "enable") != 1 then
+          unsupported "NE LUT input shift enabled without neActShiftEn = 1"
+        let shiftVal ← decodeFieldChecked scalarBiasLayout (← reg ws regScalarBias "scalarBias") "val"
+        let shiftBits := shiftVal.toUInt16
+        if !neIsFiniteNorm shiftBits then
+          unsupported s!"NE LUT input shift {toHex shiftBits.toNat} is not finite normalized fp16"
+        stepOneSrc info ws neActLutShiftRegs true (tbl.eval preScale (some shiftBits)) st
     else
       unsupported "NE activation neOp mode"
   | .neConv =>

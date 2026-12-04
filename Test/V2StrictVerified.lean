@@ -15,6 +15,7 @@ import Vane.Backend.ChannelSplit
 import Vane.Backend.Cascade
 import Vane.Backend.MemoryPlan
 import Vane.Backend.ValidateCoreToAne
+import Vane.Backend.ValidateNeAct
 import Vane.Backend.ValidateDag
 import Vane.Backend.ValidateStripDag
 import Vane.Backend.ValidateWStripDag
@@ -31,6 +32,7 @@ open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
 open Vane.Hwx
+open Vane.Register
 open Vane.Reach
 open Vane.Verify
 open Vane.Pe
@@ -40,6 +42,7 @@ open Vane.IR
 open Vane.Ane
 open Vane.Backend.LayoutSelect
 open Vane.Backend.ValidateCoreToAne
+open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
 open Vane.Backend.ValidateStripDag
 open Vane.Backend.ValidateWStripDag
@@ -135,7 +138,7 @@ private def evalGraphOutputsMemo (g : SSAGraph CoreOp) (env : Env UInt16) :
   lookupAll curEnv g.outputs.toList
 
 /-- Compile `g0` through the full strict-verified pipeline (`validateGraph → dce → viewSimplify →
-    fuseSiluCore → lowerCoreToAne { strictVerified := true } → compileAneProgram ... true`)
+    lowerCoreToAne { strictVerified := true } → compileAneProgram ... true`)
     and optionally cross-check `Machine.runProgram` + `Machine.runBytes` bit-for-bit against
     `evalGraphOutputsMemo` (and, on shallow tests where `checkUnmemo = true`, verify
     `evalGraphOutputsMemo == evalGraphOutputs coreFp16Sem`). -/
@@ -144,7 +147,7 @@ private def checkStrictE2E (label : String) (g0 : SSAGraph CoreOp) (seed : Nat)
     (fuel : Nat := 2) (checkRun : Bool := true) (checkUnmemo : Bool := true) :
     Except String (AneProgram × AneProgram × CompiledMachineProgram) := do
   validateGraph g0
-  let g2 := fuseSiluCore (viewSimplify (dce g0) fuel)
+  let g2 := viewSimplify (dce g0) fuel
   let aneProg ← lowerCoreToAne g2 { strictVerified := true }
   let (aneOut, cm) ← compileAneProgram aneProg stripMode allowW true
   if checkRun then
@@ -274,7 +277,7 @@ private def checkStrictMultiE2E (label : String) (g0 : SSAGraph CoreOp) (seed : 
     (fuel : Nat := 2) (checkRun : Bool := true) (checkConc : Bool := false) :
     Except String (AneProgram × AneProgram × CompiledMachineProgram) := do
   validateGraph g0
-  let g2 := fuseSiluCore (viewSimplify (dce g0) fuel)
+  let g2 := viewSimplify (dce g0) fuel
   let aneProg ← lowerCoreToAne g2 {
     strictVerified := true
     donations := donations
@@ -291,7 +294,7 @@ private def checkStrictWStripFixed (label : String) (g0 : SSAGraph CoreOp) (stri
     (checkRun : Bool := true) :
     Except String (AneProgram × AneProgram × CompiledMachineProgram) := do
   validateGraph g0
-  let g2 := fuseSiluCore (viewSimplify (dce g0) 2)
+  let g2 := viewSimplify (dce g0) 2
   let aneProg ← lowerCoreToAne g2 { strictVerified := true }
   let aneSplit ← Vane.Backend.ChannelSplit.channelSplitPass aneProg
   let aneW ← Vane.Backend.Cascade.unrollWStripCascade aneSplit stripW
@@ -557,7 +560,7 @@ def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :
   ))
 
   -- 4. Negative fail-closed strictVerified=true rejection tests (truly unsupported features)
-  tasks := tasks.push (fun () => checkOk "v2-strict negative: strictVerified=true fails closed on matmul, transpose, gelu/sigmoid LUT, unsafe donation (lr>=fw), and multi-output donation" (do
+  tasks := tasks.push (fun () => checkOk "v2-strict negative: strictVerified=true fails closed on matmul, transpose, unmodeled elemUnary log, unsafe donation (lr>=fw), and multi-output donation" (do
     -- 4a. matmul
     let gMatmul : SSAGraph CoreOp := {
       target := .h16
@@ -576,21 +579,14 @@ def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :
     }
     expectStrictRejected "strict-reject-transpose" gTr
 
-    -- 4c. unmodeled LUT (gelu, sigmoid)
-    let gGelu : SSAGraph CoreOp := {
+    -- 4c. unmodeled elemUnary op (log)
+    let gLog : SSAGraph CoreOp := {
       target := .h16
       inputs := #[(0, "x", mkTy 4 4 8)]
-      nodes := #[{ name := "g", op := .lut (.lut .gelu), inputs := #[0], outputs := #[(1, mkTy 4 4 8)] }]
+      nodes := #[{ name := "lg", op := .elemUnary .log, inputs := #[0], outputs := #[(1, mkTy 4 4 8)] }]
       outputs := #[1]
     }
-    expectStrictRejected "strict-reject-gelu" gGelu
-    let gSig : SSAGraph CoreOp := {
-      target := .h16
-      inputs := #[(0, "x", mkTy 4 4 8)]
-      nodes := #[{ name := "s", op := .lut (.lut .sigmoid), inputs := #[0], outputs := #[(1, mkTy 4 4 8)] }]
-      outputs := #[1]
-    }
-    expectStrictRejected "strict-reject-sigmoid" gSig
+    expectStrictRejected "strict-reject-elem-log" gLog
 
     -- 4d. unsafe buffer donation where lastReadTask >= firstWriteTask (single-task lr=0, fw=0)
     let gUnsafeDon : SSAGraph CoreOp := {
@@ -1292,6 +1288,353 @@ def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :
         let _ ← checkStrictE2E s!"{tgt.name}/unet-block" gUNet 411 (checkUnmemo := false)
         pure ()
     runChecks parallel checks
+  ))
+
+  -- 6. General NE LUT tests under strictVerified=true: all 25 standalone ops, fused neConv + LUT,
+  --    DAG/H-strip/W-strip/multi-output with smooth LUTs, and 7 direct HWX tamper rejections
+  tasks := tasks.push (fun () => checkOk "v2-strict general NE LUT standalone: all 25 NeActSpec ops (incl. shifted hard_sigmoid & rsqrt(1e-3)) bit-exact on H16 & H17" (do
+    let all25Ops : Array (String × NeActSpec) := #[
+      ("copy",               .copy),
+      ("relu",               .relu),
+      ("relu6",              .lut .relu6),
+      ("clip",               .lut (.clip (-2.5) 3.5)),
+      ("leaky_relu",         .lut (.leakyRelu 0.01)),
+      ("abs",                .lut .abs),
+      ("sign",               .lut .sign),
+      ("threshold",          .lut (.threshold (-1.5))),
+      ("thresholded_relu",   .lut (.thresholdedRelu 1.0)),
+      ("hard_sigmoid_0.5",   .lut (.hardSigmoid 0.2 0.5)),
+      ("hard_sigmoid_0.0",   .lut (.hardSigmoid 0.2 0.0)),
+      ("clamp_max",          .lut (.clampMax (-1.0))),
+      ("clamp_min",          .lut (.clampMin 1.5)),
+      ("elu",                .lut (.elu 1.0)),
+      ("tanh",               .lut .tanh),
+      ("scaled_tanh",        .lut (.scaledTanh 1.7159 0.6667)),
+      ("erf",                .lut .erf),
+      ("sigmoid",            .lut .sigmoid),
+      ("gelu",               .lut .gelu),
+      ("silu",               .lut .silu),
+      ("exp2",               .lut .exp2),
+      ("exp",                .lut .exp),
+      ("sqrt",               .lut .sqrt),
+      ("rsqrt_0",            .lut (.rsqrt 0.0)),
+      ("rsqrt_1e-3",         .lut (.rsqrt 1e-3)),
+      ("inverse",            .lut .inverse),
+      ("log2",               .lut .log2)
+    ]
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    for tgt in #[Target.h16, Target.h17] do
+      for (tag, spec) in all25Ops do
+        checks := checks.push fun () => do
+          let g : SSAGraph CoreOp := {
+            target := tgt
+            inputs := #[(0, "x", mkTy 4 4 8)]
+            nodes := #[{ name := "act", op := .lut spec, inputs := #[0], outputs := #[(1, mkTy 4 4 8)] }]
+            outputs := #[1]
+          }
+          let _ ← checkStrictE2E s!"{tgt.name}/standalone-lut/{tag}" g 17
+          pure ()
+    runChecks parallel checks
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v2-strict general NE LUT fused neConv: 1x1 dense (bias & no-bias), Cout=1 scalarBias, 3x3 dense/dw, and SOK Cout=640 bit-exact on H16 & H17" (do
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    let fusedActs : Array (String × LutSpec) := #[
+      ("silu",        .silu),
+      ("gelu",        .gelu),
+      ("tanh",        .tanh),
+      ("sigmoid",     .sigmoid),
+      ("exp",         .exp),
+      ("scaled_tanh", .scaledTanh 1.7159 0.6667),
+      ("rsqrt_1e-3",  .rsqrt 1e-3)
+    ]
+    for tgt in #[Target.h16, Target.h17] do
+      -- 6a. 1x1 dense with and without bias across smooth, pre-scaled, and shifted LUTs
+      for (tag, lspec) in fusedActs do
+        for hasBias in #[true, false] do
+          checks := checks.push fun () => do
+            let mut nodes : Array (IRNode CoreOp) := #[
+              { name := "w", op := .const (.fp16 (mkF16Bytes (6 * 4 * 1) 701)),
+                inputs := #[], outputs := #[(1, { shape := #[6, 4, 1, 1], dtype := .fp16 })] }
+            ]
+            if hasBias then
+              nodes := nodes.push
+                { name := "b", op := .const (.fp16 (mkF16Bytes 6 702)),
+                  inputs := #[], outputs := #[(2, { shape := #[6], dtype := .fp16 })] }
+              nodes := nodes.push
+                { name := "c", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 true (.lut lspec),
+                  inputs := #[0, 1, 2], outputs := #[(3, mkTy 6 4 8)] }
+            else
+              nodes := nodes.push
+                { name := "c", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false (.lut lspec),
+                  inputs := #[0, 1], outputs := #[(3, mkTy 6 4 8)] }
+            let g : SSAGraph CoreOp := {
+              target := tgt
+              inputs := #[(0, "x", mkTy 4 4 8)]
+              nodes := nodes
+              outputs := #[3]
+            }
+            let _ ← checkStrictE2E s!"{tgt.name}/fused-1x1/{tag}/bias={hasBias}" g 703
+            pure ()
+
+      -- 6b. Cout=1 scalarBias with sqrt & rsqrt(1e-3) (with and without bias)
+      for (tag, lspec) in #[("sqrt", LutSpec.sqrt), ("rsqrt_1e-3", LutSpec.rsqrt 1e-3)] do
+        for hasBias in #[true, false] do
+          checks := checks.push fun () => do
+            let mut nodes : Array (IRNode CoreOp) := #[
+              { name := "w", op := .const (.fp16 (mkF16Bytes (1 * 4 * 1) 711)),
+                inputs := #[], outputs := #[(1, { shape := #[1, 4, 1, 1], dtype := .fp16 })] }
+            ]
+            if hasBias then
+              nodes := nodes.push
+                { name := "b", op := .const (.fp16 (mkF16Bytes 1 712)),
+                  inputs := #[], outputs := #[(2, { shape := #[1], dtype := .fp16 })] }
+              nodes := nodes.push
+                { name := "c", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 true (.lut lspec),
+                  inputs := #[0, 1, 2], outputs := #[(3, mkTy 1 4 8)] }
+            else
+              nodes := nodes.push
+                { name := "c", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false (.lut lspec),
+                  inputs := #[0, 1], outputs := #[(3, mkTy 1 4 8)] }
+            let g : SSAGraph CoreOp := {
+              target := tgt
+              inputs := #[(0, "x", mkTy 4 4 8)]
+              nodes := nodes
+              outputs := #[3]
+            }
+            let _ ← checkStrictE2E s!"{tgt.name}/fused-cout1/{tag}/bias={hasBias}" g 713
+            pure ()
+
+      -- 6c. 3x3 dense with tanh & 3x3 depthwise with silu
+      checks := checks.push fun () => do
+        let g : SSAGraph CoreOp := {
+          target := tgt
+          inputs := #[(0, "x", mkTy 4 6 8)]
+          nodes := #[
+            { name := "w", op := .const (.fp16 (mkF16Bytes (6 * 4 * 9) 721)),
+              inputs := #[], outputs := #[(1, { shape := #[6, 4, 3, 3], dtype := .fp16 })] },
+            { name := "b", op := .const (.fp16 (mkF16Bytes 6 722)),
+              inputs := #[], outputs := #[(2, { shape := #[6], dtype := .fp16 })] },
+            { name := "c", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 true (.lut .tanh),
+              inputs := #[0, 1, 2], outputs := #[(3, mkTy 6 6 8)] }
+          ]
+          outputs := #[3]
+        }
+        let _ ← checkStrictE2E s!"{tgt.name}/fused-3x3-dense-tanh" g 723
+        pure ()
+
+      checks := checks.push fun () => do
+        let g : SSAGraph CoreOp := {
+          target := tgt
+          inputs := #[(0, "x", mkTy 8 6 8)]
+          nodes := #[
+            { name := "w", op := .const (.fp16 (mkF16Bytes (8 * 1 * 9) 724)),
+              inputs := #[], outputs := #[(1, { shape := #[8, 1, 3, 3], dtype := .fp16 })] },
+            { name := "b", op := .const (.fp16 (mkF16Bytes 8 725)),
+              inputs := #[], outputs := #[(2, { shape := #[8], dtype := .fp16 })] },
+            { name := "c", op := .conv 3 3 1 1 #[1, 1, 1, 1] 8 true (.lut .silu),
+              inputs := #[0, 1, 2], outputs := #[(3, mkTy 8 6 8)] }
+          ]
+          outputs := #[3]
+        }
+        let _ ← checkStrictE2E s!"{tgt.name}/fused-3x3-dw-silu" g 726
+        pure ()
+
+      -- 6d. SOK wide Cout=640 with silu and rsqrt(1e-3), both with and without bias
+      for (tag, lspec) in #[("silu", LutSpec.silu), ("rsqrt_1e-3", LutSpec.rsqrt 1e-3)] do
+        for hasBias in #[true, false] do
+          checks := checks.push fun () => do
+            let mut nodes : Array (IRNode CoreOp) := #[
+              { name := "w", op := .const (.fp16 (mkF16Bytes (640 * 4 * 1) 731)),
+                inputs := #[], outputs := #[(1, { shape := #[640, 4, 1, 1], dtype := .fp16 })] }
+            ]
+            if hasBias then
+              nodes := nodes.push
+                { name := "b", op := .const (.fp16 (mkF16Bytes 640 732)),
+                  inputs := #[], outputs := #[(2, { shape := #[640], dtype := .fp16 })] }
+              nodes := nodes.push
+                { name := "c", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 true (.lut lspec),
+                  inputs := #[0, 1, 2], outputs := #[(3, mkTy 640 2 4)] }
+            else
+              nodes := nodes.push
+                { name := "c", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false (.lut lspec),
+                  inputs := #[0, 1], outputs := #[(3, mkTy 640 2 4)] }
+            let g : SSAGraph CoreOp := {
+              target := tgt
+              inputs := #[(0, "x", mkTy 4 2 4)]
+              nodes := nodes
+              outputs := #[3]
+            }
+            let (_, _, cm) ← checkStrictMultiE2E s!"{tgt.name}/sok-640/{tag}/bias={hasBias}" g 733
+            if cm.verifySummary.total < 2 then
+              throw s!"{tgt.name}/sok-640/{tag}/bias={hasBias}: expected SOK split (>= 2 tasks), got {cm.verifySummary.total}"
+            pure ()
+    runChecks parallel checks
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v2-strict general NE LUT DAG + H-strip + W-strip + multi-output + 7 direct HWX tamper tests" (do
+    -- 6e. Multi-output DAG + H-strip with smooth & shifted LUTs (silu, gelu, sigmoid, rsqrt(1e-3))
+    let gSmoothDag : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 8 8)]
+      nodes := #[
+        { name := "w", op := .const (.fp16 (mkF16Bytes (4 * 4 * 9) 741)),
+          inputs := #[], outputs := #[(1, { shape := #[4, 4, 3, 3], dtype := .fp16 })] },
+        { name := "b", op := .const (.fp16 (mkF16Bytes 4 742)),
+          inputs := #[], outputs := #[(2, { shape := #[4], dtype := .fp16 })] },
+        { name := "c", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 true (.lut .silu),
+          inputs := #[0, 1, 2], outputs := #[(3, mkTy 4 8 8)] },
+        { name := "g", op := .lut (.lut .gelu), inputs := #[3], outputs := #[(4, mkTy 4 8 8)] },
+        { name := "s", op := .lut (.lut .sigmoid), inputs := #[3], outputs := #[(5, mkTy 4 8 8)] },
+        { name := "r", op := .lut (.lut (.rsqrt 1e-3)), inputs := #[4], outputs := #[(6, mkTy 4 8 8)] }
+      ]
+      outputs := #[5, 6]
+    }
+    let _ ← checkStrictMultiE2E "smooth-dag-unstripped" gSmoothDag 743 .off false
+    let (_, aneH, _) ← checkStrictMultiE2E "smooth-dag-hstrip" gSmoothDag 744 (.fixed 4) false
+    if aneH.stripAxis != 2 || aneH.stripCount <= 1 then
+      throw s!"smooth-dag-hstrip: expected H-strip (axis=2, count>1), got axis={aneH.stripAxis}, count={aneH.stripCount}"
+
+    -- 6f. W-strip with smooth & shifted LUTs
+    let gSmoothW : SSAGraph CoreOp := {
+      target := .h17
+      inputs := #[(0, "x", mkTy 4 1 64)]
+      nodes := #[
+        { name := "w", op := .const (.fp16 (mkF16Bytes (4 * 4 * 1) 745)),
+          inputs := #[], outputs := #[(1, { shape := #[4, 4, 1, 1], dtype := .fp16 })] },
+        { name := "c", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false (.lut (.rsqrt 1e-3)),
+          inputs := #[0, 1], outputs := #[(2, mkTy 4 1 64)] },
+        { name := "g", op := .lut (.lut .silu), inputs := #[2], outputs := #[(3, mkTy 4 1 64)] }
+      ]
+      outputs := #[3]
+    }
+    let _ ← checkStrictWStripFixed "smooth-wstrip" gSmoothW 32 746
+
+    -- 6g. 7 Direct HWX tamper tests (ValidateNeAct + ValidateDag)
+    let gSilu : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 4 8)]
+      nodes := #[{ name := "a", op := .lut (.lut .silu), inputs := #[0], outputs := #[(1, mkTy 4 4 8)] }]
+      outputs := #[1]
+    }
+    let (aneSilu, _, cmSilu) ← checkStrictMultiE2E "tamper-setup-silu" gSilu 750 (checkRun := false)
+    let gExp : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 4 8)]
+      nodes := #[{ name := "a", op := .lut (.lut .exp), inputs := #[0], outputs := #[(1, mkTy 4 4 8)] }]
+      outputs := #[1]
+    }
+    let (aneExp, _, cmExp) ← checkStrictMultiE2E "tamper-setup-exp" gExp 751 (checkRun := false)
+    let gRsqrtSh : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 4 8)]
+      nodes := #[{ name := "a", op := .lut (.lut (.rsqrt 1e-3)), inputs := #[0], outputs := #[(1, mkTy 4 4 8)] }]
+      outputs := #[1]
+    }
+    let (aneRsqrtSh, _, cmRsqrtSh) ← checkStrictMultiE2E "tamper-setup-rsqrt-sh" gRsqrtSh 752 (checkRun := false)
+
+    -- Tamper 1: standalone LUT sample word (word 17 in __KERN_0)
+    let some kSecSilu := cmSilu.info.kernelSection | throw "tamper-1: missing __KERN_0"
+    let badLutSampleHwx ← putU16LE cmSilu.hwx (kSecSilu.offset.toNat + 2 * 17) 0x4200
+    let badLutSampleInfo ← validateHwx badLutSampleHwx
+    expectErrorContains "tamper-1-neact-lut-sample" "decoded LUT"
+      (validateSingleNeActHwx aneSilu badLutSampleHwx badLutSampleInfo)
+    expectErrorContains "tamper-1-dag-lut-sample" "decoded LUT"
+      (validateMultiDagHwx aneSilu badLutSampleHwx badLutSampleInfo true)
+
+    -- Tamper 2: standalone regNeScale (on exp which uses non-1.0 pre-LUT scale)
+    let expScOff ← findRegFileOffset cmExp.hwx cmExp.info regNeScale
+    let badExpScHwx ← putU32LE cmExp.hwx expScOff 0x3c00
+    let badExpScInfo ← validateHwx badExpScHwx
+    expectErrorContains "tamper-2-neact-nescale" "expected neScale"
+      (validateSingleNeActHwx aneExp badExpScHwx badExpScInfo)
+    expectErrorContains "tamper-2-dag-nescale" "expected neScale"
+      (validateMultiDagHwx aneExp badExpScHwx badExpScInfo true)
+
+    -- Tamper 3: standalone regScalarBias (input shift on rsqrt(1e-3))
+    let sbOff ← findRegFileOffset cmRsqrtSh.hwx cmRsqrtSh.info regScalarBias
+    let badSbHwx ← putU32LE cmRsqrtSh.hwx sbOff 0x3c00
+    let badSbInfo ← validateHwx badSbHwx
+    expectErrorContains "tamper-3-neact-scalarbias" "expected scalarBias"
+      (validateSingleNeActHwx aneRsqrtSh badSbHwx badSbInfo)
+    expectErrorContains "tamper-3-dag-scalarbias" "expected scalarBias"
+      (validateMultiDagHwx aneRsqrtSh badSbHwx badSbInfo true)
+
+    -- Tamper 4: standalone noShift (flip noShift=0 -> 1 on shifted rsqrt(1e-3))
+    let rsqrtOpOff ← findRegFileOffset cmRsqrtSh.hwx cmRsqrtSh.info regNeOp
+    let wNoShift1 ← encodeWord neActOpLayout #[("noShift", 1), ("relu", 0), ("lut", 1)]
+    let badNoShHwx ← putU32LE cmRsqrtSh.hwx rsqrtOpOff wNoShift1
+    let badNoShInfo ← validateHwx badNoShHwx
+    expectErrorContains "tamper-4-neact-noshift" "noShift"
+      (validateSingleNeActHwx aneRsqrtSh badNoShHwx badNoShInfo)
+    expectErrorContains "tamper-4-dag-noshift" "noShift"
+      (validateMultiDagHwx aneRsqrtSh badNoShHwx badNoShInfo true)
+
+    -- Setup fused convs for tampers 5, 6, 7
+    let gConvExp : SSAGraph CoreOp := {
+      target := .h17
+      inputs := #[(0, "x", mkTy 4 4 8)]
+      nodes := #[
+        { name := "w", op := .const (.fp16 (mkF16Bytes (1 * 4 * 1) 761)),
+          inputs := #[], outputs := #[(1, { shape := #[1, 4, 1, 1], dtype := .fp16 })] },
+        { name := "b", op := .const (.fp16 (mkF16Bytes 1 762)),
+          inputs := #[], outputs := #[(2, { shape := #[1], dtype := .fp16 })] },
+        { name := "c", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 true (.lut .exp),
+          inputs := #[0, 1, 2], outputs := #[(3, mkTy 1 4 8)] }
+      ]
+      outputs := #[3]
+    }
+    let (aneConvExp, _, cmConvExp) ← checkStrictMultiE2E "tamper-setup-conv-exp" gConvExp 763 (checkRun := false)
+
+    -- Tamper 5: fused conv LUT sample word in __KERN_0
+    let textConv ← readSlice cmConvExp.hwx cmConvExp.info.textSection.offset.toNat cmConvExp.info.textSection.size.toNat
+    let tasksConv ← decodeTaskStream cmConvExp.info.target textConv
+    let some tConv := tasksConv[0]? | throw "tamper-5: missing task 0"
+    let lutBaseLo := (tConv.writes.find? (·.byteAddr == regLutBaseLo)).map (·.value.toNat) |>.getD 0
+    let some kSecConv := cmConvExp.info.kernelSection | throw "tamper-5: missing __KERN_0"
+    let badConvLutHwx ← putU16LE cmConvExp.hwx (kSecConv.offset.toNat + lutBaseLo + 2 * 17) 0x4200
+    let badConvLutInfo ← validateHwx badConvLutHwx
+    expectErrorContains "tamper-5-conv-lut-word" "fused LUT or neScale mismatch"
+      (validateMultiDagHwx aneConvExp badConvLutHwx badConvLutInfo true)
+
+    -- Tamper 6: fused conv regNeScale
+    let convScOff ← findRegFileOffset cmConvExp.hwx cmConvExp.info regNeScale
+    let badConvScHwx ← putU32LE cmConvExp.hwx convScOff 0x3c00
+    let badConvScInfo ← validateHwx badConvScHwx
+    expectErrorContains "tamper-6-conv-nescale" "fused LUT or neScale mismatch"
+      (validateMultiDagHwx aneConvExp badConvScHwx badConvScInfo true)
+
+    -- Tamper 7: tampered shifted conv bias (compile conv+rsqrt(1e-3) with bias A vs bias B, validate A against B's HWX)
+    let gConvShA : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 4 8)]
+      nodes := #[
+        { name := "w", op := .const (.fp16 (mkF16Bytes (4 * 4 * 1) 771)),
+          inputs := #[], outputs := #[(1, { shape := #[4, 4, 1, 1], dtype := .fp16 })] },
+        { name := "b", op := .const (.fp16 (mkF16Bytes 4 772)),
+          inputs := #[], outputs := #[(2, { shape := #[4], dtype := .fp16 })] },
+        { name := "c", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 true (.lut (.rsqrt 1e-3)),
+          inputs := #[0, 1, 2], outputs := #[(3, mkTy 4 4 8)] }
+      ]
+      outputs := #[3]
+    }
+    let gConvShB : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 4 4 8)]
+      nodes := #[
+        { name := "w", op := .const (.fp16 (mkF16Bytes (4 * 4 * 1) 771)),
+          inputs := #[], outputs := #[(1, { shape := #[4, 4, 1, 1], dtype := .fp16 })] },
+        { name := "b", op := .const (.fp16 (mkF16Bytes 4 779)),
+          inputs := #[], outputs := #[(2, { shape := #[4], dtype := .fp16 })] },
+        { name := "c", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 true (.lut (.rsqrt 1e-3)),
+          inputs := #[0, 1, 2], outputs := #[(3, mkTy 4 4 8)] }
+      ]
+      outputs := #[3]
+    }
+    let (aneShA, _, _) ← checkStrictMultiE2E "tamper-setup-conv-sh-a" gConvShA 773 (checkRun := false)
+    let (_, _, cmShB) ← checkStrictMultiE2E "tamper-setup-conv-sh-b" gConvShB 773 (checkRun := false)
+    expectErrorContains "tamper-7-conv-shifted-bias" "decoded NE conv bias mismatch"
+      (validateMultiDagHwx aneShA cmShB.hwx cmShB.info true)
   ))
 
   runTasks parallel tasks

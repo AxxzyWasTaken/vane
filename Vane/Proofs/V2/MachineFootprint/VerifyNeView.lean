@@ -29,7 +29,7 @@ theorem verifyNeViewTaskMulti_footprint
     {known : List Nat} {fFn : UInt16 → UInt16}
     (hVer : verifyNeViewTaskMulti n hpNe hpPe info task = .ok fp)
     (hOne : decodeOneSrcOp info task.writes known true fFn = .ok op)
-    (hKnown : known = neActRegs ∨ known = neActLutRegs)
+    (hKnown : known = neActRegs ∨ known = neActLutRegs ∨ known = neActLutShiftRegs)
     (hNeCom : ∀ wNC, task.writes.find? (fun w => w.byteAddr == regNeCommon) = some wNC →
       ∃ fU, decodeFieldChecked neCommonLayout wNC.value "F" = .ok fU ∧
         decodeFieldChecked neCommonLayout wNC.value "wide3x3" = .ok 0) :
@@ -37,17 +37,17 @@ theorem verifyNeViewTaskMulti_footprint
   obtain ⟨hKn, c, h, w, th, src, dst, srcStage?, dstStage?, hDims, hTh, hSrc, hDst, hSS, hDS, rfl⟩ :=
     decodeOneSrcOp_extract hOne
   have hDinNone : task.writes.find? (fun x => x.byteAddr == regDin) = none :=
-    find_eq_none_of_known_regs hKn (by rcases hKnown with rfl | rfl <;> decide)
+    find_eq_none_of_known_regs hKn (by rcases hKnown with rfl | rfl | rfl <;> decide)
   have hDoutNone : task.writes.find? (fun x => x.byteAddr == regDout) = none :=
-    find_eq_none_of_known_regs hKn (by rcases hKnown with rfl | rfl <;> decide)
+    find_eq_none_of_known_regs hKn (by rcases hKnown with rfl | rfl | rfl <;> decide)
   have hS1DNone : task.writes.find? (fun x => x.byteAddr == regSrc1DmaDStride) = none :=
-    find_eq_none_of_known_regs hKn (by rcases hKnown with rfl | rfl <;> decide)
+    find_eq_none_of_known_regs hKn (by rcases hKnown with rfl | rfl | rfl <;> decide)
   have hS1NNone : task.writes.find? (fun x => x.byteAddr == regSrc1DmaNStride) = none :=
-    find_eq_none_of_known_regs hKn (by rcases hKnown with rfl | rfl <;> decide)
+    find_eq_none_of_known_regs hKn (by rcases hKnown with rfl | rfl | rfl <;> decide)
   have hResDNone : task.writes.find? (fun x => x.byteAddr == regResDmaDStride) = none :=
-    find_eq_none_of_known_regs hKn (by rcases hKnown with rfl | rfl <;> decide)
+    find_eq_none_of_known_regs hKn (by rcases hKnown with rfl | rfl | rfl <;> decide)
   have hResNNone : task.writes.find? (fun x => x.byteAddr == regResDmaNStride) = none :=
-    find_eq_none_of_known_regs hKn (by rcases hKnown with rfl | rfl <;> decide)
+    find_eq_none_of_known_regs hKn (by rcases hKnown with rfl | rfl | rfl <;> decide)
   unfold verifyNeViewTaskMulti at hVer
   obtain ⟨⟨taskId, _, h7⟩, _, hVer⟩ := ex_bind_mf hVer
   obtain ⟨⟨⟩, _, hVer⟩ := ex_bind_mf hVer -- vCheckNoDuplicateWrites

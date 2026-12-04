@@ -40,7 +40,9 @@ def floatToFiniteNormF16? (v : Float) (label : String) : Option UInt16 :=
   | .ok h => if isFiniteNormF16 h then some h else none
   | .error _ => none
 
-/-- Spec-owned descriptor for the 10 modelled standalone NE activation operations. -/
+/-- Spec-owned descriptor for all 25 modelled standalone NE activation operations
+    (`copy`, `relu`, the 8 exact PWL ops with independent mathematical formulas, and `.generalLut`
+    covering all remaining 15 smooth/transcendental/parameterized `LutSpec` ops). -/
 inductive NeActOpDesc where
   | copy
   | relu
@@ -52,10 +54,18 @@ inductive NeActOpDesc where
   | thresholdedRelu (a : UInt16)
   | clampMax (v : UInt16)
   | clampMin (v : UInt16)
+  | generalLut (tbl : Machine.LutTable) (preScale : UInt16) (inputShift? : Option UInt16)
   deriving Repr, BEq, DecidableEq
 
+/-- Optional pre-LUT input shift register word (`scalarBias`, standalone `noShift = 0`, or
+    folded into convolution bias before Q15.16 MAC when fused into `neConv`). -/
+def NeActOpDesc.inputShift? : NeActOpDesc → Option UInt16
+  | .generalLut _ _ shift? => shift?
+  | _ => none
+
 /-- Pure mathematical fp16 semantics of each standalone NE activation operation,
-    stated directly in terms of `neNorm` and `f16Ord` (independent of `PwlLut.eval`). -/
+    stated directly in terms of `neNorm`/`f16Ord` for the 10 exact ops and `LutTable.eval`
+    for general 128-byte LUT ops. -/
 def NeActOpDesc.eval : NeActOpDesc → UInt16 → UInt16
   | .copy, u => neNorm u
   | .relu, u => neRelu u
@@ -79,6 +89,13 @@ def NeActOpDesc.eval : NeActOpDesc → UInt16 → UInt16
   | .clampMin v, u =>
     let x := neNorm u
     if f16Ord x ≥ f16Ord v then v else x
+  | .generalLut tbl preScale shift?, u => tbl.eval preScale shift? u
+
+/-- Post-convolution fp16 semantics of a fused NE LUT activation (evaluating `.generalLut` with
+    `inputShift? = none`, because any input shift is already folded into the conv bias). -/
+def NeActOpDesc.evalPostConv : NeActOpDesc → UInt16 → UInt16
+  | .generalLut tbl preScale _, u => tbl.eval preScale none u
+  | op, u => op.eval u
 
 /-- Parameter well-formedness invariant for `NeActOpDesc`. -/
 def NeActOpDesc.Valid : NeActOpDesc → Prop
@@ -93,6 +110,9 @@ def NeActOpDesc.Valid : NeActOpDesc → Prop
   | .thresholdedRelu a => isFiniteNormF16 a = true
   | .clampMax v => isFiniteNormF16 v = true
   | .clampMin v => isFiniteNormF16 v = true
+  | .generalLut _ preScale shift? =>
+    isFiniteNormF16 preScale = true ∧
+    (match shift? with | none => True | some sh => isFiniteNormF16 sh = true)
 
 /-- Spec-owned description of a single-node standalone NE activation `AneProgram`. -/
 structure SingleNeActAneDesc where
@@ -123,7 +143,15 @@ def extractNeActOp? : NeActSpec → Option NeActOpDesc
     (floatToFiniteNormF16? a "thresholded_relu.a").map .thresholdedRelu
   | .lut (.clampMax v) => (floatToFiniteNormF16? v "clamp_max.v").map .clampMax
   | .lut (.clampMin v) => (floatToFiniteNormF16? v "clamp_min.v").map .clampMin
-  | .lut _ => none
+  | .lut lspec =>
+    match buildLutTable lspec with
+    | .error _ => none
+    | .ok lp =>
+      if !isFiniteNormF16 lp.preScaleBits then none
+      else if !(match lp.inputShiftBits with | none => true | some sh => isFiniteNormF16 sh) then none
+      else match decodeLutBytes lp.bytes 0 with
+        | .error _ => none
+        | .ok tbl => some (.generalLut tbl lp.preScaleBits lp.inputShiftBits)
 
 /-- Spec-owned extractor for single-node standalone NE activation `AneProgram`s (1 node, 1 input,
     1 output, matching positive 4D `[1, C, H, W]` shapes, no donations, and a modelled `NeActSpec`). -/
@@ -191,7 +219,47 @@ private theorem floatToFiniteNormF16_valid {v : Float} {label : String} {h : UIn
     · cases heq
   · cases heq
 
-private theorem extractNeActOp_valid {spec : NeActSpec} {op : NeActOpDesc}
+private theorem extractGeneralLut_valid {lspec : LutSpec} {op : NeActOpDesc}
+    (h : (match buildLutTable lspec with
+      | .error _ => none
+      | .ok lp =>
+        if !isFiniteNormF16 lp.preScaleBits then none
+        else if !(match lp.inputShiftBits with | none => true | some sh => isFiniteNormF16 sh) then none
+        else match decodeLutBytes lp.bytes 0 with
+          | .error _ => none
+          | .ok tbl => some (.generalLut tbl lp.preScaleBits lp.inputShiftBits)) = some op) :
+    op.Valid := by
+  cases hb : buildLutTable lspec with
+  | error _ => simp [hb] at h
+  | ok lp =>
+    simp only [hb] at h
+    cases hp : isFiniteNormF16 lp.preScaleBits with
+    | false => simp [hp] at h
+    | true =>
+      simp only [hp, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+      cases hs : lp.inputShiftBits with
+      | none =>
+        simp only [hs, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+        cases hd : decodeLutBytes lp.bytes 0 with
+        | error _ => simp [hd] at h
+        | ok tbl =>
+          simp only [hd, Option.some.injEq] at h
+          subst h
+          exact ⟨hp, trivial⟩
+      | some sh =>
+        simp only [hs] at h
+        cases hsh : isFiniteNormF16 sh with
+        | false => simp [hsh] at h
+        | true =>
+          simp only [hsh, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+          cases hd : decodeLutBytes lp.bytes 0 with
+          | error _ => simp [hd] at h
+          | ok tbl =>
+            simp only [hd, Option.some.injEq] at h
+            subst h
+            exact ⟨hp, hsh⟩
+
+theorem extractNeActOp_valid {spec : NeActSpec} {op : NeActOpDesc}
     (h : extractNeActOp? spec = some op) : op.Valid := by
   cases spec with
   | copy => cases h; trivial
@@ -236,7 +304,7 @@ private theorem extractNeActOp_valid {spec : NeActSpec} {op : NeActOpDesc}
       | some vH => simp [hf] at h; subst h; exact floatToFiniteNormF16_valid hf
     | leakyRelu _ | hardSigmoid _ _ | elu _ | tanh | scaledTanh _ _ | erf | sigmoid | gelu
     | silu | exp2 | exp | sqrt | rsqrt _ | inverse | log2 =>
-      cases h
+      exact extractGeneralLut_valid h
 
 theorem extractSingleNeActAne_valid {prog : AneProgram} {desc : SingleNeActAneDesc}
     (h : extractSingleNeActAne? prog = some desc) : desc.Valid := by

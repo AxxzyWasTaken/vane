@@ -87,20 +87,31 @@ private theorem decodeTaskOp_footprint_sound
     have ⟨_, hDec⟩ := ex_ite_err hDec
     obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
     obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    have ⟨_, hDec⟩ := ex_ite_err hDec
     obtain ⟨relu, _, hDec⟩ := ex_bind_mf hDec
     obtain ⟨lut, _, hDec⟩ := ex_bind_mf hDec
     have ⟨_, hDec⟩ := ex_ite_err hDec
     obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
     obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
-    have ⟨_, hDec⟩ := ex_ite_err hDec
     split at hDec
-    · exact verifyNeActTaskMulti_footprint hVer hDec
+    · have ⟨_, hDec⟩ := ex_ite_err hDec
+      have ⟨_, hDec⟩ := ex_ite_err hDec
+      exact verifyNeActTaskMulti_footprint hVer hDec
     · split at hDec
-      · exact verifyNeActTaskMulti_footprint hVer hDec
+      · have ⟨_, hDec⟩ := ex_ite_err hDec
+        have ⟨_, hDec⟩ := ex_ite_err hDec
+        exact verifyNeActTaskMulti_footprint hVer hDec
       · split at hDec
-        · obtain ⟨pwl, _, hDec⟩ := ex_bind_mf hDec
-          exact verifyNeActTaskMulti_footprint hVer hDec
+        · have ⟨_, hDec⟩ := ex_ite_err hDec
+          obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
+          split at hDec
+          · exact verifyNeActTaskMulti_footprint hVer hDec
+          · obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
+            obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
+            have ⟨_, hDec⟩ := ex_ite_err hDec
+            obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
+            obtain ⟨_, _, hDec⟩ := ex_bind_mf hDec
+            have ⟨_, hDec⟩ := ex_ite_err hDec
+            exact verifyNeActTaskMulti_footprint hVer hDec
         · simp [unsupported] at hDec
   | neView =>
     rw [hc] at hDec hVer
@@ -132,20 +143,31 @@ private theorem decodeTaskOp_footprint_sound
     have ⟨_, hDec1⟩ := ex_ite_err hDec1
     obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
     obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-    have ⟨_, hDec1⟩ := ex_ite_err hDec1
     obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
     obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
     have ⟨_, hDec1⟩ := ex_ite_err hDec1
     obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
     obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-    have ⟨_, hDec1⟩ := ex_ite_err hDec1
     split at hDec1
-    · exact verifyNeViewTaskMulti_footprint hVer hDec1 (Or.inl rfl) hNeComProp
+    · have ⟨_, hDec1⟩ := ex_ite_err hDec1
+      have ⟨_, hDec1⟩ := ex_ite_err hDec1
+      exact verifyNeViewTaskMulti_footprint hVer hDec1 (Or.inl rfl) hNeComProp
     · split at hDec1
-      · exact verifyNeViewTaskMulti_footprint hVer hDec1 (Or.inl rfl) hNeComProp
+      · have ⟨_, hDec1⟩ := ex_ite_err hDec1
+        have ⟨_, hDec1⟩ := ex_ite_err hDec1
+        exact verifyNeViewTaskMulti_footprint hVer hDec1 (Or.inl rfl) hNeComProp
       · split at hDec1
-        · obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
-          exact verifyNeViewTaskMulti_footprint hVer hDec1 (Or.inr rfl) hNeComProp
+        · have ⟨_, hDec1⟩ := ex_ite_err hDec1
+          obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
+          split at hDec1
+          · exact verifyNeViewTaskMulti_footprint hVer hDec1 (Or.inr (Or.inl rfl)) hNeComProp
+          · obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
+            obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
+            have ⟨_, hDec1⟩ := ex_ite_err hDec1
+            obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
+            obtain ⟨_, _, hDec1⟩ := ex_bind_mf hDec1
+            have ⟨_, hDec1⟩ := ex_ite_err hDec1
+            exact verifyNeViewTaskMulti_footprint hVer hDec1 (Or.inr (Or.inr rfl)) hNeComProp
         · simp [unsupported] at hDec1
   | neConv =>
     rw [hc] at hDec hVer
