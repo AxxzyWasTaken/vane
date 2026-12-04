@@ -113,6 +113,25 @@ def matchesCoreCConcat (rel : List (ValueId × ValueId)) (aInIds : List ValueId)
     allRelated rel aInIds cInIds && cInDims == aInDims && cOutDims == aOutDims
   | _ => false
 
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` PE reduce node under `rel`. -/
+def matchesCorePeReduce (rel : List (ValueId × ValueId)) (aIn : ValueId)
+    (aInDims aOutDims : TensorDims) (aRc aRh : Bool) (aKind : Machine.PeReduceKind) :
+    DagAneNode → Bool
+  | .peReduce cIn' _ cInDims cOutDims cRc cRh cKind =>
+    isRelated rel aIn cIn' &&
+    cInDims == aInDims && cOutDims == aOutDims &&
+    cRc == aRc && cRh == aRh && cKind == aKind
+  | _ => false
+
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` NE channel reduce node under `rel`. -/
+def matchesCoreNeChannelReduce (rel : List (ValueId × ValueId)) (aIn : ValueId)
+    (aInDims aOutDims : TensorDims) (aKind : Machine.NeChannelReduceKind) :
+    DagAneNode → Bool
+  | .neChannelReduce cIn' _ cInDims cOutDims cKind =>
+    isRelated rel aIn cIn' &&
+    cInDims == aInDims && cOutDims == aOutDims && cKind == aKind
+  | _ => false
+
 /-- Propagate `rel` forward through CoreIR identity C-axis slices (`cStart = 0`, `outDims = inDims`)
     which `LayoutSelect` elides as zero-copy no-ops. -/
 def closeIdentitySlices : List DagAneNode → List (ValueId × ValueId) → List (ValueId × ValueId)
@@ -183,6 +202,20 @@ def findMatchingCoreNodes (cnodes : List DagAneNode) (an : DagAneNode)
       (cnodes.filter (matchesCoreCConcat rel aInIds aInDims aOutDims)).map DagAneNode.outId
     if cOutIds.isEmpty then
       .error s!"validateCoreToAne: no matching CoreIR cConcat node dims={repr aOutDims} aneInputs={aInIds}"
+    else
+      .ok cOutIds
+  | .peReduce aIn _ aInDims aOutDims aRc aRh aKind =>
+    let cOutIds :=
+      (cnodes.filter (matchesCorePeReduce rel aIn aInDims aOutDims aRc aRh aKind)).map DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR peReduce node (rc={aRc}, rh={aRh}, kind={repr aKind}) dims={repr aOutDims} aneInput=%{aIn}"
+    else
+      .ok cOutIds
+  | .neChannelReduce aIn _ aInDims aOutDims aKind =>
+    let cOutIds :=
+      (cnodes.filter (matchesCoreNeChannelReduce rel aIn aInDims aOutDims aKind)).map DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR neChannelReduce node (kind={repr aKind}) dims={repr aOutDims} aneInput=%{aIn}"
     else
       .ok cOutIds
 

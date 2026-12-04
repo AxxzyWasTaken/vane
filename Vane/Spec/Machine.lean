@@ -450,6 +450,64 @@ instance : Fp16Codec F16Exact where
   ofF16 := F16Exact.ofBits
   toF16 := F16Exact.round16
 
+/-- Exact dyadic value of a finite IEEE binary32 register word (zero `Float`). -/
+def F16Exact.ofF32Bits (w : UInt32) : Except String F16Exact :=
+  let neg := (w >>> 31) == 1
+  let e := ((w >>> 23) &&& 0xff).toNat
+  let f := (w &&& 0x7fffff).toNat
+  if e == 0xff then
+    unsupported s!"non-finite fp32 constant {toHex w.toNat}"
+  else if e == 0 then
+    if f == 0 then .ok ⟨false, 0, 0⟩
+    else .ok ⟨neg, f, -149⟩
+  else
+    .ok ⟨neg, ((1 : Nat) <<< 23) + f, (e : Int) - 150⟩
+
+/-- Round an `F16Exact` to a 24-bit significand (ties away from zero), preserving values
+    whose significand already fits in 24 bits. -/
+def F16Exact.round24 (v : F16Exact) : F16Exact :=
+  if v.mag == 0 then ⟨false, 0, 0⟩
+  else
+    let l := Nat.log2 v.mag
+    if l < 24 then v
+    else
+      let n := scaleRna v.mag (23 - (l : Int))
+      let e := v.exp + (l : Int) - 23
+      if n == 16777216 then ⟨v.neg, 8388608, e + 1⟩
+      else ⟨v.neg, n, e⟩
+
+/-- Unbounded 11-bit RNA rounding (no `2^128` clamp), used for PE reduction intermediates. -/
+def F16Exact.round11Unbounded (v : F16Exact) : F16Exact :=
+  if v.mag == 0 then ⟨false, 0, 0⟩
+  else
+    let l := Nat.log2 v.mag
+    let n := scaleRna v.mag (10 - (l : Int))
+    let e := v.exp + (l : Int) - 10
+    if n == 2048 then ⟨v.neg, 1024, e + 1⟩
+    else ⟨v.neg, n, e⟩
+
+/-- 11-bit unbounded RNA addition for PE reduction intra-strip trees. -/
+def peRedAdd11 (a b : F16Exact) : F16Exact :=
+  F16Exact.round11Unbounded (F16Exact.add a b)
+
+/-- 24-bit RNA addition for PE reduction cross-strip / cross-axis accumulators. -/
+def peRedAdd24 (a b : F16Exact) : F16Exact :=
+  F16Exact.round24 (F16Exact.add a b)
+
+/-- 11-bit unbounded RNA multiplication for PE reduction `square` pre-op and post-scale. -/
+def peRedMul11 (a b : F16Exact) : F16Exact :=
+  F16Exact.round11Unbounded (PeScalar.mul a b)
+
+/-- Normalize `v` to 11-bit unbounded RNA `(neg, frac, msbExp)` representing
+    `(-1)^neg * (1 + frac/1024) * 2^msbExp` with `0 ≤ frac < 1024`, or `none` if zero. -/
+def peRedNorm11 (v : F16Exact) : Option (Bool × Nat × Int) :=
+  let r := F16Exact.round11Unbounded v
+  if r.mag == 0 then none
+  else
+    let l := Nat.log2 r.mag
+    let m := if l < 10 then r.mag <<< (10 - l) else r.mag
+    some (r.neg, m - 1024, r.exp + (l : Int))
+
 /-- Raw little-endian fp16 surface bytes (the `vane-runner` file format) to a surface. -/
 def surfaceOfBytes {α : Type} [Fp16Codec α] (bs : ByteArray) : Except String (Surface α) :=
   if bs.size % 2 != 0 then .error s!"surface byte length {bs.size} is odd" else
@@ -2519,8 +2577,844 @@ def stepNePool (info : HwxInfo) (ws : Array DecodedWrite) (st : ProgState) :
     some (evalNePoolPixel hin win kh kw sy sx pt pl kind readIn ch oy ox)
   pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }
 
-/-- Execute one decoded PE, standalone NE activation, fp16 NE convolution, or PE/NE pooling task
-    on `ProgState`. -/
+/-! ### Bit-Exact fp16 PE Reductions (`.peReduce`) & Weightless NE Channel Reductions (`.neChannelReduce`) -/
+
+/-- Exact integer RNA base for PE reduction `inv` post-op (`0 ≤ f < 1024`). -/
+def peRedExactInvBase (f : Nat) : UInt16 :=
+  if f == 0 then 0x3c00
+  else
+    let d := 1024 + f
+    let m := (4194304 + d) / (2 * d)
+    if m >= 2048 then 0x3c00 else (0x3800 + (m - 1024)).toUInt16
+
+/-- Exact integer RNA base for PE reduction `l2` (`sqrt`) post-op (`par ∈ {0, 1}`, `0 ≤ f < 1024`). -/
+def peRedExactL2Base (par f : Nat) : UInt16 :=
+  let v := (1024 + f) * 1024 * (if par == 1 then 2 else 1)
+  let q := Nat.sqrt v
+  let q := if 4 * v >= (2 * q + 1) * (2 * q + 1) then q + 1 else q
+  if q >= 2048 then 0x4000 else (0x3c00 + (q - 1024)).toUInt16
+
+/-- Exact integer RNA base for PE reduction `rsqrt` post-op (`par ∈ {0, 1}`, `0 ≤ f < 1024`). -/
+def peRedExactRsqrtBase (par f : Nat) : UInt16 :=
+  if par == 0 && f == 0 then 0x3c00
+  else
+    let n := (1 : Nat) <<< 32
+    let d := (1024 + f) <<< par
+    let q := Nat.sqrt (n / d)
+    let q := if 4 * n >= d * (2 * q + 1) * (2 * q + 1) then q + 1 else q
+    if q >= 2048 then 0x3c00 else (0x3800 + (q - 1024)).toUInt16
+
+def peRedInvDeltaHex : String :=
+  "0000005501000001000840000510400002000100400000000010001004100000004000001011010000001101000000000000010411040104000000410000000000404040404000000000000000010080001000140014001400500100140000a000000000000001005555555555550100000000001500000020000000000001000000000000000000010000040000008000010000000008200000000000000808000000000000000000000000000000008000000001000000000000410000000041100400000020081000100000000080000200000000000000010000010000020000000100000000000000000011010000000000200000000000000000000000"
+
+def peRedRsqrt0DeltaHex : String :=
+  "aaaa0000000015000000551500005500000000000100050005000500010000a04000055040011550400105100000000801010505050505050505050101010080802000000100100401001004010000008a2008000001004110411045104510451045104110410001000008208a28aaa808000000000001400000010000000000aa222222020000004044444444445455111111111111111111111111111111005555555555111111110100008088888822228088002200800000008000000080110144001100040000800020808822a28822882000000104114411451145155500000000010001040104010401040104010401000100000080008020802088a2"
+
+def peRedRsqrt1DeltaHex : String :=
+  "05415014054151140541100401000082004100411041104110410001000008208800000000100144001101440010014022220200000044444444445455555555111111111111111111110100000000808888002000000400110144041111444411114544111144041101040001800020a2882288208000000001041144114411010401040104010401040104010001004411041104010000008020882288a2a808822008000000004110044151144551008220080000000800000008000020080401411000000100000800822028088a551445415110040000802028088aaaaa8280800000001010101014141414151580808000000000000000000000000000"
+
+def peRedL20DeltaHex : String :=
+  "00000000000000000000000000000000101100000000880004000000000000000000000000000000080000000000004000000200000400001100400000000008000001000000000000001000000000000000000000000000000000000010000420000800000000100104000000200000000104000000208004100000000000020000000000400000080000000000000000000000000000002080000000104000010001000008200800010001000008000000000080008000010000000000000000000000000000000000000000000004000000000000010080000000000000100800000000010041200800080000010041000000008200000000000000000000"
+
+def peRedL21DeltaHex : String :=
+  "00100000800000080040000000000000008000000000100400000000000000200000000000000080200000000000004100002008000000100400040000000002000000000000000000000000000000400002000000000410041000000000008000000000000002081000000000000000000000000000004008200000004000104000000000002000000000000020000000000000000000000000000000100040080000000000100044040000000000880011000080000000000040000000200000000000000000000000000000001000000000800000000000000200000040440400000000000000111100000000000000000000000000000000000000000000"
+
+/-- Decode one ASCII hex byte to its 4-bit nibble value. -/
+def peRedHexNibble (b : UInt8) : Nat :=
+  if 48 <= b && b <= 57 then (b - 48).toNat
+  else if 97 <= b && b <= 102 then (b - 87).toNat
+  else if 65 <= b && b <= 70 then (b - 55).toNat
+  else 0
+
+/-- Decode a 1024-entry PE reduction post-op table from an exact `Nat` base function plus
+    a packed 2-bit delta hex string (256 bytes = 512 hex chars; `0 => 0`, `1 => +1`, `2 => -1`). -/
+def peRedDecodeDeltaTable (baseFn : Nat → UInt16) (hex : String) : Array UInt16 :=
+  let bs := hex.toUTF8
+  Array.ofFn (n := 1024) fun i =>
+    let f := i.val
+    let byteIdx := f / 4
+    let hi := if h : 2 * byteIdx < bs.size then peRedHexNibble bs[2 * byteIdx] else 0
+    let lo := if h : 2 * byteIdx + 1 < bs.size then peRedHexNibble bs[2 * byteIdx + 1] else 0
+    let byteVal := (hi <<< 4) ||| lo
+    let code := (byteVal >>> ((f % 4) * 2)) &&& 3
+    let base := (baseFn f).toNat
+    let adj :=
+      if code == 1 then base + 1
+      else if code == 2 then base - 1
+      else base
+    adj.toUInt16
+
+/-- Precomputed 1024-entry hardware post-op tables for PE reduction (`inv`, `rsqrt`, `l2`). -/
+def peRedInvTable : Array UInt16 := peRedDecodeDeltaTable peRedExactInvBase peRedInvDeltaHex
+def peRedRsqrt0Table : Array UInt16 := peRedDecodeDeltaTable (peRedExactRsqrtBase 0) peRedRsqrt0DeltaHex
+def peRedRsqrt1Table : Array UInt16 := peRedDecodeDeltaTable (peRedExactRsqrtBase 1) peRedRsqrt1DeltaHex
+def peRedL20Table : Array UInt16 := peRedDecodeDeltaTable (peRedExactL2Base 0) peRedL20DeltaHex
+def peRedL21Table : Array UInt16 := peRedDecodeDeltaTable (peRedExactL2Base 1) peRedL21DeltaHex
+
+/-- Evaluate the hardware PE reduction post-op (`0=none`, `1=inv`, `2=rsqrt`, `3=l2`). -/
+def evalPeRedPostOp (postOp : Nat) (acc : F16Exact) : UInt16 :=
+  match postOp with
+  | 0 => F16Exact.round16 acc
+  | 1 =>
+    match peRedNorm11 acc with
+    | none => 0x7c00
+    | some (neg, f, e) =>
+      let base := F16Exact.ofBits (peRedInvTable.getD f 0x3c00)
+      F16Exact.round16 ⟨neg, base.mag, base.exp - e⟩
+  | 2 =>
+    match peRedNorm11 acc with
+    | none => 0x7c00
+    | some (neg, f, e) =>
+      if neg then 0x0000
+      else
+        let par := (e.emod 2).toNat
+        let halfE := (e - (par : Int)) / 2
+        let tbl := if par == 0 then peRedRsqrt0Table else peRedRsqrt1Table
+        let base := F16Exact.ofBits (tbl.getD f 0x3c00)
+        F16Exact.round16 ⟨false, base.mag, base.exp - halfE⟩
+  | 3 =>
+    match peRedNorm11 acc with
+    | none => 0x0000
+    | some (_, f, e) =>
+      let par := (e.emod 2).toNat
+      let halfE := (e - (par : Int)) / 2
+      let tbl := if par == 0 then peRedL20Table else peRedL21Table
+      let base := F16Exact.ofBits (tbl.getD f 0x3c00)
+      F16Exact.round16 ⟨false, base.mag, base.exp + halfE⟩
+  | _ => 0x0000
+
+/-- Decoded PE reduction operation kind. -/
+structure PeReduceKind where
+  reducer : Nat       -- 0=sum, 2=max, 3=min
+  preOp : Nat         -- 0x00=id, 0x01=square, 0x1c=abs
+  postOp : Nat        -- 0=none, 1=inv, 2=rsqrt, 3=l2
+  scale? : Option F16Exact
+  eps? : Option F16Exact
+  deriving Repr, BEq, DecidableEq
+
+/-- Decode `PeReduceKind` from `regPeOp`, `regCmpFlags`, `regPeEps`, and `regPeRedScale`. -/
+def decodePeReduceKind (ws : Array DecodedWrite) : Except String PeReduceKind := do
+  let opVal ← reg ws regPeOp "peOp"
+  validateWordBits peReduceOpLayout opVal
+  let legalOp :=
+    opVal == 0x0000 || opVal == 0x0002 || opVal == 0x0003 || opVal == 0x0010 ||
+    opVal == 0x01c0 || opVal == 0x1000 || opVal == 0x2010 || opVal == 0x3010
+  if !legalOp then
+    unsupported s!"PE reduce peOp {toHex opVal.toNat}"
+  let reducer := (← decodeFieldChecked peReduceOpLayout opVal "reducer").toNat
+  let preOp := (← decodeFieldChecked peReduceOpLayout opVal "preOp").toNat
+  let postOp := (← decodeFieldChecked peReduceOpLayout opVal "postOp").toNat
+  let cmpW? := ws.find? (·.byteAddr == regCmpFlags)
+  if opVal == 0x0002 then
+    match cmpW? with
+    | none => .error "PE reduce max (0x4500=0x2) requires cmpFlags (0x4100=0x4)"
+    | some wc =>
+      if wc.value != cmpFlagMaxValue then
+        unsupported s!"PE reduce max cmpFlags {toHex wc.value.toNat} != 0x4"
+      else pure ()
+  else if opVal == 0x0003 then
+    match cmpW? with
+    | none => .error "PE reduce min (0x4500=0x3) requires cmpFlags (0x4100=0xc)"
+    | some wc =>
+      if wc.value != cmpFlagMinValue then
+        unsupported s!"PE reduce min cmpFlags {toHex wc.value.toNat} != 0xc"
+      else pure ()
+  else
+    if cmpW?.isSome then
+      .error s!"PE reduce opcode {toHex opVal.toNat} must omit cmpFlags (0x4100)"
+    else pure ()
+  let eps? ← match ws.find? (·.byteAddr == regPeEps) with
+    | none => pure none
+    | some we =>
+      if opVal != 0x2010 then
+        .error "PE reduce peEps (0x450c) is only allowed for rsqrt ops (0x4500=0x2010)"
+      else if (we.value &&& 0x80000000) != 0 then
+        unsupported "PE reduce negative peEps"
+      else
+        some <$> F16Exact.ofF32Bits we.value
+  let scale? ← match ws.find? (·.byteAddr == regPeRedScale) with
+    | none => pure none
+    | some wscl =>
+      if opVal != 0x0000 && opVal != 0x2010 then
+        .error "PE reduce peRedScale (0x4514) is only allowed for 0x0000 or 0x2010"
+      else if (wscl.value &&& 0x80000000) != 0 || (wscl.value &&& 0x7fffffff) == 0 then
+        unsupported "PE reduce non-positive peRedScale"
+      else
+        some <$> F16Exact.ofF32Bits wscl.value
+  pure { reducer := reducer, preOp := preOp, postOp := postOp, scale? := scale?, eps? := eps? }
+
+/-- Bit-exact hardware PE reduction cell evaluator over `sH × sD × w`. -/
+def evalPeReduceCell (sH sD w : Nat) (kind : PeReduceKind)
+    (readIn : Nat → Nat → Nat → UInt16) : UInt16 :=
+  if kind.reducer == 2 || kind.reducer == 3 then
+    let isMax := kind.reducer == 2
+    let best? : Option F16Exact :=
+      (List.range sH).foldl (fun accH h =>
+        (List.range sD).foldl (fun accD d =>
+          (List.range w).foldl (fun accX x =>
+            let v := F16Exact.ofBits (readIn h d x)
+            match accX with
+            | none => some v
+            | some cur =>
+              some (if isMax then (if cur.le v then v else cur)
+                    else (if v.le cur then v else cur))
+          ) accD
+        ) accH
+      ) none
+    match best? with
+    | none => 0x0000
+    | some best => F16Exact.round16 best
+  else
+    let zero : F16Exact := ⟨false, 0, 0⟩
+    let pre (u : UInt16) : F16Exact :=
+      let v := F16Exact.ofBits u
+      if kind.preOp == 0x1c then { v with neg := false }
+      else if kind.preOp == 0x01 then peRedMul11 v v
+      else v
+    let reduce8 (f : Nat → F16Exact) : F16Exact :=
+      let g0 := peRedAdd11 (peRedAdd11 (f 0) (f 1)) (f 2)
+      let g1 := peRedAdd11 (peRedAdd11 (f 3) (f 4)) (f 5)
+      let g2 := peRedAdd11 (f 6) (f 7)
+      peRedAdd11 (peRedAdd11 g0 g1) g2
+    let reduceStrip (h d s : Nat) : F16Exact :=
+      let base := s * 32
+      let blockVal (b : Nat) : F16Exact :=
+        let off := base + b * 8
+        reduce8 fun lane =>
+          let x := off + lane
+          if x < w then pre (readIn h d x) else zero
+      (List.range 4).foldl (fun sv b =>
+        let off := base + b * 8
+        if off >= w then sv
+        else
+          let bv := blockVal b
+          if b == 0 then bv else peRedAdd11 sv bv
+      ) zero
+    let reduceRowW (h d : Nat) : F16Exact :=
+      let numStrips := (w + 31) / 32
+      let (evenAcc, oddAcc) := (List.range numStrips).foldl (fun (eAcc, oAcc) s =>
+        let sv := reduceStrip h d s
+        if s % 2 == 0 then (peRedAdd24 eAcc sv, oAcc)
+        else (eAcc, peRedAdd24 oAcc sv)
+      ) (zero, zero)
+      peRedAdd24 evenAcc oddAcc
+    let acc0 : F16Exact :=
+      (List.range sH).foldl (fun accH h =>
+        (List.range sD).foldl (fun accD d =>
+          peRedAdd24 accD (reduceRowW h d)
+        ) accH
+      ) zero
+    let acc1 := match kind.scale? with
+      | some sc => peRedMul11 acc0 sc
+      | none => acc0
+    let acc2 := match kind.eps? with
+      | some ep => peRedAdd24 acc1 ep
+      | none => acc1
+    evalPeRedPostOp kind.postOp acc2
+
+/-- Every register a PE reduction task (`0x003c = 0x50`) may write. -/
+def peReduceRegs : List Nat := [
+  regWin, regHin, regCin, regDin, regWout, regHout, regCout, regDout, regBatchN, regTH,
+  regPeCommon, regPeTile, regTargetCfg, regPeOp, regCmpFlags, regPeEps, regPeRedScale,
+  regSrc1Cfg, regSrc2Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+  regSrc1RowBytesA, regSrc1RowBytesB,
+  regResCfg, regResBase, regResChanStride, regResRowStride,
+  regResRowBytesA, regResRowBytesB,
+  regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi,
+  regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1DmaDStride, regSrc1DmaNStride, regSrc1Fmt,
+  regResDep, regResBaseLo, regResBaseHi,
+  regResDmaRowStride, regResDmaPlaneStride, regResDmaNStride, regResFmt,
+  regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
+
+/-- Decode PE reduction 5D dimensions `(sN, sC, sH, sD, w)` requiring positive bounds, `sC ≤ 65535`,
+    and output dims equal to input dims. -/
+def decodePeReduceDims (ws : Array DecodedWrite) :
+    Except String (Nat × Nat × Nat × Nat × Nat) := do
+  let w := (← decodeFieldChecked (dim16Layout "Win") (← reg ws regWin "Win") "val").toNat
+  let sH := (← decodeFieldChecked (dim16Layout "Hin") (← reg ws regHin "Hin") "val").toNat
+  let sC := (← reg ws regCin "Cin").toNat
+  let sD := (← decodeFieldChecked (dim16Layout "Din") (← reg ws regDin "Din") "val").toNat
+  let sN := (← decodeFieldChecked (dim16Layout "BatchN") (← reg ws regBatchN "BatchN") "val").toNat
+  let wout := (← decodeFieldChecked (dim16Layout "Wout") (← reg ws regWout "Wout") "val").toNat
+  let hout := (← decodeFieldChecked (dim16Layout "Hout") (← reg ws regHout "Hout") "val").toNat
+  let cout := (← reg ws regCout "Cout").toNat
+  let dout := (← decodeFieldChecked (dim16Layout "Dout") (← reg ws regDout "Dout") "val").toNat
+  if w == 0 || sH == 0 || sC == 0 || sC > 65535 || sD == 0 || sN == 0 then
+    .error s!"PE reduce: invalid dims (N={sN}, C={sC}, H={sH}, D={sD}, W={w})"
+  if wout != w || hout != sH || cout != sC || dout != sD then
+    .error s!"PE reduce: output dims ({cout}x{hout}x{dout}x{wout}) != input dims ({sC}x{sH}x{sD}x{w})"
+  pure (sN, sC, sH, sD, w)
+
+/-- 5D strided source port for a PE reduction task (`N × C × H × D × W`) in L2 or DMA. -/
+structure PeRedSrcPort where
+  target : MemTarget
+  base : Nat
+  nStride : Nat
+  cStride : Nat
+  hStride : Nat
+  dStride : Nat
+  isL2 : Bool
+  deriving Repr, BEq, DecidableEq
+
+/-- Byte offset of `(n, c, h, d, x)` in a PE reduction source port. -/
+def PeRedSrcPort.offset (p : PeRedSrcPort) (n c h d x : Nat) : Nat :=
+  p.base + n * p.nStride + c * p.cStride + h * p.hStride + d * p.dStride + 2 * x
+
+/-- Byte extent of a PE reduction source port over `sN × sC × sH × sD × w`. -/
+def PeRedSrcPort.extent (p : PeRedSrcPort) (sN sC sH sD w : Nat) : Nat :=
+  if p.isL2 then
+    alignUp ((sC - 1) * p.cStride + (sH - 1) * p.hStride + (sD - 1) * p.dStride +
+      (sN - 1) * p.nStride + 2 * alignUp w 8) 64
+  else
+    (sH - 1) * p.hStride + (sC - 1) * p.cStride + (sD - 1) * p.dStride +
+      (sN - 1) * p.nStride + alignUp (2 * w) 64
+
+/-- Decode and bounds-check a PE reduction source port in either L2 or DMA mode. -/
+def decodePeRedSrcPort (info : HwxInfo) (ws : Array DecodedWrite)
+    (sN sC sH sD w : Nat) : Except String PeRedSrcPort := do
+  let cfgLayout := portCfgMultiLayout "src1Cfg"
+  let cfgWord ← reg ws regSrc1Cfg "src1Cfg"
+  let mode ← decodeFieldChecked cfgLayout cfgWord "mode"
+  if (← decodeFieldChecked cfgLayout cfgWord "P") != 1 then
+    unsupported "PE reduce source port P != 1"
+  if mode == portModeL2 then
+    let base := (← reg ws regSrc1Base "src1Base").toNat
+    if base % 64 != 0 then
+      .error s!"PE reduce source port: L2 base {base} not 64-byte aligned"
+    let inCh := 2 * alignUp w 8
+    let checkL2Axis := fun (ext addr : Nat) (nm : String) => do
+      if ext > 1 then
+        let sv := (← reg ws addr nm).toNat
+        if sv < inCh || sv % 16 != 0 then
+          .error s!"PE reduce source port: L2 {nm} ({sv}) must be >= {inCh} and multiple of 16"
+        else pure sv
+      else
+        if (ws.find? (·.byteAddr == addr)).isSome then
+          .error s!"PE reduce source port: L2 axis with extent=1 must omit {nm} ({toHex addr})"
+        else pure 0
+    let cStride ← checkL2Axis sC regSrc1ChanStride "src1ChanStride"
+    let hStride ← checkL2Axis sH regSrc1RowStride "src1RowStride"
+    let dStride ← checkL2Axis sD regSrc1RowBytesA "src1RowBytesA"
+    let nStride ← checkL2Axis sN regSrc1RowBytesB "src1RowBytesB"
+    let port : PeRedSrcPort := {
+      target := .l2, base := base, nStride := nStride, cStride := cStride,
+      hStride := hStride, dStride := dStride, isL2 := true
+    }
+    let ext := port.extent sN sC sH sD w
+    if base + ext > l2CapacityBytes then
+      .error s!"PE reduce source port: L2 range [{base}, {base + ext}) exceeds L2 capacity {l2CapacityBytes}"
+    pure port
+  else if mode == portModeDma then
+    if (← reg ws regSrc1Fmt "src1Fmt") != srcFmtWordP1 then
+      unsupported "PE reduce source port DMA format"
+    let some wLo := ws.find? (·.byteAddr == regSrc1BaseLo) | .error "PE reduce source port: missing base low register"
+    let some wHi := ws.find? (·.byteAddr == regSrc1BaseHi) | .error "PE reduce source port: missing base high register"
+    let some slot := wLo.barSlot | .error "PE reduce source port: base register carries no BAR slot"
+    if wHi.barSlot != some slot then
+      .error "PE reduce source port: base low/high BAR slot mismatch"
+    let base := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
+    if base % 64 != 0 then
+      .error s!"PE reduce source port: DMA base {base} not 64-byte aligned"
+    let rs := alignUp (2 * w) 64
+    let checkDmaAxis := fun (ext addr : Nat) (nm : String) => do
+      if ext > 1 then
+        let sv := (← reg ws addr nm).toNat
+        if sv < rs || sv % 64 != 0 then
+          .error s!"PE reduce source port: DMA {nm} ({sv}) must be >= {rs} and 64-byte aligned"
+        else pure sv
+      else
+        if (ws.find? (·.byteAddr == addr)).isSome then
+          .error s!"PE reduce source port: DMA axis with extent=1 must omit {nm} ({toHex addr})"
+        else pure 0
+    let hStride ← checkDmaAxis sH regSrc1DmaRowStride "src1DmaRowStride"
+    let cStride ← checkDmaAxis sC regSrc1DmaPlaneStride "src1DmaPlaneStride"
+    let dStride ← checkDmaAxis sD regSrc1DmaDStride "src1DmaDStride"
+    let nStride ← checkDmaAxis sN regSrc1DmaNStride "src1DmaNStride"
+    let port : PeRedSrcPort := {
+      target := .l2, base := base, nStride := nStride, cStride := cStride,
+      hStride := hStride, dStride := dStride, isL2 := false
+    }
+    let ext := port.extent sN sC sH sD w
+    match ← resolveBarTarget info slot with
+    | .surface s =>
+      if s.direction != .input then
+        unsupported "PE reduce source port bound to a non-input surface"
+      if base + ext > min s.span.toNat s.sect.size.toNat then
+        .error s!"PE reduce source port: out of bounds: [{base}, {base + ext}) exceeds surface '{s.shortName}'"
+      pure { port with target := .inputSurf s.sect.addr s.span.toNat }
+    | .scratch sc =>
+      if slot != barSlotScratch then
+        .error s!"PE reduce source port: scratch BAR slot {slot} != {barSlotScratch}"
+      if base + ext > sc.size.toNat then
+        .error s!"PE reduce source port: out of bounds: [{base}, {base + ext}) exceeds scratch size {sc.size}"
+      pure { port with target := .scratch sc.size.toNat }
+    | .kernel _ => unsupported "PE reduce source port bound to the kernel section"
+    | .configZero => .error s!"PE reduce source port: BAR slot {slot} has zero base"
+  else
+    unsupported s!"PE reduce source port mode {mode}"
+
+/-- 2D strided result port for a PE reduction task (`N × C × 1`) in L2 or DMA. -/
+structure PeRedDstPort where
+  target : MemTarget
+  base : Nat
+  nStride : Nat
+  cStride : Nat
+  isL2 : Bool
+  deriving Repr, BEq, DecidableEq
+
+/-- Byte offset of `(n, c)` in a PE reduction result port. -/
+def PeRedDstPort.offset (p : PeRedDstPort) (n c : Nat) : Nat :=
+  p.base + n * p.nStride + c * p.cStride
+
+/-- Byte extent of a PE reduction result port over `sN × sC`. -/
+def PeRedDstPort.extent (p : PeRedDstPort) (sN sC : Nat) : Nat :=
+  if p.isL2 then alignUp (sN * sC * 16) 64
+  else (sC - 1) * p.cStride + (sN - 1) * p.nStride + 64
+
+/-- Exact inverse of `PeRedDstPort.offset` inside `sN × sC`. -/
+def PeRedDstPort.coordOf (p : PeRedDstPort) (sN sC b : Nat) : Option (Nat × Nat) :=
+  if b < p.base then none
+  else if sN == 1 && sC == 1 then
+    if b == p.base then some (0, 0) else none
+  else if sN == 1 then
+    let j := b - p.base
+    let c := j / p.cStride
+    let rem := j % p.cStride
+    if c < sC && rem == 0 then some (0, c) else none
+  else if sC == 1 then
+    let j := b - p.base
+    let n := j / p.nStride
+    let rem := j % p.nStride
+    if n < sN && rem == 0 then some (n, 0) else none
+  else if p.cStride >= sN * p.nStride then
+    let j := b - p.base
+    let c := j / p.cStride
+    let rem1 := j % p.cStride
+    let n := rem1 / p.nStride
+    let rem := rem1 % p.nStride
+    if n < sN && c < sC && rem == 0 then some (n, c) else none
+  else
+    let j := b - p.base
+    let n := j / p.nStride
+    let rem1 := j % p.nStride
+    let c := rem1 / p.cStride
+    let rem := rem1 % p.cStride
+    if n < sN && c < sC && rem == 0 then some (n, c) else none
+
+/-- `true` iff byte `b` lies within a written line/row of a PE reduction result write. -/
+def PeRedDstPort.inWrittenRow (p : PeRedDstPort) (sN sC b : Nat) : Bool :=
+  if b < p.base then false
+  else
+    let lineW := if p.isL2 then 16 else 64
+    if sN == 1 && sC == 1 then
+      b < p.base + lineW
+    else if sN == 1 then
+      let j := b - p.base
+      let c := j / p.cStride
+      let rem := j % p.cStride
+      c < sC && rem < lineW
+    else if sC == 1 then
+      let j := b - p.base
+      let n := j / p.nStride
+      let rem := j % p.nStride
+      n < sN && rem < lineW
+    else if p.isL2 then
+      b < p.base + p.extent sN sC
+    else if p.cStride >= sN * p.nStride then
+      let j := b - p.base
+      let c := j / p.cStride
+      let rem1 := j % p.cStride
+      let n := rem1 / p.nStride
+      let rem := rem1 % p.nStride
+      n < sN && c < sC && rem < 64
+    else
+      let j := b - p.base
+      let n := j / p.nStride
+      let rem1 := j % p.nStride
+      let c := rem1 / p.cStride
+      let rem := rem1 % p.cStride
+      n < sN && c < sC && rem < 64
+
+/-- Decode and bounds-check a PE reduction result port in either L2 or DMA mode. -/
+def decodePeRedDstPort (info : HwxInfo) (ws : Array DecodedWrite)
+    (sN sC : Nat) : Except String PeRedDstPort := do
+  let cfgWord ← reg ws regResCfg "resCfg"
+  let mode ← decodeFieldChecked resCfgMultiLayout cfgWord "mode"
+  if (← decodeFieldChecked resCfgMultiLayout cfgWord "P") != 1 then
+    unsupported "PE reduce result port P != 1"
+  if mode == portModeL2 then
+    let base := (← reg ws regResBase "resBase").toNat
+    if base % 64 != 0 then
+      .error s!"PE reduce result port: L2 base {base} not 64-byte aligned"
+    if (ws.find? (·.byteAddr == regResRowStride)).isSome ||
+       (ws.find? (·.byteAddr == regResRowBytesA)).isSome then
+      .error "PE reduce result port: L2 mode must omit resRowStride and resRowBytesA"
+    let cStride ←
+      if sC > 1 then
+        let sv := (← reg ws regResChanStride "resChanStride").toNat
+        if sv != 16 then
+          .error s!"PE reduce result port: L2 resChanStride {sv} != expected 16"
+        else pure sv
+      else
+        if (ws.find? (·.byteAddr == regResChanStride)).isSome then
+          .error "PE reduce result port: L2 mode with sC=1 must omit resChanStride"
+        else pure 0
+    let nStride ←
+      if sN > 1 then
+        let sv := (← reg ws regResRowBytesB "resRowBytesB").toNat
+        if sv != sC * 16 then
+          .error s!"PE reduce result port: L2 resRowBytesB {sv} != expected {sC * 16}"
+        else pure sv
+      else
+        if (ws.find? (·.byteAddr == regResRowBytesB)).isSome then
+          .error "PE reduce result port: L2 mode with sN=1 must omit resRowBytesB"
+        else pure 0
+    let port : PeRedDstPort := {
+      target := .l2, base := base, nStride := nStride, cStride := cStride, isL2 := true
+    }
+    let ext := port.extent sN sC
+    if base + ext > l2CapacityBytes then
+      .error s!"PE reduce result port: L2 range [{base}, {base + ext}) exceeds L2 capacity {l2CapacityBytes}"
+    pure port
+  else if mode == portModeDma then
+    if (← decodeFieldChecked resCfgMultiLayout cfgWord "direct") != 1 then
+      .error "PE reduce result port: DMA mode requires direct = 1 in resCfg"
+    if (← reg ws regResFmt "resFmt") != resFmtWordP1 then
+      unsupported "PE reduce result port DMA format"
+    let some wLo := ws.find? (·.byteAddr == regResBaseLo) | .error "PE reduce result port: missing base low register"
+    let some wHi := ws.find? (·.byteAddr == regResBaseHi) | .error "PE reduce result port: missing base high register"
+    let some slot := wLo.barSlot | .error "PE reduce result port: base register carries no BAR slot"
+    if wHi.barSlot != some slot then
+      .error "PE reduce result port: base low/high BAR slot mismatch"
+    let base := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
+    if base % 64 != 0 then
+      .error s!"PE reduce result port: DMA base {base} not 64-byte aligned"
+    if (ws.find? (·.byteAddr == regResDmaRowStride)).isSome then
+      .error "PE reduce result port: DMA mode must omit resDmaRowStride"
+    let cStride ←
+      if sC > 1 then
+        let sv := (← reg ws regResDmaPlaneStride "resDmaPlaneStride").toNat
+        if sv < 64 || sv % 64 != 0 then
+          .error s!"PE reduce result port: DMA resDmaPlaneStride ({sv}) must be >= 64 and 64-byte aligned"
+        else pure sv
+      else
+        if (ws.find? (·.byteAddr == regResDmaPlaneStride)).isSome then
+          .error "PE reduce result port: DMA mode with sC=1 must omit resDmaPlaneStride"
+        else pure 0
+    let nStride ←
+      if sN > 1 then
+        let sv := (← reg ws regResDmaNStride "resDmaNStride").toNat
+        if sv < 64 || sv % 64 != 0 then
+          .error s!"PE reduce result port: DMA resDmaNStride ({sv}) must be >= 64 and 64-byte aligned"
+        else pure sv
+      else
+        if (ws.find? (·.byteAddr == regResDmaNStride)).isSome then
+          .error "PE reduce result port: DMA mode with sN=1 must omit resDmaNStride"
+        else pure 0
+    if sC > 1 && sN > 1 && !(cStride >= sN * nStride || nStride >= sC * cStride) then
+      .error s!"PE reduce result port: overlapping DMA output strides (cStride={cStride}, nStride={nStride}) for {sN}x{sC}"
+    let port : PeRedDstPort := {
+      target := .l2, base := base, nStride := nStride, cStride := cStride, isL2 := false
+    }
+    let ext := port.extent sN sC
+    match ← resolveBarTarget info slot with
+    | .surface s =>
+      if s.direction != .output then
+        unsupported "PE reduce result port bound to a non-output surface"
+      if base + ext > min s.span.toNat s.sect.size.toNat then
+        .error s!"PE reduce result port: out of bounds: [{base}, {base + ext}) exceeds surface '{s.shortName}'"
+      pure { port with target := .outputSurf s.sect.addr s.span.toNat }
+    | .scratch sc =>
+      if slot != barSlotScratch then
+        .error s!"PE reduce result port: scratch BAR slot {slot} != {barSlotScratch}"
+      if base + ext > sc.size.toNat then
+        .error s!"PE reduce result port: out of bounds: [{base}, {base + ext}) exceeds scratch size {sc.size}"
+      pure { port with target := .scratch sc.size.toNat }
+    | .kernel _ => unsupported "PE reduce result port bound to the kernel section"
+    | .configZero => .error s!"PE reduce result port: BAR slot {slot} has zero base"
+  else
+    unsupported s!"PE reduce result port mode {mode}"
+
+/-- Write an `sN × sC` PE reduction result through `p` into `buf`, clearing non-coordinate
+    padding cells inside written lines/rows to `none` and preserving cells outside. -/
+def writePeRedDstRegion (buf : Surface UInt16) (p : PeRedDstPort) (sN sC ext : Nat)
+    (val : Nat → Nat → Option UInt16) : Surface UInt16 :=
+  Array.ofFn (n := max buf.size ((p.base + ext) / 2)) fun i =>
+    match p.coordOf sN sC (2 * i.val) with
+    | some (n, c) => val n c
+    | none =>
+      if p.inWrittenRow sN sC (2 * i.val) then none
+      else buf.getD i.val none
+
+/-- Write a PE reduction result region through `p` into its target buffer in `ProgState`. -/
+def ProgState.writePeRedBuf (st : ProgState) (p : PeRedDstPort) (sN sC : Nat)
+    (val : Nat → Nat → Option UInt16) : Except String ProgState :=
+  let ext := p.extent sN sC
+  match p.target with
+  | .inputSurf _ _ => .error "cannot write to an input surface"
+  | .outputSurf addr _ =>
+    if st.outputs.any (fun q => q.1.sect.addr == addr) then
+      .ok { st with
+        outputs := st.outputs.map fun q =>
+          if q.1.sect.addr == addr then (q.1, writePeRedDstRegion q.2 p sN sC ext val) else q }
+    else
+      .error s!"output surface at {toHex addr.toNat} not found in machine state"
+  | .l2 => .ok { st with l2 := writePeRedDstRegion st.l2 p sN sC ext val }
+  | .scratch _ => .ok { st with scratch := writePeRedDstRegion st.scratch p sN sC ext val }
+
+/-- Decode and check `regPeTile` (`0x0044`) for a PE reduction task: requires `k ∈ 5..9`,
+    `m = 0` (when `m > 0`, silicon packs `2^m` rows into the 11-bit PE tree), single-row
+    tiling (`th = 1`) when `w > 2^k` (otherwise silicon accumulates strip-major inside each
+    `th`-row tile), and `sC ≤ 384` whenever the reduction takes more than one pass per channel
+    (`sH > 1 || sD > 1 || w > 2^k`, due to the 384-channel PE partial-sum SRAM limit). -/
+def decodePeReduceTile (ws : Array DecodedWrite) (sC sH sD w th : Nat) : Except String Nat := do
+  let wPeTile ← reg ws regPeTile "peTile"
+  let k := (← decodeFieldChecked peTileLayout wPeTile "k").toNat
+  let m := (← decodeFieldChecked peTileLayout wPeTile "m").toNat
+  if k < 5 || k > 9 then
+    .error s!"PE reduce: peTile k={k} out of range 5..9"
+  if m != 0 then
+    unsupported s!"PE reduce peTile m={m} != 0"
+  let stripW := (1 : Nat) <<< k
+  if w > stripW && th > 1 then
+    unsupported s!"PE reduce multi-tile W={w} > 2^{k} with TH={th} > 1"
+  if sC > 384 && (sH > 1 || sD > 1 || w > stripW) then
+    unsupported s!"PE reduce multi-pass sC={sC} > 384 (sH={sH}, sD={sD}, W={w}, k={k})"
+  pure k
+
+/-- Decode optional L2 staging range for a PE reduce source port, verifying all 4 DMA staging
+    stride registers (`regSrc1ChanStride`, `regSrc1RowStride`, `regSrc1RowBytesA`,
+    `regSrc1RowBytesB`) against the hardware-required values for `(sC, sD, w, peK)`. -/
+def decodePeRedSrcStage (ws : Array DecodedWrite) (sC sD w th peK : Nat) (tgt : MemTarget) :
+    Except String (Option L2Range) :=
+  match tgt with
+  | .l2 => pure none
+  | _ => do
+    let lo := (← reg ws regSrc1Base "source port L2 staging base").toNat
+    let chs := (← reg ws regSrc1ChanStride "source port L2 staging chan stride").toNat
+    let row := (← reg ws regSrc1RowStride "source port L2 staging row stride").toNat
+    let rowA := (← reg ws regSrc1RowBytesA "source port L2 staging rowBytesA").toNat
+    let rowB := (← reg ws regSrc1RowBytesB "source port L2 staging rowBytesB").toNat
+    let px := min (alignUp w 8) (max ((1 : Nat) <<< peK) 32)
+    let expRow := 2 * px
+    let expU := sC * sD * expRow
+    let expD := if sD > 1 then sC * expRow else expU
+    if chs != expRow then
+      .error s!"PE reduce: src1ChanStride {chs} != expected {expRow}"
+    if row != expU then
+      .error s!"PE reduce: src1RowStride {row} != expected {expU}"
+    if rowA != expD then
+      .error s!"PE reduce: src1RowBytesA {rowA} != expected {expD}"
+    if rowB != expU then
+      .error s!"PE reduce: src1RowBytesB {rowB} != expected {expU}"
+    let size := alignUp (th * expU) 64
+    some <$> checkStageRange lo size "source port"
+
+/-- Step an fp16 PE reduction task (`.peReduce`) on `ProgState`. -/
+def stepPeReduce (info : HwxInfo) (ws : Array DecodedWrite) (st : ProgState) :
+    Except String ProgState := do
+  if let some w := ws.find? (fun w => !peReduceRegs.contains w.byteAddr) then
+    unsupported s!"register {toHex w.byteAddr} outside the PE reduce register set"
+  let (sN, sC, sH, sD, w) ← decodePeReduceDims ws
+  if (← reg ws regTargetCfg "targetCfg") != 0 then
+    unsupported "PE reduce targetCfg != 0"
+  if (← decodeFieldChecked peCommonLayout (← reg ws regPeCommon "peCommon") "mode") != peCommonReduceValue then
+    unsupported "PE reduce peCommon mode != 0x50"
+  let th ← decodeTh ws sH
+  let peK ← decodePeReduceTile ws sC sH sD w th
+  if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
+    if s2.value != src2CfgValue then unsupported "enabled second source port"
+  let kind ← decodePeReduceKind ws
+  let src ← decodePeRedSrcPort info ws sN sC sH sD w
+  let dst ← decodePeRedDstPort info ws sN sC
+  if memTargetsAlias src.target dst.target then
+    let sLo := src.base
+    let sHi := sLo + src.extent sN sC sH sD w
+    let dLo := dst.base
+    let dHi := dLo + dst.extent sN sC
+    if !(dHi <= sLo || sHi <= dLo) then
+      .error s!"PE reduce task: overlapping same-task source [{sLo}, {sHi}) and result [{dLo}, {dHi})"
+  let srcStage? ← decodePeRedSrcStage ws sC sD w th peK src.target
+  let dstStage? ← match dst.target with
+    | .l2 => pure none
+    | _ =>
+      let lo := (← reg ws regResBase "result port L2 staging base").toNat
+      some <$> checkStageRange lo 2048 "result port"
+  let l2Accs : List L2Access :=
+    (match src.target with
+     | .l2 => [{ range := { lo := src.base, hi := src.base + src.extent sN sC sH sD w }, isWrite := false }]
+     | _ => []) ++
+    (srcStage?.map fun r => { range := r, isWrite := true : L2Access }).toList ++
+    (match dst.target with
+     | .l2 => [{ range := { lo := dst.base, hi := dst.base + dst.extent sN sC }, isWrite := true }]
+     | _ => []) ++
+    (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList
+  checkIntraTaskL2 l2Accs
+  let srcBuf ← st.readBuf src.target
+  let readOpt (n c h d x : Nat) : Option UInt16 := srcBuf.getD (src.offset n c h d x / 2) none
+  if !(List.range sN).all (fun n => (List.range sC).all fun c =>
+       (List.range sH).all fun h => (List.range sD).all fun d =>
+       (List.range w).all fun x => (readOpt n c h d x).isSome) then
+    .error "input element read by the task holds no value"
+  let st' ← st.writePeRedBuf dst sN sC fun n c =>
+    let readIn (h d x : Nat) : UInt16 := (readOpt n c h d x).getD 0x0000
+    some (evalPeReduceCell sH sD w kind readIn)
+  pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }
+
+/-- Every register a weightless NE channel reduction task may write. -/
+def neChannelReduceRegs : List Nat := [
+  regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
+  regDwGroups, regTH, regNeCommon, regNeTile, regTargetCfg,
+  regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+  regSrc1RowBytesA, regSrc1RowBytesB, regSrc1Dep, regSrc1DmaCfg,
+  regSrc1BaseLo, regSrc1BaseHi, regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1Fmt,
+  regSrc2Cfg,
+  regResCfg, regResBase, regResChanStride, regResRowStride,
+  regResRowBytesA, regResRowBytesB, regResDep,
+  regResBaseLo, regResBaseHi, regResDmaRowStride, regResDmaPlaneStride, regResFmt,
+  regNeOp, regNeScale, regCmpFlags, regNeActShiftEn, regKernelStage,
+  regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
+
+/-- Weightless NE channel reduction operation kind (`sum` uses `scaleBits = 0x3c00`,
+    `mean` uses `scaleBits = regNeScale`). -/
+inductive NeChannelReduceKind where
+  | max
+  | min
+  | sum (scaleBits : UInt16)
+  deriving Repr, BEq, DecidableEq
+
+/-- Decode `NeChannelReduceKind` from `regNeOp`, `regNeScale`, `regCmpFlags`, and `regNeActShiftEn`. -/
+def decodeNeChannelReduceKind (ws : Array DecodedWrite) : Except String NeChannelReduceKind := do
+  let neOpVal ← reg ws regNeOp "neOp"
+  let neScaleVal ← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val"
+  if neOpVal == nePoolMaxOpValue then
+    match ws.find? (·.byteAddr == regCmpFlags) with
+    | none => .error "NE channel reduce max requires cmpFlags (0x4100=0x4)"
+    | some wc =>
+      if wc.value != cmpFlagMaxValue then
+        unsupported s!"NE channel reduce max cmpFlags {toHex wc.value.toNat} != 0x4"
+      else if (ws.find? (·.byteAddr == regNeActShiftEn)).isSome then
+        .error "NE channel reduce max must omit neActShiftEn (0x0050)"
+      else if neScaleVal != fp16OneBits then
+        unsupported s!"NE channel reduce max neScale {toHex neScaleVal.toNat} != 1.0"
+      else pure .max
+  else if neOpVal == nePoolMinOpValue then
+    match ws.find? (·.byteAddr == regCmpFlags) with
+    | none => .error "NE channel reduce min requires cmpFlags (0x4100=0xc)"
+    | some wc =>
+      if wc.value != cmpFlagMinValue then
+        unsupported s!"NE channel reduce min cmpFlags {toHex wc.value.toNat} != 0xc"
+      else if (ws.find? (·.byteAddr == regNeActShiftEn)).isSome then
+        .error "NE channel reduce min must omit neActShiftEn (0x0050)"
+      else if neScaleVal != fp16OneBits then
+        unsupported s!"NE channel reduce min neScale {toHex neScaleVal.toNat} != 1.0"
+      else pure .min
+  else if neOpVal == nePoolSumOpValue then
+    if (ws.find? (·.byteAddr == regCmpFlags)).isSome then
+      .error "NE channel reduce sum/mean must omit cmpFlags (0x4100)"
+    else
+      let en ← decodeFieldChecked neActShiftEnLayout (← reg ws regNeActShiftEn "neActShiftEn") "enable"
+      if en != 1 then
+        unsupported "NE channel reduce sum/mean neActShiftEn enable != 1"
+      else
+        let scaleBits := neScaleVal.toUInt16
+        if !neIsFiniteNorm scaleBits then
+          unsupported s!"NE channel reduce neScale {toHex scaleBits.toNat} is not finite normalized fp16"
+        else pure (.sum scaleBits)
+  else
+    unsupported s!"NE channel reduce neOp {toHex neOpVal.toNat}"
+
+/-- Decode NE channel reduction dimensions `(Cin, H, W)` requiring `1 ≤ Cin ≤ 65535`, `H, W ≥ 1`,
+    `Cout = 1`, `Hout = H`, `Wout = W`, and optional `BatchN = 1`. -/
+def decodeNeChannelReduceDims (ws : Array DecodedWrite) :
+    Except String (Nat × Nat × Nat) := do
+  let w := (← decodeFieldChecked (dim16Layout "Win") (← reg ws regWin "Win") "val").toNat
+  let h := (← decodeFieldChecked (dim16Layout "Hin") (← reg ws regHin "Hin") "val").toNat
+  let cin := (← reg ws regCin "Cin").toNat
+  let wout := (← decodeFieldChecked (dim16Layout "Wout") (← reg ws regWout "Wout") "val").toNat
+  let hout := (← decodeFieldChecked (dim16Layout "Hout") (← reg ws regHout "Hout") "val").toNat
+  let cout := (← reg ws regCout "Cout").toNat
+  if w == 0 || h == 0 || cin == 0 || cin > 65535 then
+    .error s!"NE channel reduce: invalid dims (C={cin}, H={h}, W={w})"
+  if cout != 1 then
+    .error s!"NE channel reduce: Cout={cout} != 1"
+  if wout != w || hout != h then
+    .error s!"NE channel reduce: output spatial dims ({hout}x{wout}) != input ({h}x{w})"
+  if let some b := ws.find? (·.byteAddr == regBatchN) then
+    if b.value != 1 then unsupported s!"NE channel reduce batch N = {b.value}"
+  pure (cin, h, w)
+
+/-- Bit-exact fp16 weightless NE channel reduction pixel evaluator for `(oy, ox)`. -/
+def evalNeChannelReducePixel (cin : Nat) (kind : NeChannelReduceKind)
+    (readIn : Nat → Nat → Nat → UInt16) (oy ox : Nat) : UInt16 :=
+  match kind with
+  | .max =>
+    let best? : Option UInt16 :=
+      (List.range cin).foldl (fun acc ch =>
+        let v := neNorm (readIn ch oy ox)
+        match acc with
+        | none => some v
+        | some cur => some (if f16Ord v ≥ f16Ord cur then v else cur)
+      ) none
+    best?.getD 0x0000
+  | .min =>
+    let best? : Option UInt16 :=
+      (List.range cin).foldl (fun acc ch =>
+        let v := neNorm (readIn ch oy ox)
+        match acc with
+        | none => some v
+        | some cur => some (if f16Ord v ≤ f16Ord cur then v else cur)
+      ) none
+    best?.getD 0x0000
+  | .sum scaleBits =>
+    let acc0 : MacAcc := { val := 0, posInf := false, negInf := false }
+    let acc :=
+      (List.range cin).foldl (fun accCh ch =>
+        macAdd accCh (macProd (readIn ch oy ox) 0x3c00)
+      ) acc0
+    nePoolScaleMul (q15ToFp16 acc) scaleBits
+
+/-- Step a weightless fp16 NE channel reduction task (`.neChannelReduce`) on `ProgState`. -/
+def stepNeChannelReduce (info : HwxInfo) (ws : Array DecodedWrite) (st : ProgState) :
+    Except String ProgState := do
+  if let some w := ws.find? (fun w => !neChannelReduceRegs.contains w.byteAddr) then
+    unsupported s!"register {toHex w.byteAddr} outside the NE channel reduce register set"
+  let (cin, h, w) ← decodeNeChannelReduceDims ws
+  if (← reg ws regTargetCfg "targetCfg") != targetCfgValue info.target then
+    unsupported s!"NE channel reduce targetCfg != {toHex (targetCfgValue info.target).toNat}"
+  let chanCount := (← decodeFieldChecked neChanReduceGroupsLayout (← reg ws regDwGroups "dwGroups") "chanCount").toNat
+  if chanCount != cin then
+    .error s!"NE channel reduce: dwGroups chanCount={chanCount} != Cin={cin}"
+  let neCom ← reg ws regNeCommon "neCommon"
+  if (← decodeFieldChecked neCommonLayout neCom "kind") != 0 ||
+     (← decodeFieldChecked neCommonLayout neCom "wide3x3") != 0 then
+    unsupported "NE channel reduce neCommon kind != 0 or wide3x3 != 0"
+  if (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "ocg") != 3 then
+    unsupported "NE channel reduce neTile ocg != 3"
+  let th ← decodeTh ws h
+  if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
+    if s2.value != src2CfgValue then unsupported "enabled second source port"
+  let kind ← decodeNeChannelReduceKind ws
+  let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+    regSrc1Base regSrc1ChanStride regSrc1RowStride
+    regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+    cin h w "source port"
+  let dst ← decodeResMemPort info ws 1 h w "result port"
+  checkSrcDstDisjoint src cin h w dst 1 h w "NE channel reduce task"
+  let srcStage? ← decodeSrcStage ws true src h th regSrc1Base regSrc1RowStride "source port"
+  let dstStage? ← decodeResStage ws true dst 1 w th "result port"
+  checkIntraTaskL2 (poolL2Accesses src cin h w dst 1 h w srcStage? dstStage?)
+  let srcBuf ← st.readBuf src.target
+  let readOpt (ch y x : Nat) : Option UInt16 := srcBuf.getD (src.port.offset ch y x / 2) none
+  if !allCoords cin h w (fun ch y x => (readOpt ch y x).isSome) then
+    .error "input element read by the task holds no value"
+  let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
+  let st' ← st.writeBuf dst.target dst.port 1 h w fun _ oy ox =>
+    some (evalNeChannelReducePixel cin kind readIn oy ox)
+  pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }
+
+/-- Execute one decoded PE, standalone NE activation, fp16 NE convolution, PE/NE pooling,
+    PE reduction, or NE channel reduction task on `ProgState`. -/
 def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
     (task : DecodedTask) (st : ProgState) : Except String ProgState := do
   let ws := task.writes
@@ -2589,7 +3483,11 @@ def stepTask (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
     stepPePool info ws st
   | .nePool =>
     stepNePool info ws st
-  | _ => unsupported "task is not a PE elementwise, standalone NE activation, fp16 NE conv, or PE/NE pool task"
+  | .peReduce =>
+    stepPeReduce info ws st
+  | .neChannelReduce =>
+    stepNeChannelReduce info ws st
+  | _ => unsupported "task is not a PE elementwise, standalone NE activation, fp16 NE conv, PE/NE pool, or PE/NE reduce task"
 
 /-- Execute a list of decoded tasks sequentially starting at `taskId`. -/
 def runTasksFrom (hwx : ByteArray) (info : HwxInfo) (totalTasks : Nat) :

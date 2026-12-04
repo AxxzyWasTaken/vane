@@ -41,6 +41,7 @@ open Vane.Reach
 open Vane.Verify
 open Vane.Lut
 open Vane.Pe
+open Vane.Pool
 open Vane.IR
 open Vane.Ane
 open Vane.Spec
@@ -443,6 +444,148 @@ def validateDagNePool (info : HwxInfo) (out0 : ValidatedSurface) (taskId : Nat)
   Machine.checkIntraTaskL2 (Machine.poolL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
   pure (dst, srcStage?.toList ++ dstStage?.toList)
 
+/-- Logical byte stride of one `PeRedLogAxis` in a 3D `MemPort` (`.chw` or `.hcw`). -/
+def peRedAxisStride (port : Machine.MemPort) : PeRedLogAxis → Nat
+  | .logC => port.chanStride
+  | .logH => port.rowStride
+  | .none => 0
+
+/-- Canonical DMA output stride of one `PeRedLogAxis` for a `w = 1` PE reduction output `outDims`. -/
+def peRedOutDmaStride (outDims : TensorDims) : PeRedLogAxis → Nat
+  | .logC => surfPlane outDims
+  | .logH => surfRow outDims
+  | .none => 0
+
+/-- Validate PE reduce result strides and synthesize the canonical 3D `MemRegion`. -/
+def validatePeRedDstReg (inDims outDims : TensorDims) (rc rh : Bool)
+    (sN sC taskId : Nat) (dst : Machine.PeRedDstPort) : Except String Machine.MemRegion := do
+  let ax := peReduceAxes inDims.c inDims.h rc rh
+  if dst.isL2 then
+    pure {
+      target := .l2
+      port := { layout := .hcw, base := dst.base, chanStride := 16, rowStride := outDims.c * 16 }
+    }
+  else
+    guardOk ((sC == 1 || dst.cStride == peRedOutDmaStride outDims ax.axC) &&
+             (sN == 1 || dst.nStride == peRedOutDmaStride outDims ax.axN))
+      s!"DAG validator (task {taskId}): PE reduce DMA result stride mismatch"
+    pure {
+      target := dst.target
+      port := { layout := .chw, base := dst.base, chanStride := surfPlane outDims, rowStride := surfRow outDims }
+    }
+
+/-- Decode optional L2 staging range for a PE reduce result port. -/
+def decodePeRedDstStage (ws : Array DecodedWrite) (tgt : Machine.MemTarget) :
+    Except String (Option Machine.L2Range) :=
+  match tgt with
+  | .l2 => pure none
+  | _ => do
+    let lo := (← Machine.reg ws regResBase "result port L2 staging base").toNat
+    some <$> Machine.checkStageRange lo 2048 "result port"
+
+/-- Validate an fp16 PE tensor reduction task (`.peReduce`), synthesizing its canonical 3D
+    `MemRegion` (`.hcw` in L2 or packed `.chw` in DMA) so `LiveLocMap` stays 3D. -/
+def validateDagPeReduce (info : HwxInfo) (out0 : ValidatedSurface) (taskId : Nat)
+    (ws : Array DecodedWrite) (inDims outDims : TensorDims) (rc rh : Bool)
+    (kind : Machine.PeReduceKind) (expSrc : Machine.MemRegion) :
+    Except String (Machine.MemRegion × List Machine.L2Range) := do
+  requireNone (ws.find? (fun w => !Machine.peReduceRegs.contains w.byteAddr)) fun w =>
+    s!"DAG validator (task {taskId}): register {toHex w.byteAddr} outside allowed PE reduce register set"
+  let (sN, sC, sH, sD, w) ← Machine.decodePeReduceDims ws
+  let ax := peReduceAxes inDims.c inDims.h rc rh
+  guardOk (sN == ax.sN && sC == ax.sC && sH == ax.sH && sD == ax.sD && w == inDims.w &&
+      outDims.c == ax.outC && outDims.h == ax.outH && outDims.w == 1)
+    s!"DAG validator (task {taskId}): PE reduce dims ({sN}x{sC}x{sH}x{sD}x{w}) != expected ({ax.sN}x{ax.sC}x{ax.sH}x{ax.sD}x{inDims.w})"
+  let tgtCfg ← Machine.reg ws regTargetCfg "targetCfg"
+  guardOk (tgtCfg == 0)
+    s!"DAG validator (task {taskId}): PE reduce targetCfg != 0"
+  let peComW ← Machine.reg ws regPeCommon "peCommon"
+  let mode ← decodeFieldChecked peCommonLayout peComW "mode"
+  guardOk (mode == peCommonReduceValue)
+    s!"DAG validator (task {taskId}): PE reduce peCommon mode != 0x50"
+  let th ← Machine.decodeTh ws sH
+  let peK ← Machine.decodePeReduceTile ws sC sH sD w th
+  checkDisabledSrc2 ws
+  let dKind ← Machine.decodePeReduceKind ws
+  guardOk (dKind == kind)
+    s!"DAG validator (task {taskId}): PE reduce kind mismatch (got {repr dKind}, expected {repr kind})"
+  let src ← Machine.decodePeRedSrcPort info ws sN sC sH sD w
+  guardOk (src.target == expSrc.target && src.base == expSrc.port.base &&
+      (match src.target with | .l2 => expSrc.port.layout == .hcw | _ => expSrc.port.layout == .chw) &&
+      (sN == 1 || src.nStride == peRedAxisStride expSrc.port ax.axN) &&
+      (sC == 1 || src.cStride == peRedAxisStride expSrc.port ax.axC) &&
+      (sH == 1 || src.hStride == peRedAxisStride expSrc.port ax.axH) &&
+      (sD == 1 || src.dStride == peRedAxisStride expSrc.port ax.axD))
+    s!"DAG validator (task {taskId}): PE reduce source port region/stride mismatch"
+  let dst ← Machine.decodePeRedDstPort info ws sN sC
+  guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
+    s!"DAG validator (task {taskId}): PE reduce result port targets unknown output surface"
+  let dstReg ← validatePeRedDstReg inDims outDims rc rh sN sC taskId dst
+  guardOk (!memTargetsAlias src.target dst.target ||
+      dst.base + dst.extent sN sC <= src.base ||
+      src.base + src.extent sN sC sH sD w <= dst.base)
+    s!"DAG validator (task {taskId}): PE reduce overlapping same-task source and result"
+  let srcStage? ← Machine.decodePeRedSrcStage ws sC sD w th peK src.target
+  let dstStage? ← decodePeRedDstStage ws dst.target
+  let l2Accs : List Machine.L2Access :=
+    (match src.target with
+     | .l2 => [{ range := { lo := src.base, hi := src.base + src.extent sN sC sH sD w }, isWrite := false }]
+     | _ => []) ++
+    (srcStage?.map fun r => { range := r, isWrite := true : Machine.L2Access }).toList ++
+    (match dst.target with
+     | .l2 => [{ range := { lo := dst.base, hi := dst.base + dst.extent sN sC }, isWrite := true }]
+     | _ => []) ++
+    (dstStage?.map fun r => { range := r, isWrite := true : Machine.L2Access }).toList
+  Machine.checkIntraTaskL2 l2Accs
+  pure (dstReg, srcStage?.toList ++ dstStage?.toList)
+
+/-- Validate a weightless fp16 NE channel reduction task (`.neChannelReduce`). -/
+def validateDagNeChannelReduce (info : HwxInfo) (out0 : ValidatedSurface) (taskId : Nat)
+    (ws : Array DecodedWrite) (inDims outDims : TensorDims)
+    (kind : Machine.NeChannelReduceKind) (expSrc : Machine.MemRegion) :
+    Except String (Machine.MemRegion × List Machine.L2Range) := do
+  requireNone (ws.find? (fun w => !Machine.neChannelReduceRegs.contains w.byteAddr)) fun w =>
+    s!"DAG validator (task {taskId}): register {toHex w.byteAddr} outside allowed NE channel reduce register set"
+  let (cin, h, w) ← Machine.decodeNeChannelReduceDims ws
+  guardOk (cin == inDims.c && h == inDims.h && w == inDims.w &&
+      outDims.c == 1 && outDims.h == inDims.h && outDims.w == inDims.w)
+    s!"DAG validator (task {taskId}): NE channel reduce dims ({cin}x{h}x{w}) != expected ({inDims.c}x{inDims.h}x{inDims.w})"
+  let tgtCfg ← Machine.reg ws regTargetCfg "targetCfg"
+  guardOk (tgtCfg == targetCfgValue info.target)
+    s!"DAG validator (task {taskId}): NE channel reduce targetCfg != {toHex (targetCfgValue info.target).toNat}"
+  let dwWord ← Machine.reg ws regDwGroups "dwGroups"
+  let chanCount := (← decodeFieldChecked neChanReduceGroupsLayout dwWord "chanCount").toNat
+  guardOk (chanCount == cin)
+    s!"DAG validator (task {taskId}): NE channel reduce dwGroups chanCount={chanCount} != Cin={cin}"
+  let neComWord ← Machine.reg ws regNeCommon "neCommon"
+  let nKind ← decodeFieldChecked neCommonLayout neComWord "kind"
+  let wide3x3 ← decodeFieldChecked neCommonLayout neComWord "wide3x3"
+  guardOk (nKind == 0 && wide3x3 == 0)
+    s!"DAG validator (task {taskId}): NE channel reduce neCommon kind != 0 or wide3x3 != 0"
+  let neTileWord ← Machine.reg ws regNeTile "neTile"
+  let ocg ← decodeFieldChecked neTileLayout neTileWord "ocg"
+  guardOk (ocg == 3)
+    s!"DAG validator (task {taskId}): NE channel reduce neTile ocg != 3"
+  let th ← Machine.decodeTh ws h
+  checkDisabledSrc2 ws
+  let dKind ← Machine.decodeNeChannelReduceKind ws
+  guardOk (dKind == kind)
+    s!"DAG validator (task {taskId}): NE channel reduce kind mismatch (got {repr dKind}, expected {repr kind})"
+  let src ← Machine.decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+    regSrc1Base regSrc1ChanStride regSrc1RowStride
+    regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+    cin h w "source port"
+  guardOk (memRegionEquiv inDims src expSrc)
+    s!"DAG validator (task {taskId}): NE channel reduce source port region mismatch"
+  let dst ← Machine.decodeResMemPort info ws 1 h w "result port"
+  guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
+    s!"DAG validator (task {taskId}): NE channel reduce result port targets unknown output surface"
+  Machine.checkSrcDstDisjoint src cin h w dst 1 h w "NE channel reduce task"
+  let srcStage? ← Machine.decodeSrcStage ws true src h th regSrc1Base regSrc1RowStride "source port"
+  let dstStage? ← Machine.decodeResStage ws true dst 1 w th "result port"
+  Machine.checkIntraTaskL2 (Machine.poolL2Accesses src cin h w dst 1 h w srcStage? dstStage?)
+  pure (dst, srcStage?.toList ++ dstStage?.toList)
+
 /-- Validate a standalone `.neView` / `.neAct` plain copy task (applying `neNorm`) reading `expSrc`. -/
 def validateDagViewCopy (info : HwxInfo) (out0 : ValidatedSurface) (task : DecodedTask)
     (dims : TensorDims) (expSrc : Machine.MemRegion) (taskId : Nat) :
@@ -627,6 +770,22 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
     guardOk (classifyTask task == .nePool)
       s!"DAG validator (task {taskId}): expected NE pool task"
     validateDagNePool info out0 taskId ws inDims outDims kh kw sy sx pt pl kind srcReg
+  | .peReduce inId _ inDims outDims rc rh kind =>
+    let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
+      s!"DAG validator (task {taskId}): PE reduce input value {inId} is not live"
+    guardOk (decide (srcD = inDims))
+      s!"DAG validator (task {taskId}): PE reduce input value {inId} dims mismatch"
+    guardOk (classifyTask task == .peReduce)
+      s!"DAG validator (task {taskId}): expected PE reduce task"
+    validateDagPeReduce info out0 taskId ws inDims outDims rc rh kind srcReg
+  | .neChannelReduce inId _ inDims outDims kind =>
+    let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
+      s!"DAG validator (task {taskId}): NE channel reduce input value {inId} is not live"
+    guardOk (decide (srcD = inDims))
+      s!"DAG validator (task {taskId}): NE channel reduce input value {inId} dims mismatch"
+    guardOk (classifyTask task == .neChannelReduce)
+      s!"DAG validator (task {taskId}): expected NE channel reduce task"
+    validateDagNeChannelReduce info out0 taskId ws inDims outDims kind srcReg
   | .cSlice .. | .cConcat .. =>
     .error s!"DAG validator (task {taskId}): internal error: cSlice/cConcat handled directly in validateDagSteps"
 

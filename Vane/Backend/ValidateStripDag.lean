@@ -139,6 +139,8 @@ def dagNodeStripRadius (hFull wFull : Nat) (nd : DagAneNode) : Except String Nat
   | .nePool .. => .error "strip DAG validator: nePool is not eligible for H-strip"
   | .cSlice .. => .error "strip DAG validator: cSlice is not eligible for H-strip"
   | .cConcat .. => .error "strip DAG validator: cConcat is not eligible for H-strip"
+  | .peReduce .. => .error "strip DAG validator: peReduce is not eligible for H-strip"
+  | .neChannelReduce .. => .error "strip DAG validator: neChannelReduce is not eligible for H-strip"
 
 /-- Check H-strip eligibility across all nodes in `desc.nodes` and collect their halo radii. -/
 def collectStripRadii (hFull wFull : Nat) (nodes : Array DagAneNode) : Except String (Array Nat) := do
@@ -371,6 +373,8 @@ def validateStripNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSu
   | .nePool .. => .error s!"strip DAG validator (task {taskId}): nePool is not eligible for H-strip"
   | .cSlice .. => .error s!"strip DAG validator (task {taskId}): cSlice is not eligible for H-strip"
   | .cConcat .. => .error s!"strip DAG validator (task {taskId}): cConcat is not eligible for H-strip"
+  | .peReduce .. => .error s!"strip DAG validator (task {taskId}): peReduce is not eligible for H-strip"
+  | .neChannelReduce .. => .error s!"strip DAG validator (task {taskId}): neChannelReduce is not eligible for H-strip"
 
 /-- Validate one stripped `(nd, task)` step at global `taskId` and local node index `localIdx`,
     enforcing:
