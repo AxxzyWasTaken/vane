@@ -7,8 +7,12 @@ import Vane.Spec.NeActAneDesc
 # Shared multi-task PE + NE Act DAG `AneProgram` descriptor and semantics (spec-owned)
 
 Leaf specification module defining `DagNodeOp`, `DagAneInput`, `DagAneNode`, `DagAneDesc`, the
-decidable multi-task DAG extractor `extractDagAne?`, and the pure mathematical DAG evaluator
-`DagAneDesc.eval` / `dagAneSem` (independent of HWX, L2 SRAM, BAR 3 scratch, and `PwlLut.eval`).
+decidable multi-task DAG extractor `extractDagAne?`, and the pure DAG evaluator `DagAneDesc.eval` /
+`dagAneSem` (independent of HWX, L2 SRAM, and BAR 3 scratch). For NE LUT activations, the 10 PWL
+ops (`copy`, `relu`, `relu6`, `clip`, `abs`, `sign`, `threshold`, `thresholdedRelu`, `clampMax`,
+`clampMin`) have independent closed-form specifications, whereas the 15 `.generalLut` ops are
+formally verified bit-exact against Vane's compiled 128-byte ANE LUT table
+(`decodeLutBytes (buildLutTable spec)`).
 
 Does not import `Vane.Backend.SyncAndEmit`, so `Vane.Backend.ValidateDag` and
 `Vane.Spec.FrozenBackendDag` share the exact same descriptor and extractor with zero duplication.
@@ -43,7 +47,9 @@ def f16BytesToWords (bs : ByteArray) : Array UInt16 :=
     let hi := bs[2 * i.val + 1]'(by omega)
     lo.toUInt16 ||| (hi.toUInt16 <<< 8)
 
-/-- Spec-owned fused post-convolution activation descriptor (`none`, `relu`, or exact PWL LUT). -/
+/-- Spec-owned fused post-convolution activation descriptor (`none`, `relu`, or any modelled
+    128-byte NE LUT: the 8 closed-form PWL LUT ops or the 15 `.generalLut` ops verified bit-exact
+    against `decodeLutBytes (buildLutTable spec)`). -/
 inductive ConvActDesc where
   | none
   | relu
@@ -56,13 +62,53 @@ def ConvActDesc.Valid : ConvActDesc → Prop
   | .relu => True
   | .lut op => op.Valid ∧ op ≠ .copy ∧ op ≠ .relu
 
-/-- Pure mathematical fp16 semantics of a fused convolution post-op. -/
+/-- Pure mathematical fp16 semantics of a fused convolution post-op (using `evalPostConv`, so
+    any LUT input shift is folded into the conv bias and not re-applied after MAC). -/
 def ConvActDesc.eval : ConvActDesc → UInt16 → UInt16
   | .none, u => u
   | .relu, u => neRelu u
-  | .lut op, u => op.eval u
+  | .lut op, u => op.evalPostConv u
 
-/-- Extract a modelled `ConvActDesc` from a `ConvActivation` (`none`, `relu`, or exact PWL LUT). -/
+/-- Optional pre-LUT input shift word for a fused convolution activation. -/
+def ConvActDesc.inputShift? : ConvActDesc → Option UInt16
+  | .none => Option.none
+  | .relu => Option.none
+  | .lut op => op.inputShift?
+
+/-- Shift one fp16 bias word by `shiftBits`, returning `none` if the sum overflows fp16 finite
+    range (matching `Vane.Conv.resolveConvBias` bit-for-bit). -/
+def shiftBiasWord? (shiftBits orig : UInt16) : Option UInt16 :=
+  let updated := floatToF16CanonicalZero (f16ToFloat orig + f16ToFloat shiftBits)
+  if (updated &&& 0x7c00) == 0x7c00 then none else some updated
+
+/-- Shift a list of fp16 bias words elementwise by `shiftBits`. -/
+def shiftBiasWordsList? (shiftBits : UInt16) : List UInt16 → Option (List UInt16)
+  | [] => some []
+  | w :: ws =>
+    match shiftBiasWord? shiftBits w, shiftBiasWordsList? shiftBits ws with
+    | some u, some us => some (u :: us)
+    | _, _ => none
+
+/-- Compute the effective post-shift convolution bias array (`Option (Array UInt16)`), matching
+    `Vane.Conv.resolveConvBias` bit-for-bit:
+    - When `act.inputShift? = none`: returns `some bias?` unchanged.
+    - When `act.inputShift? = some shiftBits`: requires `f16IsFinite shiftBits`; if `bias? = none`,
+      synthesizes `Array.replicate cout shiftBits`; if `bias? = some bs`, requires `bs.size = cout`
+      and shifts every channel with `shiftBiasWord? shiftBits`. -/
+def effectiveConvBias? (cout : Nat) (bias? : Option (Array UInt16)) (act : ConvActDesc) :
+    Option (Option (Array UInt16)) :=
+  match act.inputShift? with
+  | none => some bias?
+  | some shiftBits =>
+    if !f16IsFinite shiftBits then none
+    else match bias? with
+      | none => some (some (Array.replicate cout shiftBits))
+      | some bs =>
+        if bs.size != cout then none
+        else (shiftBiasWordsList? shiftBits bs.toList).map fun ws => some ws.toArray
+
+/-- Extract a modelled `ConvActDesc` from a `ConvActivation` (`none`, `relu`, or any modelled
+    128-byte NE LUT: closed-form PWL or `.generalLut`). -/
 def extractConvAct? : ConvActivation → Option ConvActDesc
   | .none => some .none
   | .relu => some .relu
@@ -217,7 +263,8 @@ def DagAneNode.Valid (env : List (ValueId × TensorDims)) : DagAneNode → Prop
     (kw = 2 → pl = 0 → (outDims.w - 1) * sx + 2 ≤ inDims.w) ∧
     weights.size = outDims.c * (if isDw then 1 else inDims.c) * (kh * kw) ∧
     (∀ b, bias? = some b → b.size = outDims.c) ∧
-    act.Valid
+    act.Valid ∧
+    (effectiveConvBias? outDims.c bias? act).isSome = true
   | .pePool inId outId inDims outDims kh kw sy sx pt pl _ =>
     0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w ∧
     lookupShape env outId = none ∧
@@ -382,7 +429,9 @@ def extractDagNode (env : List (ValueId × TensorDims)) (nd : IRNode AneOp) :
           | [inId] =>
             match lookupShape env inId, mode.toConv3x3Mode?, extractConvAct? act with
             | some inDims, some cMode, some actDesc =>
-              if neConvGeomOk inDims outDims cMode kh kw sh sw cin cout pad wBytes bias? then
+              let bWords? := bias?.map f16BytesToWords
+              if neConvGeomOk inDims outDims cMode kh kw sh sw cin cout pad wBytes bias? &&
+                 (effectiveConvBias? cout bWords? actDesc).isSome then
                 let cs : ConvSpec := {
                   kernelSize := max kh kw, mode := cMode, h := inDims.h, w := inDims.w,
                   cin := cin, cout := cout, stride := max sh sw, pad := pad,
@@ -392,7 +441,6 @@ def extractDagNode (env : List (ValueId × TensorDims)) (nd : IRNode AneOp) :
                 let pl := cs.padLeft
                 let isDw := !(kh == 1 && kw == 1 && sh == 1 && sw == 1) && cMode == .depthwise && cin > 1
                 let wWords := f16BytesToWords wBytes
-                let bWords? := bias?.map f16BytesToWords
                 some (.neConv inId outId inDims outDims kh kw sh sw pt pl isDw wWords bWords? actDesc,
                   (outId, outDims) :: env)
               else none
@@ -626,7 +674,7 @@ def dagAneDesc (prog : AneProgram) (h : DagAneProgram prog) : DagAneDesc :=
   (extractDagAne? prog).get h
 
 -- ============================================================================
--- Pure Mathematical DAG Evaluator (Independent of HWX, L2, BAR 3, and PwlLut)
+-- Pure DAG Evaluator (Independent of HWX, L2, and BAR 3)
 -- ============================================================================
 
 /-- Dependent tuple of input tensors indexed by graph-input position. -/
@@ -715,8 +763,8 @@ def evalDagNode (env : DagEnv) : DagAneNode → Option DagEnv
       else none
     | _, _ => none
   | .neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
-    match lookupDagVal env inId with
-    | some ⟨d, t⟩ =>
+    match lookupDagVal env inId, effectiveConvBias? outDims.c bias? act with
+    | some ⟨d, t⟩, some effBias? =>
       if h : d = inDims then
         let t' : Tensor UInt16 inDims := h ▸ t
         let cinW := if isDw then 1 else inDims.c
@@ -728,7 +776,7 @@ def evalDagNode (env : DagEnv) : DagAneNode → Option DagEnv
         let weightAt (oc ci tp : Nat) : UInt16 :=
           weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
         let biasAt (oc : Nat) : UInt16 :=
-          match bias? with
+          match effBias? with
           | none => 0x0000
           | some b => b.getD oc 0x0000
         let outT : Tensor UInt16 outDims := fun ch r col =>
@@ -736,7 +784,7 @@ def evalDagNode (env : DagEnv) : DagAneNode → Option DagEnv
             readIn weightAt biasAt ch.val r.val col.val)
         some ((outId, ⟨outDims, outT⟩) :: env)
       else none
-    | none => none
+    | _, _ => none
   | .pePool inId outId inDims outDims kh kw sy sx pt pl kind =>
     match lookupDagVal env inId with
     | some ⟨d, t⟩ =>
@@ -816,61 +864,6 @@ private theorem parseDims4D_pos_dag {sh : Array Nat} {d : TensorDims}
       exact ⟨hc.1.1, hc.1.2, hc.2⟩
     · cases h
   · cases h
-
-private theorem floatToFiniteNormF16_valid_dag {v : Float} {label : String} {h : UInt16}
-    (heq : floatToFiniteNormF16? v label = some h) : isFiniteNormF16 h = true := by
-  unfold floatToFiniteNormF16? at heq
-  split at heq
-  · split at heq
-    · rename_i hf; cases heq; exact hf
-    · cases heq
-  · cases heq
-
-private theorem extractNeActOp_valid_dag {spec : NeActSpec} {op : NeActOpDesc}
-    (h : extractNeActOp? spec = some op) : op.Valid := by
-  cases spec with
-  | copy => cases h; trivial
-  | relu => cases h; trivial
-  | lut lspec =>
-    cases lspec with
-    | relu6 => cases h; trivial
-    | abs => cases h; trivial
-    | sign => cases h; trivial
-    | clip lo hi =>
-      simp only [extractNeActOp?] at h
-      split at h
-      · cases h
-      · split at h
-        · rename_i hlo hhi
-          split at h
-          · rename_i hord; cases h
-            exact ⟨floatToFiniteNormF16_valid_dag hlo, floatToFiniteNormF16_valid_dag hhi,
-              of_decide_eq_true hord⟩
-          · cases h
-        · cases h
-    | threshold a =>
-      simp only [extractNeActOp?] at h
-      cases hf : floatToFiniteNormF16? a "threshold.a" with
-      | none => simp [hf] at h
-      | some aH => simp [hf] at h; subst h; exact floatToFiniteNormF16_valid_dag hf
-    | thresholdedRelu a =>
-      simp only [extractNeActOp?] at h
-      cases hf : floatToFiniteNormF16? a "thresholded_relu.a" with
-      | none => simp [hf] at h
-      | some aH => simp [hf] at h; subst h; exact floatToFiniteNormF16_valid_dag hf
-    | clampMax v =>
-      simp only [extractNeActOp?] at h
-      cases hf : floatToFiniteNormF16? v "clamp_max.v" with
-      | none => simp [hf] at h
-      | some vH => simp [hf] at h; subst h; exact floatToFiniteNormF16_valid_dag hf
-    | clampMin v =>
-      simp only [extractNeActOp?] at h
-      cases hf : floatToFiniteNormF16? v "clamp_min.v" with
-      | none => simp [hf] at h
-      | some vH => simp [hf] at h; subst h; exact floatToFiniteNormF16_valid_dag hf
-    | leakyRelu _ | hardSigmoid _ _ | elu _ | tanh | scaledTanh _ _ | erf | sigmoid | gelu
-    | silu | exp2 | exp | sqrt | rsqrt _ | inverse | log2 =>
-      cases h
 
 private theorem extractDagInputs_props :
     ∀ {raw : List (ValueId × String × TensorType)} {inps : List DagAneInput},
@@ -954,7 +947,7 @@ private theorem extractConvAct_valid_dag {act : ConvActivation} {desc : ConvActD
     | none => simp [hop] at h
     | some op =>
       simp only [hop] at h
-      have hv := extractNeActOp_valid_dag hop
+      have hv := extractNeActOp_valid hop
       cases op <;> simp at h <;> subst h <;> exact ⟨hv, by simp, by simp⟩
 
 private theorem f16BytesToWords_size (bs : ByteArray) :
@@ -1081,7 +1074,7 @@ private theorem extractDagNode_valid {env : List (ValueId × TensorDims)} {nd : 
                   · rename_i actOp hact
                     cases h
                     refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin,
-                      extractNeActOp_valid_dag hact⟩, rfl, ?_⟩
+                      extractNeActOp_valid hact⟩, rfl, ?_⟩
                     intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
                     · exact houtPos
                     · exact hall p hm'
@@ -1094,9 +1087,12 @@ private theorem extractDagNode_valid {env : List (ValueId × TensorDims)} {nd : 
             · rename_i inId _
               split at h
               · rename_i inDims cMode actDesc hin hmode hact
+                dsimp only at h
                 split at h
-                · rename_i hgeom
+                · rename_i hgeomAll
                   cases h
+                  simp only [Bool.and_eq_true] at hgeomAll
+                  rcases hgeomAll with ⟨hgeom, heffBias⟩
                   unfold neConvGeomOk at hgeom
                   dsimp only at hgeom
                   have hinPos := lookupShape_pos_of_all hall hin
@@ -1164,7 +1160,8 @@ private theorem extractDagNode_valid {env : List (ValueId × TensorDims)} {nd : 
                   refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin,
                     hinPos.1, hinPos.2.1, hinPos.2.2,
                     hkh1, hkh16, hkw1, hkw8, hsh, hsw, hpt, hpl, hDwProp, hkh2', hkw2',
-                    hwWordsSz, hbWordsSz, extractConvAct_valid_dag hact⟩, rfl, ?_⟩
+                    hwWordsSz, hbWordsSz, extractConvAct_valid_dag hact,
+                    by rw [hcout]; exact heffBias⟩, rfl, ?_⟩
                   intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
                   · exact houtPos
                   · exact hall p hm'
@@ -1469,35 +1466,38 @@ theorem evalDagNode_valid {sEnv : List (ValueId × TensorDims)} {vEnv : DagEnv} 
       · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl ⊢
         exact hm v d hl
   | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
-    rcases hv with ⟨_, _, _, _, hin, _⟩
+    rcases hv with ⟨_, _, _, _, hin, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, heffSome⟩
     obtain ⟨t, ht⟩ := hm inId inDims hin
-    let cinW := if isDw then 1 else inDims.c
-    let taps := kh * kw
-    let readIn (ch y x : Nat) : UInt16 :=
-      if hc : ch < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
-        t ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
-      else 0x0000
-    let weightAt (oc ci tp : Nat) : UInt16 :=
-      weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
-    let biasAt (oc : Nat) : UInt16 :=
-      match (generalizing := false) bias? with
-      | none => 0x0000
-      | some b => b.getD oc 0x0000
-    let outT : Tensor UInt16 outDims := fun ch r col =>
-      act.eval (evalNeConvPixel inDims.h inDims.w cinW kh kw sy sx pt pl isDw
-        readIn weightAt biasAt ch.val r.val col.val)
-    refine ⟨(outId, ⟨outDims, outT⟩) :: vEnv, ?_, ?_⟩
-    · simp only [evalDagNode, ht, ↓reduceDIte]; rfl
-    · intro v d hl
-      dsimp only [DagAneNode.outId, DagAneNode.outDims] at hl
-      unfold lookupShape at hl
-      unfold lookupDagVal
-      by_cases hEq : outId == v
-      · simp only [hEq, ↓reduceIte, Option.some.injEq] at hl ⊢
-        subst hl
-        exact ⟨outT, rfl⟩
-      · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl ⊢
-        exact hm v d hl
+    cases heff : effectiveConvBias? outDims.c bias? act with
+    | none => simp [heff] at heffSome
+    | some effBias? =>
+      let cinW := if isDw then 1 else inDims.c
+      let taps := kh * kw
+      let readIn (ch y x : Nat) : UInt16 :=
+        if hc : ch < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+          t ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+        else 0x0000
+      let weightAt (oc ci tp : Nat) : UInt16 :=
+        weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
+      let biasAt (oc : Nat) : UInt16 :=
+        match (generalizing := false) effBias? with
+        | none => 0x0000
+        | some b => b.getD oc 0x0000
+      let outT : Tensor UInt16 outDims := fun ch r col =>
+        act.eval (evalNeConvPixel inDims.h inDims.w cinW kh kw sy sx pt pl isDw
+          readIn weightAt biasAt ch.val r.val col.val)
+      refine ⟨(outId, ⟨outDims, outT⟩) :: vEnv, ?_, ?_⟩
+      · simp only [evalDagNode, ht, heff, ↓reduceDIte]; rfl
+      · intro v d hl
+        dsimp only [DagAneNode.outId, DagAneNode.outDims] at hl
+        unfold lookupShape at hl
+        unfold lookupDagVal
+        by_cases hEq : outId == v
+        · simp only [hEq, ↓reduceIte, Option.some.injEq] at hl ⊢
+          subst hl
+          exact ⟨outT, rfl⟩
+        · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl ⊢
+          exact hm v d hl
   | pePool inId outId inDims outDims kh kw sy sx pt pl kind =>
     rcases hv with ⟨_, _, _, _, hin, _⟩
     obtain ⟨t, ht⟩ := hm inId inDims hin

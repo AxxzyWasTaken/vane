@@ -789,12 +789,13 @@ const (
 	specDir      = "Vane/Spec"
 )
 
-// pinnedVocabFiles lists the IR semantic vocabulary files referenced by frozen IR theorems that
-// must be SHA-256 pinned in spec-pins.sha256 alongside every file under Vane/Spec/.
+// pinnedVocabFiles lists the IR semantic vocabulary and LUT specification files referenced by
+// frozen theorems that must be SHA-256 pinned in spec-pins.sha256 alongside every file under Vane/Spec/.
 var pinnedVocabFiles = []string{
 	"Vane/IR/Graph.lean",
 	"Vane/IR/Semantics.lean",
 	"Vane/IR/Validate.lean",
+	"Vane/Lut.lean",
 }
 
 func isPinnedVocabPath(path string) bool {
@@ -953,6 +954,7 @@ func selftestGuards() error {
 		graphSrc = "def graph := 1\n"
 		valSrc   = "def valid := 1\n"
 		semSrc   = "def sem := 1\n"
+		lutSrc   = "def lut := 1\n"
 	)
 	sumOf := func(s string) string {
 		sum := sha256.Sum256([]byte(s))
@@ -961,7 +963,8 @@ func selftestGuards() error {
 	pin := func(content, rel string) string { return sumOf(content) + "  " + rel + "\n" }
 	vocabPins := pin(graphSrc, "Vane/IR/Graph.lean") +
 		pin(semSrc, "Vane/IR/Semantics.lean") +
-		pin(valSrc, "Vane/IR/Validate.lean")
+		pin(valSrc, "Vane/IR/Validate.lean") +
+		pin(lutSrc, "Vane/Lut.lean")
 	goodPins := pin(model, "Vane/Spec/Machine.lean") + pin(other, "Vane/Spec/Other.lean") + vocabPins
 	goodRows := header + "| `" + sumOf(model) + "` | core |\n"
 	twoRows := goodRows + "| `" + sumOf(model) + "` | chain |\n"
@@ -972,23 +975,25 @@ func selftestGuards() error {
 		wantCode int
 		want     string
 	}{
-		{"pins match", cmdPins, map[string]string{pinTablePath: goodPins}, 0, "[PASS] spec-pins: 5 file(s)"},
+		{"pins match", cmdPins, map[string]string{pinTablePath: goodPins}, 0, "[PASS] spec-pins: 6 file(s)"},
 		{"changed spec file", cmdPins, map[string]string{pinTablePath: goodPins, "Vane/Spec/Other.lean": other + "-- edited\n"}, 1,
 			"Vane/Spec/Other.lean has SHA-256 " + sumOf(other+"-- edited\n")},
 		{"changed semantic vocabulary file", cmdPins, map[string]string{pinTablePath: goodPins, "Vane/IR/Semantics.lean": semSrc + "-- edited\n"}, 1,
 			"Vane/IR/Semantics.lean has SHA-256 " + sumOf(semSrc+"-- edited\n")},
+		{"changed Lut.lean file", cmdPins, map[string]string{pinTablePath: goodPins, "Vane/Lut.lean": lutSrc + "-- edited\n"}, 1,
+			"Vane/Lut.lean has SHA-256 " + sumOf(lutSrc+"-- edited\n")},
 		{"unpinned spec file", cmdPins, map[string]string{pinTablePath: pin(model, "Vane/Spec/Machine.lean") + vocabPins}, 1,
 			"Vane/Spec/Other.lean is not pinned in " + pinTablePath},
 		{"unpinned semantic vocabulary file", cmdPins, map[string]string{pinTablePath: pin(model, "Vane/Spec/Machine.lean") + pin(other, "Vane/Spec/Other.lean")}, 1,
 			"Vane/IR/Graph.lean is not pinned in " + pinTablePath},
 		{"pin without file", cmdPins, map[string]string{pinTablePath: goodPins + pin(other, "Vane/Spec/Gone.lean")}, 1,
 			pinTablePath + " pins Vane/Spec/Gone.lean, which does not exist"},
-		{"malformed pin line", cmdPins, map[string]string{pinTablePath: goodPins + "not a pin\n"}, 1, pinTablePath + ":6: expected"},
+		{"malformed pin line", cmdPins, map[string]string{pinTablePath: goodPins + "not a pin\n"}, 1, pinTablePath + ":7: expected"},
 		{"pin outside the spec", cmdPins, map[string]string{pinTablePath: goodPins + pin(other, "Vane/Verify.lean")}, 1, "is not under Vane/Spec/ or in the pinned semantic vocabulary"},
 		{"duplicate pin", cmdPins, map[string]string{pinTablePath: goodPins + pin(other, "Vane/Spec/Other.lean")}, 1, "pinned more than once"},
 		{"empty pin table", cmdPins, map[string]string{pinTablePath: ""}, 1, "is not pinned in " + pinTablePath},
 		{"pinned evidence ledger", cmdPins, map[string]string{pinTablePath: goodPins + pin(twoRows, evidencePath), evidencePath: twoRows}, 0,
-			"[PASS] spec-pins: 6 file(s)"},
+			"[PASS] spec-pins: 7 file(s)"},
 		{"unpinned evidence ledger", cmdPins, map[string]string{pinTablePath: goodPins, evidencePath: twoRows}, 1,
 			evidencePath + " is not pinned in " + pinTablePath},
 		{"evidence row removed", cmdPins, map[string]string{pinTablePath: goodPins + pin(twoRows, evidencePath), evidencePath: goodRows}, 1,
@@ -1011,6 +1016,7 @@ func selftestGuards() error {
 			"Vane/IR/Graph.lean":     graphSrc,
 			"Vane/IR/Validate.lean":  valSrc,
 			"Vane/IR/Semantics.lean": semSrc,
+			"Vane/Lut.lean":          lutSrc,
 		}
 		for rel, content := range tc.files {
 			files[rel] = content

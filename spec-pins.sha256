@@ -1,21 +1,23 @@
 # SHA-256 of every file under Vane/Spec/ (the Lean files and the evidence ledger)
-# plus the pinned IR semantic vocabulary files (Vane/IR/{Graph,Semantics,Validate}.lean),
+# plus the pinned semantic vocabulary and LUT specification files
+# (Vane/IR/{Graph,Semantics,Validate}.lean and Vane/Lut.lean),
 # checked by `lean-guard pins`. Any change must update its line here in the same change.
-# Regenerate with: sha256sum Vane/Spec/* Vane/IR/Graph.lean Vane/IR/Semantics.lean Vane/IR/Validate.lean
+# Regenerate with: sha256sum Vane/Spec/* Vane/IR/Graph.lean Vane/IR/Semantics.lean Vane/IR/Validate.lean Vane/Lut.lean
 1a37ca1a02769a596e5d71f5008eb73a9b37dcbdd281db08e88a4af520842b27  Vane/IR/Graph.lean
 1ccf621646d9f663455a7936f0858083a2d7b40e8b416153d31ac532a3e40857  Vane/IR/Semantics.lean
 f0cda2e864fd0a48a34a2aa07f865206369aa4239e9238a6548dcff48761a536  Vane/IR/Validate.lean
-4e2f9de84268098cf440091fbf63dd1b1c16906f3e48667b8e1f27807a134d15  Vane/Spec/ConcurrentMachine.lean
-116d31db1f3a70dbb582d9494d116ee8edad28596ce988d61cdba7d362cb7b35  Vane/Spec/CoreFp16Sem.lean
-8ce537469930b64a38de2a704c6ffdcc7961be5ad75a41b39b152ec2465dc835  Vane/Spec/DagAneDesc.lean
-32a4ba32545ff7c4593a4526c01db290650bb4dd4d98498519a30f52efdc4635  Vane/Spec/EVIDENCE.md
+442a9bc6a10a7a2ccc8347ffd8e04966f3aa63faaedde93ff7c9f84f886fb159  Vane/Lut.lean
+83756ab8c83525d9355e9eb7db81587703bb54e54f4b27440ee13bdd02601dc4  Vane/Spec/ConcurrentMachine.lean
+a73367ee5371bab490d684641a87b793d564ec74674b1727f69f6a9b66f1e4cb  Vane/Spec/CoreFp16Sem.lean
+8138b8791eb4203223b491588c31d5bbc3c80c745ddfd619e2ab792e19a91e34  Vane/Spec/DagAneDesc.lean
+e3c738bf1c3a558d0ec42d65c10fe04acb369afca91b678c91f38ff3adaee415  Vane/Spec/EVIDENCE.md
 0721bf9d438855317ceb40c95b738db47a5f8e8e0346a3dec047e79376e4f0c3  Vane/Spec/FrozenBackendDag.lean
 bdac2cdf37e14d02cd805f9b88fc98a8eb8930c4433855983ebbabfc6a4a4ef1  Vane/Spec/FrozenBackendNeAct.lean
 ef4a710f5421662a71f5393c4021d443ad5c09780cfe3bc1ea580382887b9a77  Vane/Spec/FrozenBackendPe.lean
 c57c01f91a6ba827877e83fff3cc925650360e8d771d838a0c799e217e519bce  Vane/Spec/FrozenCoreFuse.lean
-d7b1ff1fd78b9ad76092a91afad5b38152325b308710393c071b4ae535ce960b  Vane/Spec/FrozenCoreToHwx.lean
-0d868a6e7f5df6ec07e1c2085aaadcedbb32f19058263a2b74b22eecf88d870b  Vane/Spec/FrozenStripE2E.lean
-748c256facaf8cbbd5dfdfac27f7e025690ec518a35e26e6f322be7ad3b68542  Vane/Spec/Machine.lean
-5bb61bd8a2bbb34b4050de42847d2540821f0e839a19342282c59fc8e42604de  Vane/Spec/MachineMicroOp.lean
-6d34dc1da2e44bf0529adb9818709c324a98d32e28786e4dcb7ae21ba780ebe7  Vane/Spec/NeActAneDesc.lean
+dac6ec678ab257489ac36c7366c9f7427667fdb984d91add205b3d1b0134bcc1  Vane/Spec/FrozenCoreToHwx.lean
+b36de7ae8cd390e618ad213a8edbf821e4cee10de680e1702a44c8f4ab84735f  Vane/Spec/FrozenStripE2E.lean
+e64fecc3eb6f8d745616ab29daa71125ffbf22cab4f4c728570e7e72600608bb  Vane/Spec/Machine.lean
+e81ce05d7b9c98f5d0f83a4960682f4b7c301950fb51264240f04bbcc247ca58  Vane/Spec/MachineMicroOp.lean
+1d0173db195da6e3a9d33719ac75c44045d31fbe36a1cce6280bb2c1314409b6  Vane/Spec/NeActAneDesc.lean
 4514b8447290465f15f44c0658e8c062434a5e198e4da226cb0bb34053568b60  Vane/Spec/PeAneDesc.lean

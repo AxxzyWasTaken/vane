@@ -266,21 +266,22 @@ def checkDagNeConvDw (ws : Array DecodedWrite) (taskId cin cout kh kw sy sx ocg 
     requireNone dwW? fun _ =>
       s!"DAG validator (task {taskId}): dense NE conv must not write dwGroups register"
 
-/-- Validate the fused post-MAC activation (`none`, `relu`, or PWL LUT) of a decoded NE conv kernel. -/
+/-- Validate the fused post-MAC activation (`none`, `relu`, or general 128-byte LUT) of a decoded
+    NE conv kernel, including its pre-LUT `neScale`. -/
 def checkDagNeConvAct (taskId : Nat) (kern : Machine.DecodedNeConvKernel) (act : ConvActDesc) :
     Except String Unit := do
   match act with
   | .none =>
-    guardOk (kern.relu == false && kern.pwl? == none)
+    guardOk (kern.relu == false && kern.lut? == none && kern.neScale == 0x3c00)
       s!"DAG validator (task {taskId}): expected NE conv post-op none"
   | .relu =>
-    guardOk (kern.relu == true && kern.pwl? == none)
+    guardOk (kern.relu == true && kern.lut? == none && kern.neScale == 0x3c00)
       s!"DAG validator (task {taskId}): expected NE conv post-op relu"
   | .lut actOp =>
-    let expPwl ← requireSome (expectedPwlLut? actOp)
+    let (expTbl, expPreScale, _) ← requireSome (expectedLutConfig? actOp)
       s!"DAG validator (task {taskId}): unsupported NE conv fused LUT op {repr actOp}"
-    guardOk (kern.relu == false && kern.pwl? == some expPwl)
-      s!"DAG validator (task {taskId}): decoded NE conv fused PWL LUT mismatch"
+    guardOk (kern.relu == false && kern.lut? == some expTbl && kern.neScale == expPreScale)
+      s!"DAG validator (task {taskId}): decoded NE conv fused LUT or neScale mismatch"
 
 /-- Validate a native fp16 NE convolution task's register allowlist, dims, convCfg, tile height,
     disabled `src2Cfg`, `neCommon`/`neTile`/`dwGroups`, decoded `__KERN_0` kernel (weights, bias,
@@ -320,7 +321,9 @@ def validateDagNeConv (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurfac
     cin cout kh kw sy sx isDw f ocg fat wu
   guardOk (weightsMatch kern.weights weights)
     s!"DAG validator (task {taskId}): decoded NE conv weights mismatch"
-  let expBias : Array UInt16 := match bias? with
+  let effBias? ← requireSome (effectiveConvBias? cout bias? act)
+    s!"DAG validator (task {taskId}): NE conv effective bias shift overflow"
+  let expBias : Array UInt16 := match effBias? with
     | some b => b
     | none => Array.replicate cout 0x0000
   guardOk (kern.bias == expBias)
@@ -550,25 +553,41 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
       let noShift ← decodeFieldChecked neActOpLayout neOpWord "noShift"
       let relu ← decodeFieldChecked neActOpLayout neOpWord "relu"
       let lut ← decodeFieldChecked neActOpLayout neOpWord "lut"
-      guardOk (noShift == 1)
-        s!"DAG validator (task {taskId}): expected neOp noShift = 1, got {noShift}"
       let neScaleWord ← Machine.reg ws regNeScale "neScale"
       let scaleVal ← decodeFieldChecked neScaleLayout neScaleWord "val"
-      guardOk (scaleVal == fp16OneBits)
-        s!"DAG validator (task {taskId}): expected neScale = 1.0, got {toHex scaleVal.toNat}"
-      match expectedPwlLut? actOp with
+      match expectedLutConfig? actOp with
       | none =>
         let expRelu : UInt32 := match actOp with | .relu => 1 | _ => 0
-        guardOk (lut == 0 && relu == expRelu)
-          s!"DAG validator (task {taskId}): expected neOp (lut=0, relu={expRelu}), got (lut={lut}, relu={relu})"
+        guardOk (noShift == 1 && lut == 0 && relu == expRelu)
+          s!"DAG validator (task {taskId}): expected neOp (noShift=1, lut=0, relu={expRelu}), got (noShift={noShift}, lut={lut}, relu={relu})"
+        guardOk (scaleVal == fp16OneBits)
+          s!"DAG validator (task {taskId}): expected neScale = 1.0, got {toHex scaleVal.toNat}"
         validateDagOneSrc info out0 ws Machine.neActRegs true dims srcReg taskId
-      | some expPwl =>
+      | some (expTbl, expPreScale, expShift?) =>
         guardOk (lut == 1 && relu == 0)
           s!"DAG validator (task {taskId}): expected neOp (lut=1, relu=0), got (lut={lut}, relu={relu})"
-        let pwl ← Machine.decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
-        guardOk (pwl == expPwl)
-          s!"DAG validator (task {taskId}): decoded PWL LUT {repr pwl} != expected {repr expPwl}"
-        validateDagOneSrc info out0 ws Machine.neActLutRegs true dims srcReg taskId
+        guardOk (scaleVal.toUInt16 == expPreScale && Machine.neIsFiniteNorm expPreScale)
+          s!"DAG validator (task {taskId}): expected neScale = {toHex expPreScale.toNat}, got {toHex scaleVal.toNat}"
+        let tbl ← Machine.decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
+        guardOk (tbl == expTbl)
+          s!"DAG validator (task {taskId}): decoded LUT {repr tbl} != expected {repr expTbl}"
+        match expShift? with
+        | none =>
+          guardOk (noShift == 1)
+            s!"DAG validator (task {taskId}): expected neOp noShift = 1, got {noShift}"
+          validateDagOneSrc info out0 ws Machine.neActLutRegs true dims srcReg taskId
+        | some expShift =>
+          guardOk (noShift == 0)
+            s!"DAG validator (task {taskId}): expected neOp noShift = 0, got {noShift}"
+          let shiftEnWord ← Machine.reg ws regNeActShiftEn "neActShiftEn"
+          let shiftEn ← decodeFieldChecked neActShiftEnLayout shiftEnWord "enable"
+          guardOk (shiftEn == 1)
+            s!"DAG validator (task {taskId}): expected neActShiftEn enable = 1, got {shiftEn}"
+          let sbWord ← Machine.reg ws regScalarBias "scalarBias"
+          let sbVal ← decodeFieldChecked scalarBiasLayout sbWord "val"
+          guardOk (sbVal.toUInt16 == expShift && Machine.neIsFiniteNorm expShift)
+            s!"DAG validator (task {taskId}): expected scalarBias = {toHex expShift.toNat}, got {toHex sbVal.toNat}"
+          validateDagOneSrc info out0 ws Machine.neActLutShiftRegs true dims srcReg taskId
   | .binary xId zId _ xDims zDims outDims binOp rev =>
     let (xReg, xD, _) ← requireSome (lookupLoc loc xId)
       s!"DAG validator (task {taskId}): input value {xId} is not live"
