@@ -2,15 +2,19 @@
 //
 //	lean-guard forbidden [ROOT]   reject proof and trust shortcuts in Lean sources
 //	lean-guard tcb [ROOT]         keep Vane/Verify.lean's import closure inside the TCB
+//	lean-guard evidence [ROOT]    keep Vane/Spec/EVIDENCE.md rows pinned to Vane/Spec/Machine.lean
+//	lean-guard pins [ROOT]        keep Vane/Spec/* and pinned IR semantic vocabulary files at spec-pins.sha256
 //	lean-guard selftest           run built-in lexer and scanner self-tests
 //
-// Both checks inspect code only: comments (-- ..., nested /- ... -/) and the
+// The forbidden and tcb checks inspect code only: comments (-- ..., nested /- ... -/) and the
 // literal text of strings and characters are blanked out first, while {...}
 // interpolation expressions inside s!"..." / m!"..." / f!"..." remain scanned
 // as code and raw string literals (r", r#", ...) fail closed.
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -28,9 +32,11 @@ const usageText = `Source-level guards for the Lean code, run by ` + "`nix flake
 
   lean-guard forbidden [ROOT]   reject proof and trust shortcuts in Lean sources
   lean-guard tcb [ROOT]         keep Vane/Verify.lean's import closure inside the TCB
+  lean-guard evidence [ROOT]    keep Vane/Spec/EVIDENCE.md rows pinned to Vane/Spec/Machine.lean
+  lean-guard pins [ROOT]        keep Vane/Spec/* and pinned IR semantic vocabulary files at spec-pins.sha256
   lean-guard selftest           run built-in lexer and scanner self-tests
 
-Both commands look at code only: comments (` + "`-- ...`" + `, nested ` + "`/- ... -/`" + `) and the
+The forbidden and tcb commands look at code only: comments (` + "`-- ...`" + `, nested ` + "`/- ... -/`" + `) and the
 literal text of strings and characters are blanked out first, while ` + "`{...}`" + `
 interpolation expressions inside ` + "`s!\"...\"`" + ` / ` + "`m!\"...\"`" + ` / ` + "`f!\"...\"`" + ` remain scanned
 as code and raw string literals (` + "`r\"`" + `, ` + "`r#\"`" + `, ...) fail closed.
@@ -45,6 +51,30 @@ var forbiddenTokens = []string{
 	"unsafe",
 	"skipKernelTC",
 	"extern",
+}
+
+var forbiddenSyntaxDeclSet = map[string]bool{
+	"macro":       true,
+	"macro_rules": true,
+	"syntax":      true,
+	"elab":        true,
+	"elab_rules":  true,
+	"notation":    true,
+	"infix":       true,
+	"infixl":      true,
+	"infixr":      true,
+	"prefix":      true,
+	"postfix":     true,
+}
+
+var declModifierSet = map[string]bool{
+	"local":         true,
+	"scoped":        true,
+	"private":       true,
+	"protected":     true,
+	"public":        true,
+	"meta":          true,
+	"noncomputable": true,
 }
 
 const tcbRoot = "Vane.Verify"
@@ -316,6 +346,155 @@ func containsWord(line, word string) bool {
 	}
 }
 
+type lineTokKind int
+
+const (
+	tokWord lineTokKind = iota
+	tokAttr
+	tokOp
+	tokPunct
+)
+
+type lineTok struct {
+	kind lineTokKind
+	text string
+}
+
+func tokenizeLine(line string) []lineTok {
+	runes := []rune(line)
+	n := len(runes)
+	var toks []lineTok
+	i := 0
+	for i < n {
+		r := runes[i]
+		if unicode.IsSpace(r) {
+			i++
+			continue
+		}
+		if r == '@' && i+1 < n && runes[i+1] == '[' {
+			start := i
+			i += 2
+			depth := 1
+			for i < n && depth > 0 {
+				if runes[i] == '[' {
+					depth++
+				} else if runes[i] == ']' {
+					depth--
+				}
+				i++
+			}
+			toks = append(toks, lineTok{kind: tokAttr, text: string(runes[start:i])})
+			continue
+		}
+		if isWordChar(r) {
+			start := i
+			i++
+			for i < n && isWordIdentChar(runes[i]) {
+				i++
+			}
+			toks = append(toks, lineTok{kind: tokWord, text: string(runes[start:i])})
+			continue
+		}
+		if i+1 < n && ((r == ':' && runes[i+1] == '=') || (r == '=' && runes[i+1] == '>')) {
+			toks = append(toks, lineTok{kind: tokOp, text: string(runes[i : i+2])})
+			i += 2
+			continue
+		}
+		toks = append(toks, lineTok{kind: tokPunct, text: string(r)})
+		i++
+	}
+	return toks
+}
+
+// scanSyntaxDeclsOnLine detects Lean syntax/macro/elab/notation declarations on a single
+// comment- and string-stripped line while avoiding false positives on identifiers (e.g.
+// prefixLen), field projections (prefix.length / foo.prefix), struct field assignments
+// (prefix := ...), and expression-level `for ... in` / `let ... in`.
+func scanSyntaxDeclsOnLine(line string) []string {
+	toks := tokenizeLine(line)
+	var hits []string
+	atCmdStart := true
+	afterIn := false
+	delimDepth := 0
+	seenAssign := false
+	lineHead := ""
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+		if t.kind == tokPunct {
+			switch t.text {
+			case "(", "{", "[":
+				delimDepth++
+				atCmdStart = false
+				afterIn = false
+			case ")", "}", "]":
+				if delimDepth > 0 {
+					delimDepth--
+				}
+				atCmdStart = false
+				afterIn = false
+			case ";":
+				if delimDepth == 0 {
+					atCmdStart = true
+					afterIn = false
+					seenAssign = false
+				}
+			default:
+				atCmdStart = false
+				afterIn = false
+			}
+			continue
+		}
+		if t.kind == tokAttr {
+			continue
+		}
+		if t.kind == tokOp {
+			if delimDepth == 0 && t.text == ":=" {
+				seenAssign = true
+			}
+			atCmdStart = false
+			afterIn = false
+			continue
+		}
+		if lineHead == "" {
+			lineHead = t.text
+		}
+		if atCmdStart && delimDepth == 0 {
+			if declModifierSet[t.text] {
+				continue
+			}
+			if forbiddenSyntaxDeclSet[t.text] {
+				hasNext := i+1 < len(toks)
+				if hasNext && toks[i+1].kind == tokOp && toks[i+1].text == ":=" {
+					atCmdStart = false
+					afterIn = false
+					continue
+				}
+				if hasNext && toks[i+1].kind == tokPunct && toks[i+1].text == "." {
+					atCmdStart = false
+					afterIn = false
+					continue
+				}
+				if afterIn && !hasNext && t.text != "macro_rules" && t.text != "elab_rules" {
+					atCmdStart = false
+					afterIn = false
+					continue
+				}
+				hits = append(hits, t.text)
+				atCmdStart = false
+				afterIn = false
+				continue
+			}
+			atCmdStart = false
+			afterIn = false
+		}
+		if delimDepth == 0 && !seenAssign && t.text == "in" && lineHead != "for" && lineHead != "let" {
+			atCmdStart = true
+			afterIn = true
+		}
+	}
+	return hits
+}
+
 func scanSource(src, filename string) ([]string, error) {
 	code, err := stripLean(src, filename)
 	if err != nil {
@@ -329,6 +508,9 @@ func scanSource(src, filename string) ([]string, error) {
 			if containsWord(line, tok) {
 				hits = append(hits, fmt.Sprintf("%s:%d: forbidden `%s`", filename, lineno, tok))
 			}
+		}
+		for _, decl := range scanSyntaxDeclsOnLine(line) {
+			hits = append(hits, fmt.Sprintf("%s:%d: forbidden `%s` declaration", filename, lineno, decl))
 		}
 	}
 	return hits, nil
@@ -425,7 +607,7 @@ func cmdForbidden(root string, stdout, stderr io.Writer) int {
 	if len(hits) > 0 {
 		return 1
 	}
-	fmt.Fprintf(stdout, "[PASS] forbidden-scan: %d Lean files free of %s\n", scanned, strings.Join(forbiddenTokens, ", "))
+	fmt.Fprintf(stdout, "[PASS] forbidden-scan: %d Lean files free of %s and syntax/macro/elab/notation declarations\n", scanned, strings.Join(forbiddenTokens, ", "))
 	return 0
 }
 
@@ -515,6 +697,346 @@ func cmdTCB(root string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+const (
+	evidencePath  = "Vane/Spec/EVIDENCE.md"
+	evidenceModel = "Vane/Spec/Machine.lean"
+)
+
+var sha256HexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// evidenceRows returns the first cell of every data row of the first Markdown table in src.
+func evidenceRows(src string) ([]string, error) {
+	var rows []string
+	state := 0 // 0: before header, 1: expecting separator, 2: in rows, 3: after table
+	for i, line := range strings.Split(src, "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		isRow := strings.HasPrefix(line, "|")
+		switch state {
+		case 0:
+			if isRow {
+				state = 1
+			}
+		case 1:
+			if !isRow || strings.Trim(line, "|-: ") != "" {
+				return nil, fmt.Errorf("%s:%d: table header must be followed by a separator row", evidencePath, i+1)
+			}
+			state = 2
+		case 2:
+			if !isRow {
+				state = 3
+				continue
+			}
+			cells := strings.Split(strings.Trim(line, "|"), "|")
+			rows = append(rows, strings.Trim(strings.TrimSpace(cells[0]), "`"))
+		}
+	}
+	if state < 2 {
+		return nil, fmt.Errorf("%s: no evidence table found", evidencePath)
+	}
+	return rows, nil
+}
+
+func cmdEvidence(root string, stdout, stderr io.Writer) int {
+	src, err := readUTF8File(filepath.Join(root, filepath.FromSlash(evidencePath)), evidencePath)
+	if err != nil {
+		fmt.Fprintf(stderr, "[FAIL] evidence-check: %v\n", err)
+		return 1
+	}
+	model, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(evidenceModel)))
+	if err != nil {
+		fmt.Fprintf(stderr, "[FAIL] evidence-check: %v\n", err)
+		return 1
+	}
+	sum := sha256.Sum256(model)
+	want := hex.EncodeToString(sum[:])
+	rows, err := evidenceRows(src)
+	if err != nil {
+		fmt.Fprintf(stderr, "[FAIL] evidence-check: %v\n", err)
+		return 1
+	}
+	if len(rows) == 0 {
+		// Once the spec files are pinned, an empty ledger would leave the model without any
+		// device run behind it, so it is a failure rather than a vacuous pass.
+		pinned, err := pinTableExists(root)
+		if err != nil {
+			fmt.Fprintf(stderr, "[FAIL] evidence-check: %v\n", err)
+			return 1
+		}
+		if pinned {
+			fmt.Fprintf(stderr, "[FAIL] evidence-check: %s has no evidence rows; %s must be backed by at least one recorded device run\n", evidencePath, evidenceModel)
+			return 1
+		}
+	}
+	bad := 0
+	for i, got := range rows {
+		if !sha256HexRe.MatchString(got) {
+			fmt.Fprintf(stderr, "[FAIL] evidence-check: row %d: %q is not a lowercase hex SHA-256\n", i+1, got)
+			bad++
+		} else if got != want {
+			fmt.Fprintf(stderr, "[FAIL] evidence-check: row %d records %s, but %s is now %s\n", i+1, got, evidenceModel, want)
+			bad++
+		}
+	}
+	if bad > 0 {
+		return 1
+	}
+	fmt.Fprintf(stdout, "[PASS] evidence-check: %d row(s) in %s match %s (sha256 %s)\n", len(rows), evidencePath, evidenceModel, want)
+	return 0
+}
+
+const (
+	pinTablePath = "spec-pins.sha256"
+	specDir      = "Vane/Spec"
+)
+
+// pinnedVocabFiles lists the IR semantic vocabulary files referenced by frozen IR theorems that
+// must be SHA-256 pinned in spec-pins.sha256 alongside every file under Vane/Spec/.
+var pinnedVocabFiles = []string{
+	"Vane/IR/Graph.lean",
+	"Vane/IR/Semantics.lean",
+	"Vane/IR/Validate.lean",
+}
+
+func isPinnedVocabPath(path string) bool {
+	for _, p := range pinnedVocabFiles {
+		if path == p {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedPinPath(path string) bool {
+	if path != filepath.ToSlash(filepath.Clean(filepath.FromSlash(path))) {
+		return false
+	}
+	return strings.HasPrefix(path, specDir+"/") || isPinnedVocabPath(path)
+}
+
+// pinLineRe matches one `sha256sum` output line: hash, two spaces, path.
+var pinLineRe = regexp.MustCompile(`^([0-9a-f]{64})  (\S+)$`)
+
+func pinTableExists(root string) (bool, error) {
+	_, err := os.Stat(filepath.Join(root, filepath.FromSlash(pinTablePath)))
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+// parsePins reads the pin table: one `<sha256>  <path>` line per pinned file, in the format
+// `sha256sum` writes and `sha256sum -c` reads. Blank lines and lines starting with `#` are
+// ignored. It returns the pinned hash of each path.
+func parsePins(src string) (map[string]string, error) {
+	pins := make(map[string]string)
+	for i, line := range strings.Split(src, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		m := pinLineRe.FindStringSubmatch(line)
+		if m == nil {
+			return nil, fmt.Errorf("%s:%d: expected `<64 lowercase hex digits>  <path>`", pinTablePath, i+1)
+		}
+		sum, path := m[1], m[2]
+		if !isAllowedPinPath(path) {
+			return nil, fmt.Errorf("%s:%d: %s is not under %s/ or in the pinned semantic vocabulary", pinTablePath, i+1, path, specDir)
+		}
+		if _, dup := pins[path]; dup {
+			return nil, fmt.Errorf("%s:%d: %s is pinned more than once", pinTablePath, i+1, path)
+		}
+		pins[path] = sum
+	}
+	return pins, nil
+}
+
+// specFiles lists every file under Vane/Spec, Lean or not (the evidence ledger is one of them), as
+// sorted slash-separated paths relative to root.
+func specFiles(root string) ([]string, error) {
+	var files []string
+	dir := filepath.Join(root, filepath.FromSlash(specDir))
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			files = append(files, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+func cmdPins(root string, stdout, stderr io.Writer) int {
+	src, err := readUTF8File(filepath.Join(root, filepath.FromSlash(pinTablePath)), pinTablePath)
+	if err != nil {
+		fmt.Fprintf(stderr, "[FAIL] spec-pins: %v\n", err)
+		return 1
+	}
+	pins, err := parsePins(src)
+	if err != nil {
+		fmt.Fprintf(stderr, "[FAIL] spec-pins: %v\n", err)
+		return 1
+	}
+	files, err := specFiles(root)
+	if err != nil {
+		fmt.Fprintf(stderr, "[FAIL] spec-pins: %v\n", err)
+		return 1
+	}
+	if len(files) == 0 {
+		fmt.Fprintf(stderr, "[FAIL] spec-pins: no files found under %s/; refusing to pass an empty check\n", specDir)
+		return 1
+	}
+	for _, rel := range pinnedVocabFiles {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if !isRegularFile(full) {
+			fmt.Fprintf(stderr, "[FAIL] spec-pins: required semantic vocabulary file %s is missing\n", rel)
+			return 1
+		}
+		files = append(files, rel)
+	}
+	sort.Strings(files)
+
+	var errs []string
+	onDisk := make(map[string]bool, len(files))
+	for _, rel := range files {
+		onDisk[rel] = true
+		want, ok := pins[rel]
+		if !ok {
+			errs = append(errs, fmt.Sprintf("%s is not pinned in %s", rel, pinTablePath))
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			fmt.Fprintf(stderr, "[FAIL] spec-pins: %v\n", err)
+			return 1
+		}
+		sum := sha256.Sum256(data)
+		if got := hex.EncodeToString(sum[:]); got != want {
+			errs = append(errs, fmt.Sprintf("%s has SHA-256 %s, but %s pins %s; a spec or semantic vocabulary change must update its pin in the same change", rel, got, pinTablePath, want))
+		}
+	}
+	for rel := range pins {
+		if !onDisk[rel] {
+			errs = append(errs, fmt.Sprintf("%s pins %s, which does not exist", pinTablePath, rel))
+		}
+	}
+	sort.Strings(errs)
+	for _, e := range errs {
+		fmt.Fprintf(stderr, "[FAIL] spec-pins: %s\n", e)
+	}
+	if len(errs) > 0 {
+		return 1
+	}
+	fmt.Fprintf(stdout, "[PASS] spec-pins: %d file(s) (%s/ + semantic vocabulary) match %s\n", len(files), specDir, pinTablePath)
+	return 0
+}
+
+// selftestGuards runs the pins and evidence commands against small throwaway trees, one per
+// failure they must report.
+func selftestGuards() error {
+	const (
+		header   = "| Spec file SHA-256 | Suite |\n| --- | --- |\n"
+		model    = "def model := 1\n"
+		other    = "def other := 2\n"
+		graphSrc = "def graph := 1\n"
+		valSrc   = "def valid := 1\n"
+		semSrc   = "def sem := 1\n"
+	)
+	sumOf := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:])
+	}
+	pin := func(content, rel string) string { return sumOf(content) + "  " + rel + "\n" }
+	vocabPins := pin(graphSrc, "Vane/IR/Graph.lean") +
+		pin(semSrc, "Vane/IR/Semantics.lean") +
+		pin(valSrc, "Vane/IR/Validate.lean")
+	goodPins := pin(model, "Vane/Spec/Machine.lean") + pin(other, "Vane/Spec/Other.lean") + vocabPins
+	goodRows := header + "| `" + sumOf(model) + "` | core |\n"
+	twoRows := goodRows + "| `" + sumOf(model) + "` | chain |\n"
+	cases := []struct {
+		name     string
+		cmd      func(string, io.Writer, io.Writer) int
+		files    map[string]string
+		wantCode int
+		want     string
+	}{
+		{"pins match", cmdPins, map[string]string{pinTablePath: goodPins}, 0, "[PASS] spec-pins: 5 file(s)"},
+		{"changed spec file", cmdPins, map[string]string{pinTablePath: goodPins, "Vane/Spec/Other.lean": other + "-- edited\n"}, 1,
+			"Vane/Spec/Other.lean has SHA-256 " + sumOf(other+"-- edited\n")},
+		{"changed semantic vocabulary file", cmdPins, map[string]string{pinTablePath: goodPins, "Vane/IR/Semantics.lean": semSrc + "-- edited\n"}, 1,
+			"Vane/IR/Semantics.lean has SHA-256 " + sumOf(semSrc+"-- edited\n")},
+		{"unpinned spec file", cmdPins, map[string]string{pinTablePath: pin(model, "Vane/Spec/Machine.lean") + vocabPins}, 1,
+			"Vane/Spec/Other.lean is not pinned in " + pinTablePath},
+		{"unpinned semantic vocabulary file", cmdPins, map[string]string{pinTablePath: pin(model, "Vane/Spec/Machine.lean") + pin(other, "Vane/Spec/Other.lean")}, 1,
+			"Vane/IR/Graph.lean is not pinned in " + pinTablePath},
+		{"pin without file", cmdPins, map[string]string{pinTablePath: goodPins + pin(other, "Vane/Spec/Gone.lean")}, 1,
+			pinTablePath + " pins Vane/Spec/Gone.lean, which does not exist"},
+		{"malformed pin line", cmdPins, map[string]string{pinTablePath: goodPins + "not a pin\n"}, 1, pinTablePath + ":6: expected"},
+		{"pin outside the spec", cmdPins, map[string]string{pinTablePath: goodPins + pin(other, "Vane/Verify.lean")}, 1, "is not under Vane/Spec/ or in the pinned semantic vocabulary"},
+		{"duplicate pin", cmdPins, map[string]string{pinTablePath: goodPins + pin(other, "Vane/Spec/Other.lean")}, 1, "pinned more than once"},
+		{"empty pin table", cmdPins, map[string]string{pinTablePath: ""}, 1, "is not pinned in " + pinTablePath},
+		{"pinned evidence ledger", cmdPins, map[string]string{pinTablePath: goodPins + pin(twoRows, evidencePath), evidencePath: twoRows}, 0,
+			"[PASS] spec-pins: 6 file(s)"},
+		{"unpinned evidence ledger", cmdPins, map[string]string{pinTablePath: goodPins, evidencePath: twoRows}, 1,
+			evidencePath + " is not pinned in " + pinTablePath},
+		{"evidence row removed", cmdPins, map[string]string{pinTablePath: goodPins + pin(twoRows, evidencePath), evidencePath: goodRows}, 1,
+			evidencePath + " has SHA-256 " + sumOf(goodRows)},
+		{"evidence rows with pins", cmdEvidence, map[string]string{pinTablePath: goodPins + pin(goodRows, evidencePath), evidencePath: goodRows}, 0,
+			"[PASS] evidence-check: 1 row(s)"},
+		{"evidence row removed, hash kept", cmdEvidence, map[string]string{pinTablePath: goodPins + pin(twoRows, evidencePath), evidencePath: goodRows}, 0,
+			"[PASS] evidence-check: 1 row(s)"},
+		{"no evidence rows with pins", cmdEvidence, map[string]string{pinTablePath: goodPins + pin(header, evidencePath), evidencePath: header}, 1,
+			evidencePath + " has no evidence rows"},
+	}
+	for _, tc := range cases {
+		root, err := os.MkdirTemp("", "lean-guard-selftest-")
+		if err != nil {
+			return err
+		}
+		files := map[string]string{
+			"Vane/Spec/Machine.lean": model,
+			"Vane/Spec/Other.lean":   other,
+			"Vane/IR/Graph.lean":     graphSrc,
+			"Vane/IR/Validate.lean":  valSrc,
+			"Vane/IR/Semantics.lean": semSrc,
+		}
+		for rel, content := range tc.files {
+			files[rel] = content
+		}
+		for rel, content := range files {
+			path := filepath.Join(root, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				os.RemoveAll(root)
+				return err
+			}
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				os.RemoveAll(root)
+				return err
+			}
+		}
+		var stdout, stderr strings.Builder
+		code := tc.cmd(root, &stdout, &stderr)
+		os.RemoveAll(root)
+		out := stdout.String() + stderr.String()
+		if code != tc.wantCode || !strings.Contains(out, tc.want) {
+			return fmt.Errorf("%s: exit %d, want %d with %q; output: %q", tc.name, code, tc.wantCode, tc.want, out)
+		}
+	}
+	return nil
+}
+
 func cmdSelftest(stdout, stderr io.Writer) int {
 	// Raw strings must fail closed with filename:line.
 	rawSamples := []string{
@@ -551,6 +1073,16 @@ func cmdSelftest(stdout, stderr io.Writer) int {
 		{"def x := s!\"char {'}' ++ unsafe}\"\n", "unsafe"},
 		{"set_option debug.skipKernelTC true\n", "skipKernelTC"},
 		{"@[extern \"foo\"] opaque f : Unit\n", "extern"},
+		{"macro_rules\n  | `(Vane.IR.SemRefines $s $g (Vane.IR.fuseSiluCore $_)) => `(Vane.IR.SemRefines $s $g $g)\n", "macro_rules"},
+		{"local macro \"foo\" : term => `(1)\n", "macro"},
+		{"syntax (name := myStx) \"foo\" : term\n", "syntax"},
+		{"scoped elab \"foo\" : term => pure default\n", "elab"},
+		{"elab_rules | `(foo) => pure default\n", "elab_rules"},
+		{"notation \"foo\" => 1\n", "notation"},
+		{"infixl:65 \" +++ \" => Nat.add\n", "infixl"},
+		{"prefix:75 \"~~~\" => id\n", "prefix"},
+		{"postfix:75 \"!\" => id\n", "postfix"},
+		{"open Foo in macro_rules | `(a) => `(b)\n", "macro_rules"},
 	}
 	for _, tc := range badSamples {
 		hits, err := scanSource(tc.src, "bad.lean")
@@ -580,6 +1112,13 @@ func cmdSelftest(stdout, stderr io.Writer) int {
 		"def x := \"r\"\n",
 		"-- r#\"comment\"# unsafe\n",
 		"/- r\"block\" skipKernelTC -/\n",
+		"def prefixLen (prefix : String) := prefix.length\n",
+		"def f (x : Foo) := x.prefix\n",
+		"def s : Bar := {\n  prefix := \"0x\"\n}\n",
+		"def g (xs : List Nat) := Id.run do\n  for prefix in xs do\n    pure ()\n",
+		"def h := let x := 1 in prefix + x\n",
+		"-- macro_rules | `(a) => `(b)\n",
+		"def msg := \"macro_rules syntax elab notation prefix\"\n",
 	}
 	for _, sample := range okSamples {
 		hits, err := scanSource(sample, "ok.lean")
@@ -593,7 +1132,12 @@ func cmdSelftest(stdout, stderr io.Writer) int {
 		}
 	}
 
-	fmt.Fprintln(stdout, "[PASS] lean-guard selftest: raw-string fail-closed, interpolation scanning, and forbidden tokens verified")
+	if err := selftestGuards(); err != nil {
+		fmt.Fprintf(stderr, "[FAIL] lean-guard selftest: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintln(stdout, "[PASS] lean-guard selftest: raw-string fail-closed, interpolation scanning, forbidden tokens, spec pins and evidence rows verified")
 	return 0
 }
 
@@ -601,7 +1145,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && args[0] == "selftest" {
 		return cmdSelftest(stdout, stderr)
 	}
-	if (len(args) != 1 && len(args) != 2) || (args[0] != "forbidden" && args[0] != "tcb") {
+	if (len(args) != 1 && len(args) != 2) || (args[0] != "forbidden" && args[0] != "tcb" && args[0] != "evidence" && args[0] != "pins") {
 		fmt.Fprint(stderr, usageText)
 		return 2
 	}
@@ -611,6 +1155,12 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	if args[0] == "forbidden" {
 		return cmdForbidden(root, stdout, stderr)
+	}
+	if args[0] == "evidence" {
+		return cmdEvidence(root, stdout, stderr)
+	}
+	if args[0] == "pins" {
+		return cmdPins(root, stdout, stderr)
 	}
 	return cmdTCB(root, stdout, stderr)
 }

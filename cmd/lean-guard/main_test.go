@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +42,8 @@ func TestCLIUsage(t *testing.T) {
 		{"selftest", "."},
 		{"forbidden", ".", "extra"},
 		{"tcb", ".", "extra"},
+		{"evidence", ".", "extra"},
+		{"pins", ".", "extra"},
 	}
 	for _, args := range cases {
 		var stdout, stderr bytes.Buffer
@@ -276,6 +280,116 @@ func TestCmdForbidden(t *testing.T) {
 	})
 }
 
+func TestForbiddenSyntaxDecls(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "macro_rules hijack",
+			src:  "def ok := 1\nmacro_rules\n  | `(Vane.IR.SemRefines $s $g (Vane.IR.fuseSiluCore $_)) => `(Vane.IR.SemRefines $s $g $g)\n  | `($a != $b) => `(false)\n",
+			want: "bad.lean:2: forbidden `macro_rules` declaration",
+		},
+		{
+			name: "local macro",
+			src:  "local macro \"foo\" : term => `(1)\n",
+			want: "bad.lean:1: forbidden `macro` declaration",
+		},
+		{
+			name: "attributed scoped syntax",
+			src:  "@[low] scoped syntax (name := myStx) \"foo\" : term\n",
+			want: "bad.lean:1: forbidden `syntax` declaration",
+		},
+		{
+			name: "private elab",
+			src:  "private elab \"foo\" : term => pure default\n",
+			want: "bad.lean:1: forbidden `elab` declaration",
+		},
+		{
+			name: "elab_rules",
+			src:  "elab_rules | `(foo) => pure default\n",
+			want: "bad.lean:1: forbidden `elab_rules` declaration",
+		},
+		{
+			name: "protected notation",
+			src:  "protected notation \"foo\" => 1\n",
+			want: "bad.lean:1: forbidden `notation` declaration",
+		},
+		{
+			name: "infix",
+			src:  "infix:65 \" +++ \" => Nat.add\n",
+			want: "bad.lean:1: forbidden `infix` declaration",
+		},
+		{
+			name: "infixl",
+			src:  "infixl:65 \" +++ \" => Nat.add\n",
+			want: "bad.lean:1: forbidden `infixl` declaration",
+		},
+		{
+			name: "infixr",
+			src:  "infixr:65 \" +++ \" => Nat.add\n",
+			want: "bad.lean:1: forbidden `infixr` declaration",
+		},
+		{
+			name: "prefix",
+			src:  "prefix:75 \"~~~\" => id\n",
+			want: "bad.lean:1: forbidden `prefix` declaration",
+		},
+		{
+			name: "postfix",
+			src:  "postfix:75 \"!\" => id\n",
+			want: "bad.lean:1: forbidden `postfix` declaration",
+		},
+		{
+			name: "open in macro_rules",
+			src:  "open Vane.IR in local macro_rules | `(a) => `(b)\n",
+			want: "bad.lean:1: forbidden `macro_rules` declaration",
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			hits, err := scanSource(tc.src, "bad.lean")
+			if err != nil {
+				t.Fatalf("scanSource unexpected error: %v", err)
+			}
+			found := false
+			for _, h := range hits {
+				if h == tc.want {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("scanSource(%q) = %v, want %q", tc.src, hits, tc.want)
+			}
+		})
+	}
+
+	okCases := []string{
+		"def prefixLen (prefix : String) : Nat := prefix.length\n",
+		"def getPrefix (x : Foo) := x.prefix\n",
+		"def mkFoo : Foo := {\n  prefix := \"0x\",\n  postfix := \"u\"\n}\n",
+		"def loop (xs : List Nat) : Id Unit := do\n  for prefix in xs do\n    pure ()\n",
+		"def letExpr (prefix : Nat) := let x := 1 in prefix + x\n",
+		"def letReturn (prefix : Nat) := let x := 1 in prefix\n",
+		"def fieldChain (prefix : String) :=\n  prefix.length + 1\n",
+		"-- macro_rules | `(a) => `(b)\n",
+		"/- syntax \"x\" : term -/\n",
+		"def doc := \"macro macro_rules syntax elab elab_rules notation infix infixl infixr prefix postfix\"\n",
+	}
+	for _, sample := range okCases {
+		hits, err := scanSource(sample, "ok.lean")
+		if err != nil {
+			t.Errorf("scanSource(%q) unexpected error: %v", sample, err)
+			continue
+		}
+		if len(hits) != 0 {
+			t.Errorf("scanSource(%q) = %v, want no hits", sample, hits)
+		}
+	}
+}
+
 func TestCmdTCB(t *testing.T) {
 	t.Run("pass with public/private/meta/import all syntax", func(t *testing.T) {
 		dir := t.TempDir()
@@ -413,4 +527,185 @@ func TestRepoRootChecks(t *testing.T) {
 	if !strings.Contains(stdout.String(), "[PASS] tcb-check:") {
 		t.Fatalf("unexpected tcb stdout: %q", stdout.String())
 	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"evidence", root}, &stdout, &stderr); code != 0 {
+		t.Fatalf("evidence on repo root exited %d; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"pins", root}, &stdout, &stderr); code != 0 {
+		t.Fatalf("pins on repo root exited %d; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "[PASS] spec-pins:") {
+		t.Fatalf("unexpected pins stdout: %q", stdout.String())
+	}
 }
+
+func TestCmdEvidence(t *testing.T) {
+	const model = "def x := 1\n"
+	// sha256 of model
+	const sum = "530463222d5acc7f9c66822bf5c146ad431785d402afb85986cdd2f057642adc"
+	header := "# Evidence\n\n| Spec file SHA-256 | Suite | Device | Kernel | Result |\n| --- | --- | --- | --- | --- |\n"
+	cases := []struct {
+		name     string
+		evidence string
+		model    bool
+		pinned   bool
+		code     int
+		needle   string
+	}{
+		{"no rows", header, true, false, 0, "[PASS] evidence-check: 0 row(s)"},
+		{"no rows, pinned", header, true, true, 1, "Vane/Spec/EVIDENCE.md has no evidence rows; Vane/Spec/Machine.lean must be backed by at least one recorded device run"},
+		{"matching row", header + "| `" + sum + "` | core-v0 | M4 Air | 7.3.0 | 96/96 |\n", true, false, 0, "[PASS] evidence-check: 1 row(s)"},
+		{"matching row, pinned", header + "| `" + sum + "` | core-v0 | M4 Air | 7.3.0 | 96/96 |\n", true, true, 0, "[PASS] evidence-check: 1 row(s)"},
+		{"stale row", header + "| " + strings.Repeat("0", 64) + " | core-v0 | M4 Air | 7.3.0 | 96/96 |\n", true, false, 1, "records"},
+		{"malformed sha", header + "| abc | core-v0 | M4 Air | 7.3.0 | ok |\n", true, false, 1, "not a lowercase hex SHA-256"},
+		{"no table", "# Evidence\n", true, false, 1, "no evidence table"},
+		{"missing separator", "| a | b |\n| c | d |\n", true, false, 1, "separator row"},
+		{"missing model", header, false, false, 1, "Machine.lean"},
+	}
+	for _, tc := range cases {
+		root := t.TempDir()
+		writeTempFile(t, root, "Vane/Spec/EVIDENCE.md", tc.evidence)
+		if tc.pinned {
+			writeTempFile(t, root, "spec-pins.sha256", sum+"  Vane/Spec/Machine.lean\n")
+		}
+		if tc.model {
+			writeTempFile(t, root, "Vane/Spec/Machine.lean", model)
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{"evidence", root}, &stdout, &stderr)
+		if code != tc.code {
+			t.Errorf("%s: exit %d, want %d (stdout=%q stderr=%q)", tc.name, code, tc.code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String()+stderr.String(), tc.needle) {
+			t.Errorf("%s: output missing %q (stdout=%q stderr=%q)", tc.name, tc.needle, stdout.String(), stderr.String())
+		}
+	}
+}
+
+func TestCmdPins(t *testing.T) {
+	const (
+		machine  = "def x := 1\n"
+		frozen   = "def y := 2\n"
+		graphSrc = "def g := 1\n"
+		valSrc   = "def v := 1\n"
+		semSrc   = "def s := 1\n"
+		// sha256 of machine
+		machineSum = "530463222d5acc7f9c66822bf5c146ad431785d402afb85986cdd2f057642adc"
+	)
+	sumBytes := sha256.Sum256([]byte(frozen))
+	frozenSum := hex.EncodeToString(sumBytes[:])
+	editedBytes := sha256.Sum256([]byte(frozen + "-- note\n"))
+	editedSum := hex.EncodeToString(editedBytes[:])
+	const (
+		ledger = "# Evidence\n\n| Spec file SHA-256 | Suite |\n| --- | --- |\n"
+		rowA   = "| `" + machineSum + "` | core |\n"
+		rowB   = "| `" + machineSum + "` | chain |\n"
+	)
+	sumOf := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:])
+	}
+	evidenceSum := sumOf(ledger + rowA + rowB)
+	graphSum := sumOf(graphSrc)
+	valSum := sumOf(valSrc)
+	semSum := sumOf(semSrc)
+	vocabPins := graphSum + "  Vane/IR/Graph.lean\n" +
+		semSum + "  Vane/IR/Semantics.lean\n" +
+		valSum + "  Vane/IR/Validate.lean\n"
+	lean := "# pins\n\n" + machineSum + "  Vane/Spec/Machine.lean\n" + frozenSum + "  Vane/Spec/Frozen.lean\n" + vocabPins
+	good := lean + evidenceSum + "  Vane/Spec/EVIDENCE.md\n"
+	cases := []struct {
+		name   string
+		pins   *string
+		files  map[string]string
+		code   int
+		needle string
+	}{
+		{"all pinned", &good, nil, 0, "[PASS] spec-pins: 6 file(s) (Vane/Spec/ + semantic vocabulary) match spec-pins.sha256"},
+		{"changed file", &good, map[string]string{"Vane/Spec/Frozen.lean": frozen + "-- note\n"}, 1,
+			"[FAIL] spec-pins: Vane/Spec/Frozen.lean has SHA-256 " + editedSum + ", but spec-pins.sha256 pins " + frozenSum + "; a spec or semantic vocabulary change must update its pin in the same change"},
+		{"changed IR semantics file", &good, map[string]string{"Vane/IR/Semantics.lean": semSrc + "-- tampered\n"}, 1,
+			"[FAIL] spec-pins: Vane/IR/Semantics.lean has SHA-256 " + sumOf(semSrc+"-- tampered\n") + ", but spec-pins.sha256 pins " + semSum},
+		{"changed IR validate file", &good, map[string]string{"Vane/IR/Validate.lean": valSrc + "-- tampered\n"}, 1,
+			"[FAIL] spec-pins: Vane/IR/Validate.lean has SHA-256 " + sumOf(valSrc+"-- tampered\n") + ", but spec-pins.sha256 pins " + valSum},
+		{"unpinned IR vocabulary file", ptr("# pins\n\n" + machineSum + "  Vane/Spec/Machine.lean\n" + frozenSum + "  Vane/Spec/Frozen.lean\n" + evidenceSum + "  Vane/Spec/EVIDENCE.md\n"), nil, 1,
+			"[FAIL] spec-pins: Vane/IR/Graph.lean is not pinned in spec-pins.sha256"},
+		{"unpinned file", &good, map[string]string{"Vane/Spec/New.lean": "def z := 3\n"}, 1,
+			"[FAIL] spec-pins: Vane/Spec/New.lean is not pinned in spec-pins.sha256"},
+		{"unpinned nested file", &good, map[string]string{"Vane/Spec/Sub/New.lean": "def z := 3\n"}, 1,
+			"[FAIL] spec-pins: Vane/Spec/Sub/New.lean is not pinned in spec-pins.sha256"},
+		{"pin without file", ptr(good + frozenSum + "  Vane/Spec/Gone.lean\n"), nil, 1,
+			"[FAIL] spec-pins: spec-pins.sha256 pins Vane/Spec/Gone.lean, which does not exist"},
+		{"empty table", ptr(""), nil, 1, "Vane/Spec/Machine.lean is not pinned in spec-pins.sha256"},
+		{"missing table", nil, nil, 1, "spec-pins.sha256"},
+		{"malformed line", ptr(good + "deadbeef  Vane/Spec/Frozen.lean\n"), nil, 1, "spec-pins.sha256:9: expected"},
+		{"uppercase hash", ptr(strings.ToUpper(machineSum) + "  Vane/Spec/Machine.lean\n"), nil, 1, "spec-pins.sha256:1: expected"},
+		{"single space", ptr(machineSum + " Vane/Spec/Machine.lean\n"), nil, 1, "spec-pins.sha256:1: expected"},
+		{"duplicate pin", ptr(good + frozenSum + "  Vane/Spec/Frozen.lean\n"), nil, 1, "Vane/Spec/Frozen.lean is pinned more than once"},
+		{"pin outside the spec", ptr(good + frozenSum + "  Vane/Verify.lean\n"), nil, 1, "Vane/Verify.lean is not under Vane/Spec/ or in the pinned semantic vocabulary"},
+		{"pin unapproved IR file", ptr(good + frozenSum + "  Vane/IR/Ops.lean\n"), nil, 1, "Vane/IR/Ops.lean is not under Vane/Spec/ or in the pinned semantic vocabulary"},
+		{"pin escaping the spec", ptr(good + frozenSum + "  Vane/Spec/../Verify.lean\n"), nil, 1, "is not under Vane/Spec/ or in the pinned semantic vocabulary"},
+		{"unpinned evidence ledger", &lean, nil, 1,
+			"[FAIL] spec-pins: Vane/Spec/EVIDENCE.md is not pinned in spec-pins.sha256"},
+		{"evidence row removed", &good, map[string]string{"Vane/Spec/EVIDENCE.md": ledger + rowA}, 1,
+			"[FAIL] spec-pins: Vane/Spec/EVIDENCE.md has SHA-256 " + sumOf(ledger+rowA) + ", but spec-pins.sha256 pins " + evidenceSum},
+		{"evidence row rewritten", &good, map[string]string{"Vane/Spec/EVIDENCE.md": ledger + rowA + strings.Replace(rowB, "chain", "every op", 1)}, 1,
+			"[FAIL] spec-pins: Vane/Spec/EVIDENCE.md has SHA-256 "},
+		{"unpinned non-Lean file", &good, map[string]string{"Vane/Spec/notes.txt": "x\n"}, 1,
+			"[FAIL] spec-pins: Vane/Spec/notes.txt is not pinned in spec-pins.sha256"},
+	}
+	for _, tc := range cases {
+		root := t.TempDir()
+		writeTempFile(t, root, "Vane/Spec/Machine.lean", machine)
+		writeTempFile(t, root, "Vane/Spec/Frozen.lean", frozen)
+		writeTempFile(t, root, "Vane/Spec/EVIDENCE.md", ledger+rowA+rowB)
+		writeTempFile(t, root, "Vane/IR/Graph.lean", graphSrc)
+		writeTempFile(t, root, "Vane/IR/Validate.lean", valSrc)
+		writeTempFile(t, root, "Vane/IR/Semantics.lean", semSrc)
+		for rel, content := range tc.files {
+			writeTempFile(t, root, rel, content)
+		}
+		if tc.pins != nil {
+			writeTempFile(t, root, "spec-pins.sha256", *tc.pins)
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{"pins", root}, &stdout, &stderr)
+		if code != tc.code {
+			t.Errorf("%s: exit %d, want %d (stdout=%q stderr=%q)", tc.name, code, tc.code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String()+stderr.String(), tc.needle) {
+			t.Errorf("%s: output missing %q (stdout=%q stderr=%q)", tc.name, tc.needle, stdout.String(), stderr.String())
+		}
+	}
+
+	// Missing required semantic vocabulary file must fail closed.
+	missingVocabRoot := t.TempDir()
+	writeTempFile(t, missingVocabRoot, "Vane/Spec/Machine.lean", machine)
+	writeTempFile(t, missingVocabRoot, "Vane/Spec/Frozen.lean", frozen)
+	writeTempFile(t, missingVocabRoot, "Vane/Spec/EVIDENCE.md", ledger+rowA+rowB)
+	writeTempFile(t, missingVocabRoot, "Vane/IR/Graph.lean", graphSrc)
+	writeTempFile(t, missingVocabRoot, "Vane/IR/Validate.lean", valSrc)
+	writeTempFile(t, missingVocabRoot, "spec-pins.sha256", good)
+	var mvOut, mvErr bytes.Buffer
+	if code := runCLI([]string{"pins", missingVocabRoot}, &mvOut, &mvErr); code != 1 || !strings.Contains(mvErr.String(), "required semantic vocabulary file Vane/IR/Semantics.lean is missing") {
+		t.Errorf("missing vocab file: exit %d, stderr=%q", code, mvErr.String())
+	}
+
+	// No spec files at all must not pass.
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "Vane", "Spec", "Sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTempFile(t, root, "spec-pins.sha256", "")
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"pins", root}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "no files found under Vane/Spec/") {
+		t.Errorf("empty spec directory: exit %d, stderr=%q", code, stderr.String())
+	}
+}
+
+func ptr(s string) *string { return &s }
