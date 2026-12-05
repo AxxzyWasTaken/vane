@@ -897,5 +897,219 @@ def runM7bTests (parallel : Bool := true) : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "non-scalar constant")
 
+  -- 17. Fused ONNX RMSNormalization (opset 23) & SimplifiedLayerNormalization (ORT)
+  for tgt in #[Target.h16, Target.h17] do
+    tasks := tasks.push (fun () => checkOk s!"m7b ({tgt.name}): RMSNormalization & SimplifiedLayerNormalization (C/2D/W non-uniform, uniform, runtime, 3D, SafeTensors, inv_std_var)" (do
+      let scale16 := Array.ofFn (n := 16) fun i => 0.75 + 0.03 * Float.ofNat i.val
+
+      -- (a) 4D along C (H=W=1) with non-uniform constant scale across all valid suffix shapes
+      for paramSh in #[#[16], #[16, 1, 1], #[1, 16, 1, 1]] do
+        let gbC := pbGraph "rms_c"
+          #[pbVI "x" #[1, 16, 1, 1]] #[pbVI "y" #[1, 16, 1, 1]]
+          #[pbF32Tensor "g" paramSh scale16]
+          #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" 1, pbAttrFloat "epsilon" 1e-5]]
+        let mC ← parseOnnx (pbWrapModel 23 gbC)
+        let coC ← compileOnnx mC { target := tgt }
+        let sC ← verifyCompiledOnnx coC
+        if sC.peReduce != 1 || sC.neConv < 1 then
+          throw s!"RMSNormalization C expected peReduce=1 and neConv>=1, got {repr sC}"
+
+      -- (b) 2D [1, 16] with non-uniform constant scale
+      let gb2D := pbGraph "rms_2d"
+        #[pbVI "x" #[1, 16]] #[pbVI "y" #[1, 16]]
+        #[pbF32Tensor "g" #[16] scale16]
+        #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-6]]
+      let m2D ← parseOnnx (pbWrapModel 23 gb2D)
+      let co2D ← compileOnnx m2D { target := tgt }
+      let s2D ← verifyCompiledOnnx co2D
+      if s2D.peReduce != 1 || s2D.neConv < 1 then
+        throw s!"RMSNormalization 2D expected peReduce=1 and neConv>=1, got {repr s2D}"
+
+      -- (c) 4D along W (C==W==16, H==1) with non-uniform constant scale (via transpose + 1x1 conv)
+      let gbWNonUnif := pbGraph "rms_w_nu"
+        #[pbVI "x" #[1, 16, 1, 16]] #[pbVI "y" #[1, 16, 1, 16]]
+        #[pbF32Tensor "g" #[16] scale16]
+        #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
+      let mWNonUnif ← parseOnnx (pbWrapModel 23 gbWNonUnif)
+      let coWNonUnif ← compileOnnx mWNonUnif { target := tgt }
+      let sWNonUnif ← verifyCompiledOnnx coWNonUnif
+      if sWNonUnif.peReduce != 1 || sWNonUnif.neConv < 1 then
+        throw s!"RMSNormalization W non-uniform expected peReduce=1 and neConv>=1, got {repr sWNonUnif}"
+
+      -- (d) 4D along W with uniform constant scale (scalar mul fast path) & runtime scale
+      let gbWUnif := pbGraph "rms_w_u"
+        #[pbVI "x" #[1, 8, 4, 16]] #[pbVI "y" #[1, 8, 4, 16]]
+        #[pbF32Tensor "g" #[16] (Array.replicate 16 1.5)]
+        #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
+      let mWUnif ← parseOnnx (pbWrapModel 23 gbWUnif)
+      let coWUnif ← compileOnnx mWUnif { target := tgt }
+      let _ ← verifyCompiledOnnx coWUnif
+
+      let gbWRt := pbGraph "rms_w_rt"
+        #[pbVI "x" #[1, 8, 4, 16], pbVI "g" #[1, 1, 1, 16]] #[pbVI "y" #[1, 8, 4, 16]] #[]
+        #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
+      let mWRt ← parseOnnx (pbWrapModel 23 gbWRt)
+      let coWRt ← compileOnnx mWRt { target := tgt }
+      let _ ← verifyCompiledOnnx coWRt
+
+      -- (e) 3D [4, 8, 16] with uniform constant scale & runtime scale
+      let gb3D := pbGraph "rms_3d"
+        #[pbVI "x" #[4, 8, 16]] #[pbVI "y" #[4, 8, 16]]
+        #[pbF32Tensor "g" #[16] (Array.replicate 16 1.0)]
+        #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
+      let m3D ← parseOnnx (pbWrapModel 23 gb3D)
+      let co3D ← compileOnnx m3D { target := tgt }
+      let _ ← verifyCompiledOnnx co3D
+
+      let gb3DRt := pbGraph "rms_3d_rt"
+        #[pbVI "x" #[4, 8, 16], pbVI "g" #[1, 1, 16]] #[pbVI "y" #[4, 8, 16]] #[]
+        #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
+      let m3DRt ← parseOnnx (pbWrapModel 23 gb3DRt)
+      let co3DRt ← compileOnnx m3DRt { target := tgt }
+      let _ ← verifyCompiledOnnx co3DRt
+
+      -- (f) SafeTensors external non-uniform scale override
+      let sfBlob ← writeSafeTensors #[
+        { name := "g_ext", dtype := "F32", shape := #[16], data := mkF32Bytes scale16 }
+      ]
+      let sf ← parseSafeTensors sfBlob
+      let gbExt := pbGraph "rms_sf"
+        #[pbVI "x" #[1, 16, 1, 1]] #[pbVI "y" #[1, 16, 1, 1]]
+        #[pbExternalTensor "g_ext" #[16]]
+        #[pbNode "RMSNormalization" "rn" #["x", "g_ext"] #["y"] #[pbAttrInt "axis" 1, pbAttrFloat "epsilon" 1e-5]]
+      let mExt ← parseOnnx (pbWrapModel 23 gbExt)
+      let coExt ← compileOnnx mExt { target := tgt, safeTensors := some sf }
+      let _ ← verifyCompiledOnnx coExt
+
+      -- (g) SimplifiedLayerNormalization: 1 output, empty 2nd output, and live 2nd output `inv_std_var`
+      let gbSln1 := pbGraph "sln_1"
+        #[pbVI "x" #[1, 16, 1, 16]] #[pbVI "y" #[1, 16, 1, 16]]
+        #[pbF32Tensor "g" #[16] scale16]
+        #[pbNode "SimplifiedLayerNormalization" "sln" #["x", "g"] #["y", ""] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5]]
+      let mSln1 ← parseOnnx (pbWrapModel 17 gbSln1)
+      let coSln1 ← compileOnnx mSln1 { target := tgt }
+      let _ ← verifyCompiledOnnx coSln1
+
+      let gbSln2 := pbGraph "sln_inv"
+        #[pbVI "x" #[1, 8, 4, 16]] #[pbVI "out" #[1, 8, 4, 16]]
+        #[pbF32Tensor "g" #[16] (Array.replicate 16 1.25)]
+        #[
+          pbNode "SimplifiedLayerNormalization" "sln" #["x", "g"] #["y", "inv_rms"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1e-5],
+          pbNode "Add" "use_inv" #["y", "inv_rms"] #["out"]
+        ]
+      let mSln2 ← parseOnnx (pbWrapModel 17 gbSln2)
+      let coSln2 ← compileOnnx mSln2 { target := tgt }
+      let sSln2 ← verifyCompiledOnnx coSln2
+      if sSln2.peReduce != 1 then
+        throw s!"SimplifiedLayerNormalization inv_std_var expected shared single peReduce=1, got {repr sSln2}"
+      pure ()
+    ))
+
+  tasks := tasks.push (fun () => checkErr "m7b neg rms: RMSNormalization missing Scale input rejected" (do
+    let gb := pbGraph "rms_no_scale" #[pbVI "x" #[1, 8, 1, 8]] #[pbVI "y" #[1, 8, 1, 8]] #[]
+      #[pbNode "RMSNormalization" "rn" #["x"] #["y"] #[pbAttrInt "axis" (-1)]]
+    let m ← parseOnnx (pbWrapModel 23 gb)
+    lowerOnnx m {}
+  ) "requires 2 inputs")
+
+  tasks := tasks.push (fun () => checkErr "m7b neg rms: RMSNormalization extra 3rd input rejected" (do
+    let gb := pbGraph "rms_3in" #[pbVI "x" #[1, 8, 1, 8]] #[pbVI "y" #[1, 8, 1, 8]]
+      #[pbF32Tensor "g" #[8] (Array.replicate 8 1.0), pbF32Tensor "b" #[8] (Array.replicate 8 0.0)]
+      #[pbNode "RMSNormalization" "rn" #["x", "g", "b"] #["y"] #[pbAttrInt "axis" (-1)]]
+    let m ← parseOnnx (pbWrapModel 23 gb)
+    lowerOnnx m {}
+  ) "requires 2 inputs")
+
+  tasks := tasks.push (fun () => checkErr "m7b neg rms: RMSNormalization 2nd output rejected" (do
+    let gb := pbGraph "rms_2out" #[pbVI "x" #[1, 8, 1, 8]] #[pbVI "y" #[1, 8, 1, 8]]
+      #[pbF32Tensor "g" #[8] (Array.replicate 8 1.0)]
+      #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y", "inv"] #[pbAttrInt "axis" (-1)]]
+    let m ← parseOnnx (pbWrapModel 23 gb)
+    lowerOnnx m {}
+  ) "expects 1 output")
+
+  tasks := tasks.push (fun () => checkErr "m7b neg rms: RMSNormalization axis=1 on 4D [1,16,4,8] rejected" (do
+    let gb := pbGraph "rms_c_bad" #[pbVI "x" #[1, 16, 4, 8]] #[pbVI "y" #[1, 16, 4, 8]]
+      #[pbF32Tensor "g" #[16] (Array.replicate 16 1.0)]
+      #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" 1]]
+    let m ← parseOnnx (pbWrapModel 23 gb)
+    lowerOnnx m {}
+  ) "H=1 and W=1")
+
+  tasks := tasks.push (fun () => checkErr "m7b neg rms: RMSNormalization incompatible Scale shape [2,8] rejected" (do
+    let gb := pbGraph "rms_sh_bad" #[pbVI "x" #[1, 16, 1, 1]] #[pbVI "y" #[1, 16, 1, 1]]
+      #[pbF32Tensor "g" #[2, 8] (Array.replicate 16 1.0)]
+      #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" 1]]
+    let m ← parseOnnx (pbWrapModel 23 gb)
+    lowerOnnx m {}
+  ) "RMSNorm Scale shape")
+
+  tasks := tasks.push (fun () => checkErr "m7b neg rms: RMSNormalization negative epsilon rejected" (do
+    let gb := pbGraph "rms_eps_bad" #[pbVI "x" #[1, 8, 1, 8]] #[pbVI "y" #[1, 8, 1, 8]]
+      #[pbF32Tensor "g" #[8] (Array.replicate 8 1.0)]
+      #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" (-1e-5)]]
+    let m ← parseOnnx (pbWrapModel 23 gb)
+    lowerOnnx m {}
+  ) "invalid epsilon")
+
+  tasks := tasks.push (fun () => checkErr "m7b neg rms: RMSNormalization W non-uniform scale with C!=W rejected" (do
+    let scale16 := Array.ofFn (n := 16) fun i => 0.75 + 0.03 * Float.ofNat i.val
+    let gb := pbGraph "rms_w_rect" #[pbVI "x" #[1, 8, 1, 16]] #[pbVI "y" #[1, 8, 1, 16]]
+      #[pbF32Tensor "g" #[16] scale16]
+      #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
+    let m ← parseOnnx (pbWrapModel 23 gb)
+    lowerOnnx m {}
+  ) "C==W<=128")
+
+  tasks := tasks.push (fun () => checkErr "m7b neg rms: RMSNormalization W non-uniform scale with allowViewOps=false rejected" (do
+    let scale16 := Array.ofFn (n := 16) fun i => 0.75 + 0.03 * Float.ofNat i.val
+    let gb := pbGraph "rms_w_noview" #[pbVI "x" #[1, 16, 1, 16]] #[pbVI "y" #[1, 16, 1, 16]]
+      #[pbF32Tensor "g" #[16] scale16]
+      #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
+    let m ← parseOnnx (pbWrapModel 23 gb)
+    lowerOnnx m { allowViewOps := false }
+  ) "allow-view-ops=true")
+
+  tasks := tasks.push (fun () => checkErr "m7b neg rms: SimplifiedLayerNormalization 3rd output rejected" (do
+    let gb := pbGraph "sln_3out" #[pbVI "x" #[1, 8, 1, 8]] #[pbVI "y" #[1, 8, 1, 8]]
+      #[pbF32Tensor "g" #[8] (Array.replicate 8 1.0)]
+      #[pbNode "SimplifiedLayerNormalization" "sln" #["x", "g"] #["y", "inv", "extra"] #[pbAttrInt "axis" (-1)]]
+    let m ← parseOnnx (pbWrapModel 17 gb)
+    lowerOnnx m {}
+  ) "at most 2 outputs")
+
+  tasks := tasks.push (fun () => checkErr "m7b neg rms: 3D RMSNormalization non-uniform constant scale rejected" (do
+    let scale16 := Array.ofFn (n := 16) fun i => 0.75 + 0.03 * Float.ofNat i.val
+    let gb := pbGraph "rms_3d_nu" #[pbVI "x" #[2, 8, 16]] #[pbVI "y" #[2, 8, 16]]
+      #[pbF32Tensor "g" #[16] scale16]
+      #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
+    let m ← parseOnnx (pbWrapModel 23 gb)
+    lowerOnnx m {}
+  ) "non-uniform constant scale is not supported")
+
+  tasks := tasks.push (fun () => checkErr "m7b neg rms: 2D RMSNormalization axis=0 rejected" (do
+    let gb := pbGraph "rms_2d_ax0" #[pbVI "x" #[1, 16]] #[pbVI "y" #[1, 16]]
+      #[pbF32Tensor "g" #[16] (Array.replicate 16 1.0)]
+      #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" 0]]
+    let m ← parseOnnx (pbWrapModel 23 gb)
+    lowerOnnx m {}
+  ) "expected -1 or 1")
+
+  tasks := tasks.push (fun () => checkErr "m7b neg rms: 4D RMSNormalization axis=2 rejected" (do
+    let gb := pbGraph "rms_4d_ax2" #[pbVI "x" #[1, 8, 4, 8]] #[pbVI "y" #[1, 8, 4, 8]]
+      #[pbF32Tensor "g" #[1, 1, 4, 1] (Array.replicate 4 1.0)]
+      #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" 2]]
+    let m ← parseOnnx (pbWrapModel 23 gb)
+    lowerOnnx m {}
+  ) "axis 2 not supported")
+
+  tasks := tasks.push (fun () => checkErr "m7b neg rms: RMSNormalization fp16-overflowing epsilon rejected" (do
+    let gb := pbGraph "rms_eps_ovf" #[pbVI "x" #[1, 8, 1, 8]] #[pbVI "y" #[1, 8, 1, 8]]
+      #[pbF32Tensor "g" #[8] (Array.replicate 8 1.0)]
+      #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1), pbAttrFloat "epsilon" 1.0e6]]
+    let m ← parseOnnx (pbWrapModel 23 gb)
+    lowerOnnx m {}
+  ) "overflows finite fp16")
+
   runTasks parallel tasks
 

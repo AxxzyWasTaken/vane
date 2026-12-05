@@ -561,8 +561,8 @@ def decomposeGraph (g : SSAGraph HighOp) (allowViewOps : Bool := true) :
             }
 
     | .rmsNorm axis eps hasScale =>
-      if inps.size < 1 || nd.outputs.size != 1 then
-        throw s!"{ctx}: RMSNorm expects at least 1 input and 1 output"
+      if inps.size < 1 || nd.outputs.size < 1 || nd.outputs.size > 2 then
+        throw s!"{ctx}: RMSNorm expects at least 1 input and 1 or 2 outputs"
       let xId := inps[0]!
       let xTy ← getType xId outNodes ctx
       let rank := xTy.shape.size
@@ -575,8 +575,8 @@ def decomposeGraph (g : SSAGraph HighOp) (allowViewOps : Bool := true) :
       let epsBits ← validateFiniteFp16ScalarIR eps ctx
       let redShape := xTy.shape.set! axNat 1
       let redTy : TensorType := { shape := redShape, dtype := xTy.dtype }
-      let invRmsId := nextId
-      nextId := nextId + 1
+      let invRmsId := if nd.outputs.size >= 2 then nd.outputs[1]!.1 else nextId
+      if nd.outputs.size < 2 then nextId := nextId + 1
       outNodes := outNodes.push {
         name := s!"{nd.name}_invrms"
         op := .reduce .rsqrtMeanSquare #[axNat] true epsBits
@@ -608,6 +608,8 @@ def decomposeGraph (g : SSAGraph HighOp) (allowViewOps : Bool := true) :
         | some (_, scPay) =>
           let some scVals := scPay.toFloat64?
             | throw s!"{ctx}: RMSNorm Scale constant must be float"
+          if scVals.size != 1 && scVals.size != normDim then
+            throw s!"{ctx}: RMSNorm Scale length {scVals.size} incompatible with normalized dim {normDim}"
           match arrayUniformFloat scVals with
           | some sVal =>
             if sVal == 1.0 then
@@ -634,8 +636,22 @@ def decomposeGraph (g : SSAGraph HighOp) (allowViewOps : Bool := true) :
                 outputs := #[yOut]
               }
           | none =>
+            let fullSc := if scVals.size == 1 then Array.replicate normDim scVals[0]! else scVals
+            let isChannelAxis := (rank == 4 || rank == 2) && axNat == 1
+            let isWidthAxis := rank == 4 && axNat == 3
+            if !isChannelAxis && !isWidthAxis then
+              throw s!"{ctx}: RMSNorm along axis {axNat} on shape {xTy.shape.toList} with non-uniform constant scale is not supported; use a runtime scale input or normalize along C (or along W on 4D C==W<=128, H==1)"
+            if isWidthAxis then
+              if !allowViewOps then
+                throw s!"{ctx}: RMSNorm along W with non-uniform constant scale requires --allow-view-ops=true (or runtime scale input)"
+              if xTy.shape[2]! != 1 || xTy.shape[1]! != xTy.shape[3]! || normDim > 128 then
+                throw s!"{ctx}: RMSNorm along W with non-uniform constant scale requires C==W<=128 and H==1 (got {xTy.shape.toList}); use a runtime scale input or normalize along C"
+            let mut diagW : Array Float := Array.replicate (normDim * normDim) 0.0
+            for k in [:normDim] do
+              diagW := diagW.set! (k * normDim + k) fullSc[k]!
             let normId := nextId
-            nextId := nextId + 1
+            let wId := nextId + 1
+            nextId := nextId + 2
             outNodes := outNodes.push {
               name := s!"{nd.name}_norm"
               op := .elemBinary .mul
@@ -643,11 +659,40 @@ def decomposeGraph (g : SSAGraph HighOp) (allowViewOps : Bool := true) :
               outputs := #[(normId, xTy)]
             }
             outNodes := outNodes.push {
-              name := nd.name
-              op := .elemBinary .mul
-              inputs := #[normId, scaleId]
-              outputs := #[yOut]
+              name := s!"{nd.name}_w"
+              op := .const (.f32 diagW)
+              inputs := #[]
+              outputs := #[(wId, { shape := #[normDim, normDim, 1, 1], dtype := .f32 })]
             }
+            if isChannelAxis then
+              outNodes := outNodes.push {
+                name := nd.name
+                op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none
+                inputs := #[normId, wId]
+                outputs := #[yOut]
+              }
+            else
+              let tr1Id := nextId
+              let affId := nextId + 1
+              nextId := nextId + 2
+              outNodes := outNodes.push {
+                name := s!"{nd.name}_tr1"
+                op := .transpose #[0, 3, 2, 1]
+                inputs := #[normId]
+                outputs := #[(tr1Id, xTy)]
+              }
+              outNodes := outNodes.push {
+                name := s!"{nd.name}_aff"
+                op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none
+                inputs := #[tr1Id, wId]
+                outputs := #[(affId, xTy)]
+              }
+              outNodes := outNodes.push {
+                name := nd.name
+                op := .transpose #[0, 3, 2, 1]
+                inputs := #[affId]
+                outputs := #[yOut]
+              }
         | none =>
           let normId := nextId
           nextId := nextId + 1
