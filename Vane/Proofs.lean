@@ -10,3 +10,9 @@ import Vane.Proofs.Frontend
 import Vane.Proofs.Quant
 import Vane.Proofs.CoreIR
 import Vane.Proofs.ViewSimplify
+import Vane.Proofs.C3Backend
+import Vane.Proofs.C3MemoryPlan
+import Vane.Proofs.C3Sync
+import Vane.Proofs.C3Emit
+import Vane.Proofs.C3Composition
+import Vane.Proofs.C4Conv
