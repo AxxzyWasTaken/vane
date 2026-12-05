@@ -480,8 +480,9 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
     runChecks parallel checks
   ))
 
-  -- 4. Positive: Out-of-scope DAG passthrough (`silu`, `conv+gelu`, `conv+silu`, non-fp16)
-  tasks := tasks.push (fun () => checkOk "v2-dag positive: out-of-scope DAGs (silu, conv+gelu, conv+silu, non-fp16) pass compileAneProgram & validateDagHwx no-op" (do
+  -- 4. Positive: General NE LUT DAGs (`silu`, `conv+gelu`, `conv+silu`) are now modelled;
+  --    non-fp16 (`f32`, `u8`) and `neMatmul` remain out-of-scope passthrough
+  tasks := tasks.push (fun () => checkOk "v2-dag positive: general NE LUT DAGs modelled & out-of-scope DAGs (matmul, non-fp16) pass validateDagHwx no-op" (do
     let d : TensorDims := { c := 4, h := 4, w := 8 }
     let ty := mkTy d
     let siluDag : AneProgram := {
@@ -495,18 +496,14 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
         outputs := #[2]
       }
     }
-    if DagAneProgram siluDag then
-      throw "siluDag must not satisfy DagAneProgram"
+    if !(DagAneProgram siluDag) then
+      throw "siluDag must now satisfy DagAneProgram"
     let (_, cmSilu) ← compileAneProgram siluDag .off true
     validateDagHwx siluDag cmSilu.hwx cmSilu.info
     let inBytes := bytesOfSurface (surfaceOf d (mkU16Tensor d 1))
-    match Machine.runBytes cmSilu.hwx #[inBytes] with
-    | .ok _ => throw "siluDag: expected Machine.runBytes to reject out-of-scope silu"
-    | .error msg =>
-      if !containsSubstr msg "unsupported" then
-        throw s!"siluDag: expected 'unsupported' error from Machine.runBytes, got '{msg}'"
+    let _ ← Machine.runBytes cmSilu.hwx #[inBytes]
 
-    -- Conv1x1 with non-exact fused LUT (`gelu`) + PE DAG passthrough
+    -- Conv1x1 with fused LUT (`gelu`) + PE DAG is now modelled
     let wBytes := ByteArray.mk (Array.replicate (2 * 4 * 4) 0)
     let convGeluDag : AneProgram := {
       graph := {
@@ -520,12 +517,12 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
         outputs := #[2]
       }
     }
-    if DagAneProgram convGeluDag then
-      throw "convGeluDag must not satisfy DagAneProgram"
+    if !(DagAneProgram convGeluDag) then
+      throw "convGeluDag must now satisfy DagAneProgram"
     let (_, cmConvGelu) ← compileAneProgram convGeluDag .off true
     validateDagHwx convGeluDag cmConvGelu.hwx cmConvGelu.info
 
-    -- Conv1x1 with non-exact fused LUT (`silu`) DAG passthrough
+    -- Conv1x1 with fused LUT (`silu`) DAG is now modelled
     let convSiluDag : AneProgram := {
       graph := {
         target := .h17
@@ -537,10 +534,21 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
         outputs := #[1]
       }
     }
-    if DagAneProgram convSiluDag then
-      throw "convSiluDag must not satisfy DagAneProgram"
+    if !(DagAneProgram convSiluDag) then
+      throw "convSiluDag must now satisfy DagAneProgram"
     let (_, cmConvSilu) ← compileAneProgram convSiluDag .off true
     validateDagHwx convSiluDag cmConvSilu.hwx cmConvSilu.info
+
+    -- `neMatmul` must NOT satisfy `DagAneProgram`
+    let mmDag : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "a", mkTy { c := 1, h := 4, w := 4 }), (1, "b", mkTy { c := 1, h := 4, w := 4 })]
+        nodes := #[{ name := "mm", op := .neMatmul 1 4 4 4, inputs := #[0, 1], outputs := #[(2, mkTy { c := 1, h := 4, w := 4 })] }]
+        outputs := #[2]
+      }
+    }
+    if DagAneProgram mmDag then throw "mmDag must not satisfy DagAneProgram"
 
     -- Non-fp16 dtypes (`f32`, `u8`) must NOT satisfy `DagAneProgram`
     let f32Ty : TensorType := { shape := #[1, d.c, d.h, d.w], dtype := .f32 }
@@ -605,7 +613,7 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
     -- 5c. Wrong LUT at task k = 1 > 0 (tamper hi word 1 in __KERN_0)
     let some kSecA := cmA.info.kernelSection | throw "missing __KERN_0 in cmA"
     let badLutHwx ← putU16LE cmA.hwx (kSecA.offset.toNat + 2 * 1) 0x4800
-    expectRejectedWith "wrong LUT word at task 1" "decoded PWL LUT" progA badLutHwx (← validateHwx badLutHwx)
+    expectRejectedWith "wrong LUT word at task 1" "decoded LUT" progA badLutHwx (← validateHwx badLutHwx)
 
     -- 5d. Wrong lutCfg.task at task k = 1 (set task = 0 instead of 1)
     let lutCfgOff ← findRegFileOffsetAt cmA.hwx cmA.info 1 regLutCfg
@@ -1253,7 +1261,7 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
     let some kSecLut1 := cmLut1.info.kernelSection | throw "missing __KERN_0 in cmLut1"
     let lutByteOff1 := kSecLut1.offset.toNat + 2
     let badLut1 := cmLut1.hwx.set! lutByteOff1 (cmLut1.hwx.get! lutByteOff1 ^^^ 0x11)
-    expectRejectedWith "neConv fused LUT byte flip" "decoded NE conv fused PWL LUT mismatch"
+    expectRejectedWith "neConv fused LUT byte flip" "decoded NE conv fused LUT or neScale mismatch"
       progLut1 badLut1 (← validateHwx badLut1)
   ))
 
@@ -1293,6 +1301,19 @@ def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
     expectU16 "q15ToFp16 posInf" (q15ToFp16 { val := 0, posInf := true, negInf := false }) 0x7c00
     expectU16 "q15ToFp16 negInf" (q15ToFp16 { val := 0, posInf := false, negInf := true }) 0xfc00
     expectU16 "q15ToFp16 posInf && negInf" (q15ToFp16 { val := 0, posInf := true, negInf := true }) 0x0000
+    -- (d) Barrel-shifter expSum < -16 flush vs expSum >= -16 ties-away-from-zero rounding
+    expectAcc "macProd 0x8400 0xb000 (expSum = -17, 0.5 LSB flushed)"
+      (macProd 0x8400 0xb000) { val := 0, posInf := false, negInf := false }
+    expectAcc "macProd 0x07ff 0x33ff (expSum = -17, ~1.998 LSB flushed)"
+      (macProd 0x07ff 0x33ff) { val := 0, posInf := false, negInf := false }
+    expectAcc "macProd 0x87ff 0x33ff (expSum = -17, negative ~1.998 LSB flushed)"
+      (macProd 0x87ff 0x33ff) { val := 0, posInf := false, negInf := false }
+    expectAcc "macProd 0x0800 0x33ff (expSum = -16, kept and rounded to +2)"
+      (macProd 0x0800 0x33ff) { val := 2, posInf := false, negInf := false }
+    expectAcc "macProd 0x0200 0x3400 (expSum = -16, subnormal 0.5 LSB rounded to +1)"
+      (macProd 0x0200 0x3400) { val := 1, posInf := false, negInf := false }
+    expectAcc "macProd 0x0001 0x5800 (expSum = -7, tiny subnormal 0.5 LSB rounded to +1)"
+      (macProd 0x0001 0x5800) { val := 1, posInf := false, negInf := false }
   ))
 
   runTasks parallel tasks

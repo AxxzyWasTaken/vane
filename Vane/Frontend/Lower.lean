@@ -101,6 +101,10 @@ structure LowerOptions where
   allowViewOps : Bool := true
   /-- Optional post-training weight quantization format (`int8`, `int4`, `pal4`, `pal2`). -/
   quantize : Option QuantFormat := none
+  /-- Fail closed unless end-to-end formally verified CoreIR → AneIR → HWX validators succeed. -/
+  strictVerified : Bool := false
+  /-- Opt-in to sequence W-stripping (`stripAxis = 3`, requiring non-NaN inputs) under `--strict-verified`. -/
+  allowWStrip : Bool := false
   deriving BEq, Inhabited
 
 /-- Summary statistics and diagnostics produced by `lowerOnnx`. -/
@@ -2016,7 +2020,7 @@ private def lowerOnnxInternal (model : OnnxModel) (opts : LowerOptions := {})
     (requireCompatSpec : Bool := true) : Except String LowerResult := do
   let (highGraph, decodeElided, sfUsed) ← decodeOnnxToHighGraph model opts
   let pipeCfg : PassConfig := {
-    enableFusion := !opts.noFuse
+    enableFusion := !opts.noFuse && !opts.strictVerified
     allowViewOps := opts.allowViewOps
     quantize := opts.quantize
   }
@@ -2026,6 +2030,7 @@ private def lowerOnnxInternal (model : OnnxModel) (opts : LowerOptions := {})
     placement := opts.placement
     allowViewOps := opts.allowViewOps
     outputNames := outNames
+    strictVerified := opts.strictVerified
   }
 
   -- Validate lowered output ONNX shapes against declared static output dimensions for ALL outputs.
@@ -2114,7 +2119,8 @@ def lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String Lo
     Supports both single-output and multi-output (`1..3` outputs) ONNX models natively! -/
 def compileOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String CompiledOnnx := do
   let lowered ← lowerOnnxInternal model opts false
-  let (finalAne, cm) ← compileAneProgram lowered.aneProgram opts.stripMode
+  let allowW := if opts.strictVerified then opts.allowWStrip else true
+  let (finalAne, cm) ← compileAneProgram lowered.aneProgram opts.stripMode allowW opts.strictVerified
   let compiled := compiledMachineToGraph cm (some finalAne)
   pure {
     lowered := lowered

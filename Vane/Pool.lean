@@ -594,10 +594,19 @@ def choosePeReduceTilingForL2
   let wAligned := alignUp w 8
   let resSz := if resIsL2 then 0 else 2048
   if srcIsL2 then
-    let k := min 9 (max 5 (ceilLog2 wAligned))
+    -- Force k = 9 (zero L2 cost since srcSz = 0) so m = min (9 - k) (ceilLog2 th) = 0;
+    -- m > 0 packs 2^m rows into the 11-bit PE tree and diverges from 24-bit sH accumulation.
+    -- Silicon's PE reduction partial-sum SRAM holds 384 channels (`0..383`); multi-pass
+    -- reductions (`sH > 1 || sD > 1 || w > 512`) corrupt channels `>= 384`.
+    -- Multi-tile (`w > 512`) with `th > 1` accumulates strip-major inside each tile rather
+    -- than row-major, so cap `th := 1` whenever `w > 512`.
+    let k := 9
+    if ax.sC > 384 && (ax.sH > 1 || ax.sD > 1 || w > 512) then
+      throw s!"no legal {target.name} PE reduce L2 tiling: multi-pass sC={ax.sC} > 384 (sH={ax.sH}, sD={ax.sD}, W={w}, k={k})"
+    let th := if w <= 512 then ax.sH else 1
     match placeTwoTemps occupied 0 resSz true resIsL2 with
     | some (_, rb, pk) =>
-      return { k := k, tileHeight := ax.sH, direct := !resIsL2, srcStageBase := 0, resStageBase := rb, l2TaskPeak := pk }
+      return { k := k, tileHeight := th, direct := !resIsL2, srcStageBase := 0, resStageBase := rb, l2TaskPeak := pk }
     | none =>
       throw s!"no legal {target.name} PE reduce L2 result staging fits available L2 budget"
 
@@ -605,6 +614,8 @@ def choosePeReduceTilingForL2
   for step in [:5] do
     let k := 9 - step
     let stripW := (1 : Nat) <<< k
+    if ax.sC > 384 && (ax.sH > 1 || ax.sD > 1 || w > stripW) then
+      continue
     let px := min wAligned (max stripW 32)
     let row := 2 * px
     let u := ax.sC * ax.sD * row
@@ -612,13 +623,15 @@ def choosePeReduceTilingForL2
       let srcSz := alignUp (th * u) dmaLineBytes
       placeTwoTemps occupied srcSz resSz false resIsL2
 
+    -- Cap maxTh to 1 whenever k < 9 (guarantees m = 0) or w > 512 (keeps multi-tile row-major).
+    let maxTh := if k == 9 && w <= 512 then ax.sH else 1
     let found? : Option (Nat × Nat × Nat × Nat) := Id.run do
-      if let some (sb, rb, pk) := tryTh ax.sH then
-        return some (ax.sH, sb, rb, pk)
-      if ax.sH <= 1 then
+      if let some (sb, rb, pk) := tryTh maxTh then
+        return some (maxTh, sb, rb, pk)
+      if maxTh <= 1 then
         return none
       let mut lo := 1
-      let mut hi := ax.sH - 1
+      let mut hi := maxTh - 1
       let mut b : Option (Nat × Nat × Nat × Nat) := none
       while lo <= hi do
         let mid := (lo + hi) / 2

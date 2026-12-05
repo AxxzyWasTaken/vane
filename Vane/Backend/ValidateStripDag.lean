@@ -58,7 +58,7 @@ abbrev StripLiveLocMap := List (ValueId × Machine.MemRegion × TensorDims × Na
 
 /-- Project `StripLiveLocMap` to `ValidateDag.LiveLocMap` for disjointness checks. -/
 def stripLocToLiveLoc (loc : StripLiveLocMap) : LiveLocMap :=
-  loc.map fun (v, reg, d, _, _) => (v, reg, d)
+  loc.map fun (v, reg, d, _, _) => (v, reg, d, false)
 
 /-- Look up a graph input in `inMap`. -/
 def lookupStripInput (inMap : StripInputMap) (v : ValueId) :
@@ -135,6 +135,17 @@ def dagNodeStripRadius (hFull wFull : Nat) (nd : DagAneNode) : Except String Nat
       pure 1
     else
       .error s!"strip DAG validator: neConv {kh}x{kw} pad=({pt},{pl}) ineligible for H-strip"
+  | .pePool .. => .error "strip DAG validator: pePool is not eligible for H-strip"
+  | .nePool .. => .error "strip DAG validator: nePool is not eligible for H-strip"
+  | .cSlice .. => .error "strip DAG validator: cSlice is not eligible for H-strip"
+  | .cConcat .. => .error "strip DAG validator: cConcat is not eligible for H-strip"
+  | .peReduce .. => .error "strip DAG validator: peReduce is not eligible for H-strip"
+  | .neChannelReduce .. => .error "strip DAG validator: neChannelReduce is not eligible for H-strip"
+  | .reshape .. => .error "strip DAG validator: reshape is not eligible for H-strip"
+  | .transpose .. => .error "strip DAG validator: transpose is not eligible for H-strip"
+  | .matmulTr .. => .error "strip DAG validator: matmulTr is not eligible for H-strip"
+  | .neMatmul .. => .error "strip DAG validator: neMatmul is not eligible for H-strip"
+  | .matmulJoin .. => .error "strip DAG validator: matmulJoin is not eligible for H-strip"
 
 /-- Check H-strip eligibility across all nodes in `desc.nodes` and collect their halo radii. -/
 def collectStripRadii (hFull wFull : Nat) (nodes : Array DagAneNode) : Except String (Array Nat) := do
@@ -268,47 +279,63 @@ def validateStripNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSu
       checkChainReg ws regPeScale scale "peScale"
       validateDagOneSrc info out0 ws Machine.chainRegs false stripDims srcReg taskId
     | .neAct actOp =>
-      let clsOk : Bool := match actOp with
-        | .copy => classifyTask task == .neAct || classifyTask task == .neView
-        | _ => classifyTask task == .neAct
-      guardOk clsOk
-        s!"strip DAG validator (task {taskId}): expected standalone NE activation task"
-      let dwWord ← Machine.reg ws regDwGroups "dwGroups"
-      let perGroupIn ← decodeFieldChecked dwGroupsLayout dwWord "perGroupIn"
-      guardOk (perGroupIn == 1)
-        s!"strip DAG validator (task {taskId}): expected dwGroups perGroupIn = 1"
-      let neComWord ← Machine.reg ws regNeCommon "neCommon"
-      let kind ← decodeFieldChecked neCommonLayout neComWord "kind"
-      let wide3x3 ← decodeFieldChecked neCommonLayout neComWord "wide3x3"
-      guardOk (kind == 0 && wide3x3 == 0)
-        s!"strip DAG validator (task {taskId}): expected neCommon kind=0, wide3x3=0"
-      let neTileWord ← Machine.reg ws regNeTile "neTile"
-      let ocg ← decodeFieldChecked neTileLayout neTileWord "ocg"
-      guardOk (ocg == 0)
-        s!"strip DAG validator (task {taskId}): expected neTile ocg = 0"
-      let neOpWord ← Machine.reg ws regNeOp "neOp"
-      let noShift ← decodeFieldChecked neActOpLayout neOpWord "noShift"
-      let relu ← decodeFieldChecked neActOpLayout neOpWord "relu"
-      let lut ← decodeFieldChecked neActOpLayout neOpWord "lut"
-      guardOk (noShift == 1)
-        s!"strip DAG validator (task {taskId}): expected neOp noShift = 1"
-      let neScaleWord ← Machine.reg ws regNeScale "neScale"
-      let scaleVal ← decodeFieldChecked neScaleLayout neScaleWord "val"
-      guardOk (scaleVal == fp16OneBits)
-        s!"strip DAG validator (task {taskId}): expected neScale = 1.0"
-      match expectedPwlLut? actOp with
-      | none =>
-        let expRelu : UInt32 := match actOp with | .relu => 1 | _ => 0
-        guardOk (lut == 0 && relu == expRelu)
-          s!"strip DAG validator (task {taskId}): expected neOp (lut=0, relu={expRelu})"
-        validateDagOneSrc info out0 ws Machine.neActRegs true stripDims srcReg taskId
-      | some expPwl =>
-        guardOk (lut == 1 && relu == 0)
-          s!"strip DAG validator (task {taskId}): expected neOp (lut=1, relu=0)"
-        let pwl ← Machine.decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
-        guardOk (pwl == expPwl)
-          s!"strip DAG validator (task {taskId}): decoded PWL LUT mismatch"
-        validateDagOneSrc info out0 ws Machine.neActLutRegs true stripDims srcReg taskId
+      if actOp == .copy && classifyTask task == .neView then
+        validateDagNeViewCopy info out0 ws stripDims srcReg taskId
+      else
+        guardOk (classifyTask task == .neAct)
+          s!"strip DAG validator (task {taskId}): expected standalone NE activation task"
+        let dwWord ← Machine.reg ws regDwGroups "dwGroups"
+        let perGroupIn ← decodeFieldChecked dwGroupsLayout dwWord "perGroupIn"
+        guardOk (perGroupIn == 1)
+          s!"strip DAG validator (task {taskId}): expected dwGroups perGroupIn = 1"
+        let neComWord ← Machine.reg ws regNeCommon "neCommon"
+        let kind ← decodeFieldChecked neCommonLayout neComWord "kind"
+        let wide3x3 ← decodeFieldChecked neCommonLayout neComWord "wide3x3"
+        guardOk (kind == 0 && wide3x3 == 0)
+          s!"strip DAG validator (task {taskId}): expected neCommon kind=0, wide3x3=0"
+        let neTileWord ← Machine.reg ws regNeTile "neTile"
+        let ocg ← decodeFieldChecked neTileLayout neTileWord "ocg"
+        guardOk (ocg == 0)
+          s!"strip DAG validator (task {taskId}): expected neTile ocg = 0"
+        let neOpWord ← Machine.reg ws regNeOp "neOp"
+        let noShift ← decodeFieldChecked neActOpLayout neOpWord "noShift"
+        let relu ← decodeFieldChecked neActOpLayout neOpWord "relu"
+        let lut ← decodeFieldChecked neActOpLayout neOpWord "lut"
+        let neScaleWord ← Machine.reg ws regNeScale "neScale"
+        let scaleVal ← decodeFieldChecked neScaleLayout neScaleWord "val"
+        match expectedLutConfig? actOp with
+        | none =>
+          let expRelu : UInt32 := match actOp with | .relu => 1 | _ => 0
+          guardOk (noShift == 1 && lut == 0 && relu == expRelu)
+            s!"strip DAG validator (task {taskId}): expected neOp (noShift=1, lut=0, relu={expRelu})"
+          guardOk (scaleVal == fp16OneBits)
+            s!"strip DAG validator (task {taskId}): expected neScale = 1.0"
+          validateDagOneSrc info out0 ws Machine.neActRegs true stripDims srcReg taskId
+        | some (expTbl, expPreScale, expShift?) =>
+          guardOk (lut == 1 && relu == 0)
+            s!"strip DAG validator (task {taskId}): expected neOp (lut=1, relu=0)"
+          guardOk (scaleVal.toUInt16 == expPreScale && Machine.neIsFiniteNorm expPreScale)
+            s!"strip DAG validator (task {taskId}): expected neScale = {toHex expPreScale.toNat}"
+          let tbl ← Machine.decodeLutTableAt hwx info ws taskId (taskId + 1 == totalTasks)
+          guardOk (tbl == expTbl)
+            s!"strip DAG validator (task {taskId}): decoded LUT mismatch"
+          match expShift? with
+          | none =>
+            guardOk (noShift == 1)
+              s!"strip DAG validator (task {taskId}): expected neOp noShift = 1"
+            validateDagOneSrc info out0 ws Machine.neActLutRegs true stripDims srcReg taskId
+          | some expShift =>
+            guardOk (noShift == 0)
+              s!"strip DAG validator (task {taskId}): expected neOp noShift = 0"
+            let shiftEnWord ← Machine.reg ws regNeActShiftEn "neActShiftEn"
+            let shiftEn ← decodeFieldChecked neActShiftEnLayout shiftEnWord "enable"
+            guardOk (shiftEn == 1)
+              s!"strip DAG validator (task {taskId}): expected neActShiftEn enable = 1"
+            let sbWord ← Machine.reg ws regScalarBias "scalarBias"
+            let sbVal ← decodeFieldChecked scalarBiasLayout sbWord "val"
+            guardOk (sbVal.toUInt16 == expShift && Machine.neIsFiniteNorm expShift)
+              s!"strip DAG validator (task {taskId}): expected scalarBias = {toHex expShift.toNat}"
+            validateDagOneSrc info out0 ws Machine.neActLutShiftRegs true stripDims srcReg taskId
   | .binary xId zId _ xDims zDims outDims binOp rev =>
     guardOk (xDims.h == hFull && xDims.w == wFull &&
              zDims.h == hFull && zDims.w == wFull &&
@@ -347,6 +374,17 @@ def validateStripNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSu
       s!"strip DAG validator (task {taskId}): expected NE conv task"
     validateDagNeConv hwx info out0 totalTasks taskId ws stripInDims stripOutDims
       kh kw 1 1 stripPt pl isDw weights bias? act srcReg
+  | .pePool .. => .error s!"strip DAG validator (task {taskId}): pePool is not eligible for H-strip"
+  | .nePool .. => .error s!"strip DAG validator (task {taskId}): nePool is not eligible for H-strip"
+  | .cSlice .. => .error s!"strip DAG validator (task {taskId}): cSlice is not eligible for H-strip"
+  | .cConcat .. => .error s!"strip DAG validator (task {taskId}): cConcat is not eligible for H-strip"
+  | .peReduce .. => .error s!"strip DAG validator (task {taskId}): peReduce is not eligible for H-strip"
+  | .neChannelReduce .. => .error s!"strip DAG validator (task {taskId}): neChannelReduce is not eligible for H-strip"
+  | .reshape .. => .error s!"strip DAG validator (task {taskId}): reshape is not eligible for H-strip"
+  | .transpose .. => .error s!"strip DAG validator (task {taskId}): transpose is not eligible for H-strip"
+  | .matmulTr .. => .error s!"strip DAG validator (task {taskId}): matmulTr is not eligible for H-strip"
+  | .neMatmul .. => .error s!"strip DAG validator (task {taskId}): neMatmul is not eligible for H-strip"
+  | .matmulJoin .. => .error s!"strip DAG validator (task {taskId}): matmulJoin is not eligible for H-strip"
 
 /-- Validate one stripped `(nd, task)` step at global `taskId` and local node index `localIdx`,
     enforcing:
@@ -432,12 +470,17 @@ def validateStripLoop (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurfac
 termination_by sCount - s
 
 /-- Validate that `(hwx, info)` implements the H-stripped (`stripAxis = 2`, `stripCount > 1`)
-    compilation of `DagAneProgram` `aneIn`. Returns `.ok ()` without checking when `aneIn` is
-    outside the modelled DAG fragment (matching `validateDagHwx`). -/
-def validateStripDagHwx (aneIn aneOut : AneProgram) (hwx : ByteArray) (info : HwxInfo) :
+    compilation of `DagAneProgram` `aneIn`. When `strict = false`, returns `.ok ()` without
+    checking when `aneIn` is outside the modelled DAG fragment; when `strict = true`, fails closed. -/
+def validateStripDagHwx (aneIn aneOut : AneProgram) (hwx : ByteArray) (info : HwxInfo)
+    (strict : Bool := false) :
     Except String Unit :=
   match extractDagAne? aneIn with
-  | none => .ok ()
+  | none =>
+    if strict then
+      .error "strip DAG validator (strict): AneProgram is outside the formally verified fp16 DAG subset"
+    else
+      .ok ()
   | some desc => do
     guardOk (aneOut.stripAxis == 2)
       s!"strip DAG validator: expected stripAxis=2, got {aneOut.stripAxis}"
@@ -476,5 +519,228 @@ def validateStripDagHwx (aneIn aneOut : AneProgram) (hwx : ByteArray) (info : Hw
     let lastUse := lastUseOf desc.nodes.toList desc.outId desc.nodes.size
     validateStripLoop hwx info out0 desc radii inMap lastUse hFull wFull hOut sCount tasks.size
       0 tasks.toList
+
+-- ============================================================================
+-- Multi-Output Packed Spatial H-Strip Validator (`validateMultiStripDagHwx`)
+-- ============================================================================
+
+/-- Windowed `.chw` `MemRegion` writing rows `[rowOff, rowOff + stripH)` of a packed output
+    at `byteOff` inside `s`. -/
+def outputStripSurfRegionAt (s : ValidatedSurface) (fullDims : TensorDims)
+    (byteOff rowOff : Nat) : Machine.MemRegion := {
+  target := .outputSurf s.sect.addr s.span.toNat
+  port := {
+    layout := .chw
+    base := byteOff + rowOff * surfRow fullDims
+    chanStride := surfPlane fullDims
+    rowStride := surfRow fullDims
+  }
+}
+
+/-- Pure reverse-halo propagation over `desc.nodes` seeding ALL logical outputs in `desc.outputs`
+    with row band `[y0, y1)`. -/
+def propagateMultiDagStripIntervals (desc : MultiDagAneDesc) (radii : Array Nat)
+    (hFull y0 y1 : Nat) : Except String (Array (Nat × Nat) × Array (Nat × Nat)) := do
+  let m := desc.nodes.size
+  guardOk (radii.size == m) "multi-strip DAG validator: radii length mismatch"
+  guardOk (y0 < y1 && y1 <= hFull)
+    s!"multi-strip DAG validator: invalid strip row band [{y0}, {y1}) for H={hFull}"
+  let mut reqOut : Array (Option (Nat × Nat)) := Array.replicate m none
+  let mut reqIn : Array (Nat × Nat) := Array.replicate m (0, 0)
+  for outSpec in desc.outputs do
+    let mut found := false
+    for ni in [:m] do
+      if let some nd := desc.nodes[ni]? then
+        if nd.outId == outSpec.id then
+          reqOut := reqOut.set! ni (some (y0, y1))
+          found := true
+    guardOk found s!"multi-strip DAG validator: output value {outSpec.id} not produced by any node"
+  for step in [:m] do
+    let u := m - 1 - step
+    let some (lo, hi) := reqOut[u]!
+      | throw s!"multi-strip DAG validator: node {u} unreachable from outputs"
+    let some ndU := desc.nodes[u]?
+      | throw s!"multi-strip DAG validator: missing node {u}"
+    let rad := radii[u]!
+    let (inLo, inHi) := haloInBand hFull rad lo hi
+    guardOk (inLo < inHi && inHi <= hFull)
+      s!"multi-strip DAG validator: empty input interval [{inLo}, {inHi}) at node {u}"
+    reqIn := reqIn.set! u (inLo, inHi)
+    for iv in ndU.inIds do
+      if !(desc.inputs.any fun inp => inp.id == iv) then
+        match desc.nodes.findIdx? (fun nd => nd.outId == iv) with
+        | some prodIdx =>
+          match reqOut[prodIdx]! with
+          | none => reqOut := reqOut.set! prodIdx (some (inLo, inHi))
+          | some (prevLo, prevHi) =>
+            guardOk (prevLo == inLo && prevHi == inHi)
+              s!"multi-strip DAG validator: skip-halo interval mismatch on node {prodIdx}"
+        | none =>
+          throw s!"multi-strip DAG validator: unknown input value {iv} on node {u}"
+  let mut outIntervals : Array (Nat × Nat) := Array.mkEmpty m
+  for u in [:m] do
+    let some iv := reqOut[u]!
+      | throw s!"multi-strip DAG validator: missing output interval on node {u}"
+    outIntervals := outIntervals.push iv
+  pure (outIntervals, reqIn)
+
+/-- Last in-strip consumer node index for value `v` (`0` if never read by another node). -/
+def lastInStripUseOf (nodes : List DagAneNode) (v : ValueId) : Nat :=
+  let rec go (idx best : Nat) : List DagAneNode → Nat
+    | [] => best
+    | nd :: rest =>
+      let best' := if nd.inIds.contains v then idx else best
+      go (idx + 1) best' rest
+  go 0 0 nodes
+
+/-- Validate all nodes of one multi-output H-strip `[y0, y1)`:
+    - Non-output nodes consume 1 task and must never write `.outputSurf`.
+    - Each output node `nd.outId == outputs[oi].id` either writes directly to
+      `outputStripSurfRegionAt out0 fullOutDims slotOff y0` (1 task), OR writes to L2/DRAM
+      and is followed immediately by a `pack_out` `.neView` copy task copying `dst` into
+      `outputStripSurfRegionAt out0 fullOutDims slotOff y0` (2 tasks), matching `MemoryPlan.lean`
+      `insertAfter`. Returns `(nextTaskId, remainingTasks)`. -/
+def validateMultiStripSteps (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
+    (outputs : Array DagAneOutput) (inMap : StripInputMap) (lastUse : ValueId → Nat)
+    (hFull wFull y0 y1 totalTasks : Nat) :
+    Nat → Nat → List DagAneNode → List DecodedTask → List ((Nat × Nat) × (Nat × Nat)) →
+    StripLiveLocMap → Except String (Nat × List DecodedTask)
+  | taskId, _, [], tasks, [], _ => .ok (taskId, tasks)
+  | taskId, localIdx, nd :: nds, task :: restTasks, ((outLo, outHi), (inLo, inHi)) :: ivs, stripLoc => do
+    guardOk (decide (task.writes.map (·.byteAddr)).toList.Nodup)
+      s!"multi-strip DAG validator (task {taskId}): duplicate register write"
+    let (dst, stages) ← validateStripNodeTask hwx info out0 inMap hFull wFull totalTasks taskId
+      nd task outLo outHi inLo inHi stripLoc
+    let stripOutDims : TensorDims := { nd.outDims with h := outHi - outLo }
+    let liveLoc := stripLocToLiveLoc stripLoc
+    checkDisjointAll dst stripOutDims taskId liveLoc
+    checkStageDisjointAll stages taskId liveLoc
+    let prunedAfterNd := stripLoc.filter fun e => lastUse e.1 > localIdx
+    match outputs.findIdx? (fun o => o.id == nd.outId) with
+    | none =>
+      guardOk (match dst.target with | .outputSurf _ _ => false | _ => true)
+        s!"multi-strip DAG validator (task {taskId}): non-output node writes to output surface"
+      let nextLoc := (nd.outId, dst, stripOutDims, outLo, outHi) :: prunedAfterNd
+      validateMultiStripSteps hwx info out0 outputs inMap lastUse hFull wFull y0 y1 totalTasks
+        (taskId + 1) (localIdx + 1) nds restTasks ivs nextLoc
+    | some oi =>
+      let outSpec ← requireSome outputs[oi]?
+        s!"multi-strip DAG validator (task {taskId}): missing output[{oi}]"
+      let slotOff := packedOutOffset outputs oi
+      let expOutReg := outputStripSurfRegionAt out0 outSpec.dims slotOff y0
+      guardOk (outLo == y0 && outHi == y1)
+        s!"multi-strip DAG validator (task {taskId}): output[{oi}] band [{outLo},{outHi}) != [{y0},{y1})"
+      guardOk (decide (stripOutDims = { outSpec.dims with h := y1 - y0 }))
+        s!"multi-strip DAG validator (task {taskId}): output[{oi}] stripped dims mismatch"
+      if memRegionEquiv stripOutDims dst expOutReg then
+        let nextLoc :=
+          if lastUse nd.outId > localIdx then
+            (nd.outId, dst, stripOutDims, outLo, outHi) :: prunedAfterNd
+          else prunedAfterNd
+        validateMultiStripSteps hwx info out0 outputs inMap lastUse hFull wFull y0 y1 totalTasks
+          (taskId + 1) (localIdx + 1) nds restTasks ivs nextLoc
+      else
+        guardOk (match dst.target with | .outputSurf _ _ => false | _ => true)
+          s!"multi-strip DAG validator (task {taskId}): non-direct output[{oi}] writes to wrong output surface region"
+        match restTasks with
+        | [] =>
+          .error s!"multi-strip DAG validator (task {taskId + 1}): missing pack_out task for output[{oi}]"
+        | packTask :: restAfterPack => do
+          let (packDst, packStages) ←
+            validateDagViewCopy info out0 packTask stripOutDims dst (taskId + 1)
+          guardOk (memRegionEquiv stripOutDims packDst expOutReg)
+            s!"multi-strip DAG validator (task {taskId + 1}): pack_out for output[{oi}] region mismatch"
+          let liveAfterNd := stripLocToLiveLoc prunedAfterNd
+          checkDisjointAll packDst stripOutDims (taskId + 1) liveAfterNd
+          checkStageDisjointAll packStages (taskId + 1) liveAfterNd
+          let nextLoc :=
+            if lastUse nd.outId > localIdx then
+              (nd.outId, dst, stripOutDims, outLo, outHi) :: prunedAfterNd
+            else prunedAfterNd
+          validateMultiStripSteps hwx info out0 outputs inMap lastUse hFull wFull y0 y1 totalTasks
+            (taskId + 2) (localIdx + 1) nds restAfterPack ivs nextLoc
+  | taskId, _, _, _, _, _ =>
+    .error s!"multi-strip DAG validator (task {taskId}): strip task/node/interval mismatch"
+
+/-- Validate all multi-output H-strips `s .. sCount - 1` sequentially over the task stream. -/
+def validateMultiStripLoop (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
+    (desc : MultiDagAneDesc) (radii : Array Nat) (inMap : StripInputMap)
+    (lastUse : ValueId → Nat) (hFull wFull hOut sCount totalTasks : Nat)
+    (s taskId : Nat) (tasks : List DecodedTask) : Except String Unit :=
+  if s >= sCount then
+    guardOk tasks.isEmpty
+      s!"multi-strip DAG validator (task {taskId}): trailing tasks after final strip"
+  else do
+    let (y0, y1) := stripOutBand hFull hOut s
+    guardOk (y0 < y1 && y1 <= hFull)
+      s!"multi-strip DAG validator: invalid output band [{y0}, {y1}) for strip {s}"
+    let (outIvs, inIvs) ← propagateMultiDagStripIntervals desc radii hFull y0 y1
+    guardOk (outIvs.size == desc.nodes.size && inIvs.size == desc.nodes.size)
+      s!"multi-strip DAG validator: interval length mismatch on strip {s}"
+    let ivPairs := outIvs.toList.zip inIvs.toList
+    let (nextTaskId, remTasks) ← validateMultiStripSteps hwx info out0 desc.outputs
+      inMap lastUse hFull wFull y0 y1 totalTasks taskId 0
+      desc.nodes.toList tasks ivPairs []
+    validateMultiStripLoop hwx info out0 desc radii inMap lastUse hFull wFull hOut sCount totalTasks
+      (s + 1) nextTaskId remTasks
+termination_by sCount - s
+
+/-- Validate that `(hwx, info)` implements the multi-output (`K ≥ 1`) spatially H-stripped
+    (`stripAxis = 2`, `stripCount > 1`) compilation of `aneIn`. Fails closed when `strict = true`. -/
+def validateMultiStripDagHwx (aneIn aneOut : AneProgram) (hwx : ByteArray) (info : HwxInfo)
+    (strict : Bool := false) : Except String Unit :=
+  match extractMultiDagAne? aneIn with
+  | none =>
+    if strict then
+      .error "multi-strip DAG validator (strict): AneProgram is outside the formally verified fp16 DAG subset"
+    else
+      .ok ()
+  | some desc => do
+    guardOk (aneOut.stripAxis == 2)
+      s!"multi-strip DAG validator: expected stripAxis=2, got {aneOut.stripAxis}"
+    let sCount := aneOut.stripCount
+    let hOut := aneOut.stripHeight
+    guardOk (sCount > 1)
+      s!"multi-strip DAG validator: expected stripCount > 1, got {sCount}"
+    guardOk (hOut >= 1)
+      s!"multi-strip DAG validator: expected stripHeight >= 1, got {hOut}"
+    guardOk (decide (desc.outputs.toList.map (·.id)).Nodup)
+      "multi-strip DAG validator: duplicate graph output ValueIds"
+    let out0Spec ← requireSome desc.outputs[0]? "multi-strip DAG validator: missing output 0"
+    let hFull := out0Spec.dims.h
+    let wFull := out0Spec.dims.w
+    guardOk (hFull > 1 && wFull >= 1)
+      s!"multi-strip DAG validator: invalid full spatial dims {hFull}x{wFull}"
+    for outSpec in desc.outputs do
+      guardOk (outSpec.dims.h == hFull && outSpec.dims.w == wFull)
+        s!"multi-strip DAG validator: output {outSpec.id} spatial dims {outSpec.dims.h}x{outSpec.dims.w} != {hFull}x{wFull}"
+    guardOk (sCount == ceilDiv hFull hOut)
+      s!"multi-strip DAG validator: stripCount {sCount} != ceilDiv {hFull} {hOut}"
+    let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
+    let tasks ← decodeTaskStream info.target text
+    guardOk (tasks.size >= 1) "multi-strip DAG validator: program has no tasks"
+    let ins := info.surfaces.filter (·.direction == .input)
+    let outs := info.surfaces.filter (·.direction == .output)
+    guardOk (ins.size == desc.inputs.size)
+      s!"multi-strip DAG validator: expected {desc.inputs.size} input surface(s), got {ins.size}"
+    guardOk (outs.size == 1)
+      s!"multi-strip DAG validator: expected 1 output surface, got {outs.size}"
+    guardOk (decide (ins.map (·.sect.addr)).toList.Nodup)
+      "multi-strip DAG validator: duplicate input surface VM address"
+    guardOk (decide (outs.map (·.sect.addr)).toList.Nodup)
+      "multi-strip DAG validator: duplicate output surface VM address"
+    let out0 ← requireSome outs[0]? "multi-strip DAG validator: missing output surface 0"
+    let totalPacked := packedOutTotalBytes desc.outputs
+    if desc.outputs.size == 1 then
+      guardOk (out0.span.toNat == totalPacked)
+        s!"multi-strip DAG validator: output surface span {out0.span.toNat} != expected {totalPacked}"
+    else
+      guardOk (out0.span.toNat >= totalPacked)
+        s!"multi-strip DAG validator: packed output surface span {out0.span.toNat} < required {totalPacked}"
+    let inMap ← initStripInputMap hFull wFull ins.toList desc.inputs.toList
+    let radii ← collectStripRadii hFull wFull desc.nodes
+    let lastUse := lastInStripUseOf desc.nodes.toList
+    validateMultiStripLoop hwx info out0 desc radii inMap lastUse hFull wFull hOut sCount tasks.size
+      0 0 tasks.toList
 
 end Vane.Backend.ValidateStripDag

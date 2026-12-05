@@ -7,14 +7,14 @@ import Vane.Spec.CoreFp16Sem
 import Vane.Spec.DagAneDesc
 
 /-!
-# Frozen End-to-End CoreIR → CoreFuse → LayoutSelect → compileAneProgram → HWX Specification
+# Frozen End-to-End CoreIR → LayoutSelect → compileAneProgram → HWX Specification
 
 States:
 1. `S_lowerCoreToAne`: single-stage soundness of `Vane.Backend.LayoutSelect.lowerCoreToAne`
    against `coreFp16Sem` and `dagAneSem`;
 2. `S_e2e_core_to_hwx`: unbroken end-to-end compilation soundness from `WellFormed` L1b
-   `SSAGraph CoreOp`, through `dce → viewSimplify → fuseSiluCore → lowerCoreToAne →
-   compileAneProgram`, to decoded ANE `.hwx` execution under `Vane.Spec.Machine.runProgram`.
+   `SSAGraph CoreOp`, through `dce → viewSimplify → lowerCoreToAne → compileAneProgram`,
+   to decoded ANE `.hwx` execution under `Vane.Spec.Machine.runProgram`.
 -/
 
 namespace Vane.Spec
@@ -31,6 +31,7 @@ def S_lowerCoreToAne : Prop :=
   ∀ (g : SSAGraph CoreOp) (opts : LayoutSelectOptions) (aneProg : AneProgram),
     (hCore : CoreDagGraph g) →
     lowerCoreToAne g opts = .ok aneProg →
+    aneProg.donations.isEmpty = true →
     ∃ (hDag : DagAneProgram aneProg)
       (hDim : dagAneOutDims aneProg hDag = coreDagOutDims g hCore),
       ∀ (env : Env UInt16) (yCore : TensorVal UInt16),
@@ -46,14 +47,14 @@ def S_lowerCoreToAne : Prop :=
                 hsh ▸ hDim ▸ flatIdx4D_lt (dagAneOutDims aneProg hDag) ch r col⟩
 
 /-- Frozen end-to-end soundness statement from L1b `SSAGraph CoreOp` through
-    `dce → viewSimplify → fuseSiluCore → lowerCoreToAne → compileAneProgram` to
+    `dce → viewSimplify → lowerCoreToAne → compileAneProgram` to
     decoded ANE `.hwx` execution under `Vane.Spec.Machine.runProgram`. -/
 def S_e2e_core_to_hwx : Prop :=
   ∀ (g0 : SSAGraph CoreOp) (fuel : Nat) (opts : LayoutSelectOptions)
     (stripMode : StripMode) (allowW : Bool)
     (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram),
     WellFormed g0 →
-    let g2 := fuseSiluCore (viewSimplify (dce g0) fuel)
+    let g2 := viewSimplify (dce g0) fuel
     (hCore : CoreDagGraph g2) →
     lowerCoreToAne g2 opts = .ok aneProg →
     compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm) →

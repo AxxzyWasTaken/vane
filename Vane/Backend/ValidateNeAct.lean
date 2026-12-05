@@ -70,6 +70,20 @@ def expectedPwlLut? : NeActOpDesc → Option Machine.PwlLut
     some { lo := 0xfc00, hi := v, outLo := 0xfc00, outHi := v,
            f0 := if f16Ord 0x0000 ≥ f16Ord v then v else 0x0000,
            ls := 0x3c00, rs := 0x3c00, mode := 0x0001 }
+  | .generalLut _ _ _ => none
+
+/-- Lift an exact `Machine.PwlLut` into its corresponding general 128-byte `Machine.LutTable`. -/
+def pwlToLutTable (p : Machine.PwlLut) : Machine.LutTable :=
+  { lo := p.lo, hi := p.hi, outLo := p.outLo, outHi := p.outHi,
+    ys := Array.replicate 33 p.f0,
+    ls := p.ls, li := 0x0000, rs := p.rs, ri := 0x0000,
+    k := 0x0040, mode := p.mode }
+
+/-- Expected decoded `(LutTable, preScale, inputShift?)` for any LUT-backed `NeActOpDesc`
+    (`none` for non-LUT ops `copy` and `relu`). -/
+def expectedLutConfig? : NeActOpDesc → Option (Machine.LutTable × UInt16 × Option UInt16)
+  | .generalLut tbl preScale shift? => some (tbl, preScale, shift?)
+  | op => (expectedPwlLut? op).map fun pwl => (pwlToLutTable pwl, 0x3c00, none)
 
 /-- Validate that `(hwx, info)` implements the single-node standalone NE activation `AneProgram`
     `prog`. Returns `.ok ()` without checking when `prog` is outside the modelled fragment. -/
@@ -104,24 +118,40 @@ def validateSingleNeActHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo
     let noShift ← decodeFieldChecked neActOpLayout neOpWord "noShift"
     let relu ← decodeFieldChecked neActOpLayout neOpWord "relu"
     let lut ← decodeFieldChecked neActOpLayout neOpWord "lut"
-    guardOk (noShift == 1)
-      s!"NE act validator: expected neOp noShift = 1, got {noShift}"
     let neScaleWord ← Machine.reg ws regNeScale "neScale"
     let scaleVal ← decodeFieldChecked neScaleLayout neScaleWord "val"
-    guardOk (scaleVal == fp16OneBits)
-      s!"NE act validator: expected neScale = 1.0 (0x3c00), got {toHex scaleVal.toNat}"
-    match expectedPwlLut? desc.op with
+    match expectedLutConfig? desc.op with
     | none =>
       let expRelu : UInt32 := match desc.op with | .relu => 1 | _ => 0
-      guardOk (lut == 0 && relu == expRelu)
-        s!"NE act validator: expected neOp (lut=0, relu={expRelu}), got (lut={lut}, relu={relu})"
+      guardOk (noShift == 1 && lut == 0 && relu == expRelu)
+        s!"NE act validator: expected neOp (noShift=1, lut=0, relu={expRelu}), got (noShift={noShift}, lut={lut}, relu={relu})"
+      guardOk (scaleVal == fp16OneBits)
+        s!"NE act validator: expected neScale = 1.0 (0x3c00), got {toHex scaleVal.toNat}"
       validateOneSrc info ws Machine.neActRegs desc.dims
-    | some expPwl =>
+    | some (expTbl, expPreScale, expShift?) =>
       guardOk (lut == 1 && relu == 0)
         s!"NE act validator: expected neOp (lut=1, relu=0), got (lut={lut}, relu={relu})"
-      let pwl ← Machine.decodeLutTable hwx info ws
-      guardOk (pwl == expPwl)
-        s!"NE act validator: decoded PWL LUT {repr pwl} != expected {repr expPwl}"
-      validateOneSrc info ws Machine.neActLutRegs desc.dims
+      guardOk (scaleVal.toUInt16 == expPreScale && Machine.neIsFiniteNorm expPreScale)
+        s!"NE act validator: expected neScale = {toHex expPreScale.toNat}, got {toHex scaleVal.toNat}"
+      let tbl ← Machine.decodeLutTable hwx info ws
+      guardOk (tbl == expTbl)
+        s!"NE act validator: decoded LUT {repr tbl} != expected {repr expTbl}"
+      match expShift? with
+      | none =>
+        guardOk (noShift == 1)
+          s!"NE act validator: expected neOp noShift = 1, got {noShift}"
+        validateOneSrc info ws Machine.neActLutRegs desc.dims
+      | some expShift =>
+        guardOk (noShift == 0)
+          s!"NE act validator: expected neOp noShift = 0, got {noShift}"
+        let shiftEnWord ← Machine.reg ws regNeActShiftEn "neActShiftEn"
+        let shiftEn ← decodeFieldChecked neActShiftEnLayout shiftEnWord "enable"
+        guardOk (shiftEn == 1)
+          s!"NE act validator: expected neActShiftEn enable = 1, got {shiftEn}"
+        let sbWord ← Machine.reg ws regScalarBias "scalarBias"
+        let sbVal ← decodeFieldChecked scalarBiasLayout sbWord "val"
+        guardOk (sbVal.toUInt16 == expShift && Machine.neIsFiniteNorm expShift)
+          s!"NE act validator: expected scalarBias = {toHex expShift.toNat}, got {toHex sbVal.toNat}"
+        validateOneSrc info ws Machine.neActLutShiftRegs desc.dims
 
 end Vane.Backend.ValidateNeAct

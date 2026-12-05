@@ -44,6 +44,7 @@ structure LayoutSelectOptions where
   allowViewOps : Bool := true
   outputNames : Array String := #[]
   donations : Array (Nat × Nat) := #[]
+  strictVerified : Bool := false
   deriving BEq, Inhabited
 
 /-- Compute right-aligned ONNX numpy-style broadcast shape of `a` and `b`. -/
@@ -713,7 +714,7 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
           let vp ← planReshape aSh stA
           let (pA, u1) := sanitizeName s!"{baseName}_packA" usedNames; usedNames := u1
           let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId pA pA
-            (.dmaView (dmaViewSpecFromPlan aSh vp) "reshape") #[aAVid] stA
+            (.dmaView (dmaViewSpecFromPlan aSh vp) "matmul_pack") #[aAVid] stA
           aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; effA := v
 
         let mut effB := bAVid
@@ -722,7 +723,7 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
           let vp ← planReshape bSh stB
           let (pB, u2) := sanitizeName s!"{baseName}_packB" usedNames; usedNames := u2
           let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId pB pB
-            (.dmaView (dmaViewSpecFromPlan bSh vp) "reshape") #[bAVid] stB
+            (.dmaView (dmaViewSpecFromPlan bSh vp) "matmul_pack") #[bAVid] stB
           aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; effB := v
 
         let stackedOut := matmulStackedShape heads m n
@@ -1385,9 +1386,10 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
   }
 
 /-- Finalize `lowerCoreToAne` by running the Option A CoreIR → AneProgram translation validator. -/
-def finalizeLowerCoreToAne (g : SSAGraph CoreOp) (prog : AneProgram) :
+def finalizeLowerCoreToAne (g : SSAGraph CoreOp) (prog : AneProgram)
+    (strict : Bool := false) :
     Except String AneProgram := do
-  Vane.Backend.ValidateCoreToAne.validateCoreToAne g prog
+  Vane.Backend.ValidateCoreToAne.validateCoreToAne g prog strict
   pure prog
 
 /-- Lower a validated rank-N `SSAGraph CoreOp` into a 4D `[1, C, H, W]` value-semantic
@@ -1395,6 +1397,6 @@ def finalizeLowerCoreToAne (g : SSAGraph CoreOp) (prog : AneProgram) :
 def lowerCoreToAne (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     Except String AneProgram := do
   let prog ← lowerCoreToAneRaw g opts
-  finalizeLowerCoreToAne g prog
+  finalizeLowerCoreToAne g prog opts.strictVerified
 
 end Vane.Backend.LayoutSelect

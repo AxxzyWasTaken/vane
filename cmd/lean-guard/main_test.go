@@ -594,6 +594,7 @@ func TestCmdPins(t *testing.T) {
 		graphSrc = "def g := 1\n"
 		valSrc   = "def v := 1\n"
 		semSrc   = "def s := 1\n"
+		lutSrc   = "def l := 1\n"
 		// sha256 of machine
 		machineSum = "530463222d5acc7f9c66822bf5c146ad431785d402afb85986cdd2f057642adc"
 	)
@@ -614,9 +615,11 @@ func TestCmdPins(t *testing.T) {
 	graphSum := sumOf(graphSrc)
 	valSum := sumOf(valSrc)
 	semSum := sumOf(semSrc)
+	lutSum := sumOf(lutSrc)
 	vocabPins := graphSum + "  Vane/IR/Graph.lean\n" +
 		semSum + "  Vane/IR/Semantics.lean\n" +
-		valSum + "  Vane/IR/Validate.lean\n"
+		valSum + "  Vane/IR/Validate.lean\n" +
+		lutSum + "  Vane/Lut.lean\n"
 	lean := "# pins\n\n" + machineSum + "  Vane/Spec/Machine.lean\n" + frozenSum + "  Vane/Spec/Frozen.lean\n" + vocabPins
 	good := lean + evidenceSum + "  Vane/Spec/EVIDENCE.md\n"
 	cases := []struct {
@@ -626,13 +629,15 @@ func TestCmdPins(t *testing.T) {
 		code   int
 		needle string
 	}{
-		{"all pinned", &good, nil, 0, "[PASS] spec-pins: 6 file(s) (Vane/Spec/ + semantic vocabulary) match spec-pins.sha256"},
+		{"all pinned", &good, nil, 0, "[PASS] spec-pins: 7 file(s) (Vane/Spec/ + semantic vocabulary) match spec-pins.sha256"},
 		{"changed file", &good, map[string]string{"Vane/Spec/Frozen.lean": frozen + "-- note\n"}, 1,
 			"[FAIL] spec-pins: Vane/Spec/Frozen.lean has SHA-256 " + editedSum + ", but spec-pins.sha256 pins " + frozenSum + "; a spec or semantic vocabulary change must update its pin in the same change"},
 		{"changed IR semantics file", &good, map[string]string{"Vane/IR/Semantics.lean": semSrc + "-- tampered\n"}, 1,
 			"[FAIL] spec-pins: Vane/IR/Semantics.lean has SHA-256 " + sumOf(semSrc+"-- tampered\n") + ", but spec-pins.sha256 pins " + semSum},
 		{"changed IR validate file", &good, map[string]string{"Vane/IR/Validate.lean": valSrc + "-- tampered\n"}, 1,
 			"[FAIL] spec-pins: Vane/IR/Validate.lean has SHA-256 " + sumOf(valSrc+"-- tampered\n") + ", but spec-pins.sha256 pins " + valSum},
+		{"changed Lut.lean file", &good, map[string]string{"Vane/Lut.lean": lutSrc + "-- tampered\n"}, 1,
+			"[FAIL] spec-pins: Vane/Lut.lean has SHA-256 " + sumOf(lutSrc+"-- tampered\n") + ", but spec-pins.sha256 pins " + lutSum},
 		{"unpinned IR vocabulary file", ptr("# pins\n\n" + machineSum + "  Vane/Spec/Machine.lean\n" + frozenSum + "  Vane/Spec/Frozen.lean\n" + evidenceSum + "  Vane/Spec/EVIDENCE.md\n"), nil, 1,
 			"[FAIL] spec-pins: Vane/IR/Graph.lean is not pinned in spec-pins.sha256"},
 		{"unpinned file", &good, map[string]string{"Vane/Spec/New.lean": "def z := 3\n"}, 1,
@@ -643,7 +648,7 @@ func TestCmdPins(t *testing.T) {
 			"[FAIL] spec-pins: spec-pins.sha256 pins Vane/Spec/Gone.lean, which does not exist"},
 		{"empty table", ptr(""), nil, 1, "Vane/Spec/Machine.lean is not pinned in spec-pins.sha256"},
 		{"missing table", nil, nil, 1, "spec-pins.sha256"},
-		{"malformed line", ptr(good + "deadbeef  Vane/Spec/Frozen.lean\n"), nil, 1, "spec-pins.sha256:9: expected"},
+		{"malformed line", ptr(good + "deadbeef  Vane/Spec/Frozen.lean\n"), nil, 1, "spec-pins.sha256:10: expected"},
 		{"uppercase hash", ptr(strings.ToUpper(machineSum) + "  Vane/Spec/Machine.lean\n"), nil, 1, "spec-pins.sha256:1: expected"},
 		{"single space", ptr(machineSum + " Vane/Spec/Machine.lean\n"), nil, 1, "spec-pins.sha256:1: expected"},
 		{"duplicate pin", ptr(good + frozenSum + "  Vane/Spec/Frozen.lean\n"), nil, 1, "Vane/Spec/Frozen.lean is pinned more than once"},
@@ -667,6 +672,7 @@ func TestCmdPins(t *testing.T) {
 		writeTempFile(t, root, "Vane/IR/Graph.lean", graphSrc)
 		writeTempFile(t, root, "Vane/IR/Validate.lean", valSrc)
 		writeTempFile(t, root, "Vane/IR/Semantics.lean", semSrc)
+		writeTempFile(t, root, "Vane/Lut.lean", lutSrc)
 		for rel, content := range tc.files {
 			writeTempFile(t, root, rel, content)
 		}
@@ -690,6 +696,7 @@ func TestCmdPins(t *testing.T) {
 	writeTempFile(t, missingVocabRoot, "Vane/Spec/EVIDENCE.md", ledger+rowA+rowB)
 	writeTempFile(t, missingVocabRoot, "Vane/IR/Graph.lean", graphSrc)
 	writeTempFile(t, missingVocabRoot, "Vane/IR/Validate.lean", valSrc)
+	writeTempFile(t, missingVocabRoot, "Vane/Lut.lean", lutSrc)
 	writeTempFile(t, missingVocabRoot, "spec-pins.sha256", good)
 	var mvOut, mvErr bytes.Buffer
 	if code := runCLI([]string{"pins", missingVocabRoot}, &mvOut, &mvErr); code != 1 || !strings.Contains(mvErr.String(), "required semantic vocabulary file Vane/IR/Semantics.lean is missing") {

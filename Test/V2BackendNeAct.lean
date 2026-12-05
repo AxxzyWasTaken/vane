@@ -312,29 +312,29 @@ def runV2BackendNeActTests (parallel : Bool := true) : IO (Array TestResult) := 
     runChecks parallel checks
   ))
 
-  -- 4. Positive: Out-of-scope LUTs (`silu`, `leaky_relu`, `hard_sigmoid`) & multi-node graph passthrough
-  tasks := tasks.push (fun () => checkOk "v2-neact positive: out-of-scope LUTs (silu, leaky_relu, hard_sigmoid) pass compileAneProgram & rejected as unsupported by Machine.runNeAct" (do
+  -- 4. Positive: General smooth/shifted LUTs (`silu`, `leaky_relu`, `hard_sigmoid`, `rsqrt(1e-3)`) & multi-node graph passthrough
+  tasks := tasks.push (fun () => checkOk "v2-neact positive: general smooth & shifted LUTs (silu, leaky_relu, hard_sigmoid, rsqrt(1e-3)) match neActAneSem byte-for-byte & multi-node passthrough" (do
     let d : TensorDims := { c := 3, h := 4, w := 5 }
-    let inBytes := bytesOfSurface (surfaceOf d (mkU16Tensor d 1))
     for (tag, spec) in #[("silu", NeActSpec.lut .silu), ("leaky_relu", NeActSpec.lut (.leakyRelu 0.01)),
-                          ("hard_sigmoid", NeActSpec.lut (.hardSigmoid 0.2 0.5))] do
+                          ("hard_sigmoid", NeActSpec.lut (.hardSigmoid 0.2 0.5)),
+                          ("rsqrt_shifted", NeActSpec.lut (.rsqrt 1e-3))] do
       let prog := mkNeActAne .h17 spec d
-      if SingleNeActAneProgram prog then
-        throw s!"{tag}: out-of-scope LUT must not satisfy SingleNeActAneProgram"
-      let (_, cm) ← compileAneProgram prog .off true
-      if cm.verifySummary.total != 1 then
-        throw s!"{tag}: expected total=1, got {cm.verifySummary.total}"
-      validateSingleNeActHwx prog cm.hwx cm.info
-      match Machine.runNeAct cm.hwx cm.info #[surfaceOf d (mkU16Tensor d 1)] with
-      | .ok _ => throw s!"{tag}: expected Machine.runNeAct to reject out-of-scope LUT"
-      | .error msg =>
-        if (msg.splitOn "unsupported").length <= 1 then
-          throw s!"{tag}: expected 'unsupported' error from Machine.runNeAct, got '{msg}'"
-      match Machine.runBytes cm.hwx #[inBytes] with
-      | .ok _ => throw s!"{tag}: expected Machine.runBytes to reject out-of-scope LUT"
-      | .error msg =>
-        if (msg.splitOn "unsupported").length <= 1 then
-          throw s!"{tag}: expected 'unsupported' error from Machine.runBytes, got '{msg}'"
+      checkNeActEndToEnd s!"general/{tag}" prog 7
+    -- Unsupported mode word in __KERN_0 is rejected by Machine.runNeAct & Machine.runBytes
+    let siluProg := mkNeActAne .h17 (.lut .silu) d
+    let (_, siluCm) ← compileAneProgram siluProg .off true
+    let (badModeHwx, badModeInfo) ← tamperLutWord siluCm 42 0x001f
+    let inBytes := bytesOfSurface (surfaceOf d (mkU16Tensor d 1))
+    match Machine.runNeAct badModeHwx badModeInfo #[surfaceOf d (mkU16Tensor d 1)] with
+    | .ok _ => throw "badMode: expected Machine.runNeAct to reject unsupported LUT mode"
+    | .error msg =>
+      if (msg.splitOn "unsupported").length <= 1 then
+        throw s!"badMode: expected 'unsupported' error from Machine.runNeAct, got '{msg}'"
+    match Machine.runBytes badModeHwx #[inBytes] with
+    | .ok _ => throw "badMode: expected Machine.runBytes to reject unsupported LUT mode"
+    | .error msg =>
+      if (msg.splitOn "unsupported").length <= 1 then
+        throw s!"badMode: expected 'unsupported' error from Machine.runBytes, got '{msg}'"
     -- Multi-node NE activation graph passes through validator as no-op
     let ty : TensorType := { shape := #[1, 2, 2, 4], dtype := .fp16 }
     let multiProg : AneProgram := {

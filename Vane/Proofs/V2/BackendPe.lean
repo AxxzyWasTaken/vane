@@ -604,20 +604,21 @@ private theorem finalizeAneCompile_sound
     (htot : cm.verifySummary.total = 1) :
     validateSinglePeHwx aneIn cm.hwx cm.info = .ok () := by
   unfold finalizeAneCompile at h
+  simp only [Bool.false_eq_true, ↓reduceIte] at h
   by_cases h1 : (c.verifySummary.total == 1) = true
   · simp only [h1, ↓reduceIte] at h
     obtain ⟨_, hVal, h⟩ := except_bind_ok h
     obtain ⟨_, _, h⟩ := except_bind_ok h
     split at h
-    · obtain ⟨_, _, hPure⟩ := except_bind_ok h; cases hPure; exact hVal
+    · split at h <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok h; cases hPure; exact hVal)
     · split at h
-      · obtain ⟨_, _, hPure⟩ := except_bind_ok h; cases hPure; exact hVal
+      · split at h <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok h; cases hPure; exact hVal)
       · cases h; exact hVal
   · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
     split at h
-    · obtain ⟨_, _, hPure⟩ := except_bind_ok h; cases hPure; simp [htot] at h1
+    · split at h <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok h; cases hPure; simp [htot] at h1)
     · split at h
-      · obtain ⟨_, _, hPure⟩ := except_bind_ok h; cases hPure; simp [htot] at h1
+      · split at h <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok h; cases hPure; simp [htot] at h1)
       · cases h; simp [htot] at h1
 
 /-- Every single-task `.ok (aneOut, cm)` returned by `compileAneProgram aneIn` has passed
@@ -645,6 +646,7 @@ theorem compileAneProgram_validated
     repeat
       first
         | exact finalizeAneCompile_sound h htot
+        | (cases h; exact finalizeAneCompile_sound ‹_› htot)
         | (obtain ⟨_, _, h⟩ := except_bind_ok h)
         | split at h
 

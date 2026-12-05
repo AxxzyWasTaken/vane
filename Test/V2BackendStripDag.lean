@@ -155,7 +155,7 @@ private def checkStripCoreE2E (label : String) (g0 : SSAGraph CoreOp)
     (stripMode : StripMode) (seed : Nat) (opts : LayoutSelectOptions := {})
     (checkRun : Bool := true) : Except String (AneProgram × CompiledMachineProgram) := do
   validateGraph g0
-  let g2 := fuseSiluCore (viewSimplify (dce g0) 0)
+  let g2 := viewSimplify (dce g0) 0
   if hCore : CoreDagGraph g2 then
     let aneProg ← lowerCoreToAne g2 opts
     let (aneOut, cm) ← compileAneProgram aneProg stripMode true

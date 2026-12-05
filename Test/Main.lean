@@ -20,6 +20,7 @@ import Test.V2BackendNeAct
 import Test.V2BackendDag
 import Test.V2BackendStripDag
 import Test.V2CoreToHwx
+import Test.V2StrictVerified
 import Test.ConvNM
 
 private def runAllTests (parallel : Bool := true) : IO (Array TestResult) :=
@@ -71,6 +72,7 @@ def main (args : List String) : IO UInt32 := do
     timedSuite "V2BackendDagTests.runV2BackendDagTests" (fun () => V2BackendDagTests.runV2BackendDagTests parallel),
     timedSuite "V2BackendStripDagTests.runV2BackendStripDagTests" (fun () => V2BackendStripDagTests.runV2BackendStripDagTests parallel),
     timedSuite "V2CoreToHwxTests.runV2CoreToHwxTests" (fun () => V2CoreToHwxTests.runV2CoreToHwxTests parallel),
+    timedSuite "V2StrictVerifiedTests.runV2StrictVerifiedTests" (fun () => V2StrictVerifiedTests.runV2StrictVerifiedTests parallel),
     timedSuite "ConvNMTests.runConvNMTests" (fun () => ConvNMTests.runConvNMTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
