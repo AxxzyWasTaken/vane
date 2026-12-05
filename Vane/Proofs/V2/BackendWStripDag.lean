@@ -1,6 +1,12 @@
-import Vane.Backend.ValidateWStripDag
-import Vane.Spec.CoreFp16Sem
+module
+
+public import Vane.Backend.ValidateWStripDag
+public import Vane.Spec.CoreFp16Sem
+public import Vane.Proofs.V2.BackendDag.Core
 import Vane.Proofs.V2.BackendDag
+import Vane.Proofs.V2.BackendNeAct
+
+public section
 
 /-!
 # Verified W/Sequence-Strip (`stripAxis == 3`) Multi-Output DAG Soundness Proof

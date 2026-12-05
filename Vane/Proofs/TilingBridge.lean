@@ -1,13 +1,12 @@
-import Vane.Binary
-import Vane.TaskStream
-import Vane.Alloc
-import Vane.Tiling
-import Vane.Verify
-import Vane.View
-import Vane.Matmul
-import Vane.Conv
-import Vane.Proofs.WordLayout
+module
+
+public import Vane.Matmul
+public import Vane.Conv
+import all Vane.Conv
 import Vane.Proofs.Alloc
+import Vane.Proofs.WordLayout
+
+public section
 
 namespace Vane.Proofs
 

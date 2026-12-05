@@ -1,13 +1,8 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Register
-import Vane.Verify
-import Vane.Pe
-import Vane.Ane.Types
-import Vane.Spec.Machine
-import Vane.Spec.PeAneDesc
+module
+
+public import Vane.Spec.PeAneDesc
+
+@[expose] public section
 
 /-!
 # Translation validator for single-task Planar Engine programs

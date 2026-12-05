@@ -1,15 +1,12 @@
-import Vane.Binary
-import Vane.TaskStream
-import Vane.Register
-import Vane.Tiling
-import Vane.Pe
-import Vane.Lut
-import Vane.Pool
-import Vane.Verify
-import Vane.View
-import Vane.Matmul
-import Vane.Conv
+module
+
+public import Vane.Pe
+public import Vane.Matmul
+import all Vane.Pe
+import all Vane.View
 import Vane.Proofs.WordLayout
+
+public section
 
 namespace Vane.Proofs
 
@@ -18,12 +15,9 @@ open Vane.TaskStream
 open Vane.Register
 open Vane.Tiling
 open Vane.Pe
-open Vane.Lut
-open Vane.Pool
 open Vane.Verify
 open Vane.View
 open Vane.Matmul
-open Vane.Conv
 
 -- ============================================================================
 -- 7. Milestone 4: Multi-task WordLayout round-trips & [DL] / header invariants

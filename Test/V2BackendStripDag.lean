@@ -1,21 +1,9 @@
-import Test.Harness
-import Vane.IR.Ops
-import Vane.IR.Graph
-import Vane.IR.Validate
-import Vane.IR.Semantics
-import Vane.IR.Passes.DCE
+module
+
+public import Test.Harness
 import Vane.IR.Passes.ViewSimplify
-import Vane.IR.Passes.CoreFuse
-import Vane.Ane.Types
-import Vane.Verify
 import Vane.Backend.LayoutSelect
-import Vane.Backend.ValidateDag
 import Vane.Backend.ValidateStripDag
-import Vane.Backend.SyncAndEmit
-import Vane.Spec.Machine
-import Vane.Spec.DagAneDesc
-import Vane.Spec.CoreFp16Sem
-import Vane.Spec.FrozenStripE2E
 
 open Vane.Binary
 open Vane.Float16
@@ -217,7 +205,7 @@ private def expectStripRejectedWith (label wantSubstr : String)
     else
       pure ()
 
-def runV2BackendStripDagTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runV2BackendStripDagTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Multi-channel (C=4 & C=8) StripMode.fixed PE + NE Act (relu & LUT) chains

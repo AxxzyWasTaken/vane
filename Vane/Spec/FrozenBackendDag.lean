@@ -1,5 +1,9 @@
-import Vane.Spec.DagAneDesc
-import Vane.Backend.SyncAndEmit
+module
+
+public import Vane.Backend.SyncAndEmit
+public import Vane.Spec.DagAneDesc
+
+@[expose] public section
 
 /-!
 # Frozen specification for multi-task PE + NE Act DAG compilation on C2 (`compileAneProgram`)

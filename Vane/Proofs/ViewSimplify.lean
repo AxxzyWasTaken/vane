@@ -1,11 +1,9 @@
-import Vane.IR.Ops
-import Vane.IR.Graph
-import Vane.IR.Validate
-import Vane.IR.Semantics
-import Vane.IR.Rewrite
-import Vane.IR.Passes.ViewSimplify
-import Vane.IR.Pipeline
+module
+
+public import Vane.IR.Passes.ViewSimplify
 import Vane.Proofs.CoreIR
+
+public section
 
 namespace Vane.Proofs
 

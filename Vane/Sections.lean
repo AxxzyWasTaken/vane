@@ -1,6 +1,8 @@
-import Vane.Binary
-import Vane.TaskStream
-import Vane.Hwx
+module
+
+public import Vane.Hwx
+
+public section
 
 namespace Vane.Sections
 

@@ -1,8 +1,10 @@
-import Vane.IR.Pipeline
-import Vane.Graph
-import Vane.View
-import Vane.Matmul
-import Vane.Frontend.Onnx
+module
+
+public import Vane.Graph
+import Vane.IR.Passes.Quantize
+import Vane.IR.Validate
+
+public section
 
 namespace Vane.IR.ToGraph
 
@@ -18,7 +20,6 @@ open Vane.Conv
 open Vane.View
 open Vane.Matmul
 open Vane.Graph
-open Vane.Frontend.Onnx
 open Vane.IR
 
 -- ============================================================================

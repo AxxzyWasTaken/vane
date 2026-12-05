@@ -1,11 +1,10 @@
-import Vane.IR.Ops
-import Vane.IR.Graph
-import Vane.IR.Validate
-import Vane.IR.Semantics
-import Vane.IR.Rewrite
-import Vane.IR.Passes.DCE
-import Vane.IR.Pipeline
+module
+
+public import Vane.IR.Rewrite
+public import Vane.IR.Passes.DCE
 import Vane.Proofs.WordLayout
+
+public section
 
 namespace Vane.Proofs
 

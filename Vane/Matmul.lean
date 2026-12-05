@@ -1,14 +1,9 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Sections
-import Vane.Register
-import Vane.Alloc
-import Vane.Tiling
-import Vane.Program
-import Vane.Verify
-import Vane.View
+module
+
+public import Vane.Float16
+public import Vane.View
+
+@[expose] public section
 
 namespace Vane.Matmul
 

@@ -1,8 +1,8 @@
-import Test.Harness
-import Vane.IR.Passes.DecomposeConv
-import Vane.Ane.Types
+module
+
+public import Test.Harness
 import Vane.Backend.LayoutSelect
-import Vane.Backend.SyncAndEmit
+import Vane.IR.Passes.DecomposeConv
 
 namespace ConvNMTests
 
@@ -108,7 +108,7 @@ private def tamperTask0AndVerify (hwx : ByteArray) (info : HwxInfo) (regAddr : N
 private def countCoreConvNodes (g : SSAGraph CoreOp) : Nat :=
   g.nodes.foldl (fun acc nd => match nd.op with | .conv .. => acc + 1 | _ => acc) 0
 
-def runConvNMTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runConvNMTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. phaseTapSlots invariants & equivalence to stride2TapSlots

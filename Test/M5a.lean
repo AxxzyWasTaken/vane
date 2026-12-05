@@ -1,4 +1,6 @@
-import Test.Harness
+module
+
+public import Test.Harness
 
 open Vane.Binary
 open Vane.Float16
@@ -39,7 +41,7 @@ private def mkDenoiseGraphSpec (target : Target) (h w : Nat) (stripMode : Vane.G
   ]
 }
 
-def runM5aTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runM5aTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Positive: all 4 asymmetric vertical 3x3 strip padding modes (dense + depthwise, H16 + H17)

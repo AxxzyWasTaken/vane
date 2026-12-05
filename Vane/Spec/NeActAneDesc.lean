@@ -1,7 +1,8 @@
-import Vane.Ane.Types
-import Vane.Lut
-import Vane.Spec.Machine
-import Vane.Spec.PeAneDesc
+module
+
+public import Vane.Spec.PeAneDesc
+
+@[expose] public section
 
 /-!
 # Shared single-node standalone NE activation `AneProgram` descriptor and semantics (spec-owned)

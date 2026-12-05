@@ -1,5 +1,10 @@
-import Vane.IR.Rewrite
-import Vane.IR.Passes.Quantize
+module
+
+public import Vane.IR.Passes.Quantize
+import Vane.IR.Semantics
+public import Vane.IR.Passes.DCE
+
+public section
 
 namespace Vane.IR
 

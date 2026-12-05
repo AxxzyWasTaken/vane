@@ -1,21 +1,12 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Register
-import Vane.Program
-import Vane.Tiling
-import Vane.Quant
-import Vane.Pe
-import Vane.Lut
-import Vane.Pool
-import Vane.Conv
-import Vane.View
-import Vane.Matmul
-import Vane.Verify
-import Vane.Ane.Types
-import Vane.Machine.Types
-import Vane.Backend.SyncAndEmit
+module
+
+public import Vane.Backend.SyncAndEmit
+import all Vane.Pe
+import all Vane.Pool
+import all Vane.View
+import all Vane.Backend.SyncAndEmit
+
+public section
 
 namespace Vane.Proofs.C3Emit
 

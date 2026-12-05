@@ -1,12 +1,8 @@
-import Test.Harness
+module
+
+public import Test.Harness
 import Vane.IR.Passes.DecomposeConv
-import Vane.Ane.Types
-import Vane.Machine.Types
-import Vane.Backend.LayoutSelect
-import Vane.Backend.ChannelSplit
-import Vane.Backend.Cascade
-import Vane.Backend.MemoryPlan
-import Vane.Backend.SyncAndEmit
+import Vane.IR.Semantics
 
 open Vane.Binary
 open Vane.Float16
@@ -46,7 +42,6 @@ open Vane.Quant
 open Vane.IR
 open Vane.Ane
 open Vane.Machine
-open Vane.Backend.MemoryPlan
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
@@ -413,7 +408,7 @@ private def buildKvCacheLlmDecoderModel : Except String (OnnxModel × SafeTensor
   let m ← parseOnnx (pbWrapModel 23 gb)
   pure (m, sf)
 
-def runC4Tests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runC4Tests (parallel : Bool := true) : IO (Array TestResult) := do
   -- Spawn shared KV-cache LLM decoder model build concurrently so it does not block other C4 tests.
   let llmFixture : Task (Except String (OnnxModel × SafeTensorsFile)) :=
     if parallel then Task.spawn (prio := .default) (fun () => buildKvCacheLlmDecoderModel)

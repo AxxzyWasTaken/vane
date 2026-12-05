@@ -1,12 +1,8 @@
-import Vane.Binary
-import Vane.TaskStream
-import Vane.Register
-import Vane.Tiling
-import Vane.Quant
-import Vane.Lut
-import Vane.Conv
-import Vane.View
-import Vane.Ane.Types
+module
+
+public import Vane.Ane.Types
+
+public section
 
 namespace Vane.Backend.ChannelSplit
 

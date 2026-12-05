@@ -1,7 +1,11 @@
-import Vane.Spec.FrozenBackendNeAct
-import Vane.Backend.ValidateNeAct
-import Vane.Backend.SyncAndEmit
+module
+
+public import Vane.Spec.FrozenBackendNeAct
+import all Vane.Backend.SyncAndEmit
 import Vane.Proofs.V2.BackendPe
+public import Vane.Backend.ValidateNeAct
+
+public section
 
 /-!
 # Verified Translation Validation soundness for C2 single-task standalone NE activation compilation

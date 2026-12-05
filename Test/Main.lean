@@ -1,6 +1,13 @@
-import Test.Harness
+module
+
 import Test.Core
 import Test.M3
+import Test.C1
+import Test.C2
+import Test.C3
+import Test.C4
+import Test.C5a
+import Test.ConvNM
 import Test.M4
 import Test.M5a
 import Test.M5b
@@ -8,20 +15,14 @@ import Test.M5c
 import Test.M5d
 import Test.M7b
 import Test.M8a
-import Test.C1
-import Test.C2
-import Test.C3
-import Test.C4
-import Test.C5a
-import Test.V2CoreFuse
 import Test.Matrix
-import Test.V2BackendPe
-import Test.V2BackendNeAct
 import Test.V2BackendDag
+import Test.V2BackendNeAct
+import Test.V2BackendPe
 import Test.V2BackendStripDag
+import Test.V2CoreFuse
 import Test.V2CoreToHwx
 import Test.V2StrictVerified
-import Test.ConvNM
 
 private def runAllTests (parallel : Bool := true) : IO (Array TestResult) :=
   runSuites parallel #[
@@ -29,7 +30,7 @@ private def runAllTests (parallel : Bool := true) : IO (Array TestResult) :=
     fun () => runM3Tests parallel
   ]
 
-def main (args : List String) : IO UInt32 := do
+public def main (args : List String) : IO UInt32 := do
   let mut parallel := true
   let mut timings := false
   for arg in args do

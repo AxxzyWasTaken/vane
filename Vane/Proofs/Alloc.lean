@@ -1,5 +1,9 @@
-import Vane.Alloc
-import Vane.Reach
+module
+
+public import Vane.Alloc
+public import Vane.Reach
+
+public section
 
 namespace Vane.Proofs
 

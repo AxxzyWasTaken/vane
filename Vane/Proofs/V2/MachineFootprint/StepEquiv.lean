@@ -1,4 +1,8 @@
-import Vane.Proofs.V2.MachineFootprint.Common
+module
+
+public import Vane.Proofs.V2.MachineFootprint.Common
+
+public section
 
 /-!
 # Sequential Machine-to-MicroOp Refinement

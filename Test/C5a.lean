@@ -1,6 +1,8 @@
-import Test.Harness
-import Vane.Ane.Types
+module
+
+public import Test.Harness
 import Vane.Backend.LayoutSelect
+import Vane.IR.Passes.CoreFuse
 
 open Vane.Float16
 
@@ -14,7 +16,7 @@ open Vane.IR
 open Vane.Ane
 open Vane.Backend.LayoutSelect
 
-def runC5aTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runC5aTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- Nit 1 regression: CoreFuse must NOT fold 4D [0,3,2,1] transpose into MatMul when heads > 1

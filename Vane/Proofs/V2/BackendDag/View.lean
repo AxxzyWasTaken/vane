@@ -1,4 +1,9 @@
-import Vane.Proofs.V2.BackendDag.Core
+module
+
+public import Vane.Proofs.V2.BackendDag.Core
+import all Vane.Backend.ValidateDag
+
+public section
 
 /-!
 # Soundness of Verified View Validators (`validateDagReshape`, `validateDagTranspose`, `validateDagMatmulTr`)
@@ -27,7 +32,6 @@ open Vane.Ane
 open Vane.Backend.ValidatePe
 open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
-open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine
 

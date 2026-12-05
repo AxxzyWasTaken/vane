@@ -1,6 +1,11 @@
-import Lean.Data.Json
+module
+
+import Lean.Data.Json.Parser
+import Lean.Data.Json.Printer
 import Vane.Binary
 import Vane.Float16
+
+public section
 
 namespace Vane.Frontend.SafeTensors
 

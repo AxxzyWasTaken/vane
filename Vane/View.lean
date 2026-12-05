@@ -1,12 +1,11 @@
-import Vane.Binary
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Sections
-import Vane.Register
-import Vane.Alloc
-import Vane.Tiling
-import Vane.Program
-import Vane.Verify
+module
+
+public import Vane.Alloc
+public import Vane.Tiling
+public import Vane.Program
+public import Vane.Verify
+
+public section
 
 namespace Vane.View
 

@@ -1,12 +1,13 @@
-import Vane.IR.Rewrite
-import Vane.IR.Passes.HighFuse
-import Vane.View
+module
+
+public import Vane.IR.Passes.HighFuse
+
+@[expose] public section
 
 namespace Vane.IR
 
 open Vane.Binary
 open Vane.Float16
-open Vane.View
 
 -- ============================================================================
 -- Pure ONNX / TensorIR Validation Helpers (Shared with Frontend & Formal Proofs)

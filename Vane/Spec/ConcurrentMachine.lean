@@ -1,5 +1,10 @@
-import Vane.Verify
-import Vane.Spec.FrozenCoreToHwx
+module
+
+public import Vane.Backend.LayoutSelect
+public import Vane.Backend.SyncAndEmit
+public import Vane.IR.Passes.ViewSimplify
+
+@[expose] public section
 
 /-!
 # Concurrent ANE Multi-Task Hardware Operational Semantics & Trace Equivalence Specification

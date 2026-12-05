@@ -1,5 +1,12 @@
-import Lean.Data.Json
-import Vane
+module
+
+import Lean.Data.Json.FromToJson.Basic
+import Vane.Conv1x1
+import Vane.Conv3x3
+import Vane.Frontend.Lower
+import Lean.Data.Json.Parser
+import Vane.IR.Passes.Quantize
+import Vane.Spec.Machine
 
 open Lean (Json)
 open Vane.Binary
@@ -3590,7 +3597,7 @@ private def cmdSimHwx (args : List String) : IO UInt32 := do
   IO.println s!"sim-hwx: out={out.size}B"
   return 0
 
-def main (args : List String) : IO UInt32 := do
+public def main (args : List String) : IO UInt32 := do
   match args with
   | "validate" :: rest => cmdValidate rest
   | "sections" :: rest => cmdSections rest

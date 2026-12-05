@@ -1,5 +1,11 @@
-import Vane.Spec.ConcurrentMachine
-import Vane.Proofs.Verify
+module
+
+public import Vane.Spec.ConcurrentMachine
+import all Vane.Verify
+import all Vane.Backend.SyncAndEmit
+public import Vane.Proofs.Verify
+
+public section
 
 /-!
 # Phase 4 Formalization: Concurrent ANE Multi-Task Synchronization & End-to-End Composition

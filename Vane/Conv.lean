@@ -1,15 +1,10 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Sections
-import Vane.Register
-import Vane.Tiling
-import Vane.Quant
-import Vane.Program
-import Vane.Verify
-import Vane.Lut
+module
+
+public import Vane.Quant
+public import Vane.Lut
 import Vane.View
+
+public section
 
 namespace Vane.Conv
 

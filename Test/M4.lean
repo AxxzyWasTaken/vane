@@ -1,4 +1,7 @@
-import Test.Harness
+module
+
+public import Test.Harness
+import Vane.Reach
 
 open Vane.Binary
 open Vane.Float16
@@ -21,7 +24,7 @@ open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
 
-def runM4Tests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runM4Tests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- =========================================================================

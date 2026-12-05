@@ -1,21 +1,8 @@
-import Test.Harness
-import Vane.IR.Ops
-import Vane.IR.Graph
-import Vane.IR.Validate
-import Vane.IR.Semantics
-import Vane.IR.Passes.DCE
-import Vane.IR.Passes.ViewSimplify
-import Vane.IR.Passes.CoreFuse
-import Vane.IR.Pipeline
+module
+
+public import Test.Harness
 import Vane.Backend.LayoutSelect
-import Vane.Backend.ValidateCoreToAne
-import Vane.Backend.SyncAndEmit
-import Vane.Spec.Machine
-import Vane.Spec.PeAneDesc
-import Vane.Spec.NeActAneDesc
-import Vane.Spec.DagAneDesc
-import Vane.Spec.CoreFp16Sem
-import Vane.Spec.FrozenCoreToHwx
+import Vane.IR.Pipeline
 
 open Vane.Binary
 open Vane.Float16
@@ -130,7 +117,7 @@ private def checkE2E (label : String) (g0 : SSAGraph CoreOp) (seed : Nat)
   else
     throw s!"{label}: post-pass graph g2 does not satisfy CoreDagGraph"
 
-def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Full L1b pipeline (dce + viewSimplify + fuseSiluCore + lowerCoreToAne + compileAneProgram)

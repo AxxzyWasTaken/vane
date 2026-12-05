@@ -1,5 +1,8 @@
-import Vane.Spec.Machine
-import Vane.Spec.ConcurrentMachine
+module
+
+public import Vane.Spec.ConcurrentMachine
+
+@[expose] public section
 
 /-!
 # Concrete 4-Micro-Op Machine Semantics & Concurrent Refinement Specification (Frozen)

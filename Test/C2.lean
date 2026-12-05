@@ -1,11 +1,9 @@
-import Test.Harness
-import Vane.Ane.Types
-import Vane.Machine.Types
+module
+
+public import Test.Harness
 import Vane.Backend.LayoutSelect
-import Vane.Backend.ChannelSplit
 import Vane.Backend.Cascade
 import Vane.Backend.MemoryPlan
-import Vane.Backend.SyncAndEmit
 
 open Vane.Binary
 open Vane.Float16
@@ -38,7 +36,6 @@ open Vane.IR
 open Vane.Ane
 open Vane.Machine
 open Vane.Backend.LayoutSelect
-open Vane.Backend.ChannelSplit
 open Vane.Backend.Cascade
 open Vane.Backend.MemoryPlan
 open Vane.Backend.SyncAndEmit
@@ -49,7 +46,7 @@ private def compileOnnxBytes (bytes : ByteArray) (opts : LowerOptions := {}) : E
 private def mkFp16Weights (n : Nat) (val : UInt16 := 0x3400) : ByteArray :=
   Vane.Graph.u16ArrayToBytes (Array.replicate n val)
 
-def runC2Tests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runC2Tests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Multi-output ONNX models (homogeneous & heterogeneous shapes) packed into single ABI v3 HWX output surface (H16 & H17)

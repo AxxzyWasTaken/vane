@@ -1,8 +1,9 @@
-import Vane.IR.Semantics
-import Vane.Spec.Machine
-import Vane.Spec.PeAneDesc
-import Vane.Spec.NeActAneDesc
-import Vane.Spec.DagAneDesc
+module
+
+public import Vane.IR.Semantics
+public import Vane.Spec.DagAneDesc
+
+@[expose] public section
 
 /-!
 # Hardware-Exact fp16 `OpSemantics CoreOp UInt16` and CoreIR DAG Descriptor (spec-owned)

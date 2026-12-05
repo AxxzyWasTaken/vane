@@ -1,4 +1,10 @@
-import Vane.Proofs.V2.MachineFootprint.Common
+module
+
+public import Vane.Proofs.V2.MachineFootprint.Common
+import all Vane.Verify
+import Vane.Proofs.Verify
+
+public section
 
 /-!
 # Concrete `FootprintRespecting` Instance

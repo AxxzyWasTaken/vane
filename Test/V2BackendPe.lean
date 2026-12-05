@@ -1,10 +1,7 @@
-import Test.Harness
-import Vane.Ane.Types
+module
+
+public import Test.Harness
 import Vane.Backend.ValidatePe
-import Vane.Backend.SyncAndEmit
-import Vane.Spec.Machine
-import Vane.Spec.PeAneDesc
-import Vane.Spec.FrozenBackendPe
 
 open Vane.Binary
 open Vane.Float16
@@ -136,7 +133,7 @@ private def expectRejected (label : String) (prog : AneProgram) (hwx : ByteArray
   | .ok () => throw s!"{label}: expected rejection, but validateSinglePeHwx returned .ok ()"
   | .error _ => pure ()
 
-def runV2BackendPeTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runV2BackendPeTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Positive: unary abs and square on H16 and H17 across multiple shapes and StripMode.auto

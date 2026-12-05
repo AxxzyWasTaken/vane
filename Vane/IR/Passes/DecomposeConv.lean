@@ -1,7 +1,10 @@
-import Vane.IR.Rewrite
-import Vane.IR.Passes.DCE
+module
+
 import Vane.IR.Passes.Quantize
-import Vane.Tiling
+public import Vane.IR.Graph
+import Vane.IR.Passes.DCE
+
+public section
 
 namespace Vane.IR
 

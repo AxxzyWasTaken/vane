@@ -1,14 +1,14 @@
-import Vane.Binary
-import Vane.TaskStream
-import Vane.Register
-import Vane.Tiling
-import Vane.Pe
-import Vane.Lut
-import Vane.Pool
-import Vane.Verify
-import Vane.Conv
-import Vane.Conv3x3
+module
+
+public import Vane.Lut
+public import Vane.Pool
+import all Vane.Lut
+import all Vane.Pe
+import all Vane.Pool
 import Vane.Proofs.WordLayout
+public import Vane.Tiling
+
+public section
 
 namespace Vane.Proofs
 
@@ -20,8 +20,6 @@ open Vane.Pe
 open Vane.Lut
 open Vane.Pool
 open Vane.Verify
-open Vane.Conv
-open Vane.Conv3x3
 
 -- ============================================================================
 -- 3. validateConvSafety soundness bounds

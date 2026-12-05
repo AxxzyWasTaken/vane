@@ -1,9 +1,9 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Register
-import Vane.Verify
+module
+
+public import Vane.Float16
+public import Vane.Verify
+
+@[expose] public section
 
 /-!
 # Core machine model (spec-owned, frozen)

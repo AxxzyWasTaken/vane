@@ -1,4 +1,6 @@
-import Test.Harness
+module
+
+public import Test.Harness
 
 open Vane.Binary
 open Vane.Float16
@@ -21,7 +23,7 @@ open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
 
-def runTargetMatrixTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runTargetMatrixTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   tasks := tasks.push (fun () => checkOk "matrix: Target.all is non-empty with distinct names and CPU subtypes" (do

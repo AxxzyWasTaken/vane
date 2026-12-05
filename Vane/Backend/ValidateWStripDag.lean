@@ -1,20 +1,9 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Register
-import Vane.Verify
-import Vane.Lut
-import Vane.Pe
-import Vane.Ane.Types
-import Vane.Spec.Machine
-import Vane.Spec.PeAneDesc
-import Vane.Spec.NeActAneDesc
-import Vane.Spec.DagAneDesc
-import Vane.Backend.Cascade
-import Vane.Backend.ValidatePe
-import Vane.Backend.ValidateNeAct
-import Vane.Backend.ValidateDag
+module
+
+public import Vane.Backend.Cascade
+public import Vane.Backend.ValidateDag
+
+@[expose] public section
 
 /-!
 # Translation validator for W/sequence-stripped (`stripAxis == 3`) multi-output DAG programs
@@ -51,7 +40,6 @@ open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Backend.Cascade
 open Vane.Backend.ValidatePe
-open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
 
 /-- Windowed `.chw` `MemRegion` reading columns `[w0, w0 + curW)` from an `H = 1` input surface. -/

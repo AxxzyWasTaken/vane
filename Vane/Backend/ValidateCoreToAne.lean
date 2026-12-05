@@ -1,6 +1,8 @@
-import Vane.Ane.Types
-import Vane.Spec.DagAneDesc
-import Vane.Spec.CoreFp16Sem
+module
+
+public import Vane.Spec.CoreFp16Sem
+
+@[expose] public section
 
 /-!
 # Option A Translation Validator for `CoreOp` → `AneProgram` Lowering

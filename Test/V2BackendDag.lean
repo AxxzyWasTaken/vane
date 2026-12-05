@@ -1,12 +1,7 @@
-import Test.Harness
-import Vane.Ane.Types
+module
+
+public import Test.Harness
 import Vane.Backend.ValidateDag
-import Vane.Backend.SyncAndEmit
-import Vane.Spec.Machine
-import Vane.Spec.PeAneDesc
-import Vane.Spec.NeActAneDesc
-import Vane.Spec.DagAneDesc
-import Vane.Spec.FrozenBackendDag
 
 open Vane.Binary
 open Vane.Float16
@@ -195,7 +190,7 @@ private def countStorageDomains (cm : CompiledMachineProgram) :
     | _ => pure ()
   pure (l2ResBases, scratchResBases)
 
-def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runV2BackendDagTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Positive: PE->PE, PE->NE Act (LUT at taskId > 0), NE Act->PE chains across H16 & H17

@@ -1,4 +1,9 @@
-import Vane.Proofs.V2.BackendDag.Core
+module
+
+public import Vane.Proofs.V2.BackendDag.Core
+import all Vane.Backend.ValidateDag
+
+public section
 
 /-!
 # Soundness of Verified NE MatMul Validators (`validateDagNeMatmulRaw`, `validateDagNeMatmulSingle`, `validateMatmulSlices`)
@@ -27,7 +32,6 @@ open Vane.Ane
 open Vane.Backend.ValidatePe
 open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
-open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine
 
@@ -1333,7 +1337,7 @@ theorem validateDagNeMatmulSingle_sound
 -- ============================================================================
 
 /-- Partition invariant for a list of matmul row-slices `(sliceOutId, m0, mi)` covering `[curM0, totalM)`. -/
-def MatmulSlicePartition (curM0 totalM : Nat) : List (ValueId × Nat × Nat) → Prop
+@[expose] def MatmulSlicePartition (curM0 totalM : Nat) : List (ValueId × Nat × Nat) → Prop
   | [] => curM0 = totalM
   | (_, m0, mi) :: rest =>
     m0 = curM0 ∧ 1 ≤ mi ∧ mi ≤ 16 ∧ curM0 + mi ≤ totalM ∧ MatmulSlicePartition (curM0 + mi) totalM rest

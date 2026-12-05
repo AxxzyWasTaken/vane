@@ -1,19 +1,20 @@
-import Vane.Proofs.WordLayout
-import Vane.Proofs.Binary
+module
+
+public import Vane.Proofs.Verify
+public import Vane.Proofs.C3Backend
+public import Vane.Proofs.C3MemoryPlan
+public import Vane.Proofs.C3Sync
+import all Vane.Verify
+import all Vane.View
+import all Vane.Backend.MemoryPlan
+import all Vane.Backend.SyncAndEmit
 import Vane.Proofs.Alloc
-import Vane.Proofs.Conv
-import Vane.Proofs.DmaView
-import Vane.Proofs.Layouts
-import Vane.Proofs.Verify
-import Vane.Proofs.TilingBridge
-import Vane.Proofs.Frontend
-import Vane.Proofs.Quant
-import Vane.Proofs.CoreIR
-import Vane.Proofs.ViewSimplify
-import Vane.Proofs.C3Backend
-import Vane.Proofs.C3MemoryPlan
-import Vane.Proofs.C3Sync
 import Vane.Proofs.C3Emit
+import Vane.Proofs.CoreIR
+import Vane.Proofs.Layouts
+import Vane.Proofs.Quant
+
+public section
 
 namespace Vane.Proofs
 
@@ -30,9 +31,6 @@ open Vane.Verify
 open Vane.View
 open Vane.Matmul
 open Vane.Conv
-open Vane.Conv3x3
-open Vane.Frontend.SafeTensors
-open Vane.Frontend.Lower
 open Vane.Quant
 open Vane.IR
 

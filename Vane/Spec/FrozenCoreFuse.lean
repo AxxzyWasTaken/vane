@@ -1,5 +1,8 @@
-import Vane.IR.Semantics
-import Vane.IR.Passes.CoreFuse
+module
+
+public import Vane.IR.Passes.CoreFuse
+
+@[expose] public section
 
 namespace Vane.Spec
 

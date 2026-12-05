@@ -1,8 +1,10 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Register
-import Vane.Tiling
+module
+
+public import Vane.Float16
+public import Vane.Register
+public import Vane.Tiling
+
+@[expose] public section
 
 namespace Vane.Quant
 

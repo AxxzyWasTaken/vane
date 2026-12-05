@@ -1,6 +1,9 @@
-import Vane.Ane.Types
-import Vane.Program
-import Vane.Spec.Machine
+module
+
+public import Vane.Ane.Types
+public import Vane.Spec.Machine
+
+@[expose] public section
 
 /-!
 # Shared single-node Planar Engine `AneProgram` descriptor and semantics (spec-owned)

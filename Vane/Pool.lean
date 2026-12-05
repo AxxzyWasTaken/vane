@@ -1,14 +1,12 @@
-import Vane.Binary
+module
+
+public import Vane.Alloc
+public import Vane.Pe
+public import Vane.Verify
 import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Sections
-import Vane.Register
-import Vane.Alloc
 import Vane.Tiling
-import Vane.Program
-import Vane.Verify
-import Vane.Pe
+
+public section
 
 namespace Vane.Pool
 

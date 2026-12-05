@@ -1,4 +1,9 @@
-import Vane.IR.Passes.DecomposeConv
+module
+
+public import Vane.IR.Passes.DecomposeConv
+import all Vane.IR.Passes.DecomposeConv
+
+public section
 
 namespace Vane.Proofs.C4Conv
 

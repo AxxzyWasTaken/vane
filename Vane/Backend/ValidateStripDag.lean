@@ -1,20 +1,10 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Register
-import Vane.Verify
-import Vane.Lut
-import Vane.Pe
-import Vane.Ane.Types
-import Vane.Spec.Machine
-import Vane.Spec.PeAneDesc
-import Vane.Spec.NeActAneDesc
-import Vane.Spec.DagAneDesc
-import Vane.Backend.Cascade
-import Vane.Backend.ValidatePe
-import Vane.Backend.ValidateNeAct
-import Vane.Backend.ValidateDag
+module
+
+public import Vane.Backend.Cascade
+public import Vane.Backend.ValidateDag
+public import Vane.Backend.ValidateNeAct
+
+@[expose] public section
 
 /-!
 # Translation validator for spatially H-stripped multi-task PE + NE Act + NE Conv DAG programs

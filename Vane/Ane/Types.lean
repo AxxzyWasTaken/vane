@@ -1,15 +1,9 @@
-import Vane.Binary
-import Vane.Float16
-import Vane.TaskStream
-import Vane.Tiling
-import Vane.Quant
-import Vane.Pe
-import Vane.Lut
-import Vane.Pool
-import Vane.Conv
-import Vane.View
-import Vane.Matmul
-import Vane.IR.Graph
+module
+
+public import Vane.IR.Graph
+public import Vane.View
+
+@[expose] public section
 
 namespace Vane.Ane
 
@@ -23,7 +17,6 @@ open Vane.Lut
 open Vane.Pool
 open Vane.Conv
 open Vane.View
-open Vane.Matmul
 open Vane.IR
 
 -- ============================================================================

@@ -1,12 +1,11 @@
-import Vane.Binary
+module
+
+public import Vane.Program
 import Vane.Float16
-import Vane.TaskStream
-import Vane.Hwx
-import Vane.Sections
-import Vane.Register
 import Vane.Tiling
-import Vane.Program
 import Vane.Verify
+
+public section
 
 namespace Vane.Lut
 
