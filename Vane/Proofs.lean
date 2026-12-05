@@ -18,3 +18,9 @@ import Vane.Proofs.C3Composition
 import Vane.Proofs.C4Conv
 import Vane.Proofs.V2.CoreFuse
 import Vane.Proofs.V2.BackendPe
+import Vane.Proofs.V2.BackendNeAct
+import Vane.Proofs.V2.BackendDag
+import Vane.Proofs.V2.CoreToHwx
+import Vane.Proofs.V2.ConcurrentSync
+import Vane.Proofs.V2.MachineFootprint
+import Vane.Proofs.V2.BackendStripDag

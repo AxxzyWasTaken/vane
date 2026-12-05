@@ -22,6 +22,9 @@ import Vane.Backend.ChannelSplit
 import Vane.Backend.Cascade
 import Vane.Backend.MemoryPlan
 import Vane.Backend.ValidatePe
+import Vane.Backend.ValidateNeAct
+import Vane.Backend.ValidateDag
+import Vane.Backend.ValidateStripDag
 
 namespace Vane.Backend.SyncAndEmit
 
@@ -197,11 +200,11 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
       let qFmt? : Option QuantFormat := match weight with | .quant q => some q.format | .fp16 _ => none
       let cKey : ConvKernCacheKey := {
         weightGroupId := wgId
-        kernelSize := cp.shape.kernelSize
+        kernelSize := if cp.shape.kh == cp.shape.kw then cp.shape.kh else cp.shape.kh * 64 + cp.shape.kw
         mode := cp.shape.effMode
         cin := cp.shape.cin
         cout := cp.shape.cout
-        stride := cp.shape.stride
+        stride := if cp.shape.sy == cp.shape.sx then cp.shape.sy else cp.shape.sy * 8 + cp.shape.sx
         act := act
         hasBias := bias.isSome
         quantFmt? := qFmt?
@@ -360,7 +363,7 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
         let (wOff, _, _, ext) := surfaceDmaWindow win outDims.c outDims.h outDims.w
         dramAccs := dramAccs.push { resource := .surface idx (surfNameAt allSurfs idx), lo := bOff + wOff, hi := bOff + wOff + ext, isWrite := true, port := .resDma }
 
-    | .neAct (.act actSpec) _ wgId, .neAct lp lutPayload? =>
+    | .neAct (.act _) _ wgId, .neAct lp lutPayload? =>
       let dims := shape4DToDims mt.outShape
       if let some payload := lutPayload? then
         let cachedLut? :=
@@ -378,7 +381,7 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
         kernBaseOff := lutOff
         dramAccs := dramAccs.push { resource := .kernel, lo := lutOff, hi := lutOff + lutTableBytes, isWrite := false, port := .lut }
       let stripW := lp.tiling.stripWidth
-      let effSrcStrip := if actSpec == .copy && n > 1 then max stripW 32 else stripW
+      let effSrcStrip := max stripW 32
       let row := 2 * min (alignUp dims.w 8) effSrcStrip
       let sz := lp.tiling.tileHeight * (dims.c * row)
       match src1St with
@@ -745,9 +748,16 @@ def syncDramPairSatisfied
     | none => true
   else if ti.engine == .ne && b.port == .src1Dma then
     let wantDepKind := syncDramWantDepKind pre ti i b
-    ti.sync.src1DepKind == wantDepKind && ti.sync.src1DepDist == 0 && hbEq k (i - 1)
+    let depOk :=
+      if b.resource == .scratch && a.isWrite && !b.isWrite then
+        ti.sync.src1DepKind == wantDepKind
+      else true
+    depOk &&
+      (hb k i ||
+        (ti.sync.src1DepKind == wantDepKind && ti.sync.src1DepDist == 0 &&
+         vSrc1DramReadsFromWrite fps[i - 1]! ti && hbEq k (i - 1)))
   else if ti.engine == .pe && b.port == .src2Dma then
-    vSrc2Kind fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i || vDramRawKind fps hbEq k i
+    vSrc2Kind fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i
   else if a.isWrite && !b.isWrite then
     hb k i || vDramRawKind fps hbEq k i
   else
@@ -757,24 +767,7 @@ def syncDramPairSatisfied
 def syncL2PairSatisfied
     (fps : Array VerifiedTaskFootprint) (hbTbl hblTbl : Array (Array Bool))
     (latestNe latestPe : Option Nat) (k i : Nat) (a b : VerifiedL2Access) : Bool :=
-  let ti := fps[i]!
-  let hbEq := fun x y => x == y || reachB hbTbl x y
-  let hbl := fun x y => reachB hblTbl x y
-  let hblEq := fun x y => x == y || hbl x y
-  let handoff2 : Bool :=
-    a.isWrite &&
-    ((b.role == .src1L2 && ti.sync.src1HandoffNe) || (b.role == .src2L2 && ti.sync.src2HandoffNe)) &&
-    match latestNe with | some j => hblEq k j | none => false
-  let handoff3 : Bool :=
-    a.isWrite && b.role == .src1L2 && ti.sync.src1HandoffPe &&
-    match latestPe with | some j => hblEq k j | none => false
-  if ti.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then
-    vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i || vSrc2Kind fps hbEq k i ||
-      (b.role == .src2L2 && handoff2)
-  else if b.role == .src1Stage && a.role == .resStage then
-    vSrc2Wait5 fps hbEq k i || vSrc2Wait22 ti hbEq latestPe k
-  else
-    hbl k i || handoff2 || handoff3
+  vL2PairOrdered fps hbTbl hblTbl latestNe latestPe k i a b
 
 /-- Pure predicate checked by `computeSynchronization` for a `BufferDonation` barrier. -/
 def syncDonationSatisfied (hbTbl : Array (Array Bool)) (d : BufferDonation) : Bool :=
@@ -858,6 +851,25 @@ def syncStep
   let hbEq := fun a b => a == b || reachB hbTbl a b
   let mut changed := false
 
+  -- Without `poPe` in `stepHB`, establishing `HB(k, target)` (or `hbEq k lp` for `src2WaitPe22`)
+  -- from an earlier PE task `k < latestPe(target)` requires chaining `0x4104 bit 22` across every
+  -- intermediate PE task `k < cur ≤ latestPe(target)` until `hbEq k cur` holds.
+  let cascadePeChain := fun (s0 : Array TaskSyncInfo) (k target : Nat) => Id.run do
+    let mut s := s0
+    let mut ch := false
+    let mut cur? := latestPeArr[target]!
+    for _ in [:n] do
+      match cur? with
+      | some cur =>
+        if k < cur && !hbEq k cur then
+          let (s', c) := syncSetSrc1Wait s[cur]! .pe
+          if c then s := s.set! cur s'; ch := true
+          cur? := latestPeArr[cur]!
+        else
+          break
+      | none => break
+    return (s, ch)
+
   for i in [1 : n] do
     let ti := fps[i]!
     let latestNe := latestNeArr[i]!
@@ -872,22 +884,45 @@ def syncStep
             if !syncDramPairSatisfied pre fps hbTbl latestPe k i a b then
               if b.port == .kernel then
                 if let some p := ti.extProducerTask then
-                  let (s', ch) := syncSetSrc1Wait syncs[p]! tk.engine
-                  if ch then syncs := syncs.set! p s'; changed := true
+                  if k < p then
+                    let (s', ch) := syncSetSrc1Wait syncs[p]! tk.engine
+                    if ch then syncs := syncs.set! p s'; changed := true
+                    if tk.engine == .pe then
+                      let (s2, ch2) := cascadePeChain syncs k p
+                      if ch2 then syncs := s2; changed := true
               else if ti.engine == .ne && b.port == .src1Dma then
                 let wantDepKind := syncDramWantDepKind pre ti i b
-                if syncs[i]!.src1DepKind != wantDepKind || syncs[i]!.src1DepDist != 0 then
-                  syncs := syncs.set! i { syncs[i]! with src1DepKind := wantDepKind, src1DepDist := 0 }; changed := true
-                if !hbEq k (i - 1) then
-                  let prev := i - 1
-                  let (s', ch) := syncSetSrc1Wait syncs[prev]! tk.engine
-                  if ch then syncs := syncs.set! prev s'; changed := true
+                if vSrc1DramReadsFromWrite fps[i - 1]! ti then
+                  if syncs[i]!.src1DepKind != wantDepKind || syncs[i]!.src1DepDist != 0 then
+                    syncs := syncs.set! i { syncs[i]! with src1DepKind := wantDepKind, src1DepDist := 0 }; changed := true
+                  if !hbEq k (i - 1) then
+                    let prev := i - 1
+                    let (s', ch) := syncSetSrc1Wait syncs[prev]! tk.engine
+                    if ch then syncs := syncs.set! prev s'; changed := true
+                    if tk.engine == .pe then
+                      let (s2, ch2) := cascadePeChain syncs k prev
+                      if ch2 then syncs := s2; changed := true
+                else
+                  if syncs[i]!.src1DepKind != wantDepKind then
+                    let dist := min 15 (i - k - 1)
+                    syncs := syncs.set! i { syncs[i]! with src1DepKind := wantDepKind, src1DepDist := dist }; changed := true
+                  let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
+                  if ch then syncs := syncs.set! i s'; changed := true
+                  if tk.engine == .pe then
+                    let (s2, ch2) := cascadePeChain syncs k i
+                    if ch2 then syncs := s2; changed := true
               else if ti.engine == .pe && b.port == .src2Dma then
                 let (s', ch) := syncSetSrc2Wait syncs[i]! tk.engine
                 if ch then syncs := syncs.set! i s'; changed := true
+                if tk.engine == .pe then
+                  let (s2, ch2) := cascadePeChain syncs k i
+                  if ch2 then syncs := s2; changed := true
               else
                 let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
                 if ch then syncs := syncs.set! i s'; changed := true
+                if tk.engine == .pe then
+                  let (s2, ch2) := cascadePeChain syncs k i
+                  if ch2 then syncs := s2; changed := true
 
       -- B. L2 conflicts (including cross-strip WAR/WAW when Vane.Alloc reuses rolling L2 slots!)
       for a in tk.l2Accesses do
@@ -897,16 +932,26 @@ def syncStep
               if ti.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then
                 let (s', ch) := syncSetSrc2Wait syncs[i]! tk.engine
                 if ch then syncs := syncs.set! i s'; changed := true
+                if tk.engine == .pe then
+                  let (s2, ch2) := cascadePeChain syncs k i
+                  if ch2 then syncs := s2; changed := true
               else
                 let (s', ch) := syncSetSrc1Wait syncs[i]! tk.engine
                 if ch then syncs := syncs.set! i s'; changed := true
+                if tk.engine == .pe then
+                  let (s2, ch2) := cascadePeChain syncs k i
+                  if ch2 then syncs := s2; changed := true
 
     -- C. Explicit happens-before edge for every active BufferDonation (`lastReadTask < firstWriteTask`)
     for d in donations do
       if d.firstWriteTask == i && d.lastReadTask < i then
         if !syncDonationSatisfied hbTbl d then
-          let (s', ch) := syncSetSrc1Wait syncs[i]! pre[d.lastReadTask]!.task.engine
+          let eng := pre[d.lastReadTask]!.task.engine
+          let (s', ch) := syncSetSrc1Wait syncs[i]! eng
           if ch then syncs := syncs.set! i s'; changed := true
+          if eng == .pe then
+            let (s2, ch2) := cascadePeChain syncs d.lastReadTask i
+            if ch2 then syncs := s2; changed := true
 
   return (syncs, changed)
 
@@ -1081,8 +1126,8 @@ private def emitNeConvTask
   let wHout ← encodeWord (dim16Layout "Hout") #[("val", ← natToU32Checked ho "Hout")]
   let coutU32 ← natToU32Checked sh.cout "Cout"
   let wConvCfg ← encodeWord convCfgLayout #[
-    ("kw", ← natToU32Checked sh.kernelSize "kw"), ("kh", ← natToU32Checked sh.kernelSize "kh"),
-    ("sx", ← natToU32Checked sh.stride "sx"), ("sy", ← natToU32Checked sh.stride "sy"),
+    ("kw", ← natToU32Checked sh.kw "kw"), ("kh", ← natToU32Checked sh.kh "kh"),
+    ("sx", ← natToU32Checked sh.sx "sx"), ("sy", ← natToU32Checked sh.sy "sy"),
     ("pl", ← natToU32Checked sh.padLeft "pl"), ("pt", ← natToU32Checked sh.padTop "pt"),
     ("hx", 1), ("vy", 1)
   ]
@@ -1104,7 +1149,7 @@ private def emitNeConvTask
       pure (b27, wCfg, wOp, wSc, sb?, pq.slots)
     | none =>
       let some packed := pt.packedKernel? | throw s!"internal error: missing packed kernel on '{pt.task.name}'"
-      let wide3x3 := computeWide3x3Conv target sh cp.tiling
+      let wide3x3 := false
       let hasLut := packed.lutPayload.isSome
       let neScaleVal : UInt32 := match packed.lutPayload with | some lp => lp.preScaleBits.toUInt32 | none => fp16OneBits
       let wCfg ← encodeWord (neCfgLayout target) #[("sparse", if sparse then 1 else 0)]
@@ -1311,7 +1356,7 @@ private def emitNeActTask
         { byteAddr := regSrc1RowStride, value := ← natToU32Checked (dims.c * l2Chs) "src1RowStride" }
       ]
     | st =>
-      let effSrcStrip := if actSpec == .copy && totalTasks > 1 then max stripW 32 else stripW
+      let effSrcStrip := max stripW 32
       let row := 2 * min (alignUp dims.w 8) effSrcStrip
       let u := dims.c * row
       let (slot, off, dmaRow, dmaPlane) := match st with
@@ -2001,12 +2046,20 @@ private def chooseAutoStripHeightExact
         if worseStreak >= 4 then break
   return best?.map fun (h, _, _) => h
 
-/-- Finalize `compileAneProgram` by running the single-task PE translation validator against
-    the caller's input program `aneIn` whenever the compiled artifact is a single-task HWX. -/
+/-- Finalize `compileAneProgram` by running the single-task PE / standalone NE activation
+    validators (`total == 1`), the unstripped multi-task DAG validator (`total == nodes.size`),
+    and the spatially H-stripped multi-task DAG validator (`stripAxis == 2`, `stripCount > 1`,
+    `total == stripCount * nodes.size`) against the caller's input program `aneIn`. -/
 def finalizeAneCompile (aneIn aneOut : AneProgram) (cm : CompiledMachineProgram) :
     Except String (AneProgram × CompiledMachineProgram) := do
   if cm.verifySummary.total == 1 then
     Vane.Backend.ValidatePe.validateSinglePeHwx aneIn cm.hwx cm.info
+    Vane.Backend.ValidateNeAct.validateSingleNeActHwx aneIn cm.hwx cm.info
+  if cm.verifySummary.total == aneIn.graph.nodes.size then
+    Vane.Backend.ValidateDag.validateDagHwx aneIn cm.hwx cm.info
+  else if aneOut.stripAxis == 2 && aneOut.stripCount > 1 &&
+          cm.verifySummary.total == aneOut.stripCount * aneIn.graph.nodes.size then
+    Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn aneOut cm.hwx cm.info
   pure (aneOut, cm)
 
 /-- Run the complete L2 → L3 → L4 backend pipeline:

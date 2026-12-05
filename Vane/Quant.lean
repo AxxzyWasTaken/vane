@@ -256,12 +256,12 @@ def validateQuantWeightSpec (q : QuantWeightSpec) (cout cin taps : Nat) : Except
     match q.format with
     | .int4 =>
       for i in [:q.codes.size] do
-        let c := q.codes.data[i]!.toNat
+        let c := (q.codes.get! i).toNat
         if c > 15 && c < 248 then
           throw s!"int4 code[{i}] byte {c} outside nibble/signed [-8, 7] range"
     | .uint4 =>
       for i in [:q.codes.size] do
-        let c := q.codes.data[i]!.toNat
+        let c := (q.codes.get! i).toNat
         if c > 15 then
           throw s!"uint4 code[{i}] = {c} exceeds range [0, 15]"
     | _ => pure ()
@@ -279,7 +279,7 @@ def validateQuantWeightSpec (q : QuantWeightSpec) (cout cin taps : Nat) : Except
       if !f16IsFinite h then
         throw s!"palette[{i}] ({toHex h.toNat}) is not a finite IEEE fp16 value"
     for i in [:q.codes.size] do
-      let c := q.codes.data[i]!.toNat
+      let c := (q.codes.get! i).toNat
       if c >= expEntries then
         throw s!"palette '{q.format.name}' code[{i}] = {c} >= table size {expEntries}"
   pure ()
@@ -493,7 +493,8 @@ def encodeQuantBlock
       let ci := rem / taps
       let o := o0 + k
       if o < cout then
-        codes.data.getD ((o * cin + ci) * taps + tp) 0
+        let codeIdx := (o * cin + ci) * taps + tp
+        if codeIdx < codes.size then codes.get! codeIdx else 0
       else
         0
   let packedCodes := packBitsLSB wWidth codeArr

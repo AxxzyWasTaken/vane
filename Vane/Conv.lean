@@ -83,6 +83,26 @@ structure CompiledConv where
 -- Stride-2 tap-slot order & zero-skipping sparse stream encoder / decoder
 -- ============================================================================
 
+/-- Generalized phase-grouped tap-slot list for any `(kh, kw, sx, sy)` with `(sx, sy) ∈ {1, 2} × {1, 2}`.
+    Total slots = `alignUp kh sy * alignUp kw sx`.
+    For `sx = 1, sy = 1`, yields exact row-major `0, 1, ..., kh * kw - 1`.
+    For `kh = 3, kw = 3, sx = 2, sy = 2`, matches `stride2TapSlots`. -/
+def phaseTapSlots (kh kw sx sy : Nat) : Array (Option Nat) := Id.run do
+  let rCnt := ceilDiv kh sy
+  let cCnt := ceilDiv kw sx
+  let mut out : Array (Option Nat) := Array.mkEmpty (sy * sx * rCnt * cCnt)
+  for p in [:sy] do
+    for q in [:sx] do
+      for r in [:rCnt] do
+        for c in [:cCnt] do
+          let ky := r * sy + p
+          let kx := c * sx + q
+          if ky < kh && kx < kw then
+            out := out.push (some (ky * kw + kx))
+          else
+            out := out.push none
+  return out
+
 /-- Flattened 16-entry stride-2 3x3 tap-slot list in hardware `(p, q, row, col)` phase order. -/
 def stride2TapSlots : Array (Option Nat) := #[
   some 0, some 2,
@@ -180,9 +200,10 @@ def decodeSparseStream (bs : ByteArray) (offset : Nat := 0) : Except String (Arr
 -- ============================================================================
 
 /-- Compute `neCommon` bit 27 (`wide3x3`): `true` iff 3x3, target supports wide3x3, `effMode == dense`,
-    `stride == 1`, and `maxBlockSlots <= 32768 * rep`. -/
+    `sx == 1 && sy == 1`, and `maxBlockSlots <= 32768 * rep`. -/
 def computeWide3x3Conv (target : Target) (sh : ConvSpec) (t : Tiling) : Bool :=
-  if sh.kernelSize != 3 || !target.profile.supportsWide3x3 || sh.effMode != .dense || sh.stride != 1 then
+  if sh.kh != 3 || sh.kw != 3 || !target.profile.supportsWide3x3 || sh.effMode != .dense ||
+     sh.sx != 1 || sh.sy != 1 then
     false
   else
     let rep := ((1 : Nat) <<< t.logNE) >>> t.f
@@ -266,6 +287,7 @@ def packConvKernelChunks
     throw s!"invalid chunk replication geometry: groups={groups}, rep={rep}"
 
   let sparse := sh.isSparse
+  let tapSlots := phaseTapSlots sh.kh sh.kw sh.sx sh.sy
   let mut slotChunks : Array (Nat × ByteArray) := Array.mkEmpty 16
   let mut totalKernelBytes : Nat := 0
 
@@ -277,7 +299,7 @@ def packConvKernelChunks
         | some lp => lp.bytes
         | none => ByteArray.empty
       if !sparse then
-        -- Dense uncompressed kernel encoding (1x1 or 3x3 stride-1)
+        -- Dense uncompressed kernel encoding (unified phase-grouped layout; row-major when sx=sy=1)
         for (o0, n) in blocks do
           if biasInKernel then
             match effBias? with
@@ -289,14 +311,20 @@ def packConvKernelChunks
             | none =>
               throw "internal error: biasInKernel set without bias bytes"
           for ci in [:cinW] do
-            for tp in [:taps] do
-              for k in [:n] do
-                let o := o0 + k
-                let wOff := 2 * ((o * cinW + ci) * taps + tp)
-                chunk := chunk.push (← readU8 weights wOff)
-                chunk := chunk.push (← readU8 weights (wOff + 1))
+            for tpOpt in tapSlots do
+              match tpOpt with
+              | some tp =>
+                for k in [:n] do
+                  let o := o0 + k
+                  let wOff := 2 * ((o * cinW + ci) * taps + tp)
+                  chunk := chunk.push (← readU8 weights wOff)
+                  chunk := chunk.push (← readU8 weights (wOff + 1))
+              | none =>
+                for _ in [:n] do
+                  chunk := chunk.push 0
+                  chunk := chunk.push 0
       else
-        -- Stride-2 zero-skipping sparse kernel encoding (3x3)
+        -- Stride-2 zero-skipping sparse kernel encoding (unified phase-grouped layout)
         for (o0, n) in blocks do
           if biasInKernel then
             match effBias? with
@@ -308,15 +336,15 @@ def packConvKernelChunks
             | none =>
               throw "internal error: biasInKernel set without bias bytes"
           let ev := alignUp n 2
-          let mut slotStream : Array (Option UInt16) := Array.mkEmpty (cinW * 16 * ev)
+          let mut slotStream : Array (Option UInt16) := Array.mkEmpty (cinW * tapSlots.size * ev)
           for ci in [:cinW] do
-            for tpOpt in stride2TapSlots do
+            for tpOpt in tapSlots do
               match tpOpt with
               | some tp =>
                 for l in [:ev] do
                   if l < n then
                     let o := o0 + l
-                    let wOff := 2 * ((o * cinW + ci) * 9 + tp)
+                    let wOff := 2 * ((o * cinW + ci) * taps + tp)
                     let w ← readU16LE weights wOff
                     slotStream := slotStream.push (some w)
                   else
@@ -328,7 +356,7 @@ def packConvKernelChunks
 
       chunk := padToAlign chunk dmaLineBytes
       if chunk.size > maxKernelChunkBytes then
-        throw s!"{sh.kernelSize}x{sh.kernelSize} kernel group {g} chunk size {chunk.size}B exceeds maximum {maxKernelChunkBytes}B (64 KiB)"
+        throw s!"{sh.kh}x{sh.kw} kernel group {g} chunk size {chunk.size}B exceeds maximum {maxKernelChunkBytes}B (64 KiB)"
 
       if target.profile.replicateKernelChunkSlots then
         for j in [:rep] do
@@ -393,8 +421,10 @@ def lowerConvTask
   let woU32 ← natToU32Checked wo "Wout"
   let hoU32 ← natToU32Checked ho "Hout"
   let coutU32 ← natToU32Checked shape.cout "Cout"
-  let kU32 ← natToU32Checked shape.kernelSize "kernelSize"
-  let sU32 ← natToU32Checked shape.stride "stride"
+  let kwU32 ← natToU32Checked shape.kw "kw"
+  let khU32 ← natToU32Checked shape.kh "kh"
+  let sxU32 ← natToU32Checked shape.sx "sx"
+  let syU32 ← natToU32Checked shape.sy "sy"
   let plU32 ← natToU32Checked shape.padLeft "padLeft"
   let ptU32 ← natToU32Checked shape.padTop "padTop"
   let thU32 ← natToU32Checked tiling.tileHeight "TH"
@@ -419,8 +449,8 @@ def lowerConvTask
   let wWout ← encodeWord (dim16Layout "Wout") #[("val", woU32)]
   let wHout ← encodeWord (dim16Layout "Hout") #[("val", hoU32)]
   let wConvCfg ← encodeWord convCfgLayout #[
-    ("kw", kU32), ("kh", kU32),
-    ("sx", sU32), ("sy", sU32),
+    ("kw", kwU32), ("kh", khU32),
+    ("sx", sxU32), ("sy", syU32),
     ("pl", plU32), ("pt", ptU32),
     ("hx", 1), ("vy", 1)
   ]
@@ -990,8 +1020,9 @@ def compileConv1x1Split
     if !isDirectConv target sh_i t_i then
       allDirect := false
 
-    -- Set bit 5 (waitNe5) whenever src1Stage [0, srcEnd) overlaps any earlier slice's resStage [rLo, rHi)
-    let haz := i > 0 && prevResRanges.any (fun (rLo, rHi) => rLo < srcEnd && 0 < rHi)
+    -- Set bit 5 (waitNe5) whenever src1Stage [0, srcEnd) or resStage [resLo, resHi) overlaps any earlier slice's resStage [rLo, rHi)
+    let haz := i > 0 && prevResRanges.any (fun (rLo, rHi) =>
+      (rLo < srcEnd && 0 < rHi) || (rLo < resHi && resLo < rHi))
     prevResRanges := prevResRanges.push (resLo, resHi)
 
     let outOff := c0 * outPlaneStride
@@ -1599,7 +1630,8 @@ def compileConv1x1Quant
     if !isDirectConv target sh_i t_i then
       allDirect := false
 
-    let haz := i > 0 && prevResRanges.any (fun (rLo, rHi) => rLo < srcEnd && 0 < rHi)
+    let haz := i > 0 && prevResRanges.any (fun (rLo, rHi) =>
+      (rLo < srcEnd && 0 < rHi) || (rLo < resHi && resLo < rHi))
     prevResRanges := prevResRanges.push (resLo, resHi)
 
     let outOff := c0 * outPlaneStride

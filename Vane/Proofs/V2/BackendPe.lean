@@ -257,7 +257,7 @@ private theorem checkExpectedPort_elim {s : ValidatedSurface} {p : Machine.Port}
 -- 3. Soundness of `validateOneSrc`, `validateTwoSrc`, and `validateSinglePeHwx`
 -- ============================================================================
 
-private theorem validateOneSrc_sound {α : Type}
+theorem validateOneSrc_sound {α : Type}
     (info : HwxInfo) (ws : Array DecodedWrite) (known : List Nat) (d : TensorDims)
     (hVal : validateOneSrc info ws known d = .ok ())
     (f : α → α) (x : Tensor α d) :
@@ -604,16 +604,21 @@ private theorem finalizeAneCompile_sound
     (htot : cm.verifySummary.total = 1) :
     validateSinglePeHwx aneIn cm.hwx cm.info = .ok () := by
   unfold finalizeAneCompile at h
-  split at h
-  · obtain ⟨_, hVal, hPure⟩ := except_bind_ok h
-    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPure
-    rcases hPure with ⟨rfl, rfl⟩
-    exact hVal
-  · next hne =>
-    dsimp only at h
-    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
-    rcases h with ⟨rfl, rfl⟩
-    simp [htot] at hne
+  by_cases h1 : (c.verifySummary.total == 1) = true
+  · simp only [h1, ↓reduceIte] at h
+    obtain ⟨_, hVal, h⟩ := except_bind_ok h
+    obtain ⟨_, _, h⟩ := except_bind_ok h
+    split at h
+    · obtain ⟨_, _, hPure⟩ := except_bind_ok h; cases hPure; exact hVal
+    · split at h
+      · obtain ⟨_, _, hPure⟩ := except_bind_ok h; cases hPure; exact hVal
+      · cases h; exact hVal
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
+    split at h
+    · obtain ⟨_, _, hPure⟩ := except_bind_ok h; cases hPure; simp [htot] at h1
+    · split at h
+      · obtain ⟨_, _, hPure⟩ := except_bind_ok h; cases hPure; simp [htot] at h1
+      · cases h; simp [htot] at h1
 
 /-- Every single-task `.ok (aneOut, cm)` returned by `compileAneProgram aneIn` has passed
     `validateSinglePeHwx` against the caller's input program `aneIn`. -/
