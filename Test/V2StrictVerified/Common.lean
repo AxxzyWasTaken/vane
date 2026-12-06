@@ -69,7 +69,11 @@ def mkTensor (d : TensorDims) (seed : Nat) : Tensor UInt16 d :=
     let idx := (ch.val * 37 + r.val * 13 + col.val * 5 + seed) % palette.size
     palette.getD idx 0x3c00
 
-def mkCoreEnv (g : SSAGraph CoreOp) (seed : Nat) : Except String (Env UInt16) := do
+def mkTensorNeNorm (d : TensorDims) (seed : Nat) : Tensor UInt16 d :=
+  fun ch r col => neNorm (mkTensor d seed ch r col)
+
+def mkCoreEnv (g : SSAGraph CoreOp) (seed : Nat) (normInputs : Bool := false) :
+    Except String (Env UInt16) := do
   let mut env : Env UInt16 := Env.empty
   for h : i in [:g.inputs.size] do
     let (vid, _, ty) := g.inputs[i]
@@ -77,7 +81,8 @@ def mkCoreEnv (g : SSAGraph CoreOp) (seed : Nat) : Except String (Env UInt16) :=
     | none =>
       throw s!"mkCoreEnv: input %{vid} does not have valid positive 2D/3D/4D shape {ty.shape.toList}"
     | some d =>
-      env := Env.set env vid (tensorToTensorValLogical ty.shape.toList d hsh (mkTensor d (seed + i * 17)))
+      let t := if normInputs then mkTensorNeNorm d (seed + i * 17) else mkTensor d (seed + i * 17)
+      env := Env.set env vid (tensorToTensorValLogical ty.shape.toList d hsh t)
   pure env
 
 /-- Materialize a `TensorVal CoreQuantScalar` closure into a flat array so deep graphs evaluate in
@@ -111,8 +116,8 @@ def evalGraphOutputsMemo (g : SSAGraph CoreOp) (env : Env UInt16) :
   let outsQ ← lookupAll curEnv g.outputs.toList
   unliftFp16Tensors? outsQ
 
-/-- Compile `g0` through the full strict-verified pipeline (`validateGraph → dce → viewSimplify →
-    lowerCoreToAne { strictVerified := true } → compileAneProgram ... true`)
+/-- Compile `g0` through the full verified pipeline (`validateGraph → dce → viewSimplify →
+    lowerCoreToAne → compileAneProgram`)
     and optionally cross-check `Machine.runProgram` + `Machine.runBytes` bit-for-bit against
     `evalGraphOutputsMemo` (and, on shallow tests where `checkUnmemo = true`, verify
     `evalGraphOutputsMemo == evalGraphOutputs coreFp16Sem`). -/
@@ -122,65 +127,69 @@ def checkStrictE2E (label : String) (g0 : SSAGraph CoreOp) (seed : Nat)
     Except String (AneProgram × AneProgram × CompiledMachineProgram) := do
   validateGraph g0
   let g2 := viewSimplify (dce g0) fuel
-  let aneProg ← lowerCoreToAne g2 { strictVerified := true }
-  let (aneOut, cm) ← compileAneProgram aneProg stripMode allowW true
+  let aneProg ← lowerCoreToAne g2 {}
+  let (aneOut, cm) ← compileAneProgram aneProg stripMode allowW
   if checkRun then
-    if hCore : CoreDagGraph g2 then
-      let env ← mkCoreEnv g0 seed
-      let some [yCore] := evalGraphOutputsMemo g0 env
-        | throw s!"{label}: evalGraphOutputsMemo g0 failed"
-      if checkUnmemo then
-        let some [yUnmemo] := evalCoreFp16Outputs g0 env
-          | throw s!"{label}: evalCoreFp16Outputs g0 failed"
-        if hShEq : yUnmemo.shape = yCore.shape then
-          for hIdx : i in [:shapeProd yCore.shape] do
-            let vMemo := yCore.data ⟨i, hIdx.upper⟩
-            let vOrig := yUnmemo.data ⟨i, hShEq ▸ hIdx.upper⟩
-            if vMemo != vOrig then
-              throw s!"{label}: evalGraphOutputsMemo mismatch vs evalGraphOutputs at flat idx {i}: memo={vMemo}, orig={vOrig}"
+    if hCore : MultiCoreDagGraph g2 then
+      let desc := multiCoreDagDesc g2 hCore
+      if hOuts1 : desc.outputs.size = 1 then
+        let env ← mkCoreEnv g0 seed desc.needsInputNeNorm
+        let some [yCore] := evalGraphOutputsMemo g0 env
+          | throw s!"{label}: evalGraphOutputsMemo g0 failed"
+        if checkUnmemo then
+          let some [yUnmemo] := evalCoreFp16Outputs g0 env
+            | throw s!"{label}: evalCoreFp16Outputs g0 failed"
+          if hShEq : yUnmemo.shape = yCore.shape then
+            for hIdx : i in [:shapeProd yCore.shape] do
+              let vMemo := yCore.data ⟨i, hIdx.upper⟩
+              let vOrig := yUnmemo.data ⟨i, hShEq ▸ hIdx.upper⟩
+              if vMemo != vOrig then
+                throw s!"{label}: evalGraphOutputsMemo mismatch vs evalGraphOutputs at flat idx {i}: memo={vMemo}, orig={vOrig}"
+          else
+            throw s!"{label}: evalGraphOutputsMemo shape {yCore.shape} != evalGraphOutputs shape {yUnmemo.shape}"
+        let some inSurfs := multiCoreInputSurfaces g2 hCore env
+          | throw s!"{label}: multiCoreInputSurfaces g2 failed"
+        let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
+        if outSurfs.size != 1 then
+          throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
+        let yHwx := outSurfs[0]!
+        let d := (desc.outputs[0]'(by omega)).dims
+        if hsh : yCore.shape = [1, d.c, d.h, d.w] then
+          for ch in [:d.c] do
+            for r in [:d.h] do
+              for col in [:d.w] do
+                if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
+                  let chF : Fin d.c := ⟨ch, hc.1⟩
+                  let rF : Fin d.h := ⟨r, hc.2.1⟩
+                  let colF : Fin d.w := ⟨col, hc.2.2⟩
+                  let got := elem d yHwx chF rF colF
+                  let want := yCore.data ⟨flatIdx4D d ch r col, hsh ▸ flatIdx4D_lt d chF rF colF⟩
+                  if got != some want then
+                    throw s!"{label}: runProgram mismatch at ({ch},{r},{col}): got={repr got}, want={repr (some want)}"
+          let inBytes := inSurfs.map bytesOfSurface
+          let outBytesArr ← Machine.runBytes cm.hwx inBytes
+          if outBytesArr.size != 1 then
+            throw s!"{label}: Machine.runBytes returned {outBytesArr.size} buffers, expected 1"
+          let wantBytes := bytesOfSurface (surfaceOf d (tensorValToTensor d yCore hsh))
+          if outBytesArr[0]! != wantBytes then
+            throw s!"{label}: Machine.runBytes mismatch vs coreFp16Sem"
         else
-          throw s!"{label}: evalGraphOutputsMemo shape {yCore.shape} != evalGraphOutputs shape {yUnmemo.shape}"
-      let some inSurfs := coreInputSurfaces g2 hCore env
-        | throw s!"{label}: coreInputSurfaces g2 failed"
-      let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs
-      if outSurfs.size != 1 then
-        throw s!"{label}: Machine.runProgram returned {outSurfs.size} surfaces, expected 1"
-      let yHwx := outSurfs[0]!
-      let d := coreDagOutDims g2 hCore
-      if hsh : yCore.shape = [1, d.c, d.h, d.w] then
-        for ch in [:d.c] do
-          for r in [:d.h] do
-            for col in [:d.w] do
-              if hc : ch < d.c ∧ r < d.h ∧ col < d.w then
-                let chF : Fin d.c := ⟨ch, hc.1⟩
-                let rF : Fin d.h := ⟨r, hc.2.1⟩
-                let colF : Fin d.w := ⟨col, hc.2.2⟩
-                let got := elem d yHwx chF rF colF
-                let want := yCore.data ⟨flatIdx4D d ch r col, hsh ▸ flatIdx4D_lt d chF rF colF⟩
-                if got != some want then
-                  throw s!"{label}: runProgram mismatch at ({ch},{r},{col}): got={repr got}, want={repr (some want)}"
-        let inBytes := inSurfs.map bytesOfSurface
-        let outBytesArr ← Machine.runBytes cm.hwx inBytes
-        if outBytesArr.size != 1 then
-          throw s!"{label}: Machine.runBytes returned {outBytesArr.size} buffers, expected 1"
-        let wantBytes := bytesOfSurface (surfaceOf d (tensorValToTensor d yCore hsh))
-        if outBytesArr[0]! != wantBytes then
-          throw s!"{label}: Machine.runBytes mismatch vs coreFp16Sem"
+          throw s!"{label}: yCore shape {yCore.shape} != [1, {d.c}, {d.h}, {d.w}]"
       else
-        throw s!"{label}: yCore shape {yCore.shape} != [1, {d.c}, {d.h}, {d.w}]"
+        throw s!"{label}: expected 1 output, got {desc.outputs.size}"
     else
-      throw s!"{label}: post-pass graph g2 failed CoreDagGraph despite strictVerified=true"
+      throw s!"{label}: post-pass graph g2 failed MultiCoreDagGraph"
   pure (aneProg, aneOut, cm)
 
 def expectStrictRejected (label : String) (g0 : SSAGraph CoreOp)
     (stripMode : StripMode := .off) (allowW : Bool := true)
     (donations : Array (Nat × Nat) := #[]) : Except String Unit := do
   let res : Except String Unit := do
-    let aneProg ← lowerCoreToAne g0 { strictVerified := true, donations := donations }
-    let _ ← compileAneProgram aneProg stripMode allowW true
+    let aneProg ← lowerCoreToAne g0 { donations := donations }
+    let _ ← compileAneProgram aneProg stripMode allowW
     pure ()
   match res with
-  | .ok () => throw s!"{label}: expected strictVerified=true rejection, but compilation succeeded"
+  | .ok () => throw s!"{label}: expected verified compilation rejection, but compilation succeeded"
   | .error _ => pure ()
 
 def expectErrorContains {α : Type} (label needle : String) (res : Except String α) :
@@ -197,7 +206,7 @@ def verifyMultiRunExact (label : String) (g0 g2 : SSAGraph CoreOp)
     (cm : CompiledMachineProgram) (donations : Array (Nat × Nat)) (seed : Nat)
     (checkConc : Bool := false) : Except String Unit := do
   if hCore : MultiCoreDagGraph g2 then
-    let env ← mkCoreEnv g0 seed
+    let env ← mkCoreEnv g0 seed (multiCoreDagDesc g2 hCore).needsInputNeNorm
     let some ysCore := evalGraphOutputsMemo g0 env
       | throw s!"{label}: evalGraphOutputsMemo g0 failed"
     let outs := multiCoreDagOuts g2 hCore
@@ -241,9 +250,9 @@ def verifyMultiRunExact (label : String) (g0 g2 : SSAGraph CoreOp)
     else
       throw s!"{label}: evalGraphOutputsMemo returned {ysCore.length} outputs, expected {outs.size}"
   else
-    throw s!"{label}: post-pass graph g2 failed MultiCoreDagGraph despite strictVerified=true"
+    throw s!"{label}: post-pass graph g2 failed MultiCoreDagGraph"
 
-/-- Compile multi-output / SOK / donated / stripped `g0` under `strictVerified = true` and verify
+/-- Compile multi-output / SOK / donated / stripped `g0` through the verified pipeline and verify
     bit-exact equivalence against `coreFp16Sem`. -/
 def checkStrictMultiE2E (label : String) (g0 : SSAGraph CoreOp) (seed : Nat)
     (stripMode : StripMode := .off) (allowW : Bool := true)
@@ -253,11 +262,10 @@ def checkStrictMultiE2E (label : String) (g0 : SSAGraph CoreOp) (seed : Nat)
   validateGraph g0
   let g2 := viewSimplify (dce g0) fuel
   let aneProg ← lowerCoreToAne g2 {
-    strictVerified := true
     donations := donations
     placement := placement
   }
-  let (aneOut, cm) ← compileAneProgram aneProg stripMode allowW true
+  let (aneOut, cm) ← compileAneProgram aneProg stripMode allowW
   if checkRun then
     verifyMultiRunExact label g0 g2 cm donations seed checkConc
   pure (aneProg, aneOut, cm)
@@ -269,12 +277,12 @@ def checkStrictWStripFixed (label : String) (g0 : SSAGraph CoreOp) (stripW seed 
     Except String (AneProgram × AneProgram × CompiledMachineProgram) := do
   validateGraph g0
   let g2 := viewSimplify (dce g0) 2
-  let aneProg ← lowerCoreToAne g2 { strictVerified := true }
+  let aneProg ← lowerCoreToAne g2 {}
   let aneSplit ← Vane.Backend.ChannelSplit.channelSplitPass aneProg
   let aneW ← Vane.Backend.Cascade.unrollWStripCascade aneSplit stripW
   let mp ← Vane.Backend.MemoryPlan.planMemory aneW
   let cm ← syncAndEmit mp
-  let (aneOut, cm) ← finalizeAneCompile aneProg aneW cm true
+  let (aneOut, cm) ← finalizeAneCompile aneProg aneW cm
   if aneOut.stripAxis != 3 || aneOut.stripCount <= 1 then
     throw s!"{label}: expected W-strip (axis=3, count>1), got axis={aneOut.stripAxis}, count={aneOut.stripCount}"
   if checkRun then
@@ -331,8 +339,8 @@ def checkStrictE2EWithEnv (label : String) (g0 : SSAGraph CoreOp) (env : Env UIn
     (fuel : Nat := 2) : Except String (AneProgram × AneProgram × CompiledMachineProgram) := do
   validateGraph g0
   let g2 := viewSimplify (dce g0) fuel
-  let aneProg ← lowerCoreToAne g2 { strictVerified := true }
-  let (aneOut, cm) ← compileAneProgram aneProg .off true true
+  let aneProg ← lowerCoreToAne g2 {}
+  let (aneOut, cm) ← compileAneProgram aneProg .off true
   if hCore : CoreDagGraph g2 then
     let some [yCore] := evalCoreFp16Outputs g0 env
       | throw s!"{label}: evalCoreFp16Outputs g0 failed"
@@ -365,7 +373,7 @@ def checkStrictE2EWithEnv (label : String) (g0 : SSAGraph CoreOp) (env : Env UIn
     else
       throw s!"{label}: yCore shape {yCore.shape} != [1, {d.c}, {d.h}, {d.w}]"
   else
-    throw s!"{label}: post-pass graph g2 failed CoreDagGraph despite strictVerified=true"
+    throw s!"{label}: post-pass graph g2 failed CoreDagGraph"
   pure (aneProg, aneOut, cm)
 
 

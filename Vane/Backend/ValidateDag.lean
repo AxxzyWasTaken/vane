@@ -81,14 +81,15 @@ def outputSurfRegionAt (s : ValidatedSurface) (d : TensorDims) (byteOff : Nat) :
 }
 
 /-- Build the initial `LiveLocMap` from validated HWX input surfaces and `desc.inputs`, verifying
-    exact surface spans along the way (`isNormed = false` for raw graph inputs). -/
-def initDagLoc : List ValidatedSurface → List DagAneInput → Except String LiveLocMap
+    exact surface spans along the way (`isNormed = inputsNormed` for raw graph inputs). -/
+def initDagLoc (inputsNormed : Bool := false) :
+    List ValidatedSurface → List DagAneInput → Except String LiveLocMap
   | [], [] => .ok []
   | s :: ss, inp :: inps => do
     guardOk (s.span.toNat == surfSpan inp.dims)
       s!"DAG validator: input surface '{s.shortName}' span {s.span.toNat} != expected {surfSpan inp.dims}"
-    let rest ← initDagLoc ss inps
-    pure ((inp.id, inputSurfRegion s inp.dims, inp.dims, false) :: rest)
+    let rest ← initDagLoc inputsNormed ss inps
+    pure ((inp.id, inputSurfRegion s inp.dims, inp.dims, inputsNormed) :: rest)
   | _, _ => .error "DAG validator: input surface count mismatch"
 
 /-- Last task index that reads `v`, or `totalTasks` if `v == outId`. Used to prune dead bindings
@@ -2102,7 +2103,7 @@ def validateDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
     guardOk (decide (outs.map (·.sect.addr)).toList.Nodup)
       "DAG validator: duplicate output surface VM address"
     let out0 ← requireSome outs[0]? "DAG validator: missing output surface 0"
-    let loc0 ← initDagLoc ins.toList desc.inputs.toList
+    let loc0 ← initDagLoc false ins.toList desc.inputs.toList
     let lastUse := lastUseOf desc.nodes.toList desc.outId desc.nodes.size
     let locFinal ← validateDagSteps hwx info out0 tasks.size lastUse 0 0
       desc.nodes.toList tasks.toList loc0
@@ -2207,7 +2208,7 @@ def validateMultiDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
     else
       guardOk (out0.span.toNat >= totalPacked)
         s!"multi-DAG validator: packed output surface span {out0.span.toNat} < required {totalPacked}"
-    let loc0 ← initDagLoc ins.toList desc.inputs.toList
+    let loc0 ← initDagLoc desc.needsInputNeNorm ins.toList desc.inputs.toList
     let lastUse := lastUseOfMulti desc.nodes.toList desc.outputs desc.nodes.size
     validateDagStepsWithCont hwx info out0 tasks.size lastUse
       (fun tid remTasks locF =>

@@ -40,7 +40,7 @@ theorem e2e_core_to_hwx_concurrent_sound : S_e2e_core_to_hwx_concurrent := by
   refine ⟨?_, ?_⟩
   · exact e2e_core_to_hwx_sound g0 fuel opts stripMode allowW aneProg aneOut cm hwf0 hCore hLower hComp hTot
   · obtain ⟨summary, fps, hFp, hSz, hExt, _, hHaz⟩ :=
-      compileAneProgram_verifyFootprints aneProg stripMode allowW aneOut cm false hComp
+      compileAneProgram_verifyFootprints aneProg stripMode allowW aneOut cm hComp
     have hNoStale : NoStaleScratchRead fps :=
       (concurrent_race_free fps hHaz hExt [] initConcState (ConcTrace.nil initConcState)).2.2
     refine ⟨summary, fps, hFp, hSz, hNoStale, ?_, ?_⟩

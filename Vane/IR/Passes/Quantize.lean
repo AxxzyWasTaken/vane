@@ -100,7 +100,7 @@ private def roundClampInt (x : Float) (lo hi : Int) : Int :=
   if rounded < lo then lo else if rounded > hi then hi else rounded
 
 /-- Per-channel symmetric signed `int8` post-training quantizer (`[-127, 127]`, zero-point free). -/
-def quantizeWeightsInt8 (vals : Array Float) (cout inner : Nat) (strictVerified : Bool := false) :
+def quantizeWeightsInt8 (vals : Array Float) (cout inner : Nat) :
     Except String QuantWeightSpec := do
   if cout == 0 || inner == 0 then
     throw s!"quantize int8: invalid dims cout={cout}, inner={inner}"
@@ -134,18 +134,14 @@ def quantizeWeightsInt8 (vals : Array Float) (cout inner : Nat) (strictVerified 
     zeroPoints := none
     palette := #[]
   }
-  let spec :=
-    if strictVerified then
-      match spec.materializeExactScales with
-      | .ok mat => mat
-      | .error _ => spec
-    else
-      spec
+  let spec := match spec.materializeExactScales with
+    | .ok mat => mat
+    | .error _ => spec
   validateQuantWeightSpec spec cout inner 1
   pure spec
 
 /-- Per-channel symmetric signed `int4` post-training quantizer (`[-7, 7]`, low nibble `0..15`). -/
-def quantizeWeightsInt4 (vals : Array Float) (cout inner : Nat) (strictVerified : Bool := false) :
+def quantizeWeightsInt4 (vals : Array Float) (cout inner : Nat) :
     Except String QuantWeightSpec := do
   if cout == 0 || inner == 0 then
     throw s!"quantize int4: invalid dims cout={cout}, inner={inner}"
@@ -179,13 +175,9 @@ def quantizeWeightsInt4 (vals : Array Float) (cout inner : Nat) (strictVerified 
     zeroPoints := none
     palette := #[]
   }
-  let spec :=
-    if strictVerified then
-      match spec.materializeExactScales with
-      | .ok mat => mat
-      | .error _ => spec
-    else
-      spec
+  let spec := match spec.materializeExactScales with
+    | .ok mat => mat
+    | .error _ => spec
   validateQuantWeightSpec spec cout inner 1
   pure spec
 
@@ -280,12 +272,11 @@ def parsePTQFormat? (s : String) : Option QuantFormat :=
   | _ => none
 
 /-- Dispatch PTQ weight quantization for supported formats (`int8`, `int4`, `pal4`, `pal2`, etc.). -/
-def quantizeWeights (fmt : QuantFormat) (vals : Array Float) (cout inner : Nat)
-    (strictVerified : Bool := false) :
+def quantizeWeights (fmt : QuantFormat) (vals : Array Float) (cout inner : Nat) :
     Except String QuantWeightSpec :=
   match fmt with
-  | .int8 => quantizeWeightsInt8 vals cout inner strictVerified
-  | .int4 => quantizeWeightsInt4 vals cout inner strictVerified
+  | .int8 => quantizeWeightsInt8 vals cout inner
+  | .int4 => quantizeWeightsInt4 vals cout inner
   | .pal bits => quantizeWeightsPalette bits vals cout inner
   | other => throw s!"PTQ quantization format '{other.name}' is not supported (expected int8, int4, pal4, or pal2)"
 
@@ -314,8 +305,7 @@ def isQuantCapableConvWithAct (fmt : QuantFormat) : CoreOp → Bool
        weights of every dense stride-1 `conv` into `dequantize(const (.quant spec))` using `Vane.Quant`,
        keeping `.none`, `.relu`, and `quantFormatSupportsLut fmt`-supported `.lut` epilogues fused
        and splitting unsupported `.lut` epilogues onto a separate `CoreOp.lut` node. -/
-def quantizePass (g : SSAGraph CoreOp) (ptqFormat? : Option QuantFormat)
-    (strictVerified : Bool := false) :
+def quantizePass (g : SSAGraph CoreOp) (ptqFormat? : Option QuantFormat) :
     Except String (SSAGraph CoreOp × Nat) := do
   -- Index constant and dequantize producers by ValueId
   let mut constMap : Array (ValueId × TensorType × ConstPayload) := #[]
@@ -385,7 +375,7 @@ def quantizePass (g : SSAGraph CoreOp) (ptqFormat? : Option QuantFormat)
                 let cout := wTy.shape[0]!
                 let cin := wTy.shape[1]!
                 let inner := cin * kh * kw
-                let qSpec ← quantizeWeights fmt wF64 cout inner strictVerified
+                let qSpec ← quantizeWeights fmt wF64 cout inner
                 let qId := nextId
                 let dqId := nextId + 1
                 nextId := nextId + 2

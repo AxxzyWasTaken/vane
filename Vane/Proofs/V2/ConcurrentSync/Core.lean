@@ -1735,59 +1735,36 @@ private theorem syncAndEmit_verified (mp : Vane.Machine.MachineProgram) (cm : Co
     · cases h; exact hVer
 
 private theorem finalizeAneCompile_cm_eq
-    {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram} {strict : Bool}
-    (h : finalizeAneCompile aneIn a c strict = .ok (aneOut, cm)) : cm = c := by
+    {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
+    (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm)) : cm = c := by
   unfold finalizeAneCompile at h
   have hTail : ∀ (k : Except String (AneProgram × CompiledMachineProgram)),
       (do
-        if strict then
-          validateDonationsHwx aneIn c
-          Vane.Backend.ValidateDag.validateScratchDepDistFresh c.hwx c.info
-          Vane.Backend.ValidateDag.validateNeMatmulKeepLive c.hwx c.info
-          if a.stripCount == 1 then
-            Vane.Backend.ValidateDag.validateMultiDagHwx aneIn c.hwx c.info true
-          else if a.stripAxis == 2 && a.stripCount > 1 then
-            Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn a c.hwx c.info true
-          else if a.stripAxis == 3 && a.stripCount > 1 then
-            Vane.Backend.ValidateWStripDag.validateWStripDagHwx aneIn a c.hwx c.info true
-          else
-            throw s!"strict-verified: unsupported strip/task configuration (stripAxis={a.stripAxis}, stripCount={a.stripCount}, total={c.verifySummary.total}, nodes={aneIn.graph.nodes.size})"
+        validateDonationsHwx aneIn c
+        Vane.Backend.ValidateDag.validateScratchDepDistFresh c.hwx c.info
+        Vane.Backend.ValidateDag.validateNeMatmulKeepLive c.hwx c.info
+        if a.stripCount == 1 then
+          Vane.Backend.ValidateDag.validateMultiDagHwx aneIn c.hwx c.info true
+        else if a.stripAxis == 2 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size then
+          Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn a c.hwx c.info true
+        else if a.stripAxis == 3 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size then
+          Vane.Backend.ValidateWStripDag.validateWStripDagHwx aneIn a c.hwx c.info true
         else
-          if c.verifySummary.total == aneIn.graph.nodes.size then
-            if aneIn.donations.isEmpty then
-              Vane.Backend.ValidateDag.validateDagHwx aneIn c.hwx c.info false
-            else
-              Vane.Backend.ValidateDag.validateMultiDagHwx aneIn c.hwx c.info false
-          else if a.stripAxis == 2 && a.stripCount > 1 &&
-                  c.verifySummary.total == a.stripCount * aneIn.graph.nodes.size then
-            if aneIn.donations.isEmpty then
-              Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn a c.hwx c.info false
-            else
-              Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn a c.hwx c.info false
+          throw s!"verified compile: unsupported strip/task configuration (stripAxis={a.stripAxis}, stripCount={a.stripCount}, total={c.verifySummary.total}, nodes={aneIn.graph.nodes.size})"
         pure (a, c)) = k →
       k = .ok (aneOut, cm) → cm = c := by
     intro _ hEq hOk
     rw [← hEq] at hOk
-    cases strict with
-    | true =>
-      simp only [↓reduceIte] at hOk
-      obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
-      obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
-      obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
-      split at hOk
+    obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
+    obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
+    obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
+    split at hOk
+    · obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl
+    · split at hOk
       · obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl
       · split at hOk
         · obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl
-        · split at hOk
-          · obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl
-          · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hOk
-    | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte] at hOk
-      split at hOk
-      · split at hOk <;> (obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl)
-      · split at hOk
-        · split at hOk <;> (obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl)
-        · cases hOk; rfl
+        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hOk
   by_cases h1 : (c.verifySummary.total == 1) = true
   · simp only [h1, ↓reduceIte] at h
     obtain ⟨_, _, h⟩ := except_bind_ok_cs h
@@ -1820,8 +1797,7 @@ private theorem forIn_range_inv {β : Type} (P : β → Prop)
 private theorem compileAneProgram_verified
     (aneProg : AneProgram) (stripMode : StripMode) (allowW : Bool)
     (aneOut : AneProgram) (cm : CompiledMachineProgram)
-    (strictVerified : Bool := false)
-    (h : compileAneProgram aneProg stripMode allowW strictVerified = .ok (aneOut, cm)) :
+    (h : compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm)) :
     verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
   unfold compileAneProgram at h
   obtain ⟨aneSplit, _, h⟩ := except_bind_ok_cs h
@@ -1841,7 +1817,7 @@ private theorem compileAneProgram_verified
         (do
           let mp ← unstrippedMpRes
           let c ← syncAndEmit mp
-          finalizeAneCompile aneProg aneSplit c strictVerified) = .ok (aneOut, cm) →
+          finalizeAneCompile aneProg aneSplit c) = .ok (aneOut, cm) →
         verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
       intro _ hf
       obtain ⟨mp, _, hf⟩ := except_bind_ok_cs hf
@@ -1992,15 +1968,14 @@ private theorem compileAneProgram_verified
 theorem compileAneProgram_verifyFootprints
     (aneProg : AneProgram) (stripMode : StripMode) (allowW : Bool)
     (aneOut : AneProgram) (cm : CompiledMachineProgram)
-    (strictVerified : Bool := false)
-    (h : compileAneProgram aneProg stripMode allowW strictVerified = .ok (aneOut, cm)) :
+    (h : compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm)) :
     ∃ (summary : TaskVerifySummary) (fps : Array VerifiedTaskFootprint),
       verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
       fps.size = cm.verifySummary.total ∧
       ExtProducersValid fps ∧
       (fps.size > 1 → verifyProgramHazards fps = .ok ()) ∧
       verifyProgramHazards fps = .ok () := by
-  have hSum := compileAneProgram_verified aneProg stripMode allowW aneOut cm strictVerified h
+  have hSum := compileAneProgram_verified aneProg stripMode allowW aneOut cm h
   unfold verifyHwxTasksSummary at hSum
   cases hFp : verifyHwxTasksWithFootprints cm.hwx cm.info true with
   | error e => simp [hFp, Except.map] at hSum

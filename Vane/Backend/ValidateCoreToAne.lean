@@ -413,26 +413,24 @@ def checkOutputsRelated (rel : List (ValueId × ValueId)) :
   | _, _, _ =>
     .error "validateCoreToAne: output count mismatch between CoreIR and AneProgram"
 
-/-- Option A translation validator checking `lowerCoreToAne g opts = .ok ane` against `g`.
+/-- Fail-closed Option A translation validator checking `lowerCoreToAne g opts = .ok ane` against `g`.
     Supports single- and multi-output graphs (`outputs.size ≥ 1`) and passes through buffer
-    donations cleanly. When `strict = false`, passes through (`.ok ()`) whenever
-    `extractMultiCoreDag? g = none`. When `strict = true`, fails closed whenever
-    `extractMultiCoreDag? g = none`. -/
-def validateCoreToAne (g : SSAGraph CoreOp) (ane : AneProgram) (strict : Bool := false) :
+    donations cleanly. Always fails closed whenever `extractMultiCoreDag? g = none`. -/
+def validateCoreToAne (g : SSAGraph CoreOp) (ane : AneProgram) :
     Except String Unit :=
   match extractMultiCoreDag? g with
   | none =>
-    if strict then
-      .error "validateCoreToAne (strict): CoreIR graph is outside the formally verified fp16 DAG subset"
-    else
-      .ok ()
+    .error "validateCoreToAne: CoreIR graph is outside the formally verified fp16 DAG subset"
   | some cdesc =>
     match extractMultiDagAne? ane with
     | none => .error "validateCoreToAne: lowered AneProgram is not a modelled fp16 PE/NE-Act/Conv/Pool/C-View DAG"
     | some adesc =>
-      matchInputs adesc.inputs.toList cdesc.inputs.toList >>= fun rel0 =>
-      let rel0' := closeIdentitySlices cdesc.nodes.toList rel0
-      validateDagNodes cdesc.nodes.toList rel0' adesc.nodes.toList >>= fun relFinal =>
-      checkOutputsRelated relFinal 0 adesc.outputs.toList cdesc.outputs.toList
+      if !cdesc.needsInputNeNorm && adesc.needsInputNeNorm then
+        .error "validateCoreToAne: lowered AneProgram unexpectedly requires neNorm-normalized raw inputs"
+      else
+        matchInputs adesc.inputs.toList cdesc.inputs.toList >>= fun rel0 =>
+        let rel0' := closeIdentitySlices cdesc.nodes.toList rel0
+        validateDagNodes cdesc.nodes.toList rel0' adesc.nodes.toList >>= fun relFinal =>
+        checkOutputsRelated relFinal 0 adesc.outputs.toList cdesc.outputs.toList
 
 end Vane.Backend.ValidateCoreToAne

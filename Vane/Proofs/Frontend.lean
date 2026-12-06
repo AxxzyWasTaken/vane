@@ -2,11 +2,9 @@ module
 
 public import Vane.Frontend.Lower
 import all Vane.View
-import all Vane.IR.ToGraph
 import all Vane.Frontend.SafeTensors
 import all Vane.Frontend.Lower
 public import Vane.IR.Passes.Decompose
-public import Vane.IR.ToGraph
 
 public section
 
@@ -249,47 +247,6 @@ theorem split_intervals_disjoint (acc : Nat) (sizes : List Nat)
 /-- W-axis split offset alignment: `start % 32 = 0` implies fp16 byte offset `2 * start` is 64-byte aligned. -/
 theorem split_w_aligned_offset (start : Nat) (h : start % 32 = 0) : (2 * start) % 64 = 0 := by
   omega
-
-/-- Exact element-count conservation between ONNX 4D `[1, H, M, K]` and Vane head-stacked `[1, H*M, 1, K]`. -/
-theorem matmul_4d_stacked_numElems (h m k : Nat) :
-    (matmul4DShape h m k).numElems = (matmulStackedShape h m k).numElems := by
-  simp [matmul4DShape, matmulStackedShape, Shape4D.numElems, Nat.mul_assoc]
-
-/-- Exact flat element-index equality between 4D `[1, H, M, K]` and head-stacked `[1, H*M, 1, K]`. -/
-theorem matmul_4d_stacked_flatIndex_eq (m k hIdx mIdx kIdx : Nat) :
-    packHeadRow m hIdx mIdx * k + kIdx = hIdx * (m * k) + mIdx * k + kIdx := by
-  simp [packHeadRow, Nat.add_mul, Nat.mul_assoc]
-
-/-- Left inverse of `(hIdx, mIdx) ↦ hIdx * M + mIdx` bijection for `mIdx < M`. -/
-theorem matmul_headRow_unpack_pack (m hIdx mIdx : Nat) (hm : mIdx < m) :
-    unpackHeadRow m (packHeadRow m hIdx mIdx) = (hIdx, mIdx) := by
-  have hmPos : 0 < m := by omega
-  simp [unpackHeadRow, packHeadRow]
-  constructor
-  · rw [Nat.mul_comm hIdx m, Nat.mul_add_div hmPos, Nat.div_eq_of_lt hm, Nat.add_zero]
-  · exact Nat.mod_eq_of_lt hm
-
-/-- Right inverse of `(hIdx, mIdx) ↦ hIdx * M + mIdx` bijection. -/
-theorem matmul_headRow_pack_unpack (m idx : Nat) :
-    packHeadRow m (unpackHeadRow m idx).1 (unpackHeadRow m idx).2 = idx := by
-  simp [packHeadRow, unpackHeadRow]
-  have h := Nat.div_add_mod idx m
-  rw [Nat.mul_comm] at h
-  exact h
-
-/-- `packHeadRow` maps valid `(hIdx < H, mIdx < M)` into `[0, H * M)`. -/
-theorem matmul_headRow_pack_lt (h m hIdx mIdx : Nat) (hh : hIdx < h) (hm : mIdx < m) :
-    packHeadRow m hIdx mIdx < h * m := by
-  unfold packHeadRow
-  have h1 : (hIdx + 1) * m ≤ h * m := Nat.mul_le_mul_right m (by omega)
-  rw [Nat.add_mul, Nat.one_mul] at h1
-  omega
-
-/-- Exact ANE 64B-padded DRAM span equality between 4D `[1, H, M, K]` and head-stacked `[1, H*M, 1, K]`. -/
-theorem matmul_4d_stacked_span_eq (h m k : Nat) :
-    (matmul4DShape h m k).span = (matmulStackedShape h m k).span := by
-  simp [matmul4DShape, matmulStackedShape, Shape4D.span, Shape4D.batchStride,
-        Shape4D.planeStride, Shape4D.rowStride, Nat.mul_assoc]
 
 /-- Every supported `PowKind` round-trips through `powKindToF64Bits` and `classifyPowBits`. -/
 theorem pow_classify_roundTrip (k : PowKind) :

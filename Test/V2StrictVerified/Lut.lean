@@ -73,20 +73,20 @@ private def checkM1FusionRegression : Except String Unit := do
     #[pbNode "Sigmoid" "sig" #["x"] #["s"],
       pbNode "Mul" "mul" #["x", "s"] #["y"]]
   let mSilu ← parseOnnx (pbWrapModel 17 gOnnxSilu)
-  let lrSiluV1 ← lowerOnnx mSilu { target := .h16, strictVerified := false }
-  if lrSiluV1.coreGraph.nodes.size != 1 then
-    throw s!"7a non-strict expected 1 fused silu node, got {lrSiluV1.coreGraph.nodes.size}"
-  let coSiluStrict ← compileOnnx mSilu { target := .h16, strictVerified := true }
+  let lrSilu ← lowerOnnx mSilu { target := .h16 }
+  if lrSilu.coreGraph.nodes.size != 1 then
+    throw s!"7a expected 1 fused silu node, got {lrSilu.coreGraph.nodes.size}"
+  let coSiluStrict ← compileOnnx mSilu { target := .h16 }
   if coSiluStrict.lowered.coreGraph.nodes.size != 1 || coSiluStrict.compiled.taskCount != 1 then
-    throw s!"7a strict compileOnnx expected 1 fused silu node & 1 task, got nodes={coSiluStrict.lowered.coreGraph.nodes.size}, tasks={coSiluStrict.compiled.taskCount}"
+    throw s!"7a compileOnnx expected 1 fused silu node & 1 task, got nodes={coSiluStrict.lowered.coreGraph.nodes.size}, tasks={coSiluStrict.compiled.taskCount}"
   verifyCompiledExact "7a-strict-fused-silu" coSiluStrict.lowered.coreGraph coSiluStrict.compiled.hwx coSiluStrict.compiled.info 911
-  let coSiluNoFuse ← compileOnnx mSilu { target := .h16, strictVerified := true, noFuse := true }
+  let coSiluNoFuse ← compileOnnx mSilu { target := .h16, noFuse := true }
   if coSiluNoFuse.lowered.coreGraph.nodes.size != 2 || coSiluNoFuse.lowered.summary.fusedActCount != 0 || coSiluNoFuse.compiled.taskCount != 2 then
-    throw s!"7a strict+noFuse expected 2 unfused nodes & 2 tasks, got nodes={coSiluNoFuse.lowered.coreGraph.nodes.size}, fusedAct={coSiluNoFuse.lowered.summary.fusedActCount}, tasks={coSiluNoFuse.compiled.taskCount}"
+    throw s!"7a noFuse expected 2 unfused nodes & 2 tasks, got nodes={coSiluNoFuse.lowered.coreGraph.nodes.size}, fusedAct={coSiluNoFuse.lowered.summary.fusedActCount}, tasks={coSiluNoFuse.compiled.taskCount}"
   verifyCompiledExact "7a-strict-nofuse-xsigmoid" coSiluNoFuse.lowered.coreGraph coSiluNoFuse.compiled.hwx coSiluNoFuse.compiled.info 911
 
   -- 7b. ONNX `Conv(x, w, b) -> Pow(-0.5)` (`rsqrt(0)`) & `Conv(x, w, b) -> HardSigmoid(0.2, 0.0)`:
-  --     `--strict-verified` enables L1 fusion by default (matching post-fusion `coreFp16Sem` 0-ULP),
+  --     L1 fusion is enabled by default (matching post-fusion `coreFp16Sem` 0-ULP),
   --     while `--no-fuse` keeps them unfused (matching unfused `coreFp16Sem` 0-ULP)
   let wConv := Array.replicate (4 * 4 * 1 * 1) 0.25
   let bConv := #[0.1, -0.2, 0.3, 0.05]
@@ -99,13 +99,13 @@ private def checkM1FusionRegression : Except String Unit := do
     #[pbNode "Conv" "conv0" #["x", "w", "b"] #["c0"],
       pbNode "Pow" "rsqrt0" #["c0", "exp"] #["y"]]
   let mConvRsqrt ← parseOnnx (pbWrapModel 17 gOnnxConvRsqrt)
-  let coCrStrict ← compileOnnx mConvRsqrt { target := .h16, strictVerified := true }
+  let coCrStrict ← compileOnnx mConvRsqrt { target := .h16 }
   if coCrStrict.lowered.summary.fusedActCount != 1 || coCrStrict.compiled.taskCount != 1 then
-    throw s!"7b strict compileOnnx conv+bias->rsqrt expected fusedActCount=1 & 1 task, got fusedAct={coCrStrict.lowered.summary.fusedActCount}, tasks={coCrStrict.compiled.taskCount}"
+    throw s!"7b compileOnnx conv+bias->rsqrt expected fusedActCount=1 & 1 task, got fusedAct={coCrStrict.lowered.summary.fusedActCount}, tasks={coCrStrict.compiled.taskCount}"
   verifyCompiledExact "7b-strict-fused-conv-rsqrt" coCrStrict.lowered.coreGraph coCrStrict.compiled.hwx coCrStrict.compiled.info 912
-  let coCrNoFuse ← compileOnnx mConvRsqrt { target := .h16, strictVerified := true, noFuse := true }
+  let coCrNoFuse ← compileOnnx mConvRsqrt { target := .h16, noFuse := true }
   if coCrNoFuse.lowered.summary.fusedActCount != 0 || coCrNoFuse.compiled.taskCount != 2 then
-    throw s!"7b strict+noFuse conv+bias->rsqrt expected fusedActCount=0 & 2 tasks, got fusedAct={coCrNoFuse.lowered.summary.fusedActCount}, tasks={coCrNoFuse.compiled.taskCount}"
+    throw s!"7b noFuse conv+bias->rsqrt expected fusedActCount=0 & 2 tasks, got fusedAct={coCrNoFuse.lowered.summary.fusedActCount}, tasks={coCrNoFuse.compiled.taskCount}"
   verifyCompiledExact "7b-strict-nofuse-conv-rsqrt" coCrNoFuse.lowered.coreGraph coCrNoFuse.compiled.hwx coCrNoFuse.compiled.info 912
 
   let gOnnxConvHs := pbGraph "onnx_conv_hardsigmoid"
@@ -116,11 +116,11 @@ private def checkM1FusionRegression : Except String Unit := do
     #[pbNode "Conv" "conv0" #["x", "w", "b"] #["c0"],
       pbNode "HardSigmoid" "hs0" #["c0"] #["y"] #[pbAttrFloat "alpha" 0.2, pbAttrFloat "beta" 0.0]]
   let mConvHs ← parseOnnx (pbWrapModel 17 gOnnxConvHs)
-  let coHsStrict ← compileOnnx mConvHs { target := .h16, strictVerified := true }
+  let coHsStrict ← compileOnnx mConvHs { target := .h16 }
   if coHsStrict.lowered.summary.fusedActCount != 1 || coHsStrict.compiled.taskCount != 1 then
-    throw s!"7b strict compileOnnx conv+bias->hardsigmoid expected fusedActCount=1 & 1 task, got fusedAct={coHsStrict.lowered.summary.fusedActCount}, tasks={coHsStrict.compiled.taskCount}"
+    throw s!"7b compileOnnx conv+bias->hardsigmoid expected fusedActCount=1 & 1 task, got fusedAct={coHsStrict.lowered.summary.fusedActCount}, tasks={coHsStrict.compiled.taskCount}"
   verifyCompiledExact "7b-strict-fused-conv-hardsigmoid" coHsStrict.lowered.coreGraph coHsStrict.compiled.hwx coHsStrict.compiled.info 913
-  let coHsNoFuse ← compileOnnx mConvHs { target := .h16, strictVerified := true, noFuse := true }
+  let coHsNoFuse ← compileOnnx mConvHs { target := .h16, noFuse := true }
   if coHsNoFuse.lowered.summary.fusedActCount != 0 || coHsNoFuse.compiled.taskCount != 2 then
     throw s!"7b strict+noFuse conv+bias->hardsigmoid expected fusedActCount=0 & 2 tasks, got fusedAct={coHsNoFuse.lowered.summary.fusedActCount}, tasks={coHsNoFuse.compiled.taskCount}"
   verifyCompiledExact "7b-strict-nofuse-conv-hardsigmoid" coHsNoFuse.lowered.coreGraph coHsNoFuse.compiled.hwx coHsNoFuse.compiled.info 913
@@ -185,8 +185,8 @@ private def checkRealSiliconFixes : Except String Unit := do
     nodes := #[{ name := "st", op := .lut (.lut (.scaledTanh 1.0 1e-6)), inputs := #[0], outputs := #[(1, mkTy 2 2 4)] }]
     outputs := #[1]
   }
-  let aneSaSt ← lowerCoreToAne gSaSt { strictVerified := true }
-  let (_, cmSaSt) ← compileAneProgram aneSaSt .off true true
+  let aneSaSt ← lowerCoreToAne gSaSt {}
+  let (_, cmSaSt) ← compileAneProgram aneSaSt .off true
   let dEdge : TensorDims := { c := 2, h := 2, w := 4 }
   let tEdge : Tensor UInt16 dEdge := fun ch r col =>
     edgeWords.getD (ch.val * 8 + r.val * 4 + col.val) 0x0000
@@ -344,7 +344,7 @@ private def checkGeneralLutTableSanity : Except String Unit := do
 
 public def lutStrictTasks (parallel : Bool := true) : Array (Unit → TestResult) := Id.run do
   let mut tasks : Array (Unit → TestResult) := #[]
-  -- 6. General NE LUT tests under strictVerified=true: all 25 standalone ops, fused neConv + LUT,
+  -- 6. General NE LUT tests (verified): all 25 standalone ops, fused neConv + LUT,
   --    DAG/H-strip/W-strip/multi-output with smooth LUTs, and 10 direct HWX tamper rejections
   tasks := tasks.push (fun () => checkOk "v2-strict general NE LUT standalone: all 25 NeActSpec ops (incl. shifted hard_sigmoid & rsqrt(1e-3)) bit-exact on H16 & H17" (do
     let all25Ops : Array (String × NeActSpec) := #[
@@ -735,8 +735,8 @@ public def lutStrictTasks (parallel : Bool := true) : Array (Unit → TestResult
       (validateMultiDagHwx aneSokSilu badSokSlice1Hwx badSokSlice1Info true)
   ))
 
-  -- 7. Regression: `lowerOnnx` / `compileOnnx` with `strictVerified := true` runs full verified L1 fusion (and `noFuse := true` disables it)
-  tasks := tasks.push (fun () => checkOk "v2-strict Slice 2 fusion regression: strictVerified=true fuses x*sigmoid(x) and conv+bias->rsqrt/hardsigmoid (and noFuse=true disables fusion)"
+  -- 7. Regression: `lowerOnnx` / `compileOnnx` runs full verified L1 fusion (and `noFuse := true` disables it)
+  tasks := tasks.push (fun () => checkOk "v2-strict Slice 2 fusion regression: compileOnnx fuses x*sigmoid(x) and conv+bias->rsqrt/hardsigmoid (and noFuse=true disables fusion)"
     checkM1FusionRegression)
 
   -- 8. Real-silicon edge-case regression: standalone vs fused conv `scaled_tanh(1.0, 1e-6)` on `0x7c00..0x7fff`,

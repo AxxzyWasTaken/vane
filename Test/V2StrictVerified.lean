@@ -11,6 +11,7 @@ public import Test.V2StrictVerified.CompositeUnaryAndNoOp
 public import Test.V2StrictVerified.Logical2D3D
 public import Test.V2StrictVerified.QuantWeights
 public import Test.V2StrictVerified.QuantLut
+import Vane.Backend.LayoutSelect
 import Vane.Backend.ValidateStripDag
 import Vane.Backend.ValidateWStripDag
 
@@ -39,16 +40,16 @@ open Vane.Spec.Machine
 
 
 /-!
-# Stage 2 Strict Verified Tests — Pool/View Parity, Fail-Closed `--strict-verified`, & Real CNNs
+# Stage 2 Verified Tests — Pool/View Parity, Fail-Closed Validation, & Real CNNs
 
 Exercises:
 1. Pure `Nat`-based `invF16 n == floatToF16CanonicalZero (1.0 / Float.ofNat n)` for all `1 ≤ n ≤ 120`.
 2. `pePool` (`max`/`avg`, `excludePad = true/false`, `2x2..5x5`), `nePool` (`max`/`avg`, `6x6`/`7x7`),
-   and C-axis `cSlice`/`cConcat` (zero-copy & materialized, including `c = 1` / `h = 1`) under
-   `strictVerified = true`, verified bit-exact against `coreFp16Sem` and `Machine.runProgram`.
-3. Negative fail-closed rejection tests under `strictVerified = true`: `matmul`, `transpose`,
-   unmodeled `elemUnary .log`, unsafe donation (`lastRead >= firstWrite`), and multi-output donation.
-4. Positive real CNN end-to-end tests under `strictVerified = true`:
+   and C-axis `cSlice`/`cConcat` (zero-copy & materialized, including `c = 1` / `h = 1`),
+   verified bit-exact against `coreFp16Sem` and `Machine.runProgram`.
+3. Positive raw-input view tests & negative fail-closed rejection tests: `scalarDiv 0`,
+   unsafe donation (`lastRead >= firstWrite`), and multi-output donation.
+4. Positive real CNN end-to-end tests:
    - DnCNN-20 (20-layer `3x3` conv + residual skip with `StripMode.auto`)
    - ResNet block (`7x7` `s=2` stem + `3x3` `max_pool` `s=2` + `3x3` residual skip + `add` + `relu`)
    - MobileNet block (`3x3` depthwise + `1x1` pointwise `relu6` + `avg_pool`)
@@ -138,7 +139,7 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
     pure ()
   ))
 
-  -- 2. pePool (max/avg, excludePad=true/false, 2x2..5x5) & nePool (max/avg, 6x6/7x7) under strictVerified=true
+  -- 2. pePool (max/avg, excludePad=true/false, 2x2..5x5) & nePool (max/avg, 6x6/7x7)
   tasks := tasks.push (fun () => checkOk "v2-strict positive: pePool (2x2..5x5, max/avg, excl=true/false) and nePool (6x6, 7x7) bit-exact vs coreFp16Sem on H16 & H17" (do
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
@@ -184,7 +185,7 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
     runChecks parallel checks
   ))
 
-  -- 3. C-axis cSlice & cConcat (zero-copy & materialized, including c=1 and h=1) under strictVerified=true
+  -- 3. C-axis cSlice & cConcat (zero-copy & materialized, including c=1 and h=1)
   tasks := tasks.push (fun () => checkOk "v2-strict positive: cSlice and cConcat (zero-copy & materialized, incl. c=1 and h=1) bit-exact vs coreFp16Sem on H16 & H17" (do
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
@@ -311,25 +312,33 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
     runChecks parallel checks
   ))
 
-  -- 4. Negative fail-closed strictVerified=true rejection tests (truly unsupported features)
-  tasks := tasks.push (fun () => checkOk "v2-strict negative: strictVerified=true fails closed on raw-input non-id reshape/transpose, unmodeled scalarDiv 0, unsafe donation (lr>=fw), and multi-output donation" (do
-    -- 4a. raw (non-normed) input directly to non-identity reshape
+  -- 4. Raw-input non-id reshape/transpose positive verified tests + negative fail-closed rejection tests
+  tasks := tasks.push (fun () => checkOk "v2-strict raw-views & negative: raw-input non-id reshape/transpose verify bit-exact (needsInputNeNorm=true), while scalarDiv 0, unsafe donation (lr>=fw), and multi-output donation fail closed" (do
+    -- 4a. raw input directly to non-identity reshape now compiles, verifies, and matches bit-exact under EnvNeNorm
     let gRawResh : SSAGraph CoreOp := {
       target := .h16
       inputs := #[(0, "x", mkTy 4 2 4)]
       nodes := #[{ name := "r", op := .reshape #[1, 8, 1, 4], inputs := #[0], outputs := #[(1, mkTy 8 1 4)] }]
       outputs := #[1]
     }
-    expectStrictRejected "strict-reject-raw-reshape" gRawResh
+    let some dResh := extractMultiCoreDag? gRawResh
+      | throw "raw-reshape: expected extractMultiCoreDag? = some"
+    if !dResh.needsInputNeNorm then
+      throw "raw-reshape: expected needsInputNeNorm = true"
+    let _ ← checkStrictE2E "h16/raw-reshape-positive" gRawResh 401
 
-    -- 4b. raw (non-normed) input directly to non-trivial transpose
+    -- 4b. raw input directly to non-trivial transpose now compiles, verifies, and matches bit-exact under EnvNeNorm
     let gTr : SSAGraph CoreOp := {
       target := .h16
       inputs := #[(0, "x", mkTy 4 4 8)]
       nodes := #[{ name := "tr", op := .transpose #[0, 1, 3, 2], inputs := #[0], outputs := #[(1, mkTy 4 8 4)] }]
       outputs := #[1]
     }
-    expectStrictRejected "strict-reject-transpose" gTr
+    let some dTr := extractMultiCoreDag? gTr
+      | throw "raw-transpose: expected extractMultiCoreDag? = some"
+    if !dTr.needsInputNeNorm then
+      throw "raw-transpose: expected needsInputNeNorm = true"
+    let _ ← checkStrictE2E "h16/raw-transpose-positive" gTr 402
 
     -- 4c. unmodeled elemUnary op (scalarDiv by 0.0)
     let gDiv0 : SSAGraph CoreOp := {
@@ -552,7 +561,7 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
         let _ ← checkStrictWStripFixed s!"{tgt.name}/wstrip-100-s32-tail4-lut" g 32 703
         pure ()
 
-    -- Automatic W-strip via StripMode.auto (allowW = true) under strictVerified = true!
+    -- Automatic W-strip via StripMode.auto (allowW = true)!
     checks := checks.push fun () => do
       let tyW := mkTy 256 1 2048
       let gWStrip : SSAGraph CoreOp := {
@@ -850,7 +859,7 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
 
   -- 4h. Option A (`compileGraph` explicit opt-in for W-strip + manifest metadata) & MINOR 1 (`StripMode.auto` fallback to unstripped)
   tasks := tasks.push (fun () => checkOk "v2-strict Option A & auto fallback: allowWStrip opt-in on compileGraph, manifest metadata, and StripMode.auto fallback on W-strip broadcast & donated 64x128x128" (do
-    -- Option A: compileGraph on 256x1x2048 diamond with strictVerified=true, stripMode=.auto
+    -- Option A: compileGraph on 256x1x2048 diamond with stripMode=.auto
     let mkWSpec (allowW : Bool) : GraphSpec := {
       target := .h16
       inputs := #[{ name := "x", shape := { c := 256, h := 1, w := 2048 } }]
@@ -863,7 +872,6 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
         { id := "out", inputs := #["m1", "x"], op := .pe2 .add }
       ]
       stripMode := .auto
-      strictVerified := true
       allowWStrip := allowW
     }
     let cgDefault ← compileGraph (mkWSpec false)
@@ -891,7 +899,7 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
     if aneBcast.stripCount != 1 then
       throw s!"minor1-bcast-w-fallback: expected fallback to unstripped (stripCount=1), got stripCount={aneBcast.stripCount}, axis={aneBcast.stripAxis}"
 
-    -- MINOR 1b: donated 64x128x128 graph under StripMode.auto + strictVerified=true (H-strip incompatible with donation; auto falls back to unstripped!)
+    -- MINOR 1b: donated 64x128x128 graph under StripMode.auto (H-strip incompatible with donation; auto falls back to unstripped!)
     let tyBig := mkTy 64 128 128
     let gDonBig : SSAGraph CoreOp := {
       target := .h16
@@ -909,7 +917,7 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
       throw s!"minor1-donated-64x128x128-fallback: expected 1 machine donation, got {cmDonBig.machine.donations.size}"
   ))
 
-  -- 5. Positive real CNN end-to-end tests under strictVerified=true
+  -- 5. Positive real CNN end-to-end tests
   tasks := tasks.push (fun () => checkOk "v2-strict positive CNN: DnCNN-20 (20-layer 3x3 conv + residual skip) with StripMode.auto & bit-exact verification" (do
     -- 5a. Small DnCNN-20 verified bit-exact with both StripMode.auto (single strip) and StripMode.fixed 4 (multi-strip)
     let gSmall := mkDnCNN20 .h16 4 8 8
@@ -917,7 +925,7 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
     let (_, aneFixed, _) ← checkStrictE2E "h16/dncnn20-small-fixed4" gSmall 102 (.fixed 4) true 2 true false
     if aneFixed.stripAxis != 2 || aneFixed.stripCount <= 1 then
       throw s!"h16/dncnn20-small-fixed4: expected H-strip (axis=2, count>1), got axis={aneFixed.stripAxis}, count={aneFixed.stripCount}"
-    -- 5b. Larger DnCNN-20 (H16, C=16, H=144, W=256 -> 1.125 MiB/tensor, 2 live = 2.25 MiB > 2 MiB L2) triggering StripMode.auto H-strip cascade under strictVerified=true!
+    -- 5b. Larger DnCNN-20 (H16, C=16, H=144, W=256 -> 1.125 MiB/tensor, 2 live = 2.25 MiB > 2 MiB L2) triggering StripMode.auto H-strip cascade!
     let gAuto := mkDnCNN20 .h16 16 144 256
     let (_, aneAuto, _) ← checkStrictE2E "h16/dncnn20-auto-hstrip" gAuto 103 .auto true 2 false false
     if aneAuto.stripAxis != 2 || aneAuto.stripCount <= 1 then
@@ -925,7 +933,7 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
     pure ()
   ))
 
-  tasks := tasks.push (fun () => checkOk "v2-strict positive CNN: ResNet, MobileNet, and U-Net blocks bit-exact vs coreFp16Sem under strictVerified=true on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "v2-strict positive CNN: ResNet, MobileNet, and U-Net blocks bit-exact vs coreFp16Sem on H16 & H17" (do
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       -- 5c. ResNet block: 7x7 s=2 stem -> 3x3 max_pool s=2 -> two 3x3 conv residual branch + skip add + relu
@@ -1042,6 +1050,51 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
     runChecks parallel checks
   ))
 
+
+  -- 6. Dedicated regression: ALL 4 compilation entrypoints unconditionally fail closed with default options (no flag)
+  tasks := tasks.push (fun () => checkOk "v2-strict unconditional fail-closed: lowerCoreToAne, compileAneProgram, compileGraph, and compileOnnx all reject unverified inputs with default options" (do
+    let inTy := mkTy 4 12 12
+    let outTy := mkTy 4 2 2
+    -- MaxPool 10x10 stride=2 is lowered by LayoutSelect/Graph/ONNX, but kw=10 > 8 is outside the formally verified NE pool subset
+    let gPoolW10 : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", inTy)]
+      nodes := #[{
+        name := "pool10"
+        op := .pool .max 10 10 2 2 .valid true
+        inputs := #[0]
+        outputs := #[(1, outTy)]
+      }]
+      outputs := #[1]
+    }
+    -- 1) lowerCoreToAne with default opts
+    expectErrorContains "uncond-lowerCoreToAne" "outside the formally verified fp16 DAG subset"
+      (Vane.Backend.LayoutSelect.lowerCoreToAne gPoolW10)
+    -- 2) compileAneProgram with default args on raw unvalidated AneProgram
+    let anePoolW10 ← Vane.Backend.LayoutSelect.lowerCoreToAneRaw gPoolW10 {}
+    expectErrorContains "uncond-compileAneProgram" "outside the formally verified fp16 DAG subset"
+      (compileAneProgram anePoolW10 .off false)
+    -- 3) compileGraph with default GraphSpec (no strict flag)
+    let gSpecPoolW10 : GraphSpec := {
+      target := .h16
+      inputs := #[{ name := "x", shape := { c := 4, h := 12, w := 12 } }]
+      nodes := #[{ id := "pool10", inputs := #["x"], op := .pool .max 10 10 2 2 .valid true }]
+      outputs := #["pool10"]
+    }
+    expectErrorContains "uncond-compileGraph" "outside the formally verified fp16 DAG subset"
+      (compileGraph gSpecPoolW10)
+    -- 4) compileOnnx with default LowerOptions (no strict flag)
+    let onnxPoolW10 := pbWrapModel 17
+      (pbGraph "pool_w10_uncond"
+        #[pbVI "x" #[1, 4, 12, 12]]
+        #[pbVI "y" #[1, 4, 2, 2]]
+        #[]
+        #[pbNode "MaxPool" "pool10" #["x"] #["y"]
+            #[pbAttrInts "kernel_shape" #[10, 10], pbAttrInts "strides" #[2, 2]]])
+    let mPoolW10 ← parseOnnx onnxPoolW10
+    expectErrorContains "uncond-compileOnnx" "outside the formally verified fp16 DAG subset"
+      (compileOnnx mPoolW10 { target := .h16 })
+  ))
 
   tasks := tasks ++ lutStrictTasks parallel
   tasks := tasks ++ reduceStrictTasks parallel

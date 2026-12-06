@@ -8662,7 +8662,7 @@ private theorem fuseMatmulTransposeLoop_bitExact_coreFp16QuantSem (fuel : Nat) (
 
 theorem e2e_strict_verified_fused_concurrent_sound : S_e2e_strict_verified_fused_concurrent := by
   intro g0 g1 mmTrCnt fuel opts stripMode allowW aneProg aneOut cm
-    hwf0 hBitConv0 hBitMm0 hStrict gConv hMmTr g2 hLower hComp
+    hwf0 hBitConv0 hBitMm0 gConv hMmTr g2 hLower hComp
   have hwfConv : WellFormed gConv := wellFormed_fuseConvActCore g0 hwf0
   have hsemConv := fuseConvActCore_bitExact_coreFp16QuantSem g0 hwf0 hBitConv0
   have hBitMmConv : GraphBitExactMatmul4D gConv :=
@@ -8672,9 +8672,9 @@ theorem e2e_strict_verified_fused_concurrent_sound : S_e2e_strict_verified_fused
     fuseMatmulTransposeLoop_bitExact_coreFp16QuantSem _ gConv g1 0 mmTrCnt hwfConv hBitMmConv hMmTr
   obtain ⟨hCore, summary, fps, hFp, hSz, hFresh, hDon, hEval1⟩ :=
     e2e_strict_verified_concurrent_sound g1 fuel opts stripMode allowW
-      aneProg aneOut cm hwf1 hStrict hLower hComp
+      aneProg aneOut cm hwf1 hLower hComp
   refine ⟨hCore, summary, fps, hFp, hSz, hFresh, hDon, ?_⟩
-  intro env ysCore hNonNaN hEval0
+  intro env ysCore hNonNaN hNeNorm hEval0
   have hEval1' : evalCoreFp16Outputs g1 env = some ysCore := by
     unfold evalCoreFp16Outputs at hEval0 ⊢
     cases hev0 : evalGraphOutputs coreFp16QuantSem g0 (liftFp16Env env) with
@@ -8683,7 +8683,7 @@ theorem e2e_strict_verified_fused_concurrent_sound : S_e2e_strict_verified_fused
       simp only [hev0, Option.bind_some] at hEval0
       rw [hsem1 (liftFp16Env env) qOuts (hsemConv env qOuts hev0)]
       exact hEval0
-  exact hEval1 env ysCore hNonNaN hEval1'
+  exact hEval1 env ysCore hNonNaN hNeNorm hEval1'
 
 -- ============================================================================
 -- 8. Concrete Kernel-Checked Firing Witnesses (`S_fusion_concrete_firing_witnesses`)

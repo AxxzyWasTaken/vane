@@ -48,7 +48,6 @@ public import Vane.Backend.ValidateStripDag
 public import Vane.Backend.ValidateWStripDag
 public import Vane.Backend.SyncAndEmit
 public import Vane.Graph
-public import Vane.IR.ToGraph
 public import Vane.Frontend.SafeTensors
 public import Vane.Frontend.Onnx
 public import Vane.Frontend.Lower

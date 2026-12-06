@@ -382,7 +382,7 @@ private def checkOnnxSlice3Models (parallel : Bool) : Except String Unit := do
           pbNode "Div" "norm" #["x", "std"] #["xn"],
           pbNode "Mul" "scale" #["xn", "gamma"] #["y"]]
       let m ← parseOnnx (pbWrapModel 17 gRms)
-      let co ← tagErr s!"{tgt.name}/onnx-rmsnorm" (compileOnnx m { target := tgt, strictVerified := true })
+      let co ← tagErr s!"{tgt.name}/onnx-rmsnorm" (compileOnnx m { target := tgt })
       verifyOnnxCompiledExactCB s!"{tgt.name}/onnx-rmsnorm" co.lowered.coreGraph co.compiled.hwx co.compiled.info 3301
 
     -- 5b. Transformer causal-masked SDPA: `Q @ K^T / sqrt(d) + causal_mask -> Softmax -> @ V`
@@ -403,7 +403,7 @@ private def checkOnnxSlice3Models (parallel : Bool) : Except String Unit := do
           pbNode "Softmax" "sm" #["masked"] #["attn"] #[pbAttrInt "axis" (-1)],
           pbNode "MatMul" "av" #["attn", "v"] #["y"]]
       let m ← parseOnnx (pbWrapModel 17 gSdpa)
-      let co ← tagErr s!"{tgt.name}/onnx-causal-sdpa" (compileOnnx m { target := tgt, strictVerified := true })
+      let co ← tagErr s!"{tgt.name}/onnx-causal-sdpa" (compileOnnx m { target := tgt })
       verifyOnnxCompiledExactCB s!"{tgt.name}/onnx-causal-sdpa" co.lowered.coreGraph co.compiled.hwx co.compiled.info 3302
 
     -- 5c. RoPE-style `x * cos + y * sin` with cached constant tensors
@@ -419,11 +419,11 @@ private def checkOnnxSlice3Models (parallel : Bool) : Except String Unit := do
           pbNode "Mul" "m1" #["y", "sin"] #["ys"],
           pbNode "Add" "a0" #["xc", "ys"] #["out"]]
       let m ← parseOnnx (pbWrapModel 17 gRope)
-      let co ← tagErr s!"{tgt.name}/onnx-rope" (compileOnnx m { target := tgt, strictVerified := true })
+      let co ← tagErr s!"{tgt.name}/onnx-rope" (compileOnnx m { target := tgt })
       verifyOnnxCompiledExactCB s!"{tgt.name}/onnx-rope" co.lowered.coreGraph co.compiled.hwx co.compiled.info 3303
   runChecks parallel checks
 
-/-- Group 6: Negative fail-closed tests under `--strict-verified`, tampered HWX rejection,
+/-- Group 6: Negative fail-closed tests, tampered HWX rejection,
     and dedicated negative tests for every new `constAnchor` validator rejection rule. -/
 private def checkConstBinaryNegative : Except String Unit := do
   -- 6a. Out-of-Q15-range non-scalar materialized constant (50000.0 = 0x7a1a overflows Q15.16 to +Inf)
@@ -438,8 +438,8 @@ private def checkConstBinaryNegative : Except String Unit := do
     outputs := #[2]
   }
   expectErrorContains "strict-reject-mat-const-q15-overflow"
-    "validateCoreToAne (strict): CoreIR graph is outside the formally verified fp16 DAG subset"
-    (lowerCoreToAne gOobQ15 { strictVerified := true })
+    "validateCoreToAne: CoreIR graph is outside the formally verified fp16 DAG subset"
+    (lowerCoreToAne gOobQ15 {})
 
   -- 6b. Non-uniform NaN materialized constant (`0x7e01` fails Q15.16 bias roundtrip)
   let nanWords : Array UInt16 := #[0x7e01, 0x3c00]
@@ -454,8 +454,8 @@ private def checkConstBinaryNegative : Except String Unit := do
     outputs := #[2]
   }
   expectErrorContains "strict-reject-mat-const-nan"
-    "validateCoreToAne (strict): CoreIR graph is outside the formally verified fp16 DAG subset"
-    (lowerCoreToAne gNanMat { strictVerified := true })
+    "validateCoreToAne: CoreIR graph is outside the formally verified fp16 DAG subset"
+    (lowerCoreToAne gNanMat {})
 
   -- 6c. Scalar division by zero (`x / 0.0`)
   let gDivZero : SSAGraph CoreOp := {
@@ -470,7 +470,7 @@ private def checkConstBinaryNegative : Except String Unit := do
   }
   expectErrorContains "strict-reject-scalar-div-zero"
     "scalar-constant div requires non-zero divisor"
-    (lowerCoreToAne gDivZero { strictVerified := true })
+    (lowerCoreToAne gDivZero {})
 
   -- 6d. Tamper test: HWX compiled with different materialized constant values is rejected by `validateMultiDagHwx`
   let gMatA : SSAGraph CoreOp := {
@@ -541,7 +541,7 @@ private def checkConstBinaryNegative : Except String Unit := do
   }
   expectErrorContains "validateCoreToAne-constAnchor-missing"
     "no matching CoreIR constAnchor"
-    (validateCoreToAne gNoAnchor aneA true)
+    (validateCoreToAne gNoAnchor aneA)
   expectErrorContains "validateCoreToAne-constAnchor-dims-mismatch"
     "no matching CoreIR constAnchor"
     (findMatchingCoreNodes [.constAnchor 0 10 inDimsA] (.constAnchor 0 1 { c := 2, h := 2, w := 4 }) [(0, 0)])

@@ -3,6 +3,7 @@ module
 public import Test.Harness
 import Test.V2StrictVerified.Common
 import Vane.Backend.LayoutSelect
+import Vane.Backend.MemoryPlan
 import Vane.Backend.ValidateStripDag
 import Vane.Backend.ValidateWStripDag
 
@@ -607,7 +608,8 @@ private def checkGeneralViewNegative : Except String Unit := do
     }
     nodeMeta := #[{ logicalId := "wsl" }, { logicalId := "abs" }]
   }
-  let (_, cmL2) ← compileAneProgram aneWSlL2 .off false
+  let mpL2 ← Vane.Backend.MemoryPlan.planMemory aneWSlL2
+  let cmL2 ← syncAndEmit mpL2
   let textL2 ← readSlice cmL2.hwx cmL2.info.textSection.offset.toNat cmL2.info.textSection.size.toNat
   let tasksL2 ← decodeTaskStream cmL2.info.target textL2
   let some tWSlL2 := tasksL2[0]? | throw "neg-setup-l2-neview: missing task 0"
@@ -651,7 +653,7 @@ private def checkGeneralViewNegative : Except String Unit := do
         match n.op with
         | .dmaView desc lbl => { n with op := .dmaView { desc with srcBaseOff := surfRow inDimsSl } lbl }
         | _ => n
-      else n } } true)
+      else n } })
 
   -- (4) ValidateStripDag (H-strip): both `dagNodeStripRadius` (direct & via `validateMultiStripDagHwx`)
   --     AND `validateStripNodeTask` reject `.slice4D` and `.hwConcat`
@@ -724,7 +726,7 @@ private def checkGeneralViewNegative : Except String Unit := do
   }
   expectErrorContains "strict-reject-unaligned-w-slice"
     "Slice along W: start offset 16 is not a multiple of 32 (64-byte DMA alignment)"
-    (lowerCoreToAne gUnalignedWSl { strictVerified := true })
+    (lowerCoreToAne gUnalignedWSl {})
 
   -- 6b. Strided W-slice (`step[3] = 2`)
   let gStridedWSl : SSAGraph CoreOp := {
@@ -739,7 +741,7 @@ private def checkGeneralViewNegative : Except String Unit := do
   }
   expectErrorContains "strict-reject-strided-w-slice"
     "slice: W-axis step must be 1 (got step[3]=2)"
-    (lowerCoreToAne gStridedWSl { strictVerified := true })
+    (lowerCoreToAne gStridedWSl {})
 
   -- 6c. Unaligned W-concat (`start = 16`, not multiple of 32)
   let gUnalignedWCat : SSAGraph CoreOp := {
@@ -754,9 +756,9 @@ private def checkGeneralViewNegative : Except String Unit := do
   }
   expectErrorContains "strict-reject-unaligned-w-concat"
     "concat along W: input[1] start offset 16 is not a multiple of 32 (64-byte DMA alignment)"
-    (lowerCoreToAne gUnalignedWCat { strictVerified := true })
+    (lowerCoreToAne gUnalignedWCat {})
 
-  -- 6d. Raw unnormalized graph input into `.slice4D`
+  -- 6d. Raw graph input into `.slice4D` now compiles, verifies, and matches bit-exact under EnvNeNorm
   let gRawSlice4D : SSAGraph CoreOp := {
     target := .h16
     inputs := #[(0, "x", mkTy 4 6 8)]
@@ -766,11 +768,9 @@ private def checkGeneralViewNegative : Except String Unit := do
     ]
     outputs := #[1]
   }
-  expectErrorContains "strict-reject-raw-input-slice4d"
-    "validateCoreToAne (strict): CoreIR graph is outside the formally verified fp16 DAG subset"
-    (lowerCoreToAne gRawSlice4D { strictVerified := true })
+  let _ ← checkStrictE2E "h16/raw-input-slice4d-positive" gRawSlice4D 4510
 
-  -- 6e. Raw unnormalized graph input into `.hwConcat`
+  -- 6e. Raw graph inputs into `.hwConcat` now compile, verify, and match bit-exact under EnvNeNorm
   let gRawHwConcat : SSAGraph CoreOp := {
     target := .h16
     inputs := #[(0, "a", mkTy 4 2 8), (1, "b", mkTy 4 3 8)]
@@ -779,9 +779,7 @@ private def checkGeneralViewNegative : Except String Unit := do
     ]
     outputs := #[2]
   }
-  expectErrorContains "strict-reject-raw-input-hwconcat"
-    "validateCoreToAne (strict): CoreIR graph is outside the formally verified fp16 DAG subset"
-    (lowerCoreToAne gRawHwConcat { strictVerified := true })
+  let _ ← checkStrictE2E "h16/raw-input-hwconcat-positive" gRawHwConcat 4511
 
   -- (7) Direct `extractDagAne?` / `extractMultiDagAne?` negative unit tests for `extractDagSliceNode`
   --     (Vane/Spec/DagAneDesc.lean:722,749) and `extractDagHwConcatNode` (:701)
@@ -853,7 +851,7 @@ private def checkGeneralViewNegative : Except String Unit := do
     ]
     outputs := #[2]
   }
-  let aneWideSl ← lowerCoreToAne gWideSlBase { strictVerified := true }
+  let aneWideSl ← lowerCoreToAne gWideSlBase {}
   expectSome "extractDag-slice4D-wide-baseline" (extractDagAne? aneWideSl)
   let aneSlUnalignedW := mutateSlAne aneWideSl "sl_w" fun d => { d with srcBaseOff := 2 * 16 }
   expectNone "extractDag-slice4D-unaligned-w0" (extractDagAne? aneSlUnalignedW)
@@ -1030,32 +1028,35 @@ private def checkGeneralViewNegative : Except String Unit := do
   expectBool "dagNodesNormOk-hwConcat-second-raw-rejected" (dagNodesNormOk [0] [rawCatNode]) false
   expectBool "dagNodesNormOk-hwConcat-first-raw-rejected" (dagNodesNormOk [1] [rawCatNode]) false
   expectBool "dagNodesNormOk-hwConcat-both-normed-accepted" (dagNodesNormOk [0, 1] [rawCatNode]) true
-  -- Verify `extractDagNodes` succeeds on raw-input slice4D/hwConcat, while `dagNodesNormOk []` returns `false`,
-  -- causing `extractMultiCoreDag?`, `extractDagAne?`, `extractMultiDagAne?`, and strict `validateMultiDagHwx` to fail closed.
-  expectNone "extractMultiCoreDag-raw-slice4D" (extractMultiCoreDag? gRawSlice4D)
-  expectNone "extractMultiCoreDag-raw-hwConcat" (extractMultiCoreDag? gRawHwConcat)
-  let aneRawSl ← lowerCoreToAne gRawSlice4D { strictVerified := false }
+  -- Verify `extractDagNodes` succeeds on raw-input slice4D/hwConcat, `dagNodesNormOk []` returns `false`,
+  -- `extractDagAne?` (legacy single-output without EnvNeNorm) returns `none`, while `extractMultiCoreDag?`,
+  -- `extractMultiDagAne?`, and `compileAneProgram` accept them with `needsInputNeNorm = true`.
+  match extractMultiCoreDag? gRawSlice4D with
+  | some d => expectBool "extractMultiCoreDag-raw-slice4D-needsInputNeNorm" d.needsInputNeNorm true
+  | none => throw "extractMultiCoreDag-raw-slice4D: expected some with needsInputNeNorm = true"
+  match extractMultiCoreDag? gRawHwConcat with
+  | some d => expectBool "extractMultiCoreDag-raw-hwConcat-needsInputNeNorm" d.needsInputNeNorm true
+  | none => throw "extractMultiCoreDag-raw-hwConcat: expected some with needsInputNeNorm = true"
+  let aneRawSl ← lowerCoreToAne gRawSlice4D {}
   match extractDagNodes [(0, inDimsSl)] aneRawSl.graph.nodes.toList with
   | some (dNodesRawSl, _) =>
     expectBool "extractDagNodes-raw-slice4D-fails-dagNodesNormOk" (dagNodesNormOk [] dNodesRawSl) false
   | none => throw "extractDagNodes-raw-slice4D: expected node extraction to succeed before dagNodesNormOk"
-  expectNone "extractDag-raw-slice4D-norm-fail" (extractDagAne? aneRawSl)
-  expectNone "extractMultiDag-raw-slice4D-norm-fail" (extractMultiDagAne? aneRawSl)
-  let (_, cmRawSl) ← compileAneProgram aneRawSl .off false
-  expectErrorContains "validateMultiDagHwx-raw-slice4D-norm-fail"
-    "multi-DAG validator (strict): AneProgram is outside the formally verified fp16 DAG subset"
-    (validateMultiDagHwx aneRawSl cmRawSl.hwx cmRawSl.info (strict := true))
-  let aneRawCat ← lowerCoreToAne gRawHwConcat { strictVerified := false }
+  expectNone "extractDag-raw-slice4D-legacy-single-none" (extractDagAne? aneRawSl)
+  match extractMultiDagAne? aneRawSl with
+  | some d => expectBool "extractMultiDag-raw-slice4D-needsInputNeNorm" d.needsInputNeNorm true
+  | none => throw "extractMultiDag-raw-slice4D: expected some with needsInputNeNorm = true"
+  let _ ← compileAneProgram aneRawSl .off false
+  let aneRawCat ← lowerCoreToAne gRawHwConcat {}
   match extractDagNodes [(0, dA), (1, dB)] aneRawCat.graph.nodes.toList with
   | some (dNodesRawCat, _) =>
     expectBool "extractDagNodes-raw-hwConcat-fails-dagNodesNormOk" (dagNodesNormOk [] dNodesRawCat) false
   | none => throw "extractDagNodes-raw-hwConcat: expected node extraction to succeed before dagNodesNormOk"
-  expectNone "extractDag-raw-hwConcat-norm-fail" (extractDagAne? aneRawCat)
-  expectNone "extractMultiDag-raw-hwConcat-norm-fail" (extractMultiDagAne? aneRawCat)
-  let (_, cmRawCat) ← compileAneProgram aneRawCat .off false
-  expectErrorContains "validateMultiDagHwx-raw-hwConcat-norm-fail"
-    "multi-DAG validator (strict): AneProgram is outside the formally verified fp16 DAG subset"
-    (validateMultiDagHwx aneRawCat cmRawCat.hwx cmRawCat.info (strict := true))
+  expectNone "extractDag-raw-hwConcat-legacy-single-none" (extractDagAne? aneRawCat)
+  match extractMultiDagAne? aneRawCat with
+  | some d => expectBool "extractMultiDag-raw-hwConcat-needsInputNeNorm" d.needsInputNeNorm true
+  | none => throw "extractMultiDag-raw-hwConcat: expected some with needsInputNeNorm = true"
+  let _ ← compileAneProgram aneRawCat .off false
 
 public def generalViewStrictTasks (parallel : Bool) : Array (Unit → TestResult) := #[
   fun () => checkOk "v2-strict slice4: general 4D slice (H contig/strided, W 32/64B aligned + odd width, C strided + singleton canonical step, combined C+H+W) bit-exact on H16 & H17"

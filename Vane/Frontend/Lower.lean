@@ -1,18 +1,15 @@
 module
 
 public import Vane.Frontend.Onnx
-import Lean.Data.Json.FromToJson.Basic
 import Vane.Backend.LayoutSelect
 import Vane.IR.Pipeline
 public import Vane.Frontend.SafeTensors
 public import Vane.Graph
-import Vane.IR.ToGraph
 
 public section
 
 namespace Vane.Frontend.Lower
 
-open Lean (Json)
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
@@ -28,9 +25,9 @@ open Vane.Graph
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
 open Vane.IR
-open Vane.IR.ToGraph
 open Vane.Ane
 open Vane.Machine
+open Vane.Backend.LayoutSelect
 open Vane.Backend.SyncAndEmit
 
 -- Re-export pure classifiers & helpers used by existing proofs and tests
@@ -38,9 +35,6 @@ export Vane.IR (
   PowKind powKindToF64Bits classifyPowBits classifyPowExponent
   GeluApprox classifyGeluApprox
   isValidLayerNormParamShape
-)
-export Vane.IR.ToGraph (
-  broadcastOnnxShapes packHeadRow unpackHeadRow matmul4DShape matmulStackedShape
 )
 
 /-- Compute the ONNX 2D output shape `(d0, d1)` of `Flatten(dims, axis=ax0)`. -/
@@ -92,9 +86,7 @@ structure LowerOptions where
   allowViewOps : Bool := true
   /-- Optional post-training weight quantization format (`int8`, `int4`, `pal4`, `pal2`). -/
   quantize : Option QuantFormat := none
-  /-- Fail closed unless end-to-end formally verified CoreIR → AneIR → HWX validators succeed. -/
-  strictVerified : Bool := false
-  /-- Opt-in to sequence W-stripping (`stripAxis = 3`, requiring non-NaN inputs) under `--strict-verified`. -/
+  /-- Opt-in to sequence W-stripping (`stripAxis = 3`, requiring non-NaN inputs). -/
   allowWStrip : Bool := false
   deriving BEq, Inhabited
 
@@ -121,9 +113,8 @@ structure LowerSummary where
   deriving Repr, BEq
 
 /-- Result of pure Lean 4 ONNX lowering: `HighOp`/`CoreOp` SSA graphs, L2 `AneProgram`,
-    backwards-compatible `GraphSpec`, and `LowerSummary`. -/
+    and `LowerSummary`. -/
 structure LowerResult where
-  spec : GraphSpec
   summary : LowerSummary
   highGraph : SSAGraph HighOp
   coreGraph : SSAGraph CoreOp
@@ -586,13 +577,9 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           zeroPoints := zps?
           palette := #[]
         }
-        let qSpec :=
-          if opts.strictVerified then
-            match qSpec.materializeExactScales with
-            | .ok mat => mat
-            | .error _ => qSpec
-          else
-            qSpec
+        let qSpec := match qSpec.materializeExactScales with
+          | .ok mat => mat
+          | .error _ => qSpec
         let qVid := nextId
         let dqVid := nextId + 1
         nextId := nextId + 2
@@ -958,7 +945,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         let (bVid, bTy, vm2, tm2, nds2, nid2, sfc2, sfs2) ←
           resolveOperand inps[1]! valOf tyOf nodes nextId sfUsed sfCounted
         valOf := vm2; tyOf := tm2; nodes := nds2; nextId := nid2; sfUsed := sfc2; sfCounted := sfs2
-        let outShape ← match broadcastOnnxShapes aTy.shape bTy.shape with
+        let outShape ← match broadcastShapes aTy.shape bTy.shape with
           | .ok s => pure s
           | .error e => throw s!"{ctx}: {e}"
         let outVid := nextId; nextId := nextId + 1
@@ -1591,7 +1578,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           targetShape := targetShape.push d.toNat
         match virt5D.find? fun e => e.1 == inps[0]! with
         | some (_, base4DVid, base4DShape, shape5D, unsqAx, _) =>
-          let out5D ← match broadcastOnnxShapes shape5D targetShape with
+          let out5D ← match broadcastShapes shape5D targetShape with
             | .ok s => pure s
             | .error e => throw s!"{ctx}: {e}"
           if out5D.size != 5 then
@@ -1603,7 +1590,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           elidedCount := elidedCount + 1
         | none =>
           let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
-          let outShape ← match broadcastOnnxShapes xTy0.shape targetShape with
+          let outShape ← match broadcastShapes xTy0.shape targetShape with
             | .ok s => pure s
             | .error e => throw s!"{ctx}: {e}"
           if outShape.size != 2 && outShape.size != 3 && outShape.size != 4 then
@@ -2010,18 +1997,13 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
 -- End-to-End ONNX -> L1 TensorIR -> L2 AneIR -> L3 MachineIR -> L4 SyncAndEmit
 -- ============================================================================
 
-/-- Internal lowering driver: when `requireCompatSpec = true`, single-output models must also
-    lower cleanly to legacy `GraphSpec` (`lowerOnnx` compatibility); when `false` (`compileOnnx`),
-    models using L2-only capabilities (constant materialization, scratch transpose, multi-output)
-    compile directly through `AneProgram` (L2 -> L3 -> L4). -/
-private def lowerOnnxInternal (model : OnnxModel) (opts : LowerOptions := {})
-    (requireCompatSpec : Bool := true) : Except String LowerResult := do
+/-- Lower an `OnnxModel` through L1 (`TensorIR`) → L2 (`AneIR`) into a verified `LowerResult`. -/
+def lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String LowerResult := do
   let (highGraph, decodeElided, sfUsed) ← decodeOnnxToHighGraph model opts
   let pipeCfg : PassConfig := {
     enableFusion := !opts.noFuse
     allowViewOps := opts.allowViewOps
     quantize := opts.quantize
-    strictVerified := opts.strictVerified
   }
   let pipeRes ← runStandardPipeline highGraph pipeCfg
   let outNames := model.graph.outputs.map fun o => o.name
@@ -2029,7 +2011,6 @@ private def lowerOnnxInternal (model : OnnxModel) (opts : LowerOptions := {})
     placement := opts.placement
     allowViewOps := opts.allowViewOps
     outputNames := outNames
-    strictVerified := opts.strictVerified
   }
 
   -- Validate lowered output ONNX shapes against declared static output dimensions for ALL outputs.
@@ -2048,48 +2029,20 @@ private def lowerOnnxInternal (model : OnnxModel) (opts : LowerOptions := {})
     let oSh4 ← logicalToShape4D outLogical s!"graph output '{declOut.name}'"
     outShapes4D := outShapes4D.push oSh4
 
-  -- Build backwards-compatible `GraphSpec` for single-output models (`--emit-graph-dir` & legacy tests);
-  -- multi-output models (and L2-only features such as constant materialization or scratch transpose)
-  -- compile directly through `aneProgram` (L2 -> L3 -> L4).
-  let mkAneCompatSpec := fun () =>
-    let gInps : Array GraphInput := aneProg.graph.inputs.map fun (_, nm, ty) =>
-      let sh := (tensorTypeToShape4D ty nm).toOption.getD { n := 1, c := 1, h := 1, w := 1 }
-      { name := nm, shape := shape4DToDims sh }
-    let dummySpec : GraphSpec := {
-      target := opts.target
-      inputs := gInps
-      nodes := #[]
-      defaultPlacement := opts.placement
-      stripMode := opts.stripMode
-      outputs := outNames
-    }
-    (dummySpec, gInps, outNames[0]!)
-
-  let (compatSpec, compatInputs, primaryOutId, hasCompatSpec) ←
-    if pipeRes.coreGraph.outputs.size == 1 then
-      if requireCompatSpec then
-        let bridged ← coreGraphToGraphSpec pipeRes.coreGraph opts.placement opts.stripMode opts.allowViewOps
-        pure (bridged.spec, bridged.spec.inputs, bridged.outputId, true)
-      else
-        match coreGraphToGraphSpec pipeRes.coreGraph opts.placement opts.stripMode opts.allowViewOps with
-        | .ok bridged => pure (bridged.spec, bridged.spec.inputs, bridged.outputId, true)
-        | .error _ =>
-          let (ds, gi, po) := mkAneCompatSpec ()
-          pure (ds, gi, po, false)
-    else
-      let (ds, gi, po) := mkAneCompatSpec ()
-      pure (ds, gi, po, false)
+  let gInputs : Array GraphInput := aneProg.graph.inputs.map fun (_, nm, ty) =>
+    let sh := (tensorTypeToShape4D ty nm).toOption.getD { n := 1, c := 1, h := 1, w := 1 }
+    { name := nm, shape := shape4DToDims sh }
 
   let summary : LowerSummary := {
     target := opts.target
     placement := opts.placement
-    inputs := compatInputs
-    output := primaryOutId
+    inputs := gInputs
+    output := outNames[0]!
     outputShape := outShapes4D[0]!
     outputs := outNames
     outputShapes := outShapes4D
     onnxNodeCount := model.graph.nodes.size
-    nodeCount := if hasCompatSpec then compatSpec.nodes.size else aneProg.graph.nodes.size
+    nodeCount := aneProg.graph.nodes.size
     fusedBnCount := pipeRes.stats.fusedBnCount
     fusedActCount := pipeRes.stats.fusedActCount
     fusedMatmulCount := pipeRes.stats.fusedMatmulCount
@@ -2102,24 +2055,18 @@ private def lowerOnnxInternal (model : OnnxModel) (opts : LowerOptions := {})
   }
 
   pure {
-    spec := compatSpec
     summary := summary
     highGraph := pipeRes.highGraph
     coreGraph := pipeRes.coreGraph
     aneProgram := aneProg
   }
 
-/-- Lower an `OnnxModel` into `LowerResult` (including legacy `GraphSpec` for single-output models). -/
-def lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String LowerResult :=
-  lowerOnnxInternal model opts true
-
 /-- Lower an `OnnxModel` directly through L1 (`TensorIR`) → L2 (`AneIR` + SOK + rolling cascades) →
     L3 (`MachineIR` + `MemoryPlan`) → L4 (`SyncAndEmit`) into a verified HWX + 4 LOAD sections.
     Supports both single-output and multi-output (`1..3` outputs) ONNX models natively! -/
 def compileOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String CompiledOnnx := do
-  let lowered ← lowerOnnxInternal model opts false
-  let allowW := if opts.strictVerified then opts.allowWStrip else true
-  let (finalAne, cm) ← compileAneProgram lowered.aneProgram opts.stripMode allowW opts.strictVerified
+  let lowered ← lowerOnnx model opts
+  let (finalAne, cm) ← compileAneProgram lowered.aneProgram opts.stripMode opts.allowWStrip
   let compiled := compiledMachineToGraph cm (some finalAne)
   pure {
     lowered := lowered
@@ -2127,201 +2074,5 @@ def compileOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String 
     aneProgram := finalAne
     machineProgram := cm.machine
   }
-
--- ============================================================================
--- Optional `graph.json` + fp16 Weight `.bin` Exporter (`--emit-graph-dir`)
--- ============================================================================
-
-private def floatToJson (f : Float) : Json :=
-  Lean.toJson f
-
-private def lutSpecToJson (spec : LutSpec) : Json :=
-  match spec with
-  | .clip lo hi =>
-    Json.mkObj [("name", Json.str "clip"), ("lo", floatToJson lo), ("hi", floatToJson hi)]
-  | .leakyRelu alpha =>
-    Json.mkObj [("name", Json.str "leaky_relu"), ("alpha", floatToJson alpha)]
-  | .threshold a =>
-    Json.mkObj [("name", Json.str "threshold"), ("scalar", floatToJson a)]
-  | .thresholdedRelu a =>
-    Json.mkObj [("name", Json.str "thresholded_relu"), ("alpha", floatToJson a)]
-  | .hardSigmoid alpha beta =>
-    Json.mkObj [("name", Json.str "hard_sigmoid"), ("alpha", floatToJson alpha), ("beta", floatToJson beta)]
-  | .clampMax v =>
-    Json.mkObj [("name", Json.str "clamp_max"), ("scalar", floatToJson v)]
-  | .clampMin v =>
-    Json.mkObj [("name", Json.str "clamp_min"), ("scalar", floatToJson v)]
-  | .elu alpha =>
-    Json.mkObj [("name", Json.str "elu"), ("alpha", floatToJson alpha)]
-  | .scaledTanh alpha beta =>
-    Json.mkObj [("name", Json.str "scaled_tanh"), ("alpha", floatToJson alpha), ("beta", floatToJson beta)]
-  | .rsqrt eps =>
-    if eps == 0.0 then Json.str "rsqrt"
-    else Json.mkObj [("name", Json.str "rsqrt"), ("eps", floatToJson eps)]
-  | other => Json.str other.name
-
-private def neActSpecToJson : NeActSpec → Json
-  | .relu => Json.str "relu"
-  | .copy => Json.str "copy"
-  | .lut s => lutSpecToJson s
-
-private def convActFields (act : ConvActivation) : List (String × Json) :=
-  match act with
-  | .none => []
-  | .relu => [("relu", Json.bool true)]
-  | .lut s => [("act", lutSpecToJson s)]
-
-/-- Write a lowered `LowerResult` to `outDir` as `graph.json` + little-endian fp16 weight `.bin` files
-    compatible with both `vane compile-graph` and `vane-runner gen-graph`. -/
-def emitGraphDir (outDir : System.FilePath) (res : LowerResult) : IO (Except String Unit) := do
-  if res.summary.outputs.size > 1 then
-    return .error "emitGraphDir does not yet support multi-output ONNX models"
-  if res.spec.nodes.isEmpty && !res.aneProgram.graph.nodes.isEmpty then
-    return .error "emitGraphDir does not support models requiring L2 constant materialization or scratch transpose"
-  try
-    IO.FS.createDirAll outDir
-  catch e =>
-    return .error s!"create graph dir '{outDir}': {e}"
-
-  let spec := res.spec
-  let mut nodeJsons : Array Json := Array.mkEmpty spec.nodes.size
-
-  for nd in spec.nodes do
-    let baseFields : List (String × Json) := [
-      ("id", Json.str nd.id),
-      ("inputs", Json.arr (nd.inputs.map Json.str))
-    ]
-    let placeFields : List (String × Json) := match nd.outPlacement with
-      | some p => [("out_placement", Json.str p.name)]
-      | none => []
-
-    let opFields : List (String × Json) ← match nd.op with
-      | .conv1x1 cin cout weights bias? act quant? | .linear cin cout weights bias? act quant? =>
-        if quant?.isSome then
-          return .error s!"emitGraphDir: quantized node '{nd.id}' is not supported by fp16 graph export"
-        let opNm := match nd.op with | .linear .. => "linear" | _ => "conv1x1"
-        let wFile := s!"{nd.id}_weights.bin"
-        try IO.FS.writeBinFile (outDir / wFile) weights
-        catch e => return .error s!"write '{wFile}': {e}"
-        let bFields ← match bias? with
-          | some bb =>
-            let bFile := s!"{nd.id}_bias.bin"
-            try IO.FS.writeBinFile (outDir / bFile) bb
-            catch e => return .error s!"write '{bFile}': {e}"
-            pure [("bias", Json.str bFile)]
-          | none => pure []
-        pure ([
-          ("op", Json.str opNm),
-          ("cin", Json.num cin),
-          ("cout", Json.num cout),
-          ("weights", Json.str wFile)
-        ] ++ bFields ++ convActFields act)
-      | .conv3x3 mode cin cout stride pad weights bias? act quant? =>
-        if quant?.isSome then
-          return .error s!"emitGraphDir: quantized node '{nd.id}' is not supported by fp16 graph export"
-        let wFile := s!"{nd.id}_weights.bin"
-        try IO.FS.writeBinFile (outDir / wFile) weights
-        catch e => return .error s!"write '{wFile}': {e}"
-        let bFields ← match bias? with
-          | some bb =>
-            let bFile := s!"{nd.id}_bias.bin"
-            try IO.FS.writeBinFile (outDir / bFile) bb
-            catch e => return .error s!"write '{bFile}': {e}"
-            pure [("bias", Json.str bFile)]
-          | none => pure []
-        pure ([
-          ("op", Json.str "conv3x3"),
-          ("mode", Json.str mode.name),
-          ("cin", Json.num cin),
-          ("cout", Json.num cout),
-          ("stride", Json.num stride),
-          ("pad", Json.str pad.name),
-          ("weights", Json.str wFile)
-        ] ++ bFields ++ convActFields act)
-      | .pe1 op =>
-        match op with
-        | .abs => pure [("op", Json.str "pe"), ("pe_op", Json.str "abs")]
-        | .square => pure [("op", Json.str "pe"), ("pe_op", Json.str "square")]
-        | .chain none (some b) none =>
-          pure [("op", Json.str "pe"), ("pe_op", Json.str "sadd"), ("scalar", floatToJson (f16ToFloat b))]
-        | .chain none none (some sc) =>
-          pure [("op", Json.str "pe"), ("pe_op", Json.str "smul"), ("scalar", floatToJson (f16ToFloat sc))]
-        | .chain ins b sc =>
-          let f1 := match ins with | some v => [("in_scale", floatToJson (f16ToFloat v))] | none => []
-          let f2 := match b with | some v => [("bias", floatToJson (f16ToFloat v))] | none => []
-          let f3 := match sc with | some v => [("scale", floatToJson (f16ToFloat v))] | none => []
-          pure ([("op", Json.str "pe"), ("pe_op", Json.str "chain")] ++ f1 ++ f2 ++ f3)
-        | .binary _ _ _ _ => pure [("op", Json.str "pe"), ("pe_op", Json.str op.opName)]
-      | .pe2 binOp rev =>
-        let peNm := if rev && binOp == .sub then "rsub" else binOp.name
-        pure [("op", Json.str "pe"), ("pe_op", Json.str peNm)]
-      | .lut act =>
-        pure [("op", Json.str "lut"), ("act", neActSpecToJson act)]
-      | .pool kind kh kw sh sw pad excl =>
-        let (padStr, customFields) := match pad with
-          | .valid => ("valid", [])
-          | .same => ("same", [])
-          | .custom pt pb pl pr =>
-            ("custom", [("pt", Json.num pt), ("pb", Json.num pb), ("pl", Json.num pl), ("pr", Json.num pr)])
-        let exclFields := if kind == .avg then [("exclude_pad", Json.bool excl)] else []
-        pure ([
-          ("op", Json.str kind.opName),
-          ("kh", Json.num kh), ("kw", Json.num kw),
-          ("sh", Json.num sh), ("sw", Json.num sw),
-          ("pad", Json.str padStr)
-        ] ++ customFields ++ exclFields)
-      | .reduce op axes eps =>
-        let epsFields := if eps != 0 then [("eps", floatToJson (f16ToFloat eps))] else []
-        pure ([
-          ("op", Json.str "reduce"),
-          ("reduce_op", Json.str op.name),
-          ("axes", Json.str axes.name)
-        ] ++ epsFields)
-      | .transpose perm =>
-        pure [("op", Json.str "transpose"), ("perm", Json.arr (perm.map fun (v : Nat) => Json.num v))]
-      | .slice beg en step =>
-        pure [
-          ("op", Json.str "slice"),
-          ("begin", Json.arr (beg.map fun (v : Nat) => Json.num v)),
-          ("end", Json.arr (en.map fun (v : Nat) => Json.num v)),
-          ("step", Json.arr (step.map fun (v : Nat) => Json.num v))
-        ]
-      | .concat axis =>
-        pure [("op", Json.str "concat"), ("axis", Json.num axis)]
-      | .reshape dims =>
-        pure [("op", Json.str "reshape"), ("out_shape", Json.arr #[Json.num 1, Json.num dims.c, Json.num dims.h, Json.num dims.w])]
-      | .matmul heads trA trB scaleBits =>
-        pure [
-          ("op", Json.str "matmul"),
-          ("heads", Json.num heads),
-          ("transpose_a", Json.bool trA),
-          ("transpose_b", Json.bool trB),
-          ("scale", floatToJson (f16ToFloat scaleBits))
-        ]
-
-    nodeJsons := nodeJsons.push (Json.mkObj (baseFields ++ opFields ++ placeFields))
-
-  let inputJsons : Array Json := spec.inputs.map fun gi =>
-    let snFields := if gi.shortName.isEmpty then [] else [("short_name", Json.str gi.shortName)]
-    Json.mkObj ([
-      ("name", Json.str gi.name),
-      ("c", Json.num gi.shape.c),
-      ("h", Json.num gi.shape.h),
-      ("w", Json.num gi.shape.w)
-    ] ++ snFields)
-
-  let rootJson := Json.mkObj [
-    ("target", Json.str spec.target.name),
-    ("placement", Json.str spec.defaultPlacement.name),
-    ("inputs", Json.arr inputJsons),
-    ("nodes", Json.arr nodeJsons),
-    ("output", Json.str res.summary.output)
-  ]
-
-  try
-    IO.FS.writeFile (outDir / "graph.json") (rootJson.pretty ++ "\n")
-  catch e =>
-    return .error s!"write graph.json: {e}"
-  return .ok ()
 
 end Vane.Frontend.Lower

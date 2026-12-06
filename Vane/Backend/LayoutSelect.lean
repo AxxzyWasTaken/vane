@@ -33,7 +33,6 @@ structure LayoutSelectOptions where
   allowViewOps : Bool := true
   outputNames : Array String := #[]
   donations : Array (Nat × Nat) := #[]
-  strictVerified : Bool := false
   deriving BEq, Inhabited
 
 /-- Compute right-aligned ONNX numpy-style broadcast shape of `a` and `b`. -/
@@ -150,14 +149,6 @@ private def resolveConvPadMode (h w kh kw sh sw : Nat) (pads : Array Nat) (ctx :
     return (.same, sameHo, sameWo)
   return (.explicit pt pl pb pr, onnxHo, onnxWo)
 
-private def validateFiniteFp16Scalar (v : Float) (ctx : String) : Except String UInt16 := do
-  if v.isNaN || v.isInf then
-    throw s!"{ctx}: scalar {v} must be finite"
-  let h := floatToF16CanonicalZero v
-  if !f16IsFinite h then
-    throw s!"{ctx}: scalar {v} overflows finite fp16 range"
-  pure h
-
 private def ln2Const : Float := 0.6931471805599453
 
 /-- Plan an intermediate T-mode 4D transpose into DRAM scratch when `kernelOutEnd > y.span`
@@ -224,36 +215,11 @@ private def planTransposeScratch (x : Shape4D) (perm : Array Nat) : Except Strin
     }
     pure ({ opName := "transpose", inShapes := #[x], outShape := y, copies := #[cp] }, reqScratch)
 
-private def f64ArrayToFp16Bytes (vals : Array Float) (ctx : String) : Except String ByteArray :=
-  (ConstPayload.f32 vals).toFp16Bytes ctx
-
 private def f16WordsToBytes (words : Array UInt16) : ByteArray := Id.run do
   let mut out := ByteArray.emptyWithCapacity (2 * words.size)
   for w in words do
     out := pushU16LE out w
   return out
-
-private def isUniformF64Array (vals : Array Float) : Option Float :=
-  if vals.isEmpty then none
-  else
-    let v0 := vals[0]!
-    if vals.all (fun v => v == v0) then some v0 else none
-
-/-- Build fp16 diagonal weight matrix `[c, c]` with `diag[i] = vals[i]` and 0 off-diagonal. -/
-private def buildDiagFp16Bytes (c : Nat) (vals : Array Float) (ctx : String) : Except String ByteArray := do
-  if vals.size != c then
-    throw s!"{ctx}: diagonal weight length {vals.size} != C={c}"
-  let mut arr := Array.replicate (c * c) 0.0
-  for i in [:c] do
-    arr := arr.set! (i * c + i) vals[i]!
-  f64ArrayToFp16Bytes arr ctx
-
-/-- Build fp16 scaled identity weight matrix `[c, c]` with `diag[i] = diagScale`. -/
-private def buildScaledIdentityFp16Bytes (c : Nat) (diagScale : Float) (ctx : String) : Except String ByteArray := do
-  let mut arr := Array.replicate (c * c) 0.0
-  for i in [:c] do
-    arr := arr.set! (i * c + i) diagScale
-  f64ArrayToFp16Bytes arr ctx
 
 -- ============================================================================
 -- L1b (`SSAGraph CoreOp`) → L2 (`AneProgram` / `SSAGraph AneOp`)
@@ -274,11 +240,6 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     throw "LayoutSelect: graph has no outputs"
   if g.inputs.size > 3 then
     throw s!"LayoutSelect: graph has {g.inputs.size} runtime inputs (Vane supports 1..3 inputs)"
-
-  -- Whenever the graph is inside the formally verified CoreIR fp16 DAG subset (or `--strict-verified`
-  -- is set), `finalizeLowerCoreToAne` validates exact equivalence against `extractMultiCoreDag? g`,
-  -- so lower constant-operand binary ops through the bit-exact PE RNA16 / inverse-LUT paths.
-  let useVerifiedLowering := opts.strictVerified || (Vane.Spec.extractMultiCoreDag? g).isSome
 
   let mut usedNames : Array String := #[]
   let mut aneInputs : Array (ValueId × String × TensorType) := Array.mkEmpty g.inputs.size
@@ -850,7 +811,7 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
           | some (ty, pay), _ => (aId, ty, pay, bId, true)
           | _, some (ty, pay) => (bId, ty, pay, aId, false)
           | none, none => (aId, { shape := #[], dtype := .fp16 }, .f32 #[], aId, false)
-        let some vals := cPay.toFloat64?
+        let some _ := cPay.toFloat64?
           | throw s!"{ctx}: constant operand must be float"
         let xAVid ← lookupValChecked valMap deqMap tensorVid ctx
         let xTy ← lookupLogTy logTyMap tensorVid ctx
@@ -868,26 +829,12 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
             let oSh ← logicalToShape4D outL ctx
             pure (outL, oSh)
         -- 1. Scalar constant OR uniform constant (all elements equal, same physical layout) for {add, sub, mul, div}
-        let unifBits? : Option UInt16 ←
-          if useVerifiedLowering then
-            let cBytes ← cPay.toFp16Bytes s!"{baseName}_const"
-            let cWords := Vane.Spec.f16BytesToWords cBytes
-            if (cTy.numElems == 1 && cWords.size == 1) || outSh4 == xSh4 then
-              pure (Vane.Spec.uniformFiniteF16? cWords)
-            else pure none
-          else
-            let unifScalar? : Option Float :=
-              if cTy.numElems == 1 && vals.size == 1 then some vals[0]!
-              else if outSh4 == xSh4 then isUniformF64Array vals
-              else none
-            match unifScalar? with
-            | some sVal =>
-              if bop == .add || bop == .sub || bop == .mul || bop == .div then
-                if outSh4 != xSh4 then
-                  throw s!"{ctx}: scalar-constant {bop.name} changes physical layout ({xSh4.toArray.toList} -> {outSh4.toArray.toList}; rank-increasing broadcast is not supported)"
-                some <$> validateFiniteFp16Scalar sVal ctx
-              else pure none
-            | none => pure none
+        let cBytes ← cPay.toFp16Bytes s!"{baseName}_const"
+        let cWords := Vane.Spec.f16BytesToWords cBytes
+        let unifBits? : Option UInt16 :=
+          if (cTy.numElems == 1 && cWords.size == 1) || outSh4 == xSh4 then
+            Vane.Spec.uniformFiniteF16? cWords
+          else none
         if let (some scBits, true) := (unifBits?, bop == .add || bop == .sub || bop == .mul || bop == .div) then
           if outSh4 != xSh4 then
             throw s!"{ctx}: scalar-constant {bop.name} changes physical layout ({xSh4.toArray.toList} -> {outSh4.toArray.toList}; rank-increasing broadcast is not supported)"
@@ -904,18 +851,13 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
             aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; valMap := valMap.push (outVid, v)
           | .div =>
             if !constOnLeft then
-              if useVerifiedLowering then
-                let some invAct := Vane.Spec.extractNeActOp? (.lut .inverse)
-                  | throw s!"{ctx}: internal error extracting inverse LUT"
-                let invBits := invAct.eval scBits
-                if (scBits &&& 0x7fff) == 0 || !f16IsFinite invBits then
-                  throw s!"{ctx}: scalar-constant div requires non-zero divisor with finite hardware inverse LUT result"
-                let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName (.pe (.unary (.scalarMul invBits))) #[xAVid] outSh4
-                aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; valMap := valMap.push (outVid, v)
-              else
-                let peOp ← PeOp.scalarDiv scBits
-                let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName (.pe (.unary peOp)) #[xAVid] outSh4
-                aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; valMap := valMap.push (outVid, v)
+              let some invAct := Vane.Spec.extractNeActOp? (.lut .inverse)
+                | throw s!"{ctx}: internal error extracting inverse LUT"
+              let invBits := invAct.eval scBits
+              if (scBits &&& 0x7fff) == 0 || !f16IsFinite invBits then
+                throw s!"{ctx}: scalar-constant div requires non-zero divisor with finite hardware inverse LUT result"
+              let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName (.pe (.unary (.scalarMul invBits))) #[xAVid] outSh4
+              aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; valMap := valMap.push (outVid, v)
             else
               let (invNm, u1) := sanitizeName s!"{baseName}_inv" usedNames; usedNames := u1
               let wg := nextWgId; nextWgId := nextWgId + 1
@@ -931,66 +873,30 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
               Array.replicate (outLog.size - cTy.shape.size) 1 ++ cTy.shape
             else cTy.shape
           let cSh4 ← logicalToShape4D cAligned ctx
-          -- Fast 1-task diagonal/identity `neConv 1x1` for small per-channel constants (`C <= 128`, `Hc=Wc=1`)
-          -- Disabled when inside the verified CoreIR subset so per-channel constants run true PE RNA16 `peF16Binary`.
-          let useChannelConvFast :=
-            !useVerifiedLowering &&
-            cSh4.h == 1 && cSh4.w == 1 && cSh4.c == xSh4.c && cSh4.c <= 128 &&
-            outSh4 == xSh4 && vals.size == cSh4.c &&
-            (bop == .mul || bop == .add || bop == .sub)
-          if useChannelConvFast then
+          -- General cached constant tensor materialization (RoPE cos/sin, causal mask, W-axis RMSNorm scale, ...)
+          let _ ←
+            if constOnLeft then resolveBroadcast cAligned xTy.shape ctx
+            else resolveBroadcast xTy.shape cAligned ctx
+          let (cAVid, anc1?, cache1, n0, m0, s0, id0, wg1, wc1, wb1, u1) ←
+            materializeConst4D cVid cSh4 cWords s!"{baseName}_const"
+              anchor1x1Vid? matConstCache aneNodes nodeMeta sh4Map nextId nextWgId weightCount weightBytes usedNames
+          anchor1x1Vid? := anc1?; matConstCache := cache1
+          aneNodes := n0; nodeMeta := m0; sh4Map := s0; nextId := id0
+          nextWgId := wg1; weightCount := wc1; weightBytes := wb1; usedNames := u1
+          let (lhsAVid, rhsAVid, rhsSh4) :=
+            if constOnLeft then (cAVid, xAVid, xSh4) else (xAVid, cAVid, cSh4)
+          if bop == .div then
+            let (invNm, u2) := sanitizeName s!"{baseName}_inv" usedNames; usedNames := u2
             let wg := nextWgId; nextWgId := nextWgId + 1
-            match bop with
-            | .mul =>
-              let wBytes ← buildDiagFp16Bytes cSh4.c vals s!"{baseName}_diag"
-              weightCount := weightCount + 1; weightBytes := weightBytes + wBytes.size
-              let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName
-                (.neConv 1 1 1 1 .same .dense cSh4.c cSh4.c (.fp16 wBytes) none .none none wg "conv1x1") #[xAVid] outSh4
-              aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; valMap := valMap.push (outVid, v)
-            | .add =>
-              let wBytes ← buildScaledIdentityFp16Bytes cSh4.c 1.0 s!"{baseName}_id"
-              let bBytes ← f64ArrayToFp16Bytes vals s!"{baseName}_bias"
-              weightCount := weightCount + 2; weightBytes := weightBytes + wBytes.size + bBytes.size
-              let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName
-                (.neConv 1 1 1 1 .same .dense cSh4.c cSh4.c (.fp16 wBytes) (some bBytes) .none none wg "conv1x1") #[xAVid] outSh4
-              aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; valMap := valMap.push (outVid, v)
-            | _ => -- .sub
-              let diagScale := if constOnLeft then -1.0 else 1.0
-              let bVals := if constOnLeft then vals else vals.map fun v => -v
-              let wBytes ← buildScaledIdentityFp16Bytes cSh4.c diagScale s!"{baseName}_id"
-              let bBytes ← f64ArrayToFp16Bytes bVals s!"{baseName}_bias"
-              weightCount := weightCount + 2; weightBytes := weightBytes + wBytes.size + bBytes.size
-              let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName
-                (.neConv 1 1 1 1 .same .dense cSh4.c cSh4.c (.fp16 wBytes) (some bBytes) .none none wg "conv1x1") #[xAVid] outSh4
-              aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; valMap := valMap.push (outVid, v)
-            logTyMap := logTyMap.push (outVid, { shape := outLog, dtype := outTy.dtype })
+            let (v0, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId invNm invNm (.neAct (.act (.lut .inverse)) none wg) #[rhsAVid] rhsSh4
+            let (v1, n2, m2, s2, id2) := pushAneNode n1 m1 s1 id1 baseName baseName (.pe (.binary .mul false)) #[lhsAVid, v0] outSh4
+            aneNodes := n2; nodeMeta := m2; sh4Map := s2; nextId := id2; valMap := valMap.push (outVid, v1)
           else
-            -- General cached constant tensor materialization (RoPE cos/sin, causal mask, W-axis RMSNorm scale, ...)
-            let _ ←
-              if constOnLeft then resolveBroadcast cAligned xTy.shape ctx
-              else resolveBroadcast xTy.shape cAligned ctx
-            let cBytes ← cPay.toFp16Bytes s!"{baseName}_const"
-            let cWords := Vane.Spec.f16BytesToWords cBytes
-            let (cAVid, anc1?, cache1, n0, m0, s0, id0, wg1, wc1, wb1, u1) ←
-              materializeConst4D cVid cSh4 cWords s!"{baseName}_const"
-                anchor1x1Vid? matConstCache aneNodes nodeMeta sh4Map nextId nextWgId weightCount weightBytes usedNames
-            anchor1x1Vid? := anc1?; matConstCache := cache1
-            aneNodes := n0; nodeMeta := m0; sh4Map := s0; nextId := id0
-            nextWgId := wg1; weightCount := wc1; weightBytes := wb1; usedNames := u1
-            let (lhsAVid, rhsAVid, rhsSh4) :=
-              if constOnLeft then (cAVid, xAVid, xSh4) else (xAVid, cAVid, cSh4)
-            if bop == .div then
-              let (invNm, u2) := sanitizeName s!"{baseName}_inv" usedNames; usedNames := u2
-              let wg := nextWgId; nextWgId := nextWgId + 1
-              let (v0, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId invNm invNm (.neAct (.act (.lut .inverse)) none wg) #[rhsAVid] rhsSh4
-              let (v1, n2, m2, s2, id2) := pushAneNode n1 m1 s1 id1 baseName baseName (.pe (.binary .mul false)) #[lhsAVid, v0] outSh4
-              aneNodes := n2; nodeMeta := m2; sh4Map := s2; nextId := id2; valMap := valMap.push (outVid, v1)
-            else
-              let peBin : PeBinOp := match bop with
-                | .add => .add | .sub => .sub | .mul => .mul | .max => .max | _ => .min
-              let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName (.pe (.binary peBin false)) #[lhsAVid, rhsAVid] outSh4
-              aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; valMap := valMap.push (outVid, v)
-            logTyMap := logTyMap.push (outVid, { shape := outLog, dtype := outTy.dtype })
+            let peBin : PeBinOp := match bop with
+              | .add => .add | .sub => .sub | .mul => .mul | .max => .max | _ => .min
+            let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName (.pe (.binary peBin false)) #[lhsAVid, rhsAVid] outSh4
+            aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1; valMap := valMap.push (outVid, v)
+          logTyMap := logTyMap.push (outVid, { shape := outLog, dtype := outTy.dtype })
       else
         let aAVid ← lookupValChecked valMap deqMap aId ctx
         let bAVid ← lookupValChecked valMap deqMap bId ctx
@@ -1415,18 +1321,18 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     outputLogicalShapes := outLogShapes
   }
 
-/-- Finalize `lowerCoreToAne` by running the Option A CoreIR → AneProgram translation validator. -/
-@[expose] def finalizeLowerCoreToAne (g : SSAGraph CoreOp) (prog : AneProgram)
-    (strict : Bool := false) :
+/-- Finalize `lowerCoreToAne` by running the fail-closed CoreIR → AneProgram translation validator. -/
+@[expose] def finalizeLowerCoreToAne (g : SSAGraph CoreOp) (prog : AneProgram) :
     Except String AneProgram := do
-  Vane.Backend.ValidateCoreToAne.validateCoreToAne g prog strict
+  Vane.Backend.ValidateCoreToAne.validateCoreToAne g prog
   pure prog
 
 /-- Lower a validated rank-N `SSAGraph CoreOp` into a 4D `[1, C, H, W]` value-semantic
-    `AneProgram` (`SSAGraph AneOp`), validated by `Vane.Backend.ValidateCoreToAne.validateCoreToAne`. -/
+    `AneProgram` (`SSAGraph AneOp`), unconditionally validated by
+    `Vane.Backend.ValidateCoreToAne.validateCoreToAne`. -/
 @[expose] def lowerCoreToAne (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     Except String AneProgram := do
   let prog ← lowerCoreToAneRaw g opts
-  finalizeLowerCoreToAne g prog opts.strictVerified
+  finalizeLowerCoreToAne g prog
 
 end Vane.Backend.LayoutSelect
