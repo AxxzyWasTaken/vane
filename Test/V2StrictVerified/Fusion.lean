@@ -37,9 +37,9 @@ Exercises:
    - C4: SDPA `Q @ K^T / sqrt(d)` (4D `Transpose [0, 1, 3, 2]` + `MatMul` + scalar `Div 2.0`) →
      1 `CoreOp.matmul` node and 1 task, matching v1, PLUS numeric pre-fusion vs fused check
      against unfused `Transpose + MatMul + Div(2.0)` (non-zero, finiteness agreement, ≤ 1 ULP);
-   - C5: ONNX `--strict-verified` vs `--strict-verified --no-fuse` 0-ULP bit-exact check on
+   - C5: ONNX fused vs `--no-fuse` 0-ULP bit-exact check on
      (a) `Conv + Gelu` and (b) `Conv + Gelu -> HardSigmoid(0.2, 0.0)` (standalone shifted LUT);
-   - `--strict-verified --no-fuse` disables fusion on all of the above.
+   - `--no-fuse` disables fusion on all of the above.
 -/
 
 namespace V2StrictVerifiedTests
@@ -51,7 +51,8 @@ private def verifyOnnxCompiledBitExact (label : String)
     (gCore : SSAGraph CoreOp) (hwx : ByteArray) (info : HwxInfo) (seed : Nat) :
     Except String (TensorVal UInt16) := do
   if hCore : MultiCoreDagGraph gCore then
-    let env ← mkCoreEnv gCore seed
+    let desc := multiCoreDagDesc gCore hCore
+    let env ← mkCoreEnv gCore seed desc.needsInputNeNorm
     let some [yCore] := evalGraphOutputsMemo gCore env
       | throw s!"{label}: evalGraphOutputsMemo failed"
     let some inSurfs := multiCoreInputSurfaces gCore hCore env
@@ -305,13 +306,12 @@ private def checkOnnxStrictVerifiedFusionParitySuite : Except String Unit := do
   let mBnRelu ← parseOnnx (pbWrapModel 17 gBnRelu)
   let tagErr {α : Type} (tag : String) (e : Except String α) : Except String α :=
     match e with | .ok v => .ok v | .error msg => .error s!"[{tag}] {msg}"
-  let coBnV1 ← tagErr "C1-v1" (compileOnnx mBnRelu { target := .h16, strictVerified := false })
-  let coBnStrict ← tagErr "C1-strict" (compileOnnx mBnRelu { target := .h16, strictVerified := true })
-  if coBnStrict.compiled.taskCount != 1 || coBnStrict.compiled.taskCount != coBnV1.compiled.taskCount then
-    throw s!"C1 Conv+BN+ReLU: expected 1 task (v1={coBnV1.compiled.taskCount}), got {coBnStrict.compiled.taskCount}"
+  let coBnStrict ← tagErr "C1-strict" (compileOnnx mBnRelu { target := .h16 })
+  if coBnStrict.compiled.taskCount != 1 then
+    throw s!"C1 Conv+BN+ReLU: expected 1 task, got {coBnStrict.compiled.taskCount}"
   let yBnFused ← verifyOnnxCompiledBitExact "C1-strict-conv-bn-relu"
     coBnStrict.lowered.coreGraph coBnStrict.compiled.hwx coBnStrict.compiled.info 931
-  let coBnNoFuse ← tagErr "C1-strict-nofuse" (compileOnnx mBnRelu { target := .h16, strictVerified := true, noFuse := true })
+  let coBnNoFuse ← tagErr "C1-strict-nofuse" (compileOnnx mBnRelu { target := .h16, noFuse := true })
   if coBnNoFuse.lowered.summary.fusedBnCount != 0 || coBnNoFuse.compiled.taskCount <= 1 then
     throw s!"C1 Conv+BN+ReLU --no-fuse: expected 0 BN fusions & >1 tasks, got bn={coBnNoFuse.lowered.summary.fusedBnCount}, tasks={coBnNoFuse.compiled.taskCount}"
   let yBnUnfused ← verifyOnnxCompiledBitExact "C1-strict-nofuse-conv-bn-relu"
@@ -339,23 +339,19 @@ private def checkOnnxStrictVerifiedFusionParitySuite : Except String Unit := do
       pbNode "Add" "add0" #["c0", "b4d"] #["c1"],
       pbNode "Gelu" "gelu0" #["c1"] #["y"]]
   let mAddGelu ← parseOnnx (pbWrapModel 20 gAddGelu)
-  let coAgV1 ← tagErr "C2-v1" (compileOnnx mAddGelu { target := .h16, strictVerified := false })
-  let coAgStrict ← tagErr "C2-strict" (compileOnnx mAddGelu { target := .h16, strictVerified := true })
-  if coAgStrict.compiled.taskCount != 1 || coAgStrict.compiled.taskCount != coAgV1.compiled.taskCount then
-    throw s!"C2 Conv+Add([1,C,1,1])+Gelu: expected 1 task (v1={coAgV1.compiled.taskCount}), got {coAgStrict.compiled.taskCount}"
+  let coAgStrict ← tagErr "C2-strict" (compileOnnx mAddGelu { target := .h16 })
+  if coAgStrict.compiled.taskCount != 1 then
+    throw s!"C2 Conv+Add([1,C,1,1])+Gelu: expected 1 task, got {coAgStrict.compiled.taskCount}"
   let _ ← verifyOnnxCompiledBitExact "C2-strict-conv-add4d-gelu"
     coAgStrict.lowered.coreGraph coAgStrict.compiled.hwx coAgStrict.compiled.info 932
-  -- `--strict-verified --no-fuse` disables Conv+Add([1,C,1,1]) fusion and runs unfused const-Add bit-exact (Slice 3!)
-  let coAgNoFuseStrict ← tagErr "C2-strict-nofuse" (compileOnnx mAddGelu { target := .h16, strictVerified := true, noFuse := true })
+  -- `--no-fuse` disables Conv+Add([1,C,1,1]) fusion and runs unfused const-Add bit-exact (Slice 3!)
+  let coAgNoFuseStrict ← tagErr "C2-strict-nofuse" (compileOnnx mAddGelu { target := .h16, noFuse := true })
   if coAgNoFuseStrict.lowered.summary.fusedActCount != 0 || coAgNoFuseStrict.compiled.taskCount <= 1 then
-    throw s!"C2 Conv+Add([1,C,1,1])+Gelu --strict-verified --no-fuse: expected unfused >1 tasks, got fusedAct={coAgNoFuseStrict.lowered.summary.fusedActCount}, tasks={coAgNoFuseStrict.compiled.taskCount}"
+    throw s!"C2 Conv+Add([1,C,1,1])+Gelu --no-fuse: expected unfused >1 tasks, got fusedAct={coAgNoFuseStrict.lowered.summary.fusedActCount}, tasks={coAgNoFuseStrict.compiled.taskCount}"
   let _ ← verifyOnnxCompiledBitExact "C2-strict-nofuse-conv-add4d-gelu"
     coAgNoFuseStrict.lowered.coreGraph coAgNoFuseStrict.compiled.hwx coAgNoFuseStrict.compiled.info 932
-  let coAgNoFuseV1 ← tagErr "C2-v1-nofuse" (compileOnnx mAddGelu { target := .h16, strictVerified := false, noFuse := true })
-  if coAgNoFuseV1.lowered.summary.fusedActCount != 0 || coAgNoFuseV1.compiled.taskCount <= 1 then
-    throw s!"C2 Conv+Add([1,C,1,1])+Gelu --no-fuse: expected unfused >1 tasks, got fusedAct={coAgNoFuseV1.lowered.summary.fusedActCount}, tasks={coAgNoFuseV1.compiled.taskCount}"
 
-  -- C3. `Conv + x * Sigmoid(x)` -> 1 task (`Conv` with `.lut .silu`), matching v1
+  -- C3. `Conv + x * Sigmoid(x)` -> 1 task (`Conv` with `.lut .silu`)
   let gConvSilu := pbGraph "onnx_conv_xsigmoid"
     #[pbVI "x" #[1, 4, 4, 8]]
     #[pbVI "y" #[1, 4, 4, 8]]
@@ -365,19 +361,18 @@ private def checkOnnxStrictVerifiedFusionParitySuite : Except String Unit := do
       pbNode "Sigmoid" "sig0" #["c0"] #["s0"],
       pbNode "Mul" "mul0" #["c0", "s0"] #["y"]]
   let mConvSilu ← parseOnnx (pbWrapModel 17 gConvSilu)
-  let coCsV1 ← tagErr "C3-v1" (compileOnnx mConvSilu { target := .h16, strictVerified := false })
-  let coCsStrict ← tagErr "C3-strict" (compileOnnx mConvSilu { target := .h16, strictVerified := true })
-  if coCsStrict.compiled.taskCount != 1 || coCsStrict.compiled.taskCount != coCsV1.compiled.taskCount then
-    throw s!"C3 Conv+x*Sigmoid(x): expected 1 task (v1={coCsV1.compiled.taskCount}), got {coCsStrict.compiled.taskCount}"
+  let coCsStrict ← tagErr "C3-strict" (compileOnnx mConvSilu { target := .h16 })
+  if coCsStrict.compiled.taskCount != 1 then
+    throw s!"C3 Conv+x*Sigmoid(x): expected 1 task, got {coCsStrict.compiled.taskCount}"
   let _ ← verifyOnnxCompiledBitExact "C3-strict-conv-silu"
     coCsStrict.lowered.coreGraph coCsStrict.compiled.hwx coCsStrict.compiled.info 933
-  let coCsNoFuse ← tagErr "C3-nofuse" (compileOnnx mConvSilu { target := .h16, strictVerified := true, noFuse := true })
+  let coCsNoFuse ← tagErr "C3-nofuse" (compileOnnx mConvSilu { target := .h16, noFuse := true })
   if coCsNoFuse.compiled.taskCount <= 1 then
     throw s!"C3 Conv+x*Sigmoid(x) --no-fuse: expected >1 tasks, got {coCsNoFuse.compiled.taskCount}"
   let _ ← verifyOnnxCompiledBitExact "C3-nofuse-conv-silu"
     coCsNoFuse.lowered.coreGraph coCsNoFuse.compiled.hwx coCsNoFuse.compiled.info 933
 
-  -- C4. SDPA `Q @ K^T / sqrt(d)` -> 1 `CoreOp.matmul` node under `--strict-verified`, matching v1 task count
+  -- C4. SDPA `Q @ K^T / sqrt(d)` -> 1 `CoreOp.matmul` node
   let gSdpa := pbGraph "onnx_sdpa_qkt_scale"
     #[pbVI "q" #[1, 2, 4, 4], pbVI "k" #[1, 2, 4, 4]]
     #[pbVI "y" #[1, 2, 4, 4]]
@@ -386,11 +381,9 @@ private def checkOnnxStrictVerifiedFusionParitySuite : Except String Unit := do
       pbNode "MatMul" "mm0" #["q", "kt"] #["scores"],
       pbNode "Div" "div0" #["scores", "scale"] #["y"]]
   let mSdpa ← parseOnnx (pbWrapModel 17 gSdpa)
-  let coSdpaV1 ← tagErr "C4-v1" (compileOnnx mSdpa { target := .h16, strictVerified := false })
-  let coSdpaStrict ← tagErr "C4-strict" (compileOnnx mSdpa { target := .h16, strictVerified := true })
-  if coSdpaStrict.lowered.coreGraph.nodes.size != 1 ||
-     coSdpaStrict.compiled.taskCount != coSdpaV1.compiled.taskCount then
-    throw s!"C4 SDPA Q@K^T/sqrt(d): expected 1 core node & taskCount={coSdpaV1.compiled.taskCount}, got nodes={coSdpaStrict.lowered.coreGraph.nodes.size}, tasks={coSdpaStrict.compiled.taskCount}"
+  let coSdpaStrict ← tagErr "C4-strict" (compileOnnx mSdpa { target := .h16 })
+  if coSdpaStrict.lowered.coreGraph.nodes.size != 1 then
+    throw s!"C4 SDPA Q@K^T/sqrt(d): expected 1 core node, got nodes={coSdpaStrict.lowered.coreGraph.nodes.size}"
   let ySdpaFused ← verifyOnnxCompiledBitExact "C4-strict-sdpa"
     coSdpaStrict.lowered.coreGraph coSdpaStrict.compiled.hwx coSdpaStrict.compiled.info 934
   -- Numeric pre-fusion vs fused check on SDPA `Q @ K^T / 2.0`:
@@ -433,14 +426,14 @@ private def checkOnnxStrictVerifiedFusionParitySuite : Except String Unit := do
       throw "C4 SDPA: expected non-zero finite outputs in pre-fusion vs fused check"
   else
     throw s!"C4 SDPA: fused vs pre-fusion shape mismatch ({ySdpaFused.shape} vs {ySdpaUnfRaw.shape})"
-  -- `--strict-verified --no-fuse` disables MatMul transpose+scale fusion (unfused raw-input Transpose + const Div rejected fail-closed)
-  expectErrorContains "C4-strict-nofuse-rejected" "outside the formally verified"
-    (compileOnnx mSdpa { target := .h16, strictVerified := true, noFuse := true })
-  let coSdpaNoFuseV1 ← tagErr "C4-v1-nofuse" (compileOnnx mSdpa { target := .h16, strictVerified := false, noFuse := true })
-  if coSdpaNoFuseV1.lowered.coreGraph.nodes.size <= 1 || coSdpaNoFuseV1.lowered.summary.fusedMatmulCount != 0 then
-    throw s!"C4 SDPA --no-fuse: expected unfused graph, got nodes={coSdpaNoFuseV1.lowered.coreGraph.nodes.size}, fusedMm={coSdpaNoFuseV1.lowered.summary.fusedMatmulCount}"
+  -- `--no-fuse` disables MatMul transpose+scale fusion: unfused raw-input Transpose + MatMul + const Div compiles and verifies bit-exact under EnvNeNorm
+  let coSdpaNoFuse ← tagErr "C4-strict-nofuse" (compileOnnx mSdpa { target := .h16, noFuse := true })
+  if coSdpaNoFuse.compiled.taskCount <= 1 then
+    throw s!"C4 SDPA --no-fuse: expected >1 unfused tasks, got {coSdpaNoFuse.compiled.taskCount}"
+  let _ ← verifyOnnxCompiledBitExact "C4-strict-nofuse-sdpa"
+    coSdpaNoFuse.lowered.coreGraph coSdpaNoFuse.compiled.hwx coSdpaNoFuse.compiled.info 935
 
-  -- C5. ONNX `--strict-verified` vs `--strict-verified --no-fuse` 0-ULP bit-exact comparison on:
+  -- C5. ONNX fused vs `--no-fuse` 0-ULP bit-exact comparison on:
   --     (a) `Conv + Gelu` (pure bit-exact fusion);
   --     (b) `Conv + Gelu -> HardSigmoid(0.2, 0.0)` (bit-exact Conv+Gelu + standalone shifted LUT).
   let gConvGelu := pbGraph "onnx_conv_gelu_bitexact"
@@ -451,8 +444,8 @@ private def checkOnnxStrictVerifiedFusionParitySuite : Except String Unit := do
     #[pbNode "Conv" "conv0" #["x", "w", "b"] #["c0"],
       pbNode "Gelu" "gelu0" #["c0"] #["y"]]
   let mConvGelu ← parseOnnx (pbWrapModel 20 gConvGelu)
-  let coCgStrict ← tagErr "C5a-strict" (compileOnnx mConvGelu { target := .h16, strictVerified := true })
-  let coCgNoFuse ← tagErr "C5a-strict-nofuse" (compileOnnx mConvGelu { target := .h16, strictVerified := true, noFuse := true })
+  let coCgStrict ← tagErr "C5a-strict" (compileOnnx mConvGelu { target := .h16 })
+  let coCgNoFuse ← tagErr "C5a-strict-nofuse" (compileOnnx mConvGelu { target := .h16, noFuse := true })
   if coCgStrict.compiled.taskCount != 1 || coCgNoFuse.compiled.taskCount <= 1 then
     throw s!"C5a Conv+Gelu: expected 1 fused task & >1 unfused tasks, got fused={coCgStrict.compiled.taskCount}, nofuse={coCgNoFuse.compiled.taskCount}"
   let yCgFused ← verifyOnnxCompiledBitExact "C5a-strict-conv-gelu"
@@ -477,8 +470,8 @@ private def checkOnnxStrictVerifiedFusionParitySuite : Except String Unit := do
       pbNode "Gelu" "gelu0" #["c0"] #["g0"],
       pbNode "HardSigmoid" "hs0" #["g0"] #["y"] #[pbAttrFloat "alpha" 0.2, pbAttrFloat "beta" 0.0]]
   let mConvGeluHs ← parseOnnx (pbWrapModel 20 gConvGeluHs)
-  let coCghStrict ← tagErr "C5b-strict" (compileOnnx mConvGeluHs { target := .h16, strictVerified := true })
-  let coCghNoFuse ← tagErr "C5b-strict-nofuse" (compileOnnx mConvGeluHs { target := .h16, strictVerified := true, noFuse := true })
+  let coCghStrict ← tagErr "C5b-strict" (compileOnnx mConvGeluHs { target := .h16 })
+  let coCghNoFuse ← tagErr "C5b-strict-nofuse" (compileOnnx mConvGeluHs { target := .h16, noFuse := true })
   if coCghStrict.compiled.taskCount != 2 || coCghNoFuse.compiled.taskCount != 3 then
     throw s!"C5b Conv+Gelu+HardSigmoid: expected 2 fused & 3 unfused tasks, got fused={coCghStrict.compiled.taskCount}, nofuse={coCghNoFuse.compiled.taskCount}"
   let yCghFused ← verifyOnnxCompiledBitExact "C5b-strict-conv-gelu-hs"

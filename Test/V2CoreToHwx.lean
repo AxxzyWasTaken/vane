@@ -348,7 +348,9 @@ public def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult)
       outputs := #[2]
     }
     if (extractCoreDag? gConv9x9).isSome then throw "expected extractCoreDag? gConv9x9 = none"
-    validateCoreToAne gConv9x9 aneConvGelu
+    match validateCoreToAne gConv9x9 aneConvGelu with
+    | .error _ => pure ()
+    | .ok () => throw "expected validateCoreToAne to fail closed on 9x9 conv"
 
     -- MatMul is now modelled when scaleBits is finite & non-zero; zero scaleBits is out-of-scope passthrough
     let gMatmul : SSAGraph CoreOp := {
@@ -394,7 +396,9 @@ public def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult)
       outputs := #[1]
     }
     if (extractCoreDag? gF32).isSome then throw "expected extractCoreDag? gF32 = none"
-    validateCoreToAne gF32 aneSilu
+    match validateCoreToAne gF32 aneSilu with
+    | .error _ => pure ()
+    | .ok () => throw "expected validateCoreToAne to fail closed on f32 CoreIR graph"
   ))
 
   -- 7. Negative tamper tests on `validateCoreToAne`

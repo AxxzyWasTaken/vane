@@ -31,7 +31,7 @@ Exercises bit-exact end-to-end `--strict-verified` compilation and execution (`M
 3. Exact silicon-verified edge values: `|x| >= 4096` with `qz = 0` vs `qz != 0`, sticky Inf
    cancellation, and subnormal post-MAC double-rounding (`0x3ce6`, `pexp = 14`, `0x14e6 -> 0x0002`).
 4. Multi-layer quantized graph, H-strip, W-strip, SOK channel-split (biased & unbiased, 1×1 & 3×3),
-   and `compileOnnx` with `--quantize int8/int4/pal4/pal2` + `strictVerified := true`.
+   and `compileOnnx` with `--quantize int8/int4/pal4/pal2`.
 5. Explicit negative fail-closed tests pinning BOTH `(extractMultiCoreDag? g).isNone` and expected
    error substrings via `expectErrorContains`.
 -/
@@ -487,8 +487,8 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
     runChecks parallel checks
   )),
 
-  -- 5. compileOnnx with --quantize int8/int4/pal4/pal2 + strictVerified := true on H16 & H17
-  (fun () => checkOk "v2-strict quant positive: compileOnnx with --quantize int8/int4/pal4/pal2 + strictVerified := true on H16 & H17" (do
+  -- 5. compileOnnx with --quantize int8/int4/pal4/pal2 on H16 & H17
+  (fun () => checkOk "v2-strict quant positive: compileOnnx with --quantize int8/int4/pal4/pal2 on H16 & H17" (do
     let model := mkOnnxQuantTestModel
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
@@ -497,7 +497,6 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
           let co ← compileOnnx model {
             target := tgt
             quantize := some fmt
-            strictVerified := true
           }
           if co.lowered.summary.quantizedConvCount != 2 then
             throw s!"{tgt.name}/{fmt.name}: expected quantizedConvCount=2, got {co.lowered.summary.quantizedConvCount}"
@@ -539,7 +538,7 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
     let checkNeg (label needle : String) (g : SSAGraph CoreOp) : Except String Unit := do
       if (extractMultiCoreDag? g).isSome then
         throw s!"{label}: expected extractMultiCoreDag? = none, got some"
-      expectErrorContains label needle (lowerCoreToAne g { strictVerified := true })
+      expectErrorContains label needle (lowerCoreToAne g {})
     -- 6a. dequantize consumed by non-conv (elemBinary .add)
     let gNonConv : SSAGraph CoreOp := {
       target := .h16
@@ -683,8 +682,8 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
     checkNeg "quant-neg-bias-overflow-strict" "CoreIR graph is outside the formally verified fp16 DAG subset" gBiasOverflow
     expectErrorContains "quant-neg-bias-overflow-emit" "folded bias overflows finite fp16"
       (do
-        let aneProg ← lowerCoreToAne gBiasOverflow { strictVerified := false }
-        let _ ← compileAneProgram aneProg .off true false
+        let aneProg ← lowerCoreToAneRaw gBiasOverflow {}
+        let _ ← compileAneProgram aneProg .off true
         pure ())
     -- 6m. 5x5 quantized kernel (non-1x1/3x3)
     let q5x5 := mkIntQuantSpec .int8 4 4 5 5 #[0x3800] 0 none 214
@@ -724,80 +723,47 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
     pure ()
   )),
 
-  -- 7. PR #41 review regression: wide-dynamic-range H16 3x3 SAME int8 SOK split succeeds in non-strict
-  --    mode for BOTH direct AneProgram (`compileAneProgram`) AND CoreOp graph (`lowerCoreToAne` + `compileAneProgram`),
-  --    splitting into 2 slices with independent exponents: pexp=30 (0x0100) on slice 0 and pexp=0 (0x3c00) on slice 1!
-  (fun () => checkOk "v2-strict quant reg: non-strict wide-range H16 3x3 SAME int8 SOK split (AneProgram & CoreOp) emits independent pexp=30/0x0100 and pexp=0/0x3c00" (do
-    let wideScales : Array Float := Array.ofFn (n := 320) fun i =>
-      if i.val < 160 then ldexp 1.0 (-46) else 1.0
-    let qWide : QuantWeightSpec := {
+  -- 7. Regression: H16 3x3 SAME int8 [1,400,3,4] Cout=320 with wide scales [2^-46;160]++[1;160]
+  --    unconditionally fails closed in BOTH `lowerCoreToAne` and direct `compileAneProgram`
+  --    (no single global `scalePexp` can represent both 2^-46 and 1.0).
+  (fun () => checkOk "v2-strict quant reg: H16 3x3 int8 wide scales [2^-46;160]++[1;160] unconditionally fails closed in lowerCoreToAne & compileAneProgram" (do
+    let scales : Array Float := (Array.replicate 160 (ldexp 1.0 (-46))) ++ (Array.replicate 160 1.0)
+    let qRaw : QuantWeightSpec := {
       format := .int8
       codes := ByteArray.mk (Array.replicate (320 * 400 * 9) (1 : UInt8))
-      scales := wideScales
+      scales := scales
       scalePexp := 0
       storedScales := #[]
       zeroPoints := none
       palette := #[]
     }
-    let checkWideSokResult (label : String) (aneOut : AneProgram) (cm : CompiledMachineProgram) :
-        Except String Unit := do
-      let convCoutSlices : Array Nat := aneOut.graph.nodes.filterMap fun nd =>
-        match nd.op with
-        | .neConv 3 3 1 1 .same .dense 400 cout (.quant _) none .none _ _ _ => some cout
-        | _ => none
-      if convCoutSlices != #[160, 160] then
-        throw s!"{label}: expected 2 SOK slices #[160, 160], got {convCoutSlices.toList}"
-      let info ← Vane.Hwx.validateHwx cm.hwx
-      let summary ← Vane.Verify.verifyHwxTasksSummary cm.hwx info (requireKnownTask := true)
-      if summary.neConv != 2 then
-        throw s!"{label}: expected 2 verified neConv tasks, got {repr summary}"
-      let some kSec := info.kernelSection
-        | throw s!"{label}: missing __KERN_0 section"
-      for (taskIdx, expPexp, expScaleWord) in #[(0, (30 : UInt32), (0x0100 : UInt16)), (1, (0 : UInt32), (0x3c00 : UInt16))] do
-        let wSc ← readU32LE cm.hwx (← findM5aTaskRegOffset cm.hwx info taskIdx Vane.Register.regNeScale)
-        let gotPexp := wSc >>> 16
-        let gotVal := wSc &&& 0xffff
-        if gotPexp != expPexp || gotVal != 0 then
-          throw s!"{label} slice {taskIdx}: expected regNeScale pexp={expPexp}, val=0, got pexp={gotPexp}, val={toHex gotVal.toNat}"
-        let kLo := (← readU32LE cm.hwx (← findM5aTaskRegOffset cm.hwx info taskIdx Vane.Register.regKernelBaseLo)).toNat
-        let kHi := (← readU32LE cm.hwx (← findM5aTaskRegOffset cm.hwx info taskIdx Vane.Register.regKernelBaseHi)).toNat
-        let kBase := (kHi <<< 32) ||| kLo
-        let cOff0 := (← readU32LE cm.hwx (← findM5aTaskRegOffset cm.hwx info taskIdx (Vane.Register.regChunkOffset 0))).toNat
-        let gotScaleWord ← readU16LE cm.hwx (kSec.offset.toNat + kBase + cOff0)
-        if gotScaleWord != expScaleWord then
-          throw s!"{label} slice {taskIdx}: expected chunk0 storedScale={toHex expScaleWord.toNat}, got {toHex gotScaleWord.toNat}"
-      pure ()
+    let g := mkQuantConvGraph .h16 (mkTy 400 3 4) (mkTy 320 3 4) 3 3 #[1, 1, 1, 1] qRaw none .none
+    if (extractMultiCoreDag? g).isSome then
+      throw "wide-scale H16 SOK: expected extractMultiCoreDag? = none"
+    expectErrorContains "wide-scale-h16-lower-fail" "CoreIR graph is outside the formally verified fp16 DAG subset"
+      (lowerCoreToAne g {})
 
-    -- (a1) Direct AneProgram path (`compileAneProgram`)
-    let directProg : AneProgram := {
+    let aneDirect : AneProgram := {
       graph := {
         target := .h16
         inputs := #[(0, "x", mkTy 400 3 4)]
         nodes := #[{
-          name := "wide_qconv"
-          op := .neConv 3 3 1 1 .same .dense 400 320 (.quant qWide) none .none none 0 "conv3x3"
+          name := "qconv"
+          op := .neConv 3 3 1 1 .same .dense 400 320 (.quant qRaw) none .none none 0 "qconv"
           inputs := #[0]
           outputs := #[(1, mkTy 320 3 4)]
         }]
         outputs := #[1]
       }
-      outputNames := #["y"]
+      nodeMeta := #[{ logicalId := "qconv" }]
     }
-    let (aneOutDirect, cmDirect) ← compileAneProgram directProg .off true false
-    checkWideSokResult "direct-AneProgram" aneOutDirect cmDirect
-
-    -- (a2) CoreOp graph path (`lowerCoreToAne` non-strict + `compileAneProgram`)
-    let gWide := mkQuantConvGraph .h16 (mkTy 400 3 4) (mkTy 320 3 4) 3 3 #[1, 1, 1, 1] qWide none .none
-    let aneFromCore ← lowerCoreToAne gWide { strictVerified := false }
-    let (aneOutCore, cmCore) ← compileAneProgram aneFromCore .off true false
-    checkWideSokResult "CoreOp-non-strict" aneOutCore cmCore
+    expectErrorContains "wide-scale-h16-direct-compile-fail" "scale"
+      (compileAneProgram aneDirect .off true)
   )),
 
-  -- 8. PR #41 review regression: non-strict compileOnnx (DequantizeLinear axis=0) & compileGraph must NOT
-  --    eagerly call materializeExactScales, preserving per-slice biasShift=15 / biasShift=0 on SOK split
-  --    so channel 160 bias 2^-10 folds to 0x1400 (not 0x0000), while --strict-verified still succeeds with
-  --    shared biasShift=15 and matches evalCoreFp16Outputs.
-  (fun () => checkOk "v2-strict quant reg: non-strict compileOnnx & compileGraph preserve per-slice biasShift=15/0 and channel 160 output 0x1400; strictVerified uses shared biasShift=15" (do
+  -- 8. PR #41 review regression: unconditional compileOnnx (DequantizeLinear axis=0) & compileGraph
+  --    succeed on SOK split with shared biasShift=15 on both slices and match evalCoreFp16Outputs bit-exactly.
+  (fun () => checkOk "v2-strict quant reg: compileOnnx & compileGraph succeed on SOK split with shared biasShift=15 and match evalCoreFp16Outputs bit-exactly" (do
     let codes := ByteArray.mk (Array.replicate (320 * 400 * 9) (1 : UInt8))
     let scales : Array Float := Array.ofFn (n := 320) fun i =>
       if i.val < 160 then ldexp 1.0 (-15) else 1.0
@@ -841,7 +807,7 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
       zeroPoints := none
       palette := #[]
     }
-    let mkGraphSpec (strict : Bool) : Vane.Graph.GraphSpec := {
+    let graphSpec : Vane.Graph.GraphSpec := {
       target := .h16
       inputs := #[{ name := "x", shape := { c := 400, h := 3, w := 4 } }]
       nodes := #[{
@@ -849,7 +815,6 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
         inputs := #["x"]
         op := .conv3x3 .dense 400 320 1 .same codes (some biasBytes) .none (some qRaw)
       }]
-      strictVerified := strict
     }
 
     let dIn : TensorDims := { c := 400, h := 3, w := 4 }
@@ -858,7 +823,7 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
 
     let checkSokBiasResult (label : String) (aneOut : AneProgram) (hwx : ByteArray) (info : Vane.Hwx.HwxInfo)
         (expBiasShifts : Array UInt32) (expCh160FoldedBias : UInt16) (expCh160ZeroOut : UInt16) :
-        Except String Unit := do
+        Except String (Array (Surface UInt16)) := do
       let convCoutSlices : Array Nat := aneOut.graph.nodes.filterMap fun nd =>
         match nd.op with
         | .neConv 3 3 1 1 .same .dense 400 cout (.quant _) (some _) .none _ _ _ => some cout
@@ -905,55 +870,46 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
             let got := elem dOut outSurfs[0]! ch160 ⟨r, hrc.1⟩ ⟨col, hrc.2⟩
             if got != some expCh160ZeroOut then
               throw s!"{label}: zero-activation channel 160 at ({r},{col}) expected {toHex expCh160ZeroOut.toNat}, got {repr got}"
+      pure outSurfs
 
-    -- (1) Non-strict compileOnnx (DequantizeLinear axis=0)
-    let coNonStrict ← compileOnnx onnxModel { target := .h16, strictVerified := false }
-    let some aneOnnxNS := coNonStrict.compiled.aneProgram
-      | throw "compileOnnx-non-strict: missing aneProgram"
-    checkSokBiasResult "compileOnnx-non-strict" aneOnnxNS coNonStrict.compiled.hwx coNonStrict.compiled.info
-      #[15, 0] 0x1400 0x1400
+    let checkMatchesCore (label : String) (outSurfs : Array (Surface UInt16)) (yCoreZero : TensorVal UInt16) :
+        Except String Unit := do
+      if hsh : logicalToDims? yCoreZero.shape = some dOut then
+        for ch in [:dOut.c] do
+          for r in [:dOut.h] do
+            for col in [:dOut.w] do
+              if hc : ch < dOut.c ∧ r < dOut.h ∧ col < dOut.w then
+                let chF : Fin dOut.c := ⟨ch, hc.1⟩
+                let rF : Fin dOut.h := ⟨r, hc.2.1⟩
+                let colF : Fin dOut.w := ⟨col, hc.2.2⟩
+                let got := elem dOut outSurfs[0]! chF rF colF
+                let want := yCoreZero.data ⟨flatIdx4D dOut ch r col, flatIdx4D_lt_of_logicalToDims hsh chF rF colF⟩
+                if got != some want then
+                  throw s!"{label}: zero-env mismatch at ({ch},{r},{col}): got={repr got}, want={repr (some want)}"
+      else
+        throw s!"{label}: unexpected yCoreZero shape {yCoreZero.shape}"
 
-    -- (2) Non-strict compileGraph
-    let cgNonStrict ← Vane.Graph.compileGraph (mkGraphSpec false)
-    let some aneGraphNS := cgNonStrict.aneProgram
-      | throw "compileGraph-non-strict: missing aneProgram"
-    checkSokBiasResult "compileGraph-non-strict" aneGraphNS cgNonStrict.hwx cgNonStrict.info
-      #[15, 0] 0x1400 0x1400
-
-    -- (3) Strict-verified compileOnnx: shared biasShift=15 on both slices & bit-exact match vs evalCoreFp16Outputs
-    let coStrict ← compileOnnx onnxModel { target := .h16, strictVerified := true }
-    let some aneOnnxS := coStrict.compiled.aneProgram
-      | throw "compileOnnx-strict: missing aneProgram"
-    checkSokBiasResult "compileOnnx-strict" aneOnnxS coStrict.compiled.hwx coStrict.compiled.info
+    -- (1) compileOnnx: shared biasShift=15 on both slices & bit-exact match vs evalCoreFp16Outputs
+    let co ← compileOnnx onnxModel { target := .h16 }
+    let some aneOnnx := co.compiled.aneProgram
+      | throw "compileOnnx: missing aneProgram"
+    let outOnnxZero ← checkSokBiasResult "compileOnnx" aneOnnx co.compiled.hwx co.compiled.info
       #[15, 15] 0x0000 0x0000
-    let gCore := coStrict.lowered.coreGraph
+    let gCore := co.lowered.coreGraph
     let envZero : Env UInt16 :=
       let hSh : logicalToDims? [1, 400, 3, 4] = some dIn := rfl
       Env.set Env.empty 0 (tensorToTensorValLogical [1, 400, 3, 4] dIn hSh (fun _ _ _ => (0x0000 : UInt16)))
     let some [yCoreZero] := evalCoreFp16Outputs gCore envZero
-      | throw "compileOnnx-strict: evalCoreFp16Outputs failed on zero env"
-    let outStrictZero ← Machine.runProgram coStrict.compiled.hwx coStrict.compiled.info #[zeroSurf]
-    if hsh : logicalToDims? yCoreZero.shape = some dOut then
-      for ch in [:dOut.c] do
-        for r in [:dOut.h] do
-          for col in [:dOut.w] do
-            if hc : ch < dOut.c ∧ r < dOut.h ∧ col < dOut.w then
-              let chF : Fin dOut.c := ⟨ch, hc.1⟩
-              let rF : Fin dOut.h := ⟨r, hc.2.1⟩
-              let colF : Fin dOut.w := ⟨col, hc.2.2⟩
-              let got := elem dOut outStrictZero[0]! chF rF colF
-              let want := yCoreZero.data ⟨flatIdx4D dOut ch r col, flatIdx4D_lt_of_logicalToDims hsh chF rF colF⟩
-              if got != some want then
-                throw s!"compileOnnx-strict: zero-env mismatch at ({ch},{r},{col}): got={repr got}, want={repr (some want)}"
-    else
-      throw s!"compileOnnx-strict: unexpected yCoreZero shape {yCoreZero.shape}"
+      | throw "compileOnnx: evalCoreFp16Outputs failed on zero env"
+    checkMatchesCore "compileOnnx" outOnnxZero yCoreZero
 
-    -- (4) Strict-verified compileGraph: shared biasShift=15 on both slices
-    let cgStrict ← Vane.Graph.compileGraph (mkGraphSpec true)
-    let some aneGraphS := cgStrict.aneProgram
-      | throw "compileGraph-strict: missing aneProgram"
-    checkSokBiasResult "compileGraph-strict" aneGraphS cgStrict.hwx cgStrict.info
+    -- (2) compileGraph: shared biasShift=15 on both slices & bit-exact match vs evalCoreFp16Outputs
+    let cg ← Vane.Graph.compileGraph graphSpec
+    let some aneGraph := cg.aneProgram
+      | throw "compileGraph: missing aneProgram"
+    let outGraphZero ← checkSokBiasResult "compileGraph" aneGraph cg.hwx cg.info
       #[15, 15] 0x0000 0x0000
+    checkMatchesCore "compileGraph" outGraphZero yCoreZero
   ))
 ]
 

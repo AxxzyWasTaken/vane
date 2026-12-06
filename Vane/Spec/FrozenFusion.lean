@@ -29,7 +29,7 @@ enforces fail-closed translation validation on the lowered CoreIR graph:
      `k > 1 ∧ n ≤ 128` for RHS), lifted to whole graphs via `GraphBitExactMatmul4D`;
    - Composed end-to-end into `S_e2e_strict_verified_fused_concurrent` (pre-fusion CoreIR →
      `fuseConvActCore` → `fuseMatmulTransposeLoop` → `dce` → `viewSimplify` →
-     `lowerCoreToAne (strictVerified = true)` → `compileAneProgram (strictVerified = true)` →
+     `lowerCoreToAne` → `compileAneProgram` →
      `runProgramConcurrent` / `runProgramConcurrentDonated`).
 3. **Tier 2b — Value-Changing L1 Fusions (unconditional `WellFormed` preservation + exact `Rat`
    algebraic soundness with genuinely non-degenerate witnesses):**
@@ -894,8 +894,8 @@ def S_fuseMatmulTranspose4D_bitExact_coreFp16Sem : Prop :=
     SemRefines coreFp16Sem g g'
 
 /-- Unbroken end-to-end pre-fusion CoreIR → `fuseConvActCore` → `fuseMatmulTransposeLoop` →
-    `dce` → `viewSimplify` → `lowerCoreToAne` (`strictVerified = true`) →
-    `compileAneProgram` (`strictVerified = true`) → concrete 4-micro-op concurrent HWX
+    `dce` → `viewSimplify` → `lowerCoreToAne` →
+    `compileAneProgram` → concrete 4-micro-op concurrent HWX
     execution (`runProgramConcurrent` and `runProgramConcurrentDonated`), bit-identical
     (0 ULP) to the **pre-fusion** `evalGraphOutputs coreFp16Sem g0 env` across EVERY valid
     concurrent micro-op trace. -/
@@ -906,12 +906,11 @@ def S_e2e_strict_verified_fused_concurrent : Prop :=
     WellFormed g0 →
     GraphBitExactConvActs g0 →
     GraphBitExactMatmul4D g0 →
-    opts.strictVerified = true →
     let gConv := (fuseConvActCore g0).1
     fuseMatmulTransposeLoop (gConv.nodes.size + 1) gConv 0 = .ok (g1, mmTrCnt) →
     let g2 := viewSimplify (dce g1) fuel
     lowerCoreToAne g2 opts = .ok aneProg →
-    compileAneProgram aneProg stripMode allowW true = .ok (aneOut, cm) →
+    compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm) →
     ∃ (hCore : MultiCoreDagGraph g2) (summary : TaskVerifySummary)
       (fps : Array VerifiedTaskFootprint),
       verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
@@ -920,6 +919,7 @@ def S_e2e_strict_verified_fused_concurrent : Prop :=
       cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneProg.donations ∧
       ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
         (aneOut.stripAxis = 3 → EnvNonNaN env) →
+        ((multiCoreDagDesc g2 hCore).needsInputNeNorm = true → EnvNeNorm env) →
         evalCoreFp16Outputs g0 env = some ysCore →
         ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
           multiCoreInputSurfaces g2 hCore env = some inSurfs ∧

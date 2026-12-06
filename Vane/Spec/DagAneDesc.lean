@@ -1324,9 +1324,55 @@ def dagNodesNormOk (normed : List ValueId) : List DagAneNode → Bool
     | _ =>
       dagNodesNormOk (nd.outId :: normed) rest
 
+/-- Check whether every view/slice/concat node in `nodes` and every graph output in `outIds`
+    is guaranteed `neNorm`-normalized without assuming raw graph inputs are `neNorm`-normalized.
+    Returns `true` iff NO raw graph input can reach any non-identity `reshape (applyNorm = false)`,
+    non-identity `transpose`, `cSlice`, `cConcat`, `slice4D`, `hwConcat`, or unnormalized output
+    `pack_out`. -/
+def dagNormFreeAux (normed : List ValueId) (outIds : List ValueId) : List DagAneNode → Bool
+  | [] => outIds.all (normed.contains ·)
+  | nd :: rest =>
+    match nd with
+    | .reshape inId outId inD outD false =>
+      if inD == outD then
+        let normed' := if normed.contains inId then outId :: normed else normed
+        dagNormFreeAux normed' outIds rest
+      else
+        normed.contains inId && dagNormFreeAux (outId :: normed) outIds rest
+    | .transpose inId outId _ _ perm =>
+      if perm == #[0, 1, 2, 3] then
+        let normed' := if normed.contains inId then outId :: normed else normed
+        dagNormFreeAux normed' outIds rest
+      else
+        normed.contains inId && dagNormFreeAux (outId :: normed) outIds rest
+    | .cSlice inId outId _ _ _ =>
+      normed.contains inId && dagNormFreeAux (outId :: normed) outIds rest
+    | .cConcat inIds outId _ _ =>
+      inIds.all (normed.contains ·) && dagNormFreeAux (outId :: normed) outIds rest
+    | .slice4D inId outId _ _ _ _ _ _ _ =>
+      normed.contains inId && dagNormFreeAux (outId :: normed) outIds rest
+    | .hwConcat inIds outId _ _ _ =>
+      inIds.all (normed.contains ·) && dagNormFreeAux (outId :: normed) outIds rest
+    | _ =>
+      dagNormFreeAux (nd.outId :: normed) outIds rest
+
+/-- `true` iff every node in `nodes` consumes only `ValueId`s already in `normed` or produced by
+    an earlier node in `nodes`. Always `true` for topologically well-formed DAGs when initialized
+    with the graph input `ValueId`s. -/
+def dagNodesAllCovered (normed : List ValueId) : List DagAneNode → Bool
+  | [] => true
+  | nd :: rest =>
+    nd.inIds.all (normed.contains ·) && dagNodesAllCovered (nd.outId :: normed) rest
+
+/-- `true` iff a raw graph input can reach a view (`reshape`/`transpose`/`slice4D`/`hwConcat`),
+    `cSlice`/`cConcat`, or unnormalized output `pack_out`, requiring `neNorm`-normalized raw
+    graph inputs (`EnvNeNorm` / `MultiDagInputsNeNorm`) for bit-exact hardware execution. -/
+def dagNeedsInputNeNorm (nodes : List DagAneNode) (outIds : List ValueId) : Bool :=
+  !dagNormFreeAux [] outIds nodes
+
 /-- Spec-owned decidable extractor for multi-task (`N ≥ 1`) PE + NE Act `AneProgram` DAGs
     (`1..3` input surfaces, `1` output surface, no donations, positive 4D `[1, C, H, W]` shapes,
-    fresh SSA outputs). -/
+    fresh SSA outputs, and no raw-input views/slices/concats). -/
 def extractDagAne? (prog : AneProgram) : Option DagAneDesc :=
   if !prog.donations.isEmpty then none
   else if prog.graph.nodes.size < 1 || prog.graph.inputs.size < 1 || prog.graph.inputs.size > 3 then none
@@ -1339,7 +1385,7 @@ def extractDagAne? (prog : AneProgram) : Option DagAneDesc :=
         match extractDagNodes env0 prog.graph.nodes.toList with
         | none => none
         | some (dNodes, envFinal) =>
-          if !dagNodesNormOk [] dNodes then none
+          if dagNeedsInputNeNorm dNodes [outId] then none
           else if (lookupShape env0 outId).isSome then none
           else match lookupShape envFinal outId with
             | none => none
@@ -1366,6 +1412,12 @@ structure MultiDagAneDesc where
   outputs : Array DagAneOutput
   deriving Repr, BEq, DecidableEq
 
+/-- `true` iff a raw graph input in `desc` can reach a view (`reshape`/`transpose`/`slice4D`/`hwConcat`),
+    `cSlice`/`cConcat`, or unnormalized output `pack_out`, requiring `MultiDagInputsNeNorm`.
+    False for every graph whose views/slices/concats consume already-normalized values. -/
+def MultiDagAneDesc.needsInputNeNorm (desc : MultiDagAneDesc) : Bool :=
+  dagNeedsInputNeNorm desc.nodes.toList (desc.outputs.toList.map (·.id))
+
 /-- Extract graph outputs against initial and final shape environments, requiring every output
     to be produced by a graph node (not directly a graph input) and bound in `envFinal`. -/
 def extractDagOutputs (env0 envFinal : List (ValueId × TensorDims)) :
@@ -1379,7 +1431,8 @@ def extractDagOutputs (env0 envFinal : List (ValueId × TensorDims)) :
 
 /-- Spec-owned decidable extractor for multi-output (`K ≥ 1`) multi-task (`N ≥ 1`) modelled
     `AneProgram` DAGs (`1..3` input surfaces, `≥ 1` outputs, any `prog.donations`, positive 4D
-    `[1, C, H, W]` shapes, fresh SSA outputs). -/
+    `[1, C, H, W]` shapes, fresh SSA outputs). Accepts raw inputs feeding views/slices/concats
+    (tracked via `MultiDagAneDesc.needsInputNeNorm`). -/
 def extractMultiDagAne? (prog : AneProgram) : Option MultiDagAneDesc :=
   if prog.graph.nodes.size < 1 || prog.graph.inputs.size < 1 ||
      prog.graph.inputs.size > 3 || prog.graph.outputs.size < 1 then none
@@ -1390,8 +1443,7 @@ def extractMultiDagAne? (prog : AneProgram) : Option MultiDagAneDesc :=
         match extractDagNodes env0 prog.graph.nodes.toList with
         | none => none
         | some (dNodes, envFinal) =>
-          if !dagNodesNormOk [] dNodes then none
-          else match extractDagOutputs env0 envFinal prog.graph.outputs.toList with
+          match extractDagOutputs env0 envFinal prog.graph.outputs.toList with
             | none => none
             | some outs =>
               some {
@@ -3712,25 +3764,23 @@ theorem extractMultiDagAne_valid {prog : AneProgram} {desc : MultiDagAneDesc}
       | some pair =>
         rcases pair with ⟨dNodes, envFinal⟩
         simp only [hn] at h
-        split at h
-        · cases h
-        · cases ho : extractDagOutputs (dagInputShapeEnv inps) envFinal prog.graph.outputs.toList with
-          | none => simp [ho] at h
-          | some outs =>
-            simp only [ho, Option.some.injEq] at h
-            subst h
-            have ⟨hInLen, hInNd, hInPos⟩ := extractDagInputs_props hi
-            have ⟨hNdLen, hNdV⟩ := extractDagNodes_valid (dagInputShapeEnv_pos hInPos) hn
-            have ⟨hOutLen, hOutProps⟩ := extractDagOutputs_props ho
-            have hInSz : inps.toArray.size = prog.graph.inputs.size := by
-              simpa [Array.length_toList] using hInLen
-            have hNdSz : dNodes.toArray.size = prog.graph.nodes.size := by
-              simpa [Array.length_toList] using hNdLen
-            have hOutSz : outs.toArray.size = prog.graph.outputs.size := by
-              simpa [Array.length_toList] using hOutLen
-            refine ⟨by dsimp only; omega, by dsimp only; omega, by dsimp only; omega,
-              by dsimp only; omega, by simpa using hInNd, by simpa using hInPos,
-              envFinal, by simpa using hNdV, by simpa using hOutProps⟩
+        cases ho : extractDagOutputs (dagInputShapeEnv inps) envFinal prog.graph.outputs.toList with
+        | none => simp [ho] at h
+        | some outs =>
+          simp only [ho, Option.some.injEq] at h
+          subst h
+          have ⟨hInLen, hInNd, hInPos⟩ := extractDagInputs_props hi
+          have ⟨hNdLen, hNdV⟩ := extractDagNodes_valid (dagInputShapeEnv_pos hInPos) hn
+          have ⟨hOutLen, hOutProps⟩ := extractDagOutputs_props ho
+          have hInSz : inps.toArray.size = prog.graph.inputs.size := by
+            simpa [Array.length_toList] using hInLen
+          have hNdSz : dNodes.toArray.size = prog.graph.nodes.size := by
+            simpa [Array.length_toList] using hNdLen
+          have hOutSz : outs.toArray.size = prog.graph.outputs.size := by
+            simpa [Array.length_toList] using hOutLen
+          refine ⟨by dsimp only; omega, by dsimp only; omega, by dsimp only; omega,
+            by dsimp only; omega, by simpa using hInNd, by simpa using hInPos,
+            envFinal, by simpa using hNdV, by simpa using hOutProps⟩
 
 theorem multiDagAneDesc_valid (prog : AneProgram) (h : MultiDagAneProgram prog) :
     (multiDagAneDesc prog h).Valid :=

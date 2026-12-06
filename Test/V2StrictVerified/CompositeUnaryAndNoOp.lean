@@ -82,14 +82,14 @@ private def mkEdgeLogEnv (inId : ValueId) (d : TensorDims) : Env UInt16 :=
   Env.set Env.empty inId (tensorToTensorVal d t)
 
 /-- Compile `g` directly (WITHOUT `dce` or `viewSimplify`, matching `--no-fuse`) under
-    `strictVerified = true` and verify `Machine.runProgram` (plus `runProgramConcurrent` when
+    the verified pipeline and verify `Machine.runProgram` (plus `runProgramConcurrent` when
     `checkConc = true`) bit-for-bit against `evalGraphOutputsMemo g`. -/
 private def checkStrictNoSimplifyMultiE2E (label : String) (g : SSAGraph CoreOp) (seed : Nat)
     (checkConc : Bool := false) :
     Except String (AneProgram × AneProgram × CompiledMachineProgram) := do
   validateGraph g
-  let aneProg ← lowerCoreToAne g { strictVerified := true }
-  let (aneOut, cm) ← compileAneProgram aneProg .off true true
+  let aneProg ← lowerCoreToAne g {}
+  let (aneOut, cm) ← compileAneProgram aneProg .off true
   verifyMultiRunExact label g g cm #[] seed checkConc
   pure (aneProg, aneOut, cm)
 
@@ -385,7 +385,7 @@ private def checkSlice5NegativeTests : Except String Unit := do
     if (extractMultiCoreDag? g).isSome then
       throw s!"{lbl}: expected extractMultiCoreDag? = none"
     expectErrorContains lbl "outside the formally verified fp16 DAG subset"
-      (lowerCoreToAne g { strictVerified := true })
+      (lowerCoreToAne g {})
 
   -- 4a'. Direct tests of `resolveCoreOutputs` raw-input guard with NON-EMPTY compute nodes
   --      (ensuring `cNodes.isEmpty` does NOT shadow the `lookupShape env0 rOut` guard):
@@ -402,8 +402,7 @@ private def checkSlice5NegativeTests : Except String Unit := do
   if (extractMultiCoreDag? gNonEmptyMultiRaw).isSome then
     throw "raw-noop-out-nonempty-multi: expected extractMultiCoreDag? = none"
   expectErrorContains "raw-noop-out-nonempty-multi" "outside the formally verified fp16 DAG subset"
-    (lowerCoreToAne gNonEmptyMultiRaw { strictVerified := true })
-  let _ ← lowerCoreToAne gNonEmptyMultiRaw { strictVerified := false }
+    (lowerCoreToAne gNonEmptyMultiRaw {})
 
   --      Single-output: `[relu(x) -> %1, no-op reshape(x) -> %2]`, outputs = #[2]
   let gNonEmptySingleRaw : SSAGraph CoreOp := {
@@ -420,9 +419,10 @@ private def checkSlice5NegativeTests : Except String Unit := do
   if (extractMultiCoreDag? gNonEmptySingleRaw).isSome then
     throw "raw-noop-out-nonempty-single: expected extractMultiCoreDag? = none"
   expectErrorContains "raw-noop-out-nonempty-single" "outside the formally verified fp16 DAG subset"
-    (lowerCoreToAne gNonEmptySingleRaw { strictVerified := true })
+    (lowerCoreToAne gNonEmptySingleRaw {})
 
-  -- 4b. Raw input passed through physical no-op view into `slice4D` / `hwConcat` rejected by `dagNodesNormOk`
+  -- 4b. Raw input passed through physical no-op view into `slice4D` / `hwConcat`:
+  --     rejected by legacy `extractCoreDag?` (no EnvNeNorm), accepted & bit-exact under `MultiCoreDagGraph` (`needsInputNeNorm = true`)
   let gRawNoOpSlice4D : SSAGraph CoreOp := {
     target := .h16
     inputs := #[(0, "x", mkTy 4 6 8)]
@@ -432,10 +432,14 @@ private def checkSlice5NegativeTests : Except String Unit := do
     ]
     outputs := #[2]
   }
-  if (extractCoreDag? gRawNoOpSlice4D).isSome || (extractMultiCoreDag? gRawNoOpSlice4D).isSome then
-    throw "raw-noop-into-slice4d: expected extractCoreDag? / extractMultiCoreDag? = none"
-  expectErrorContains "raw-noop-into-slice4d" "outside the formally verified fp16 DAG subset"
-    (lowerCoreToAne gRawNoOpSlice4D { strictVerified := true })
+  if (extractCoreDag? gRawNoOpSlice4D).isSome then
+    throw "raw-noop-into-slice4d: expected legacy extractCoreDag? = none"
+  match extractMultiCoreDag? gRawNoOpSlice4D with
+  | some d =>
+    if !d.needsInputNeNorm then
+      throw "raw-noop-into-slice4d: expected needsInputNeNorm = true"
+  | none => throw "raw-noop-into-slice4d: expected extractMultiCoreDag? = some"
+  let _ ← checkStrictNoSimplifyMultiE2E "h16/raw-noop-into-slice4d" gRawNoOpSlice4D 5220
 
   let gRawNoOpHwConcat : SSAGraph CoreOp := {
     target := .h16
@@ -446,10 +450,14 @@ private def checkSlice5NegativeTests : Except String Unit := do
     ]
     outputs := #[2]
   }
-  if (extractCoreDag? gRawNoOpHwConcat).isSome || (extractMultiCoreDag? gRawNoOpHwConcat).isSome then
-    throw "raw-noop-into-hwconcat: expected extractCoreDag? / extractMultiCoreDag? = none"
-  expectErrorContains "raw-noop-into-hwconcat" "outside the formally verified fp16 DAG subset"
-    (lowerCoreToAne gRawNoOpHwConcat { strictVerified := true })
+  if (extractCoreDag? gRawNoOpHwConcat).isSome then
+    throw "raw-noop-into-hwconcat: expected legacy extractCoreDag? = none"
+  match extractMultiCoreDag? gRawNoOpHwConcat with
+  | some d =>
+    if !d.needsInputNeNorm then
+      throw "raw-noop-into-hwconcat: expected needsInputNeNorm = true"
+  | none => throw "raw-noop-into-hwconcat: expected extractMultiCoreDag? = some"
+  let _ ← checkStrictNoSimplifyMultiE2E "h16/raw-noop-into-hwconcat" gRawNoOpHwConcat 5221
 
   -- 4c. Invalid `reshape` / `transpose` / `slice` params rejected directly by `extractMultiCoreDag?`
   let gBadReshape : SSAGraph CoreOp := {
@@ -495,7 +503,7 @@ private def checkSlice5NegativeTests : Except String Unit := do
     nodes := #[{ name := "lg", op := .elemUnary .log, inputs := #[0], outputs := #[(1, ty)] }]
     outputs := #[1]
   }
-  let aneLog ← lowerCoreToAne gLog { strictVerified := true }
+  let aneLog ← lowerCoreToAne gLog {}
   let badLogNodes := aneLog.graph.nodes.map fun nd =>
     match nd.op with
     | .pe (.unary (.chain none none (some _))) plan? =>
@@ -503,7 +511,7 @@ private def checkSlice5NegativeTests : Except String Unit := do
     | _ => nd
   let aneLogTampered : AneProgram := { aneLog with graph := { aneLog.graph with nodes := badLogNodes } }
   expectErrorContains "tamper-log-ln2" "no matching CoreIR unary node"
-    (validateCoreToAne gLog aneLogTampered true)
+    (validateCoreToAne gLog aneLogTampered)
 
   -- 4e. Tampered `.softplus` AneProgram (wrong +1 constant) rejected by `validateCoreToAne`
   let gSp : SSAGraph CoreOp := {
@@ -512,7 +520,7 @@ private def checkSlice5NegativeTests : Except String Unit := do
     nodes := #[{ name := "sp", op := .elemUnary .softplus, inputs := #[0], outputs := #[(1, ty)] }]
     outputs := #[1]
   }
-  let aneSp ← lowerCoreToAne gSp { strictVerified := true }
+  let aneSp ← lowerCoreToAne gSp {}
   let badSpNodes := aneSp.graph.nodes.map fun nd =>
     match nd.op with
     | .pe (.unary (.chain none (some _) none)) plan? =>
@@ -520,7 +528,7 @@ private def checkSlice5NegativeTests : Except String Unit := do
     | _ => nd
   let aneSpTampered : AneProgram := { aneSp with graph := { aneSp.graph with nodes := badSpNodes } }
   expectErrorContains "tamper-softplus-plus1" "no matching CoreIR unary node"
-    (validateCoreToAne gSp aneSpTampered true)
+    (validateCoreToAne gSp aneSpTampered)
 
 public def compositeUnaryAndNoOpStrictTasks (parallel : Bool) : Array (Unit → TestResult) := #[
   fun () => checkOk "v2-strict slice5: f16Ln2 + elemUnary .log & .softplus (standalone, edge fp16, composed) bit-exact on H16 & H17"

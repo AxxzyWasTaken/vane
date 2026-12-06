@@ -2412,15 +2412,17 @@ def extractCoreDag? (g : SSAGraph CoreOp) : Option CoreDagDesc :=
         match extractCoreDagNodes false env0 [] [] mat0 nextSynth0 g.nodes.toList with
         | none => none
         | some (cNodes, envFinal, _, aliasFinal, _, nextSynthFinal) =>
-          if cNodes.isEmpty || !dagNodesNormOk [] cNodes then none
+          if cNodes.isEmpty || !dagNodesAllCovered (inps.map (·.id)) cNodes then none
           else match resolveCoreOutputs env0 envFinal aliasFinal cNodes nextSynthFinal [outId] with
             | some (copyNodes, [outSpec], _) =>
-              some {
-                inputs := inps.toArray
-                nodes := (cNodes ++ copyNodes).toArray
-                outId := outSpec.id
-                outDims := outSpec.dims
-              }
+              if dagNeedsInputNeNorm (cNodes ++ copyNodes) [outSpec.id] then none
+              else
+                some {
+                  inputs := inps.toArray
+                  nodes := (cNodes ++ copyNodes).toArray
+                  outId := outSpec.id
+                  outDims := outSpec.dims
+                }
             | _ => none
       | _ => none
     | _ => none
@@ -2486,9 +2488,15 @@ structure MultiCoreDagDesc where
   outputs : Array DagAneOutput
   deriving Repr, BEq, DecidableEq
 
+/-- `true` iff a raw graph input in `desc` can reach a view (`reshape`/`transpose`/`slice4D`/`hwConcat`),
+    `cSlice`/`cConcat`, or unnormalized output `pack_out`, requiring `EnvNeNorm env`.
+    False for every graph whose views/slices/concats consume already-normalized values. -/
+def MultiCoreDagDesc.needsInputNeNorm (desc : MultiCoreDagDesc) : Bool :=
+  dagNeedsInputNeNorm desc.nodes.toList (desc.outputs.toList.map (·.id))
+
 /-- Spec-owned decidable extractor for multi-output (`K ≥ 1`) fp16 modelled `SSAGraph CoreOp` DAGs
     (`1..3` fp16 positive 2D/3D/4D inputs, `≥ 1` non-aliased fp16 outputs, `nodes.size ≥ 1`, fresh
-    SSA IDs). -/
+    SSA IDs). Accepts raw inputs feeding views/slices/concats (tracked via `needsInputNeNorm`). -/
 def extractMultiCoreDag? (g : SSAGraph CoreOp) : Option MultiCoreDagDesc :=
   if g.nodes.size < 1 || g.inputs.size < 1 || g.inputs.size > 3 || g.outputs.size < 1 then none
   else match extractDagInputsLogical g.inputs.toList with
@@ -2501,7 +2509,7 @@ def extractMultiCoreDag? (g : SSAGraph CoreOp) : Option MultiCoreDagDesc :=
       match extractCoreDagNodes true env0 [] [] mat0 nextSynth0 g.nodes.toList with
       | none => none
       | some (cNodes, envFinal, _, aliasFinal, _, nextSynthFinal) =>
-        if cNodes.isEmpty || !dagNodesNormOk [] cNodes then none
+        if cNodes.isEmpty || !dagNodesAllCovered (inps.map (·.id)) cNodes then none
         else match resolveCoreOutputs env0 envFinal aliasFinal cNodes nextSynthFinal g.outputs.toList with
           | none => none
           | some (copyNodes, outs, _) =>
@@ -2567,5 +2575,11 @@ def isF16NaN (u : UInt16) : Bool :=
     `u &&& 0xfc00`). -/
 def EnvNonNaN (env : Env UInt16) : Prop :=
   ∀ v t, env v = some t → ∀ i, isF16NaN (t.data i) = false
+
+/-- Precondition asserting every element of every tensor bound in `env` is a fixed point of
+    `neNorm` (holds for every IEEE fp16 value except `-0.0` (`0x8000`) and NaNs; required ONLY
+    when a raw graph input feeds a hardware view, `cSlice`/`cConcat`, or unnormalized `pack_out`). -/
+def EnvNeNorm (env : Env UInt16) : Prop :=
+  ∀ v t, env v = some t → ∀ i, neNorm (t.data i) = t.data i
 
 end Vane.Spec

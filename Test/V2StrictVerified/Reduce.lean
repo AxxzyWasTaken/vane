@@ -173,7 +173,7 @@ private def checkVerifiedReductionsPositive (parallel : Bool) : Except String Un
         let _ ← checkStrictE2E s!"{tgt.name}/{tag}" g 1401
         pure ()
 
-  -- ONNX GlobalAveragePool (`7x7`) and MaxPool (`7x7` global) through `compileOnnx { strictVerified := true }`
+  -- ONNX GlobalAveragePool (`7x7`) and MaxPool (`7x7` global) through verified `compileOnnx`
   for (opName, tag, attrs) in #[
       ("GlobalAveragePool", "onnx-gap-7x7", #[]),
       ("MaxPool", "onnx-gmp-7x7", #[pbAttrInts "kernel_shape" #[7, 7]])] do
@@ -181,7 +181,7 @@ private def checkVerifiedReductionsPositive (parallel : Bool) : Except String Un
       let gOnnx := pbGraph tag #[pbVI "x" #[1, 4, 7, 7]] #[pbVI "y" #[1, 4, 1, 1]] #[]
         #[pbNode opName "gp" #["x"] #["y"] attrs]
       let m ← parseOnnx (pbWrapModel 17 gOnnx)
-      let co ← compileOnnx m { target := .h16, strictVerified := true }
+      let co ← compileOnnx m { target := .h16 }
       if hCore : MultiCoreDagGraph co.lowered.coreGraph then
         let env ← mkCoreEnv co.lowered.coreGraph 1405
         let some [yCore] := evalGraphOutputsMemo co.lowered.coreGraph env
@@ -328,7 +328,7 @@ private def checkVerifiedReductionsHighOpsAndDags (parallel : Bool) : Except Str
 
 
 private def checkVerifiedReductionsNegativeAndTamper : Except String Unit := do
-  -- Fail-closed rejections under strictVerified=true
+  -- Fail-closed verified rejections
   expectStrictRejected "reject-ne-mean-c16385" (mkReduceGraph .h16 .mean #[1] 16385 1 2)
   expectStrictRejected "reject-keepdims-false" (mkReduceGraph .h16 .sum #[3] 4 3 8 0 false)
   expectStrictRejected "reject-h-reduce-wgt1" (mkReduceGraph .h16 .sum #[2] 4 3 8)

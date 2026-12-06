@@ -8,7 +8,6 @@ public import Vane.Proofs.DmaView
 public import Vane.Proofs.Layouts
 public import Vane.Proofs.Verify
 public import Vane.Proofs.TilingBridge
-public import Vane.Proofs.Frontend
 public import Vane.Proofs.Quant
 public import Vane.Proofs.CoreIR
 public import Vane.Proofs.ViewSimplify
@@ -17,6 +16,7 @@ public import Vane.Proofs.C3MemoryPlan
 public import Vane.Proofs.C3Sync
 public import Vane.Proofs.C3Emit
 public import Vane.Proofs.C3Composition
+public import Vane.Proofs.Frontend
 public import Vane.Proofs.C4Conv
 public import Vane.Proofs.V2.CoreFuse
 public import Vane.Proofs.V2.BackendPe

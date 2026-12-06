@@ -134,7 +134,7 @@ private def chooseConv3x3OutputSlicesQuant
     where `storedScales` is empty. -/
 private def prepareQuantForSokSplit (q : QuantWeightSpec) (cout : Nat) (bias : Option ByteArray) :
     Except String QuantWeightSpec := do
-  if !q.format.isInteger || q.storedScales.isEmpty then
+  if !q.format.isInteger then
     pure q
   else
     let q ← q.materializeExactScales

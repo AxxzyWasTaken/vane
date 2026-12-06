@@ -25,6 +25,9 @@ open Vane.Conv1x1
 open Vane.Conv3x3
 open Vane.View
 open Vane.Matmul
+open Vane.IR
+open Vane.Ane
+open Vane.Backend.SyncAndEmit
 open Vane.Graph
 open Vane.Frontend.SafeTensors
 open Vane.Frontend.Onnx
@@ -68,7 +71,9 @@ private def usage : String :=
   "  vane compile-onnx --target <h16|h17> --model <path> [--safetensors <path>] [--input-shape NAME=C,H,W]...\n" ++
   "                    [--placement auto|l2|dram] [--strip-height <off|auto|N>] [--no-fuse]\n" ++
   "                    [--allow-view-ops=true|false] [--quantize <int8|int4|pal4|pal2>] [--strict-verified] [--allow-w-strip]\n" ++
-  "                    [--dump-ir[=high|core|ane|machine|all]] [--emit-graph-dir <dir>] --out-dir <dir>\n" ++
+  "                    [--dump-ir[=high|core|ane|machine|all]] --out-dir <dir>\n" ++
+  "  (All compilation commands unconditionally run the formally verified translation-validation pipeline;\n" ++
+  "   --strict-verified is accepted as a backwards-compatible no-op.)\n" ++
   "  vane inspect-safetensors --file <path> [--export-dir <dir>] [--strict] [--json]\n" ++
   "  vane sim-hwx --hwx <program.hwx> --input <input.bin> [--input <input2.bin>] --out <out.bin>\n"
 
@@ -198,8 +203,7 @@ private def loadQuantWeightSpecIO
     (fmtStr : String)
     (codesBytes : ByteArray)
     (scalesPath? zpPath? palPath? : Option System.FilePath)
-    (ctx : String)
-    (strictVerified : Bool := false) : IO (Except String (Option QuantWeightSpec)) := do
+    (ctx : String) : IO (Except String (Option QuantWeightSpec)) := do
   let low := fmtStr.toLower
   if low == "fp16" then
     if scalesPath?.isSome || zpPath?.isSome || palPath?.isSome then
@@ -230,14 +234,9 @@ private def loadQuantWeightSpecIO
       zeroPoints := zp?
       palette := #[]
     }
-    let matSpec :=
-      if strictVerified then
-        match rawSpec.materializeExactScales with
-        | .ok mat => mat
-        | .error _ => rawSpec
-      else
-        rawSpec
-    return .ok (some matSpec)
+    match rawSpec.materializeExactScales with
+    | .ok matSpec => return .ok (some matSpec)
+    | .error e => return .error s!"{ctx}: {e}"
   else
     if scalesPath?.isSome || zpPath?.isSome then
       return .error s!"{ctx}: palette weight format '{fmt.name}' cannot specify scales or zero-points"
@@ -256,22 +255,424 @@ private def loadQuantWeightSpecIO
       palette := pal
     })
 
-private def compiledSplitToConv1x1 (c : CompiledConv1x1Split) : CompiledConv1x1 := {
-  target := c.target
-  shape := c.shape
-  tiling := c.tilings[0]!
-  slices := c.slices
-  hasBias := c.hasBias
-  relu := c.relu
-  activation := c.activation
-  lutBytes := c.lutBytes
-  direct := c.direct
-  l2UseBytes := c.l2UseBytes
-  kernelBytes := c.kernelBytes
-  hwx := c.hwx
-  info := c.info
-  sections := c.sections
-}
+private def compileVerifiedGraphSpec (spec : GraphSpec) :
+    Except String (AneProgram × CompiledMachineProgram) := do
+  let aneProg ← graphSpecToAne spec
+  compileAneProgram aneProg spec.stripMode spec.allowWStrip
+
+private def compileConv1x1Verified
+    (target : Target) (shape : Conv1x1Shape) (weights : ByteArray)
+    (bias? : Option ByteArray) (act : ConvActivation) (quant? : Option QuantWeightSpec)
+    (isLinear : Bool := false) : Except String CompiledConv1x1 := do
+  let nodeOp : NodeOp :=
+    if isLinear then .linear shape.cin shape.cout weights bias? act quant?
+    else .conv1x1 shape.cin shape.cout weights bias? act quant?
+  let gSpec : GraphSpec := {
+    target := target
+    inputs := #[{ name := "x", shape := { c := shape.cin, h := shape.h, w := shape.w } }]
+    nodes := #[{ id := if isLinear then "linear" else "conv1x1", inputs := #["x"], op := nodeOp }]
+    defaultPlacement := .auto
+    stripMode := .off
+    outputs := #[if isLinear then "linear" else "conv1x1"]
+  }
+  let (_, cm) ← compileVerifiedGraphSpec gSpec
+  let lutBytes? : Option ByteArray ← match act with
+    | .lut ls => pure (some (← buildLutTable ls).bytes)
+    | _ => pure none
+  let convTasks := cm.machine.tasks.filter fun t =>
+    match t.tilePlan with | .neConv _ _ _ => true | _ => false
+  let slices := convTasks.map fun t =>
+    match t.tilePlan with | .neConv tp _ _ => tp.shape.cout | _ => shape.cout
+  let (firstTiling, firstDirect) := match convTasks[0]?.map (·.tilePlan) with
+    | some (.neConv tp _ _) => (tp.tiling, tp.direct)
+    | _ => (default, false)
+  pure {
+    target := target
+    shape := shape
+    tiling := firstTiling
+    slices := if slices.isEmpty then #[shape.cout] else slices
+    hasBias := bias?.isSome
+    relu := act == ConvActivation.relu
+    activation := act
+    lutBytes := lutBytes?
+    direct := firstDirect
+    l2UseBytes := cm.machine.l2PeakBytes
+    kernelBytes := cm.machine.kernelBytes
+    hwx := cm.hwx
+    info := cm.info
+    sections := cm.sections
+  }
+
+private def compileConv3x3Verified
+    (target : Target) (shape : Conv3x3Shape) (weights : ByteArray)
+    (bias? : Option ByteArray) (act : ConvActivation) (quant? : Option QuantWeightSpec) :
+    Except String CompiledConv3x3 := do
+  let gSpec : GraphSpec := {
+    target := target
+    inputs := #[{ name := "x", shape := { c := shape.cin, h := shape.h, w := shape.w } }]
+    nodes := #[{
+      id := "conv3x3", inputs := #["x"],
+      op := .conv3x3 shape.mode shape.cin shape.cout shape.stride shape.pad weights bias? act quant?
+    }]
+    defaultPlacement := .auto
+    stripMode := .off
+    outputs := #["conv3x3"]
+  }
+  let (_, cm) ← compileVerifiedGraphSpec gSpec
+  let lutBytes? : Option ByteArray ← match act with
+    | .lut ls => pure (some (← buildLutTable ls).bytes)
+    | _ => pure none
+  let convTasks := cm.machine.tasks.filter fun t =>
+    match t.tilePlan with | .neConv _ _ _ => true | _ => false
+  let (firstTiling, firstDirect, firstSparse, firstWide) :=
+    match convTasks[0]?.map (·.tilePlan) with
+    | some (.neConv tp _ _) =>
+      let w3 := match quant? with
+        | none => computeWide3x3Conv target tp.shape tp.tiling
+        | some q =>
+          Vane.Register.neCommonQuantBit27 (computeWide3x3Conv target tp.shape tp.tiling) q.zeroPoints.isSome q.format.wKind == 1
+      let sp := quant?.isNone && tp.shape.isSparse
+      (tp.tiling, tp.direct, sp, w3)
+    | _ => (default, false, false, false)
+  pure {
+    target := target
+    shape := shape
+    tiling := firstTiling
+    sparse := firstSparse
+    wide3x3 := firstWide
+    hasBias := bias?.isSome
+    relu := act == ConvActivation.relu
+    activation := act
+    lutBytes := lutBytes?
+    direct := firstDirect
+    l2UseBytes := cm.machine.l2PeakBytes
+    kernelBytes := cm.machine.kernelBytes
+    hwx := cm.hwx
+    info := cm.info
+    sections := cm.sections
+  }
+
+private def compilePeVerified
+    (target : Target) (peOp : PeOp) (dims zDims : TensorDims) :
+    Except String CompiledPe := do
+  let (gInputs, nodeInputs, nodeOp) : Array GraphInput × Array String × NodeOp :=
+    match peOp with
+    | .binary binOp _ _ rev =>
+      (#[{ name := "x", shape := dims }, { name := "z", shape := zDims }],
+       #["x", "z"], .pe2 binOp rev)
+    | _ =>
+      (#[{ name := "x", shape := dims }], #["x"], .pe1 peOp)
+  let gSpec : GraphSpec := {
+    target := target
+    inputs := gInputs
+    nodes := #[{ id := "pe", inputs := nodeInputs, op := nodeOp }]
+    defaultPlacement := .auto
+    stripMode := .off
+    outputs := #["pe"]
+  }
+  let (_, cm) ← compileVerifiedGraphSpec gSpec
+  let (tiling, direct, outDims) := match cm.machine.tasks[0]?.map (·.tilePlan) with
+    | some (.pe tp) => (tp.tiling, tp.direct, tp.outDims)
+    | _ => (default, false, dims)
+  pure {
+    target := target
+    op := peOp
+    outDims := outDims
+    tiling := tiling
+    direct := direct
+    l2UseBytes := cm.machine.l2PeakBytes
+    hwx := cm.hwx
+    info := cm.info
+    sections := cm.sections
+  }
+
+private def compileNeActVerified
+    (target : Target) (act : NeActSpec) (c h w : Nat) :
+    Except String CompiledNeAct := do
+  let dims : TensorDims := { c := c, h := h, w := w }
+  let gSpec : GraphSpec := {
+    target := target
+    inputs := #[{ name := "x", shape := dims }]
+    nodes := #[{ id := "lut", inputs := #["x"], op := .lut act }]
+    defaultPlacement := .auto
+    stripMode := .off
+    outputs := #["lut"]
+  }
+  let (_, cm) ← compileVerifiedGraphSpec gSpec
+  let lutPayload? : Option LutPayload ← match act with
+    | .lut ls => some <$> buildLutTable ls
+    | _ => pure none
+  let (tiling, direct) := match cm.machine.tasks[0]?.map (·.tilePlan) with
+    | some (.neAct tp _) => (tp.tiling, tp.direct)
+    | _ => (default, false)
+  pure {
+    target := target
+    act := act
+    c := c
+    h := h
+    w := w
+    tiling := tiling
+    lutPayload := lutPayload?
+    direct := direct
+    l2UseBytes := cm.machine.l2PeakBytes
+    hwx := cm.hwx
+    info := cm.info
+    sections := cm.sections
+  }
+
+private def compilePoolVerified (spec : PoolSpec) : Except String CompiledPool := do
+  let (backend, gh, gw) ← resolvePoolBackend spec
+  let outDims : TensorDims := { c := spec.dims.c, h := gh.out, w := gw.out }
+  let gSpec : GraphSpec := {
+    target := spec.target
+    inputs := #[{ name := "x", shape := spec.dims }]
+    nodes := #[{
+      id := "pool", inputs := #["x"],
+      op := .pool spec.op spec.kh spec.kw spec.sh spec.sw spec.pad spec.excludePad
+    }]
+    defaultPlacement := .auto
+    stripMode := .off
+    outputs := #["pool"]
+  }
+  let (_, cm) ← compileVerifiedGraphSpec gSpec
+  let direct := (cm.machine.tasks[0]?.map fun t => t.tilePlan.direct).getD false
+  pure {
+    spec := spec
+    backend := backend
+    outDims := outDims
+    direct := direct
+    l2UseBytes := cm.machine.l2PeakBytes
+    hwx := cm.hwx
+    info := cm.info
+    sections := cm.sections
+  }
+
+private def compileReduceVerified (spec : ReduceSpec) : Except String CompiledReduce := do
+  let (backend, outDims) ← resolveReduceBackend spec
+  let gSpec : GraphSpec := {
+    target := spec.target
+    inputs := #[{ name := "x", shape := spec.dims }]
+    nodes := #[{ id := "reduce", inputs := #["x"], op := .reduce spec.op spec.axes spec.eps }]
+    defaultPlacement := .auto
+    stripMode := .off
+    outputs := #["reduce"]
+  }
+  let (_, cm) ← compileVerifiedGraphSpec gSpec
+  let direct := (cm.machine.tasks[0]?.map fun t => t.tilePlan.direct).getD false
+  pure {
+    spec := spec
+    backend := backend
+    outDims := outDims
+    direct := direct
+    l2UseBytes := cm.machine.l2PeakBytes
+    hwx := cm.hwx
+    info := cm.info
+    sections := cm.sections
+  }
+
+private def compileViewVerified
+    (target : Target) (opKind : String) (plan : ViewPlan)
+    (perm? : Option (Array Nat)) (axis? : Option Nat) : Except String CompiledView := do
+  let mut inputs : Array (ValueId × String × TensorType) := #[]
+  let mut nodes : Array (IRNode AneOp) := #[]
+  let mut nodeMeta : Array AneNodeMeta := #[]
+  let mut nextVid : ValueId := 0
+  let mut nextWg : Nat := 1
+  let mut outVid : ValueId := 0
+
+  match opKind with
+  | "transpose" =>
+    let inSh := plan.inShapes[0]!
+    let outSh := plan.outShape
+    let isIdPerm := perm? == some #[0, 1, 2, 3]
+    if isIdPerm && outSh == inSh then
+      let flatSh : Shape4D := { n := 1, c := inSh.n * inSh.c, h := inSh.h, w := inSh.w }
+      let v0 := nextVid; nextVid := nextVid + 1
+      inputs := inputs.push (v0, "x", shape4DToTensorType flatSh)
+      let v1 := nextVid; nextVid := nextVid + 1
+      let wg := nextWg; nextWg := nextWg + 1
+      nodes := nodes.push {
+        name := "transpose_id", op := .neAct (.act .copy) none wg,
+        inputs := #[v0], outputs := #[(v1, shape4DToTensorType flatSh)]
+      }
+      nodeMeta := nodeMeta.push { logicalId := "transpose_id", outPlacement := some .auto }
+      outVid := v1
+    else if inSh.n == 1 && outSh.n == 1 then
+      let v0 := nextVid; nextVid := nextVid + 1
+      inputs := inputs.push (v0, "x", shape4DToTensorType inSh)
+      let v1 := nextVid; nextVid := nextVid + 1
+      nodes := nodes.push {
+        name := "transpose", op := .dmaView (dmaViewSpecFromPlan inSh plan) "transpose",
+        inputs := #[v0], outputs := #[(v1, shape4DToTensorType outSh)]
+      }
+      nodeMeta := nodeMeta.push { logicalId := "transpose", outPlacement := some .auto }
+      outVid := v1
+    else if inSh.n > 1 && outSh.n == inSh.n then
+      let some perm := perm?
+        | throw "compile-view transpose: missing permutation"
+      if perm.getD 0 1 != 0 then
+        throw s!"compile-view transpose: batch N={inSh.n} > 1 requires perm[0]=0"
+      let flatIn : Shape4D := { n := 1, c := inSh.n * inSh.c, h := inSh.h, w := inSh.w }
+      let flatOut : Shape4D := { n := 1, c := outSh.n * outSh.c, h := outSh.h, w := outSh.w }
+      let v0 := nextVid; nextVid := nextVid + 1
+      inputs := inputs.push (v0, "x", shape4DToTensorType flatIn)
+      let sh1 : Shape4D := { n := 1, c := inSh.c, h := inSh.h, w := inSh.w }
+      let vp1 ← planTranspose sh1 perm
+      let mut partVids : Array ValueId := Array.mkEmpty inSh.n
+      for b in [:inSh.n] do
+        let slPlan ← planSlice flatIn #[0, b * inSh.c, 0, 0] #[1, (b + 1) * inSh.c, inSh.h, inSh.w] #[1, 1, 1, 1]
+        let sVid := nextVid; nextVid := nextVid + 1
+        nodes := nodes.push {
+          name := s!"slice_b{b}", op := .dmaView (dmaViewSpecFromPlan flatIn slPlan (aliasable := true)) "slice",
+          inputs := #[v0], outputs := #[(sVid, shape4DToTensorType sh1)]
+        }
+        nodeMeta := nodeMeta.push { logicalId := s!"slice_b{b}", outPlacement := some .auto }
+        let tVid := nextVid; nextVid := nextVid + 1
+        nodes := nodes.push {
+          name := s!"transpose_b{b}", op := .dmaView (dmaViewSpecFromPlan sh1 vp1) "transpose",
+          inputs := #[sVid], outputs := #[(tVid, shape4DToTensorType vp1.outShape)]
+        }
+        nodeMeta := nodeMeta.push { logicalId := s!"transpose_b{b}", outPlacement := some .auto }
+        partVids := partVids.push tVid
+      let catDesc : DmaViewSpec := {
+        inShape := vp1.outShape
+        outShape := flatOut
+        concatAxis? := some 1
+        concatInShapes := Array.replicate inSh.n vp1.outShape
+        aliasable := true
+      }
+      let vOut := nextVid; nextVid := nextVid + 1
+      nodes := nodes.push {
+        name := "concat_batch", op := .dmaView catDesc "concat",
+        inputs := partVids, outputs := #[(vOut, shape4DToTensorType flatOut)]
+      }
+      nodeMeta := nodeMeta.push { logicalId := "concat_batch", outPlacement := some .auto }
+      outVid := vOut
+    else
+      throw s!"compile-view transpose: unsupported batch dimensions {inSh.n} -> {outSh.n}"
+
+  | "slice" | "split" =>
+    let inSh := plan.inShapes[0]!
+    let outSh := plan.outShape
+    if inSh.n != 1 || outSh.n != 1 then
+      throw s!"compile-view {opKind}: verified path requires batch N=1 (got {inSh.n} -> {outSh.n})"
+    let v0 := nextVid; nextVid := nextVid + 1
+    inputs := inputs.push (v0, "x", shape4DToTensorType inSh)
+    let v1 := nextVid; nextVid := nextVid + 1
+    nodes := nodes.push {
+      name := opKind, op := .dmaView (dmaViewSpecFromPlan inSh plan (aliasable := false)) "slice",
+      inputs := #[v0], outputs := #[(v1, shape4DToTensorType outSh)]
+    }
+    nodeMeta := nodeMeta.push { logicalId := opKind, outPlacement := some .auto }
+    outVid := v1
+
+  | "concat" =>
+    let some ax := axis?
+      | throw "compile-view concat: missing axis"
+    if plan.inShapes.size < 2 || plan.inShapes.size > 3 then
+      throw s!"compile-view concat: verified path supports 2..3 inputs, got {plan.inShapes.size}"
+    if plan.outShape.n != 1 || plan.inShapes.any (fun s => s.n != 1) then
+      throw "compile-view concat: verified path requires batch N=1"
+    let mut inVids : Array ValueId := Array.mkEmpty plan.inShapes.size
+    for i in [:plan.inShapes.size] do
+      let sh := plan.inShapes[i]!
+      let vi := nextVid; nextVid := nextVid + 1
+      inputs := inputs.push (vi, s!"x{i}", shape4DToTensorType sh)
+      inVids := inVids.push vi
+    let desc : DmaViewSpec := {
+      inShape := plan.inShapes[0]!
+      outShape := plan.outShape
+      concatAxis? := some ax
+      concatInShapes := plan.inShapes
+      aliasable := false
+    }
+    let vOut := nextVid; nextVid := nextVid + 1
+    nodes := nodes.push {
+      name := "concat", op := .dmaView desc "concat",
+      inputs := inVids, outputs := #[(vOut, shape4DToTensorType plan.outShape)]
+    }
+    nodeMeta := nodeMeta.push { logicalId := "concat", outPlacement := some .auto }
+    outVid := vOut
+
+  | "reshape" =>
+    let inSh := plan.inShapes[0]!
+    let outSh := plan.outShape
+    if inSh.n != 1 || outSh.n != 1 then
+      throw s!"compile-view reshape: verified path requires batch N=1 (got {inSh.n} -> {outSh.n})"
+    let v0 := nextVid; nextVid := nextVid + 1
+    inputs := inputs.push (v0, "x", shape4DToTensorType inSh)
+    let v1 := nextVid; nextVid := nextVid + 1
+    nodes := nodes.push {
+      name := "reshape", op := .dmaView (dmaViewSpecFromPlan inSh plan) "matmul_pack",
+      inputs := #[v0], outputs := #[(v1, shape4DToTensorType outSh)]
+    }
+    nodeMeta := nodeMeta.push { logicalId := "reshape", outPlacement := some .auto }
+    outVid := v1
+
+  | other => throw s!"compile-view: unknown view op '{other}'"
+
+  let aneProg : AneProgram := {
+    graph := {
+      target := target
+      inputs := inputs
+      nodes := nodes
+      outputs := #[outVid]
+    }
+    outputNames := #["out"]
+    defaultPlacement := .auto
+    nodeMeta := nodeMeta
+  }
+  let (_, cm) ← compileAneProgram aneProg .off false
+  let viewPlans := cm.machine.tasks.filterMap fun t =>
+    match t.tilePlan with | .dmaView tp _ _ _ => some tp | _ => none
+  pure {
+    target := target
+    plan := plan
+    taskPlans := viewPlans
+    l2PeakBytes := cm.machine.l2PeakBytes
+    hwx := cm.hwx
+    info := cm.info
+    sections := cm.sections
+  }
+
+private def compileMatmulVerified (target : Target) (spec : MatmulSpec) : Except String CompiledMatmul := do
+  validateMatmulSpec spec
+  let aDims : TensorDims :=
+    if spec.transposeA then { c := spec.b * spec.k, h := 1, w := spec.m }
+    else { c := spec.b * spec.m, h := 1, w := spec.k }
+  let bDims : TensorDims :=
+    if spec.transposeB then { c := spec.b * spec.n, h := 1, w := spec.k }
+    else { c := spec.b * spec.k, h := 1, w := spec.n }
+  let gSpec : GraphSpec := {
+    target := target
+    inputs := #[{ name := "a", shape := aDims }, { name := "b", shape := bDims }]
+    nodes := #[{
+      id := "matmul", inputs := #["a", "b"],
+      op := .matmul spec.b spec.transposeA spec.transposeB spec.scaleBits
+    }]
+    defaultPlacement := .auto
+    stripMode := .off
+    outputs := #["matmul"]
+  }
+  let (_, cm) ← compileVerifiedGraphSpec gSpec
+  let firstTiling := match cm.machine.tasks.findSome? fun t =>
+      match t.tilePlan with | .neMatmul tp => some tp.tiling | _ => none with
+    | some t => t
+    | none => default
+  let direct := cm.machine.tasks.all fun t =>
+    match t.tilePlan with | .neMatmul tp => tp.direct | _ => true
+  pure {
+    target := target
+    spec := spec
+    tiling := firstTiling
+    direct := direct
+    l2PeakBytes := cm.machine.l2PeakBytes
+    scratchBytes := cm.machine.scratchBytes
+    taskCount := cm.info.taskStream.taskCount
+    hwx := cm.hwx
+    info := cm.info
+    sections := cm.sections
+  }
 
 private def formatBarSlots (slots : Array UInt8) : String :=
   let parts := slots.toList.map fun s => toString s.toNat
@@ -334,19 +735,28 @@ private def buildDemoProgram (target : Target) (withKernel withScratch : Bool) :
     ident := some "vane"
   }
 
-private def renderSurfacesJson (surfaces : Array ValidatedSurface) : String :=
+private def renderSurfacesJsonWithBatch (surfaces : Array ValidatedSurface) (batchN : Nat) : String :=
   let surfaceItems := surfaces.toList.map fun s =>
+    let (nOut, cOut, bsOut) :=
+      if batchN > 1 && s.n.toNat == 1 && s.channels.toNat % batchN == 0 then
+        let cLog := s.channels.toNat / batchN
+        (batchN, cLog, cLog * s.planeStride.toNat)
+      else
+        (s.n.toNat, s.channels.toNat, s.batchStride.toNat)
     "    {\n" ++
     s!"      \"short_name\": \"{escapeJsonString s.shortName}\",\n" ++
     s!"      \"symbol_name\": \"{escapeJsonString s.symbolName}\",\n" ++
     s!"      \"direction\": \"{s.direction.name}\",\n" ++
-    s!"      \"shape\": [{s.n}, {s.channels}, {s.height}, {s.width}],\n" ++
-    s!"      \"strides\": [{s.batchStride}, {s.planeStride}, {s.rowStride}],\n" ++
+    s!"      \"shape\": [{nOut}, {cOut}, {s.height}, {s.width}],\n" ++
+    s!"      \"strides\": [{bsOut}, {s.planeStride}, {s.rowStride}],\n" ++
     s!"      \"span\": {s.span},\n" ++
     s!"      \"section_size\": {s.sect.size},\n" ++
     s!"      \"alloc_size\": {s.vmSize}\n" ++
     "    }"
   String.intercalate ",\n" surfaceItems
+
+private def renderSurfacesJson (surfaces : Array ValidatedSurface) : String :=
+  renderSurfacesJsonWithBatch surfaces 1
 
 private def renderManifestJson (info : HwxInfo) (secs : LoadSections) : String :=
   "{\n" ++
@@ -455,7 +865,7 @@ private def renderViewManifestJson (compiled : CompiledView) : String :=
   s!"  \"has_kernel\": {if info.kernelSection.isSome then "true" else "false"},\n" ++
   s!"  \"has_scratch\": {if info.scratchSection.isSome then "true" else "false"},\n" ++
   "  \"surfaces\": [\n" ++
-  renderSurfacesJson info.surfaces ++ "\n" ++
+  renderSurfacesJsonWithBatch info.surfaces outS.n ++ "\n" ++
   "  ]\n" ++
   "}\n"
 
@@ -981,15 +1391,10 @@ private def cmdCompileConv1x1 (args : List String) : IO UInt32 := do
     | .ok q? => pure q?
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let (compiled, wfName) ← match quantSpec? with
-    | none =>
-      match compileConv1x1 target shape weightsBytes biasBytes? false none act with
-      | .ok c => pure (c, "fp16")
-      | .error e => IO.eprintln s!"error: compile-conv1x1 failed: {e}"; return 1
-    | some q =>
-      match compileConv1x1Quant target shape q biasBytes? false none act with
-      | .ok c => pure (compiledSplitToConv1x1 c, q.format.name)
-      | .error e => IO.eprintln s!"error: compile-conv1x1 failed: {e}"; return 1
+  let wfName := match quantSpec? with | none => "fp16" | some q => q.format.name
+  let compiled ← match compileConv1x1Verified target shape weightsBytes biasBytes? act quantSpec? false with
+    | .ok c => pure c
+    | .error e => IO.eprintln s!"error: compile-conv1x1 failed: {e}"; return 1
 
   let manifest := renderConv1x1ManifestJson compiled "conv1x1" wfName
   let dir := System.FilePath.mk dirStr
@@ -1188,15 +1593,11 @@ private def cmdCompileLinear (args : List String) : IO UInt32 := do
     | .ok q? => pure q?
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let (compiled, wfName) ← match quantSpec? with
-    | none =>
-      match compileLinear target m k n weightsBytes biasBytes? batch false act with
-      | .ok c => pure (c, "fp16")
-      | .error e => IO.eprintln s!"error: compile-linear failed: {e}"; return 1
-    | some q =>
-      match compileLinearQuant target m k n q biasBytes? batch false act with
-      | .ok c => pure (compiledSplitToConv1x1 c, q.format.name)
-      | .error e => IO.eprintln s!"error: compile-linear failed: {e}"; return 1
+  let wfName := match quantSpec? with | none => "fp16" | some q => q.format.name
+  let linShape : Conv1x1Shape := { h := batch, w := m, cin := k, cout := n }
+  let compiled ← match compileConv1x1Verified target linShape weightsBytes biasBytes? act quantSpec? true with
+    | .ok c => pure c
+    | .error e => IO.eprintln s!"error: compile-linear failed: {e}"; return 1
 
   let manifest := renderConv1x1ManifestJson compiled "linear" wfName
   let dir := System.FilePath.mk dirStr
@@ -1429,15 +1830,10 @@ private def cmdCompileConv3x3 (args : List String) : IO UInt32 := do
     | .ok q? => pure q?
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let (compiled, wfName) ← match quantSpec? with
-    | none =>
-      match compileConv3x3 target shape weightsBytes biasBytes? false none act with
-      | .ok c => pure (c, "fp16")
-      | .error e => IO.eprintln s!"error: compile-conv3x3 failed: {e}"; return 1
-    | some q =>
-      match compileConv3x3DenseQuant target shape q biasBytes? false none act with
-      | .ok c => pure (c, q.format.name)
-      | .error e => IO.eprintln s!"error: compile-conv3x3 failed: {e}"; return 1
+  let wfName := match quantSpec? with | none => "fp16" | some q => q.format.name
+  let compiled ← match compileConv3x3Verified target shape weightsBytes biasBytes? act quantSpec? with
+    | .ok c => pure c
+    | .error e => IO.eprintln s!"error: compile-conv3x3 failed: {e}"; return 1
 
   let manifest := renderConv3x3ManifestJson compiled wfName
   let dir := System.FilePath.mk dirStr
@@ -1621,7 +2017,7 @@ private def cmdCompilePe (args : List String) : IO UInt32 := do
     | .ok o => pure o
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let compiled ← match compilePe target peOp dims with
+  let compiled ← match compilePeVerified target peOp dims zDims with
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-pe failed: {e}"; return 1
 
@@ -1758,7 +2154,7 @@ private def cmdCompileLut (args : List String) : IO UInt32 := do
     | .ok dims => pure dims
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let compiled ← match compileNeAct target act c h w with
+  let compiled ← match compileNeActVerified target act c h w with
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-lut failed: {e}"; return 1
 
@@ -1986,7 +2382,7 @@ private def cmdCompilePool (args : List String) : IO UInt32 := do
     | .ok s => pure s
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let compiled ← match compilePool spec with
+  let compiled ← match compilePoolVerified spec with
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-pool failed: {e}"; return 1
 
@@ -2105,7 +2501,7 @@ private def cmdCompileReduce (args : List String) : IO UInt32 := do
     | .ok s => pure s
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let compiled ← match compileReduce spec with
+  let compiled ← match compileReduceVerified spec with
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-reduce failed: {e}"; return 1
 
@@ -2271,13 +2667,14 @@ private def cmdCompileView (args : List String) : IO UInt32 := do
     let w ← parsePosNat "--w" wRaw
     pure ({ n := n, c := c, h := h, w := w } : Shape4D)
 
-  let plan ← match (do
+  let (plan, perm?, axis?) ← match (do
       match opRaw.toLower with
       | "transpose" =>
         let sh ← parseInShape ()
         let some pRaw := permStr | throw "transpose requires --perm p0,p1,p2,p3"
         let perm ← parseNatCsv "--perm" pRaw true
-        planTranspose sh perm
+        let vp ← planTranspose sh perm
+        pure (vp, some perm, none)
       | "slice" =>
         let sh ← parseInShape ()
         let some bRaw := beginStr | throw "slice requires --begin b0,b1,b2,b3"
@@ -2287,7 +2684,8 @@ private def cmdCompileView (args : List String) : IO UInt32 := do
         let st ← match stepStr with
           | some sRaw => parseNatCsv "--step" sRaw false
           | none => pure #[1, 1, 1, 1]
-        planSlice sh beg en st
+        let vp ← planSlice sh beg en st
+        pure (vp, none, none)
       | "concat" =>
         let some axRaw := axisStr | throw "concat requires --axis <1|2|3>"
         let ax ← parseNonNegNat "--axis" axRaw
@@ -2296,7 +2694,8 @@ private def cmdCompileView (args : List String) : IO UInt32 := do
         let mut shs : Array Shape4D := Array.mkEmpty toks.length
         for tok in toks do
           shs := shs.push (← parseViewShapeToken tok)
-        planConcat shs ax
+        let vp ← planConcat shs ax
+        pure (vp, none, some ax)
       | "split" =>
         let sh ← parseInShape ()
         let some axRaw := axisStr | throw "split requires --axis <1|2|3>"
@@ -2305,18 +2704,20 @@ private def cmdCompileView (args : List String) : IO UInt32 := do
         let sizes ← parseNatCsv "--sizes" szRaw false
         let some pRaw := partStr | throw "split requires --part <idx>"
         let part ← parseNonNegNat "--part" pRaw
-        planSplitPart sh ax sizes part
+        let vp ← planSplitPart sh ax sizes part
+        pure (vp, none, some ax)
       | "reshape" =>
         let sh ← parseInShape ()
         let some oRaw := outShapeStr | throw "reshape requires --out-shape No,Co,Ho,Wo"
         let oArr ← parseNatCsv "--out-shape" oRaw false
         let oSh ← Shape4D.ofArray oArr
-        planReshape sh oSh
+        let vp ← planReshape sh oSh
+        pure (vp, none, none)
       | other => throw s!"unknown view op '{other}' (expected transpose, slice, concat, split, or reshape)") with
     | .ok p => pure p
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let compiled ← match compileView target plan with
+  let compiled ← match compileViewVerified target opRaw.toLower plan perm? axis? with
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-view failed: {e}"; return 1
 
@@ -2337,7 +2738,7 @@ private def cmdCompileView (args : List String) : IO UInt32 := do
   let os := compiled.plan.outShape
   IO.println (
     s!"compiled {target.name} view {compiled.plan.opName} (out={os.n}x{os.c}x{os.h}x{os.w}, " ++
-    s!"tasks={compiled.plan.copies.size}) to {dirStr}: hwx={compiled.hwx.size}B l2_peak={compiled.l2PeakBytes}B"
+    s!"tasks={compiled.info.taskStream.taskCount}) to {dirStr}: hwx={compiled.hwx.size}B l2_peak={compiled.l2PeakBytes}B"
   )
   return 0
 
@@ -2370,7 +2771,7 @@ private def renderMatmulManifestJson (compiled : CompiledMatmul) : String :=
   s!"  \"has_kernel\": {if info.kernelSection.isSome then "true" else "false"},\n" ++
   s!"  \"has_scratch\": {if info.scratchSection.isSome then "true" else "false"},\n" ++
   "  \"surfaces\": [\n" ++
-  renderSurfacesJson info.surfaces ++ "\n" ++
+  renderSurfacesJsonWithBatch info.surfaces sp.b ++ "\n" ++
   "  ]\n" ++
   "}\n"
 
@@ -2458,7 +2859,7 @@ private def cmdCompileMatmul (args : List String) : IO UInt32 := do
     | .ok s => pure s
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let compiled ← match compileMatmul target spec with
+  let compiled ← match compileMatmulVerified target spec with
     | .ok c => pure c
     | .error e => IO.eprintln s!"error: compile-matmul failed: {e}"; return 1
 
@@ -2688,7 +3089,6 @@ private def cmdCompileGraph (args : List String) : IO UInt32 := do
   let mut specPath : Option String := none
   let mut outDir : Option String := none
   let mut stripFlag : Option StripMode := none
-  let mut strictVerified : Bool := false
   let mut allowWStrip : Bool := false
   let mut dumpIrMode : Option String := none
   let mut rest := args
@@ -2710,7 +3110,8 @@ private def cmdCompileGraph (args : List String) : IO UInt32 := do
         | none => IO.eprintln s!"error: invalid --strip-height '{v}' (expected off, auto, or positive integer)"; return 1
       | .error e => IO.eprintln s!"error: {e}"; return 1
     | "--strict-verified" :: tl =>
-      strictVerified := true; rest := tl
+      -- Accepted as a backwards-compatible no-op: all compilation paths are unconditionally verified.
+      rest := tl
     | "--allow-w-strip" :: tl =>
       allowWStrip := true; rest := tl
     | "--dump-ir" :: tl =>
@@ -3213,7 +3614,6 @@ private def cmdCompileGraph (args : List String) : IO UInt32 := do
     defaultPlacement := defaultPlacement
     stripMode := stripMode
     outputs := graphOutputs
-    strictVerified := strictVerified
     allowWStrip := allowWStrip
   }
 
@@ -3266,10 +3666,8 @@ private def cmdCompileOnnx (args : List String) : IO UInt32 := do
   let mut noFuse : Bool := false
   let mut allowViewOps : Bool := true
   let mut quantizeFmt : Option QuantFormat := none
-  let mut strictVerified : Bool := false
   let mut allowWStrip : Bool := false
   let mut dumpIrMode : Option String := none
-  let mut emitGraphDirPath : Option String := none
   let mut outDir : Option String := none
   let mut rest := args
 
@@ -3311,7 +3709,8 @@ private def cmdCompileOnnx (args : List String) : IO UInt32 := do
     | "--no-fuse" :: tl =>
       noFuse := true; rest := tl
     | "--strict-verified" :: tl =>
-      strictVerified := true; rest := tl
+      -- Accepted as a backwards-compatible no-op: all compilation paths are unconditionally verified.
+      rest := tl
     | "--allow-w-strip" :: tl =>
       allowWStrip := true; rest := tl
     | "--quantize" :: tl =>
@@ -3348,10 +3747,6 @@ private def cmdCompileOnnx (args : List String) : IO UInt32 := do
           allowViewOps := true; rest := tl
       | [] =>
         allowViewOps := true; rest := []
-    | "--emit-graph-dir" :: tl =>
-      match requireArgValue "--emit-graph-dir" tl with
-      | .ok (v, tl') => emitGraphDirPath := some v; rest := tl'
-      | .error e => IO.eprintln s!"error: {e}"; return 1
     | "--out-dir" :: tl =>
       match requireArgValue "--out-dir" tl with
       | .ok (v, tl') => outDir := some v; rest := tl'
@@ -3408,7 +3803,6 @@ private def cmdCompileOnnx (args : List String) : IO UInt32 := do
       noFuse := noFuse
       allowViewOps := allowViewOps
       quantize := quantizeFmt
-      strictVerified := strictVerified
       allowWStrip := allowWStrip
     } with
     | .ok r => pure r
@@ -3433,11 +3827,6 @@ private def cmdCompileOnnx (args : List String) : IO UInt32 := do
 
   for w in lowered.summary.warnings do
     IO.eprintln w
-
-  if let some gDir := emitGraphDirPath then
-    match ← emitGraphDir (System.FilePath.mk gDir) lowered with
-    | .ok () => pure ()
-    | .error e => IO.eprintln s!"error: --emit-graph-dir failed: {e}"; return 1
 
   let manifest := renderGraphManifestJson compiled
   let dir := System.FilePath.mk dirStr

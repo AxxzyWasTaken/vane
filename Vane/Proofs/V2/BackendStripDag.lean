@@ -3087,119 +3087,6 @@ theorem validateMultiStripDagHwx_strict_extract
 -- 5. `compileAneProgram` Strip Gate & End-to-End Theorems
 -- ============================================================================
 
-private theorem finalizeAneCompile_strip_sound
-    {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
-    (h : finalizeAneCompile aneIn a c false = .ok (aneOut, cm))
-    (hAxis : aneOut.stripAxis = 2)
-    (hGt1 : aneOut.stripCount > 1)
-    (hNodesPos : 0 < aneIn.graph.nodes.size)
-    (htot : cm.verifySummary.total = aneOut.stripCount * aneIn.graph.nodes.size) :
-    validateStripDagHwx aneIn aneOut cm.hwx cm.info false = .ok () := by
-  unfold finalizeAneCompile at h
-  simp only [Bool.false_eq_true, ↓reduceIte] at h
-  have hAfter1 :
-      (do
-        if c.verifySummary.total == aneIn.graph.nodes.size then
-          if aneIn.donations.isEmpty then
-            validateDagHwx aneIn c.hwx c.info false
-          else
-            validateMultiDagHwx aneIn c.hwx c.info false
-        else if a.stripAxis == 2 && a.stripCount > 1 &&
-                c.verifySummary.total == a.stripCount * aneIn.graph.nodes.size then
-          if aneIn.donations.isEmpty then
-            validateStripDagHwx aneIn a c.hwx c.info false
-          else
-            validateMultiStripDagHwx aneIn a c.hwx c.info false
-        pure (a, c)) = .ok (aneOut, cm) := by
-    by_cases h1 : (c.verifySummary.total == 1) = true
-    · simp only [h1, ↓reduceIte] at h
-      obtain ⟨_, _, h⟩ := ex_bind_sd h
-      obtain ⟨_, _, h⟩ := ex_bind_sd h
-      exact h
-    · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
-      exact h
-  have hPairEq : a = aneOut ∧ c = cm := by
-    split at hAfter1
-    · split at hAfter1 <;> (obtain ⟨_, _, hPure⟩ := ex_bind_sd hAfter1; cases hPure; exact ⟨rfl, rfl⟩)
-    · split at hAfter1
-      · split at hAfter1 <;> (obtain ⟨_, _, hPure⟩ := ex_bind_sd hAfter1; cases hPure; exact ⟨rfl, rfl⟩)
-      · cases hAfter1; exact ⟨rfl, rfl⟩
-  rcases hPairEq with ⟨rfl, rfl⟩
-  have hNe : (c.verifySummary.total == aneIn.graph.nodes.size) = false := by
-    rw [beq_eq_false_iff_ne]
-    have hMulGt : aneIn.graph.nodes.size < a.stripCount * aneIn.graph.nodes.size := by
-      have : 2 * aneIn.graph.nodes.size ≤ a.stripCount * aneIn.graph.nodes.size :=
-        Nat.mul_le_mul_right _ hGt1
-      omega
-    omega
-  have hCond : (a.stripAxis == 2 && a.stripCount > 1 &&
-      c.verifySummary.total == a.stripCount * aneIn.graph.nodes.size) = true := by
-    simp [hAxis, hGt1, htot]
-  simp only [hNe, Bool.false_eq_true, ↓reduceIte, hCond] at hAfter1
-  cases hDon : aneIn.donations.isEmpty with
-  | true =>
-    simp only [hDon, ↓reduceIte] at hAfter1
-    obtain ⟨_, hVal, hPure⟩ := ex_bind_sd hAfter1
-    cases hPure
-    exact hVal
-  | false =>
-    unfold validateStripDagHwx extractDagAne?
-    simp [hDon]
-
-private theorem finalizeAneCompile_multi_strip_nonStrict_sound
-    {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
-    (h : finalizeAneCompile aneIn a c false = .ok (aneOut, cm))
-    (hDon : aneIn.donations.isEmpty = false)
-    (hAxis : aneOut.stripAxis = 2)
-    (hGt1 : aneOut.stripCount > 1)
-    (hNodesPos : 0 < aneIn.graph.nodes.size)
-    (htot : cm.verifySummary.total = aneOut.stripCount * aneIn.graph.nodes.size) :
-    validateMultiStripDagHwx aneIn aneOut cm.hwx cm.info false = .ok () := by
-  unfold finalizeAneCompile at h
-  simp only [Bool.false_eq_true, ↓reduceIte] at h
-  have hAfter1 :
-      (do
-        if c.verifySummary.total == aneIn.graph.nodes.size then
-          if aneIn.donations.isEmpty then
-            validateDagHwx aneIn c.hwx c.info false
-          else
-            validateMultiDagHwx aneIn c.hwx c.info false
-        else if a.stripAxis == 2 && a.stripCount > 1 &&
-                c.verifySummary.total == a.stripCount * aneIn.graph.nodes.size then
-          if aneIn.donations.isEmpty then
-            validateStripDagHwx aneIn a c.hwx c.info false
-          else
-            validateMultiStripDagHwx aneIn a c.hwx c.info false
-        pure (a, c)) = .ok (aneOut, cm) := by
-    by_cases h1 : (c.verifySummary.total == 1) = true
-    · simp only [h1, ↓reduceIte] at h
-      obtain ⟨_, _, h⟩ := ex_bind_sd h
-      obtain ⟨_, _, h⟩ := ex_bind_sd h
-      exact h
-    · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
-      exact h
-  have hPairEq : a = aneOut ∧ c = cm := by
-    split at hAfter1
-    · split at hAfter1 <;> (obtain ⟨_, _, hPure⟩ := ex_bind_sd hAfter1; cases hPure; exact ⟨rfl, rfl⟩)
-    · split at hAfter1
-      · split at hAfter1 <;> (obtain ⟨_, _, hPure⟩ := ex_bind_sd hAfter1; cases hPure; exact ⟨rfl, rfl⟩)
-      · cases hAfter1; exact ⟨rfl, rfl⟩
-  rcases hPairEq with ⟨rfl, rfl⟩
-  have hNe : (c.verifySummary.total == aneIn.graph.nodes.size) = false := by
-    rw [beq_eq_false_iff_ne]
-    have hMulGt : aneIn.graph.nodes.size < a.stripCount * aneIn.graph.nodes.size := by
-      have : 2 * aneIn.graph.nodes.size ≤ a.stripCount * aneIn.graph.nodes.size :=
-        Nat.mul_le_mul_right _ hGt1
-      omega
-    omega
-  have hCond : (a.stripAxis == 2 && a.stripCount > 1 &&
-      c.verifySummary.total == a.stripCount * aneIn.graph.nodes.size) = true := by
-    simp [hAxis, hGt1, htot]
-  simp only [hNe, Bool.false_eq_true, ↓reduceIte, hCond, hDon] at hAfter1
-  obtain ⟨_, hVal, hPure⟩ := ex_bind_sd hAfter1
-  cases hPure
-  exact hVal
-
 /-- Soundness of `validateScratchDepDistFresh`: whenever `validateScratchDepDistFresh hwx info`
     succeeds and `verifyHwxTasksWithFootprints hwx info true = .ok (summary, fps)`,
     `ScratchDepDistFresh fps` holds. -/
@@ -3245,7 +3132,7 @@ theorem validateScratchDepDistFresh_sound
 
 private theorem finalizeAneCompile_strict_sound
     {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
-    (h : finalizeAneCompile aneIn a c true = .ok (aneOut, cm)) :
+    (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm)) :
     validateDonationsHwx aneIn cm = .ok () ∧
     validateScratchDepDistFresh cm.hwx cm.info = .ok () ∧
     validateNeMatmulKeepLive cm.hwx cm.info = .ok () ∧
@@ -3255,7 +3142,6 @@ private theorem finalizeAneCompile_strict_sound
      (aneOut.stripAxis = 3 ∧ aneOut.stripCount > 1 ∧
         validateWStripDagHwx aneIn aneOut cm.hwx cm.info true = .ok ())) := by
   unfold finalizeAneCompile at h
-  simp only [↓reduceIte] at h
   have hAfter1 :
       (do
         validateDonationsHwx aneIn c
@@ -3263,12 +3149,12 @@ private theorem finalizeAneCompile_strict_sound
         validateNeMatmulKeepLive c.hwx c.info
         if a.stripCount == 1 then
           validateMultiDagHwx aneIn c.hwx c.info true
-        else if a.stripAxis == 2 && a.stripCount > 1 then
+        else if a.stripAxis == 2 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size then
           validateMultiStripDagHwx aneIn a c.hwx c.info true
-        else if a.stripAxis == 3 && a.stripCount > 1 then
+        else if a.stripAxis == 3 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size then
           validateWStripDagHwx aneIn a c.hwx c.info true
         else
-          throw s!"strict-verified: unsupported strip/task configuration (stripAxis={a.stripAxis}, stripCount={a.stripCount}, total={c.verifySummary.total}, nodes={aneIn.graph.nodes.size})"
+          throw s!"verified compile: unsupported strip/task configuration (stripAxis={a.stripAxis}, stripCount={a.stripCount}, total={c.verifySummary.total}, nodes={aneIn.graph.nodes.size})"
         pure (a, c)) = .ok (aneOut, cm) := by
     by_cases h1 : (c.verifySummary.total == 1) = true
     · simp only [h1, ↓reduceIte] at h
@@ -3286,31 +3172,31 @@ private theorem finalizeAneCompile_strict_sound
     cases hPure
     exact ⟨hDon, hDepFresh, hKeepLive, Or.inl ⟨beq_iff_eq.mp h1, hVal⟩⟩
   · simp only [h1, Bool.false_eq_true, ↓reduceIte] at hAfter1
-    by_cases h2 : (a.stripAxis == 2 && decide (a.stripCount > 1)) = true
+    by_cases h2 : (a.stripAxis == 2 && decide (a.stripCount > 1) && decide (c.verifySummary.total > aneIn.graph.nodes.size)) = true
     · simp only [h2, ↓reduceIte] at hAfter1
       obtain ⟨_, hVal, hPure⟩ := ex_bind_sd hAfter1
       cases hPure
       simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h2
-      exact ⟨hDon, hDepFresh, hKeepLive, Or.inr (Or.inl ⟨h2.1, h2.2, hVal⟩)⟩
+      exact ⟨hDon, hDepFresh, hKeepLive, Or.inr (Or.inl ⟨h2.1.1, h2.1.2, hVal⟩)⟩
     · simp only [h2, Bool.false_eq_true, ↓reduceIte] at hAfter1
-      by_cases h3 : (a.stripAxis == 3 && decide (a.stripCount > 1)) = true
+      by_cases h3 : (a.stripAxis == 3 && decide (a.stripCount > 1) && decide (c.verifySummary.total > aneIn.graph.nodes.size)) = true
       · simp only [h3, ↓reduceIte] at hAfter1
         obtain ⟨_, hVal, hPure⟩ := ex_bind_sd hAfter1
         cases hPure
         simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h3
-        exact ⟨hDon, hDepFresh, hKeepLive, Or.inr (Or.inr ⟨h3.1, h3.2, hVal⟩)⟩
+        exact ⟨hDon, hDepFresh, hKeepLive, Or.inr (Or.inr ⟨h3.1.1, h3.1.2, hVal⟩)⟩
       · simp only [h3, Bool.false_eq_true, ↓reduceIte] at hAfter1
         obtain ⟨_, hE, _⟩ := ex_bind_sd hAfter1
         cases hE
 
-/-- Fail-closed gate: every `.ok (aneOut, cm)` returned by `compileAneProgram aneIn ... true`
+/-- Fail-closed gate: every `.ok (aneOut, cm)` returned by `compileAneProgram aneIn`
     has passed `validateDonationsHwx`, `validateScratchDepDistFresh`, `validateNeMatmulKeepLive`,
     AND one of the three strict multi-output validators (`validateMultiDagHwx`,
     `validateMultiStripDagHwx`, or `validateWStripDagHwx`). -/
 theorem compileAneProgram_strict_validated
     (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
     (aneOut : AneProgram) (cm : CompiledMachineProgram)
-    (h : compileAneProgram aneIn stripMode allowW true = .ok (aneOut, cm)) :
+    (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm)) :
     validateDonationsHwx aneIn cm = .ok () ∧
     validateScratchDepDistFresh cm.hwx cm.info = .ok () ∧
     validateNeMatmulKeepLive cm.hwx cm.info = .ok () ∧
@@ -3340,97 +3226,55 @@ theorem compileAneProgram_strict_validated
         | (obtain ⟨_, _, h⟩ := ex_bind_sd h)
         | split at h
 
-/-- Every H-stripped `.ok (aneOut, cm)` returned by `compileAneProgram aneIn`
-    (`aneOut.stripAxis = 2`, `aneOut.stripCount > 1`, `total = stripCount * nodes.size`,
-    `0 < nodes.size`) has passed `validateStripDagHwx`. -/
-theorem compileAneProgram_strip_validated
-    (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
-    (aneOut : AneProgram) (cm : CompiledMachineProgram)
-    (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm))
-    (hAxis : aneOut.stripAxis = 2)
-    (hGt1 : aneOut.stripCount > 1)
-    (hNodesPos : 0 < aneIn.graph.nodes.size)
-    (htot : cm.verifySummary.total = aneOut.stripCount * aneIn.graph.nodes.size) :
-    validateStripDagHwx aneIn aneOut cm.hwx cm.info = .ok () := by
-  unfold compileAneProgram at h
-  obtain ⟨aneSplit, _, h⟩ := ex_bind_sd h
-  cases stripMode with
-  | off =>
-    obtain ⟨_, _, h⟩ := ex_bind_sd h
-    obtain ⟨_, _, h⟩ := ex_bind_sd h
-    exact finalizeAneCompile_strip_sound h hAxis hGt1 hNodesPos htot
-  | fixed hOut =>
-    obtain ⟨_, _, h⟩ := ex_bind_sd h
-    obtain ⟨_, _, h⟩ := ex_bind_sd h
-    obtain ⟨_, _, h⟩ := ex_bind_sd h
-    exact finalizeAneCompile_strip_sound h hAxis hGt1 hNodesPos htot
-  | auto =>
-    dsimp only at h
-    repeat
-      first
-        | exact finalizeAneCompile_strip_sound h hAxis hGt1 hNodesPos htot
-        | (cases h; exact finalizeAneCompile_strip_sound ‹_› hAxis hGt1 hNodesPos htot)
-        | (obtain ⟨_, _, h⟩ := ex_bind_sd h)
-        | split at h
-
-/-- Every H-stripped donated `.ok (aneOut, cm)` returned by `compileAneProgram aneIn`
-    (`aneIn.donations.isEmpty = false`) has passed `validateMultiStripDagHwx`. -/
-theorem compileAneProgram_multi_strip_nonStrict_validated
-    (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
-    (aneOut : AneProgram) (cm : CompiledMachineProgram)
-    (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm))
-    (hDon : aneIn.donations.isEmpty = false)
-    (hAxis : aneOut.stripAxis = 2)
-    (hGt1 : aneOut.stripCount > 1)
-    (hNodesPos : 0 < aneIn.graph.nodes.size)
-    (htot : cm.verifySummary.total = aneOut.stripCount * aneIn.graph.nodes.size) :
-    validateMultiStripDagHwx aneIn aneOut cm.hwx cm.info false = .ok () := by
-  unfold compileAneProgram at h
-  obtain ⟨aneSplit, _, h⟩ := ex_bind_sd h
-  cases stripMode with
-  | off =>
-    obtain ⟨_, _, h⟩ := ex_bind_sd h
-    obtain ⟨_, _, h⟩ := ex_bind_sd h
-    exact finalizeAneCompile_multi_strip_nonStrict_sound h hDon hAxis hGt1 hNodesPos htot
-  | fixed hOut =>
-    obtain ⟨_, _, h⟩ := ex_bind_sd h
-    obtain ⟨_, _, h⟩ := ex_bind_sd h
-    obtain ⟨_, _, h⟩ := ex_bind_sd h
-    exact finalizeAneCompile_multi_strip_nonStrict_sound h hDon hAxis hGt1 hNodesPos htot
-  | auto =>
-    dsimp only at h
-    repeat
-      first
-        | exact finalizeAneCompile_multi_strip_nonStrict_sound h hDon hAxis hGt1 hNodesPos htot
-        | (cases h; exact finalizeAneCompile_multi_strip_nonStrict_sound ‹_› hDon hAxis hGt1 hNodesPos htot)
-        | (obtain ⟨_, _, h⟩ := ex_bind_sd h)
-        | split at h
-
-private theorem dagAneProgram_nodes_pos {aneIn : AneProgram} (h : DagAneProgram aneIn) :
-    0 < aneIn.graph.nodes.size := by
-  cases hE : extractDagAne? aneIn with
-  | none => simp [DagAneProgram, hE] at h
-  | some desc =>
-    unfold extractDagAne? at hE
-    split at hE
-    · cases hE
-    · split at hE
-      · cases hE
-      · rename_i hsz
-        simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hsz
-        omega
-
-private theorem multiDagAneProgram_nodes_pos {aneIn : AneProgram} (h : MultiDagAneProgram aneIn) :
-    0 < aneIn.graph.nodes.size := by
-  cases hE : extractMultiDagAne? aneIn with
-  | none => simp [MultiDagAneProgram, hE] at h
-  | some desc =>
-    unfold extractMultiDagAne? at hE
-    split at hE
-    · cases hE
-    · rename_i hsz
-      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_lt] at hsz
-      omega
+private theorem extractDagAne_to_multi_sd {prog : AneProgram} {desc : DagAneDesc}
+    (h : extractDagAne? prog = some desc) :
+    extractMultiDagAne? prog = some {
+      inputs := desc.inputs
+      nodes := desc.nodes
+      outputs := #[{ id := desc.outId, dims := desc.outDims }]
+    } := by
+  unfold extractDagAne? at h
+  unfold extractMultiDagAne?
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · rename_i _ hSz
+      cases hOuts : prog.graph.outputs.toList with
+      | nil => rw [hOuts] at h; cases h
+      | cons outId tl =>
+        cases tl with
+        | cons _ _ => rw [hOuts] at h; cases h
+        | nil =>
+          rw [hOuts] at h
+          have hOutSz : prog.graph.outputs.size = 1 := by
+            have := congrArg List.length hOuts
+            simpa using this
+          have hCond : (prog.graph.nodes.size < 1 || prog.graph.inputs.size < 1 ||
+              prog.graph.inputs.size > 3 || prog.graph.outputs.size < 1) = false := by
+            simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hSz
+            simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]
+            omega
+          simp only [hCond, Bool.false_eq_true, ↓reduceIte]
+          cases hIn : extractDagInputs prog.graph.inputs.toList with
+          | none => rw [hIn] at h; cases h
+          | some inps =>
+            rw [hIn] at h; dsimp only at h ⊢
+            cases hNd : extractDagNodes (dagInputShapeEnv inps) prog.graph.nodes.toList with
+            | none => rw [hNd] at h; cases h
+            | some pair =>
+              rcases pair with ⟨dNodes, envFinal⟩
+              rw [hNd] at h; dsimp only at h ⊢
+              split at h
+              · cases h
+              · split at h
+                · cases h
+                · rename_i hNotIn0
+                  cases hLu : lookupShape envFinal outId with
+                  | none => rw [hLu] at h; cases h
+                  | some outDims =>
+                    rw [hLu] at h; cases h
+                    simp [extractDagOutputs, hNotIn0, hLu]
 
 /-- End-to-end soundness of C2's `compileAneProgram` with Spatial H-Strip Splitting
     (`StripMode.off`, `StripMode.fixed`, `StripMode.auto`, `stripAxis = 2`, `stripCount ≥ 1`). -/
@@ -3441,10 +3285,29 @@ theorem backend_strip_dag_sound : Vane.Spec.S_c2_strip_dag := by
       rw [h1, Nat.one_mul] at htot; exact htot
     exact backend_dag_sound aneIn stripMode allowW aneOut cm hComp htot1 hDag xs
   · have hGt1 : aneOut.stripCount > 1 := by omega
-    have hPos : 0 < aneIn.graph.nodes.size := dagAneProgram_nodes_pos hDag
-    exact validateStripDagHwx_sound aneIn aneOut cm.hwx cm.info
-      (compileAneProgram_strip_validated aneIn stripMode allowW aneOut cm hComp hAxis hGt1 hPos htot)
-      hDag xs
+    obtain ⟨_, _, _, hBranch⟩ := compileAneProgram_strict_validated aneIn stripMode allowW aneOut cm hComp
+    have hStripVal : validateMultiStripDagHwx aneIn aneOut cm.hwx cm.info true = .ok () := by
+      rcases hBranch with ⟨hC1, _⟩ | ⟨_, _, hVal⟩ | ⟨hA3, _, _⟩
+      · omega
+      · exact hVal
+      · omega
+    have hExt : extractDagAne? aneIn = some (dagAneDesc aneIn hDag) := (Option.some_get hDag).symm
+    let mdesc : MultiDagAneDesc := {
+      inputs := (dagAneDesc aneIn hDag).inputs
+      nodes := (dagAneDesc aneIn hDag).nodes
+      outputs := #[{ id := (dagAneDesc aneIn hDag).outId, dims := (dagAneDesc aneIn hDag).outDims }]
+    }
+    have hExtM : extractMultiDagAne? aneIn = some mdesc := extractDagAne_to_multi_sd hExt
+    obtain ⟨y, hRun, hOut⟩ := validateMultiStripDagHwx_sound aneIn aneOut cm.hwx cm.info true mdesc hExtM hStripVal xs
+    refine ⟨y, hRun, fun ch r col => ?_⟩
+    have h0 := hOut ⟨0, by simp [mdesc]⟩ ch r col
+    rw [packedOutOffset_zero] at h0
+    have hEvalEq : mdesc.eval (extractMultiDagAne_valid hExtM) xs ⟨0, by simp [mdesc]⟩ ch r col =
+        dagAneSem aneIn hDag xs ch r col := by
+      unfold MultiDagAneDesc.eval MultiDagAneDesc.evalTensor dagAneSem DagAneDesc.eval DagAneDesc.evalTensor
+      simp [mdesc, initMultiDagEnv, initDagEnv]
+    rw [hEvalEq] at h0
+    simpa [elemAt, elem, dagAneOutDims, mdesc] using h0
 
 /-- Unfolded monomorphic form of `backend_strip_dag_sound` (registered in `Test/Audit.lean`). -/
 theorem s_c2_strip_dag_unfolded :
@@ -3470,10 +3333,10 @@ private theorem e2e_core_to_hwx_strip_donated_aux
     (hCore : CoreDagGraph g2)
     (hLower : lowerCoreToAne g2 opts = .ok aneProg)
     (hComp : compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm))
-    (hAxis : aneOut.stripAxis = 2) (hGe1 : aneOut.stripCount ≥ 1)
-    (hTot : cm.verifySummary.total = aneOut.stripCount * aneProg.graph.nodes.size)
+    (hAxis : aneOut.stripAxis = 2) (_hGe1 : aneOut.stripCount ≥ 1)
+    (_hTot : cm.verifySummary.total = aneOut.stripCount * aneProg.graph.nodes.size)
     (hFp : verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps))
-    (hDon : aneProg.donations.isEmpty = false)
+    (_hDon : aneProg.donations.isEmpty = false)
     (env : Env UInt16) (yCore : TensorVal UInt16)
     (hev2 : evalCoreFp16Outputs g2 env = some [yCore]) :
     ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
@@ -3490,7 +3353,7 @@ private theorem e2e_core_to_hwx_strip_donated_aux
             some (yCore.data ⟨flatIdx4D (coreDagOutDims g2 hCore) ch.val r.val col.val,
               hsh ▸ flatIdx4D_lt (coreDagOutDims g2 hCore) ch r col⟩) := by
   have hExtCore : extractCoreDag? g2 = some (coreDagDesc g2 hCore) := (Option.some_get hCore).symm
-  have hExtMultiCore := extractCoreDag_to_multi hExtCore
+  obtain ⟨hExtMultiCore, hNoNormCore⟩ := extractCoreDag_to_multi hExtCore
   have hMultiCore : MultiCoreDagGraph g2 := by simp [MultiCoreDagGraph, hExtMultiCore]
   have hMultiCoreDesc : multiCoreDagDesc g2 hMultiCore = {
       inputs := (coreDagDesc g2 hCore).inputs
@@ -3499,8 +3362,11 @@ private theorem e2e_core_to_hwx_strip_donated_aux
       outputs := #[{ id := (coreDagDesc g2 hCore).outId, dims := (coreDagDesc g2 hCore).outDims }]
     } := by
     unfold multiCoreDagDesc; simp [hExtMultiCore]
-  obtain ⟨hMultiDag, hOutSz, hDims, hLow⟩ := lowerCoreToAne_multi_sound g2 opts aneProg hMultiCore hLower
-  obtain ⟨xs, _, hSurfs, _, hOutAll⟩ := hLow env [yCore] hev2
+  have hNoNormMC : (multiCoreDagDesc g2 hMultiCore).needsInputNeNorm = false := by
+    rw [hMultiCoreDesc]; exact hNoNormCore
+  obtain ⟨hMultiDag, hOutSz, hDims, hNormImpl, hLow⟩ := lowerCoreToAne_multi_sound g2 opts aneProg hMultiCore hLower
+  obtain ⟨xs, _, hSurfs, _, _, hOutAll⟩ :=
+    hLow env [yCore] (fun hT => absurd (hNoNormMC.symm.trans hT) (by decide)) hev2
   have hExtMultiAne : extractMultiDagAne? aneProg = some (multiDagAneDesc aneProg hMultiDag) :=
     (Option.some_get hMultiDag).symm
   have hRunPair : ∃ yHwx,
@@ -3512,18 +3378,14 @@ private theorem e2e_core_to_hwx_strip_donated_aux
         elemAt (multiDagAneDesc aneProg hMultiDag).outputs[oi].dims
           (packedOutOffset (multiDagAneDesc aneProg hMultiDag).outputs oi.val) yHwx ch r col =
           some ((multiDagAneDesc aneProg hMultiDag).eval (extractMultiDagAne_valid hExtMultiAne) xs oi ch r col) := by
-    by_cases h1 : aneOut.stripCount = 1
-    · have htot1 : cm.verifySummary.total = aneProg.graph.nodes.size := by
-        rw [h1, Nat.one_mul] at hTot; exact hTot
-      have hVal := compileAneProgram_multi_dag_nonStrict_validated aneProg stripMode allowW aneOut cm hComp hDon htot1
-      exact validateMultiDagHwx_sound aneProg cm.hwx cm.info false
-        (multiDagAneDesc aneProg hMultiDag) hExtMultiAne hVal xs
-    · have hGt1 : aneOut.stripCount > 1 := by omega
-      have hPos : 0 < aneProg.graph.nodes.size := multiDagAneProgram_nodes_pos hMultiDag
-      have hVal := compileAneProgram_multi_strip_nonStrict_validated aneProg stripMode allowW aneOut cm
-        hComp hDon hAxis hGt1 hPos hTot
-      exact validateMultiStripDagHwx_sound aneProg aneOut cm.hwx cm.info false
-        (multiDagAneDesc aneProg hMultiDag) hExtMultiAne hVal xs
+    obtain ⟨_, _, _, hBranch⟩ := compileAneProgram_strict_validated aneProg stripMode allowW aneOut cm hComp
+    rcases hBranch with ⟨_, hMultiVal⟩ | ⟨_, _, hStripVal⟩ | ⟨hA3, _, _⟩
+    · exact validateMultiDagHwx_sound aneProg cm.hwx cm.info true
+        (multiDagAneDesc aneProg hMultiDag) hExtMultiAne hMultiVal xs
+        (fun hT => absurd (hNoNormMC.symm.trans (hNormImpl hT)) (by decide))
+    · exact validateMultiStripDagHwx_sound aneProg aneOut cm.hwx cm.info true
+        (multiDagAneDesc aneProg hMultiDag) hExtMultiAne hStripVal xs
+    · omega
   obtain ⟨yHwx, hRun, hHwxEq⟩ := hRunPair
   have h0Lt : 0 < (multiCoreDagOuts g2 hMultiCore).size := by
     simp [multiCoreDagOuts, hMultiCoreDesc]
@@ -3580,7 +3442,7 @@ private theorem e2e_core_to_hwx_strip_donated_aux
 theorem e2e_core_to_hwx_strip_concurrent_sound : Vane.Spec.S_e2e_core_to_hwx_strip_concurrent := by
   intro g0 fuel opts stripMode allowW aneProg aneOut cm hwf0 g2 hCore hLower hComp hAxis hGe1 hTot
   obtain ⟨summary, fps, hFp, hSz, _, _, _⟩ :=
-    compileAneProgram_verifyFootprints aneProg stripMode allowW aneOut cm false hComp
+    compileAneProgram_verifyFootprints aneProg stripMode allowW aneOut cm hComp
   refine ⟨summary, fps, hFp, hSz, ?_⟩
   intro env yCore hEval0
   let g_dce := dce g0
@@ -3797,7 +3659,11 @@ private theorem e2e_strict_run_dispatch
     (hNonNaN : aneOut.stripAxis = 3 →
       ∀ (ii : Fin desc.inputs.size) (ch : Fin desc.inputs[ii].dims.c)
         (r : Fin desc.inputs[ii].dims.h) (col : Fin desc.inputs[ii].dims.w),
-        isF16NaN (xs ii ch r col) = false) :
+        isF16NaN (xs ii ch r col) = false)
+    (hInputsNorm : desc.needsInputNeNorm = true →
+      ∀ (ii : Fin desc.inputs.size) (ch : Fin desc.inputs[ii].dims.c)
+        (r : Fin desc.inputs[ii].dims.h) (col : Fin desc.inputs[ii].dims.w),
+        neNorm (xs ii ch r col) = xs ii ch r col) :
     ∃ yHwx,
       Machine.runProgram cm.hwx cm.info (desc.inputSurfaces xs) = .ok #[yHwx] ∧
       ∀ (oi : Fin desc.outputs.size) (ch : Fin desc.outputs[oi].dims.c)
@@ -3805,7 +3671,7 @@ private theorem e2e_strict_run_dispatch
         elemAt desc.outputs[oi].dims (packedOutOffset desc.outputs oi.val) yHwx ch r col =
           some (desc.eval (extractMultiDagAne_valid hExt) xs oi ch r col) := by
   rcases hBranch with ⟨_, hMultiVal⟩ | ⟨_, _, hStripVal⟩ | ⟨hAxis3, _, hWStripVal⟩
-  · exact validateMultiDagHwx_sound aneProg cm.hwx cm.info true desc hExt hMultiVal xs
+  · exact validateMultiDagHwx_sound aneProg cm.hwx cm.info true desc hExt hMultiVal xs hInputsNorm
   · exact validateMultiStripDagHwx_sound aneProg aneOut cm.hwx cm.info true desc hExt hStripVal xs
   · exact validateWStripDagHwx_sound aneProg aneOut cm.hwx cm.info true desc hExt hWStripVal xs
       (hNonNaN hAxis3)
@@ -3814,10 +3680,10 @@ private theorem e2e_strict_verified_concurrent_aux
     (g0 g2 : SSAGraph CoreOp) (fuel : Nat) (opts : LayoutSelectOptions)
     (stripMode : StripMode) (allowW : Bool)
     (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram)
-    (hwf0 : WellFormed g0) (hStrict : opts.strictVerified = true)
+    (hwf0 : WellFormed g0)
     (hg2 : g2 = viewSimplify (dce g0) fuel)
     (hLower : lowerCoreToAne g2 opts = .ok aneProg)
-    (hComp : compileAneProgram aneProg stripMode allowW true = .ok (aneOut, cm)) :
+    (hComp : compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm)) :
     ∃ (hCore : MultiCoreDagGraph g2) (summary : TaskVerifySummary)
       (fps : Array VerifiedTaskFootprint),
       verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
@@ -3826,6 +3692,7 @@ private theorem e2e_strict_verified_concurrent_aux
       cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneProg.donations ∧
       ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
         (aneOut.stripAxis = 3 → EnvNonNaN env) →
+        ((multiCoreDagDesc g2 hCore).needsInputNeNorm = true → EnvNeNorm env) →
         evalCoreFp16Outputs g0 env = some ysCore →
         ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
           multiCoreInputSurfaces g2 hCore env = some inSurfs ∧
@@ -3844,9 +3711,9 @@ private theorem e2e_strict_verified_concurrent_aux
                   elemAt outSpec.dims byteOff yHwx ch r col =
                     some (yCore.data ⟨flatIdx4D outSpec.dims ch.val r.val col.val,
                       flatIdx4D_lt_of_logicalToDims hsh ch r col⟩) := by
-  have hCore : MultiCoreDagGraph g2 := lowerCoreToAne_strict_multiCoreDag g2 opts aneProg hStrict hLower
+  have hCore : MultiCoreDagGraph g2 := lowerCoreToAne_strict_multiCoreDag g2 opts aneProg hLower
   obtain ⟨summary, fps, hFp, hSz, _, _, _⟩ :=
-    compileAneProgram_verifyFootprints aneProg stripMode allowW aneOut cm true hComp
+    compileAneProgram_verifyFootprints aneProg stripMode allowW aneOut cm hComp
   obtain ⟨hDon, hDepFresh, _, hBranch⟩ := compileAneProgram_strict_validated aneProg stripMode allowW aneOut cm hComp
   have hScratchFresh : ScratchDepDistFresh fps := validateScratchDepDistFresh_sound hDepFresh hFp
   unfold validateDonationsHwx at hDon
@@ -3855,31 +3722,32 @@ private theorem e2e_strict_verified_concurrent_aux
     · rw [hE1, hE2]
     · rcases hSingle with ⟨_, _, _, hEq, _⟩; exact hEq
   refine ⟨hCore, summary, fps, hFp, hSz, hScratchFresh, hDonEq, ?_⟩
-  intro env ysCore hNonNaN hEval0
+  intro env ysCore hNonNaN hNeNorm hEval0
   have hev2 : evalCoreFp16Outputs g2 env = some ysCore := by
     rw [hg2]; exact e2e_strict_core_pipeline hwf0 hEval0
-  obtain ⟨hDag, hOutSz, hDims, hLow⟩ := lowerCoreToAne_multi_sound g2 opts aneProg hCore hLower
-  obtain ⟨xs, hLen, hSurfs, hNonNaNxs, hOutAll⟩ := hLow env ysCore hev2
+  obtain ⟨hDag, hOutSz, hDims, hNormImpl, hLow⟩ := lowerCoreToAne_multi_sound g2 opts aneProg hCore hLower
+  obtain ⟨xs, hLen, hSurfs, hNonNaNxs, hNeNormXs, hOutAll⟩ := hLow env ysCore hNeNorm hev2
   have hExtA : extractMultiDagAne? aneProg = some (multiDagAneDesc aneProg hDag) := (Option.some_get hDag).symm
   obtain ⟨yHwx, hRun, hHwxEq⟩ :=
     e2e_strict_run_dispatch hExtA hBranch (fun h3 => hNonNaNxs (hNonNaN h3))
+      (fun hA => hNeNormXs (hNeNorm (hNormImpl hA)))
   have hCellNone := strict_donated_cellNone hExtA hDon hFp hHwxEq
   refine ⟨(multiDagAneDesc aneProg hDag).inputSurfaces xs, yHwx, hSurfs, ?_, hLen,
     e2e_strict_map_outputs hExtA hOutSz hDims hLen hHwxEq hOutAll⟩
   intro tr stEnd hTr hDone
   exact runProgramConcurrentDonated_eq_runProgram hDon hFp hRun hCellNone hTr hDone
 
-/-- Fail-closed end-to-end soundness under `strictVerified = true` (`--strict-verified`):
+/-- Fail-closed end-to-end soundness:
     covers multi-output packed surfaces (`outputs.size ≥ 1`), native 2D `[1, C]`, 3D `[H, M, K]`,
     and 4D `[1, C, H, W]` logical shapes, SOK channel-split (`Cout > 512`),
     unstripped (`stripCount = 1`), spatial H-strips (`stripAxis = 2`), sequence W-strips
-    (`stripAxis = 3` under `EnvNonNaN`), and aliased-BO buffer donations
-    (`runProgramConcurrentDonated`), requiring NO `MultiCoreDagGraph`, NO `MultiDagAneProgram`,
-    NO `stripAxis` hypothesis, and NO task-count hypothesis. -/
+    (`stripAxis = 3` under `EnvNonNaN`), raw-input views/slices/concats (under `EnvNeNorm`),
+    and aliased-BO buffer donations (`runProgramConcurrentDonated`), requiring NO `MultiCoreDagGraph`,
+    NO `MultiDagAneProgram`, NO `stripAxis` hypothesis, and NO task-count hypothesis. -/
 theorem e2e_strict_verified_concurrent_sound : Vane.Spec.S_e2e_strict_verified_concurrent :=
-  fun g0 fuel opts stripMode allowW aneProg aneOut cm hwf0 hStrict hLower hComp =>
+  fun g0 fuel opts stripMode allowW aneProg aneOut cm hwf0 hLower hComp =>
     e2e_strict_verified_concurrent_aux g0 (viewSimplify (dce g0) fuel) fuel
-      opts stripMode allowW aneProg aneOut cm hwf0 hStrict rfl hLower hComp
+      opts stripMode allowW aneProg aneOut cm hwf0 rfl hLower hComp
 
 /-- Unfolded monomorphic form of `e2e_strict_verified_concurrent_sound`
     (registered in `Test/Audit.lean`). -/
@@ -3888,10 +3756,9 @@ theorem s_e2e_strict_verified_concurrent_unfolded :
       (stripMode : StripMode) (allowW : Bool)
       (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram),
       WellFormed g0 →
-      opts.strictVerified = true →
       let g2 := viewSimplify (dce g0) fuel
       lowerCoreToAne g2 opts = .ok aneProg →
-      compileAneProgram aneProg stripMode allowW true = .ok (aneOut, cm) →
+      compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm) →
       ∃ (hCore : MultiCoreDagGraph g2) (summary : TaskVerifySummary)
         (fps : Array VerifiedTaskFootprint),
         verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
@@ -3900,6 +3767,7 @@ theorem s_e2e_strict_verified_concurrent_unfolded :
         cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneProg.donations ∧
         ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
           (aneOut.stripAxis = 3 → EnvNonNaN env) →
+          ((multiCoreDagDesc g2 hCore).needsInputNeNorm = true → EnvNeNorm env) →
           evalCoreFp16Outputs g0 env = some ysCore →
           ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
             multiCoreInputSurfaces g2 hCore env = some inSurfs ∧
@@ -3921,12 +3789,12 @@ theorem s_e2e_strict_verified_concurrent_unfolded :
   e2e_strict_verified_concurrent_sound
 
 /-- Fail-closed end-to-end AneIR → `compileAneProgram` → concrete 4-micro-op concurrent HWX
-    execution soundness under `strictVerified = true` (`--strict-verified`), covering
-    `compile-graph` directly from `AneProgram`. -/
+    execution soundness, covering `compile-graph` and all single-op CLI commands directly from
+    `AneProgram`. -/
 theorem e2e_strict_verified_ane_concurrent_sound : Vane.Spec.S_e2e_strict_verified_ane_concurrent := by
   intro aneIn stripMode allowW aneOut cm hComp
   obtain ⟨summary, fps, hFp, hSz, _, _, _⟩ :=
-    compileAneProgram_verifyFootprints aneIn stripMode allowW aneOut cm true hComp
+    compileAneProgram_verifyFootprints aneIn stripMode allowW aneOut cm hComp
   obtain ⟨hDon, hDepFresh, _, hBranch⟩ := compileAneProgram_strict_validated aneIn stripMode allowW aneOut cm hComp
   have hScratchFresh : ScratchDepDistFresh fps := validateScratchDepDistFresh_sound hDepFresh hFp
   unfold validateDonationsHwx at hDon
@@ -3944,9 +3812,9 @@ theorem e2e_strict_verified_ane_concurrent_sound : Vane.Spec.S_e2e_strict_verifi
       | some _ => simp [MultiDagAneProgram, hExt]
   have hExtA : extractMultiDagAne? aneIn = some (multiDagAneDesc aneIn hAne) := (Option.some_get hAne).symm
   refine ⟨hAne, summary, fps, hFp, hSz, hScratchFresh, hDonEq, ?_⟩
-  intro xs hNonNaN
+  intro xs hNonNaN hInputsNorm
   obtain ⟨yHwx, hRun, hHwxEq⟩ :=
-    e2e_strict_run_dispatch hExtA hBranch hNonNaN
+    e2e_strict_run_dispatch hExtA hBranch hNonNaN hInputsNorm
   have hCellNone := strict_donated_cellNone hExtA hDon hFp hHwxEq
   refine ⟨yHwx, ?_, ?_⟩
   · intro tr stEnd hTr hDone
@@ -3959,7 +3827,7 @@ theorem e2e_strict_verified_ane_concurrent_sound : Vane.Spec.S_e2e_strict_verifi
 theorem s_e2e_strict_verified_ane_concurrent_unfolded :
     ∀ (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
       (aneOut : AneProgram) (cm : CompiledMachineProgram),
-      compileAneProgram aneIn stripMode allowW true = .ok (aneOut, cm) →
+      compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm) →
       ∃ (hAne : MultiDagAneProgram aneIn) (summary : TaskVerifySummary)
         (fps : Array VerifiedTaskFootprint),
         verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
@@ -3968,6 +3836,7 @@ theorem s_e2e_strict_verified_ane_concurrent_unfolded :
         cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneIn.donations ∧
         ∀ (xs : MultiDagAneInputs aneIn hAne),
           (aneOut.stripAxis = 3 → MultiDagInputsNonNaN aneIn hAne xs) →
+          ((multiDagAneDesc aneIn hAne).needsInputNeNorm = true → MultiDagInputsNeNorm aneIn hAne xs) →
           ∃ (yHwx : Machine.Surface UInt16),
             (∀ (tr : List MicroOp) (stEnd : ConcState),
               ConcTrace fps initConcState tr stEnd →
@@ -3985,15 +3854,14 @@ theorem s_e2e_strict_verified_ane_concurrent_unfolded :
   e2e_strict_verified_ane_concurrent_sound
 
 /-- Fail-closed end-to-end CoreIR → LayoutSelect → `compileAneProgram` → concrete 4-micro-op
-    concurrent HWX execution soundness under `strictVerified = true` (`--strict-verified`) for
-    ANY `WellFormed g` passed directly to `lowerCoreToAne g opts` (covering `coreGraph` from
-    `runStandardPipeline` in `compile-onnx`). -/
+    concurrent HWX execution soundness for ANY `WellFormed g` passed directly to
+    `lowerCoreToAne g opts` (covering `coreGraph` from `runStandardPipeline` in `compile-onnx`). -/
 theorem e2e_strict_verified_core_direct_concurrent_sound :
     Vane.Spec.S_e2e_strict_verified_core_direct_concurrent := by
-  intro g opts stripMode allowW aneProg aneOut cm _ hStrict hLower hComp
-  have hCore : MultiCoreDagGraph g := lowerCoreToAne_strict_multiCoreDag g opts aneProg hStrict hLower
+  intro g opts stripMode allowW aneProg aneOut cm _ hLower hComp
+  have hCore : MultiCoreDagGraph g := lowerCoreToAne_strict_multiCoreDag g opts aneProg hLower
   obtain ⟨summary, fps, hFp, hSz, _, _, _⟩ :=
-    compileAneProgram_verifyFootprints aneProg stripMode allowW aneOut cm true hComp
+    compileAneProgram_verifyFootprints aneProg stripMode allowW aneOut cm hComp
   obtain ⟨hDon, hDepFresh, _, hBranch⟩ := compileAneProgram_strict_validated aneProg stripMode allowW aneOut cm hComp
   have hScratchFresh : ScratchDepDistFresh fps := validateScratchDepDistFresh_sound hDepFresh hFp
   unfold validateDonationsHwx at hDon
@@ -4002,12 +3870,13 @@ theorem e2e_strict_verified_core_direct_concurrent_sound :
     · rw [hE1, hE2]
     · rcases hSingle with ⟨_, _, _, hEq, _⟩; exact hEq
   refine ⟨hCore, summary, fps, hFp, hSz, hScratchFresh, hDonEq, ?_⟩
-  intro env ysCore hNonNaN hEval
-  obtain ⟨hDag, hOutSz, hDims, hLow⟩ := lowerCoreToAne_multi_sound g opts aneProg hCore hLower
-  obtain ⟨xs, hLen, hSurfs, hNonNaNxs, hOutAll⟩ := hLow env ysCore hEval
+  intro env ysCore hNonNaN hNeNorm hEval
+  obtain ⟨hDag, hOutSz, hDims, hNormImpl, hLow⟩ := lowerCoreToAne_multi_sound g opts aneProg hCore hLower
+  obtain ⟨xs, hLen, hSurfs, hNonNaNxs, hNeNormXs, hOutAll⟩ := hLow env ysCore hNeNorm hEval
   have hExtA : extractMultiDagAne? aneProg = some (multiDagAneDesc aneProg hDag) := (Option.some_get hDag).symm
   obtain ⟨yHwx, hRun, hHwxEq⟩ :=
     e2e_strict_run_dispatch hExtA hBranch (fun h3 => hNonNaNxs (hNonNaN h3))
+      (fun hA => hNeNormXs (hNeNorm (hNormImpl hA)))
   have hCellNone := strict_donated_cellNone hExtA hDon hFp hHwxEq
   refine ⟨(multiDagAneDesc aneProg hDag).inputSurfaces xs, yHwx, hSurfs, ?_, hLen,
     e2e_strict_map_outputs hExtA hOutSz hDims hLen hHwxEq hOutAll⟩
@@ -4021,9 +3890,8 @@ theorem s_e2e_strict_verified_core_direct_concurrent_unfolded :
       (stripMode : StripMode) (allowW : Bool)
       (aneProg aneOut : AneProgram) (cm : CompiledMachineProgram),
       WellFormed g →
-      opts.strictVerified = true →
       lowerCoreToAne g opts = .ok aneProg →
-      compileAneProgram aneProg stripMode allowW true = .ok (aneOut, cm) →
+      compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm) →
       ∃ (hCore : MultiCoreDagGraph g) (summary : TaskVerifySummary)
         (fps : Array VerifiedTaskFootprint),
         verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
@@ -4032,6 +3900,7 @@ theorem s_e2e_strict_verified_core_direct_concurrent_unfolded :
         cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneProg.donations ∧
         ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
           (aneOut.stripAxis = 3 → EnvNonNaN env) →
+          ((multiCoreDagDesc g hCore).needsInputNeNorm = true → EnvNeNorm env) →
           evalCoreFp16Outputs g env = some ysCore →
           ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
             multiCoreInputSurfaces g hCore env = some inSurfs ∧

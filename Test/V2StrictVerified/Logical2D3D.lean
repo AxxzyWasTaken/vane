@@ -71,26 +71,26 @@ private def mkQ15SafeBytes (count seed : Nat) : ByteArray :=
       out := out.push ((w >>> 8) &&& 0xff).toUInt8
     return out
 
-/-- Compile `g` directly WITHOUT `dce`/`viewSimplify` (matching `--no-fuse`) under `strictVerified = true`
+/-- Compile `g` directly WITHOUT `dce`/`viewSimplify` (matching `--no-fuse`) through the verified pipeline
     and verify bit-exact equivalence against `coreFp16Sem`. -/
 private def checkStrictLogicalNoSimplify (label : String) (g : SSAGraph CoreOp) (seed : Nat)
     (checkConc : Bool := false) :
     Except String (AneProgram × AneProgram × CompiledMachineProgram) := do
   validateGraph g
-  let aneProg ← lowerCoreToAne g { strictVerified := true }
-  let (aneOut, cm) ← compileAneProgram aneProg .off true true
+  let aneProg ← lowerCoreToAne g {}
+  let (aneOut, cm) ← compileAneProgram aneProg .off true
   verifyMultiRunExact label g g cm #[] seed checkConc
   pure (aneProg, aneOut, cm)
 
-/-- Assert BOTH `extractMultiCoreDag? g == none` AND `lowerCoreToAne g { strictVerified := true }` /
-    `compileAneProgram ... true` reject `g` with an error containing `expectedSubstr`. -/
+/-- Assert BOTH `extractMultiCoreDag? g == none` AND `lowerCoreToAne g` /
+    `compileAneProgram` reject `g` with an error containing `expectedSubstr`. -/
 private def expectLogicalRejected (label expectedSubstr : String) (g : SSAGraph CoreOp) :
     Except String Unit := do
   if (extractMultiCoreDag? g).isSome then
     throw s!"{label}: expected extractMultiCoreDag? = none, but got some"
   let res : Except String Unit := do
-    let aneProg ← lowerCoreToAne g { strictVerified := true }
-    let _ ← compileAneProgram aneProg .off true true
+    let aneProg ← lowerCoreToAne g {}
+    let _ ← compileAneProgram aneProg .off true
     pure ()
   expectErrorContains label expectedSubstr res
 
@@ -427,7 +427,7 @@ private def checkLogical3DPositive (parallel : Bool) : Except String Unit := do
       let _ ← checkStrictMultiE2E s!"{tgt.name}/3d-coreFuse-mm-tr" gFused 6271 (checkConc := true)
       pure ()
 
-    -- 2h. 3D W-stripped graph (physical H=1, W=96 split into stripW=32 -> 3 W-strips) bit-exact under strictVerified
+    -- 2h. 3D W-stripped graph (physical H=1, W=96 split into stripW=32 -> 3 W-strips) bit-exact verified
     checks := checks.push fun () => do
       let ty := mkTy3D 2 4 96
       let gStrip : SSAGraph CoreOp := {

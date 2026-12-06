@@ -2709,6 +2709,11 @@ theorem runProgramConcurrentDonated_eq_runProgram_multiDag
     (hDon : validateDonationsHwxRaw aneIn hwx info machineDonations = .ok ())
     (hVer : verifyHwxTasksWithFootprints hwx info true = .ok (summary, fps))
     (xs : desc.Inputs)
+    (hInputsNorm : desc.needsInputNeNorm = true →
+      ∀ (ii : Fin desc.inputs.size)
+        (ch : Fin desc.inputs[ii].dims.c) (r : Fin desc.inputs[ii].dims.h)
+        (col : Fin desc.inputs[ii].dims.w),
+        neNorm (xs ii ch r col) = xs ii ch r col)
     {tr : List MicroOp} {stEnd : ConcState}
     (hTr : ConcTrace fps initConcState tr stEnd)
     (hDone : allDone fps.size stEnd) :
@@ -2720,7 +2725,7 @@ theorem runProgramConcurrentDonated_eq_runProgram_multiDag
         (ch : Fin desc.outputs[oi].dims.c) (r : Fin desc.outputs[oi].dims.h) (col : Fin desc.outputs[oi].dims.w),
         elemAt desc.outputs[oi].dims (packedOutOffset desc.outputs oi.val) yHwx ch r col =
           some (desc.eval (extractMultiDagAne_valid hDesc) xs oi ch r col) := by
-  obtain ⟨yHwx, hRun, hElems⟩ := validateMultiDagHwx_sound aneIn hwx info true desc hDesc hMulti xs
+  obtain ⟨yHwx, hRun, hElems⟩ := validateMultiDagHwx_sound aneIn hwx info true desc hDesc hMulti xs hInputsNorm
   have hCellNone : ∀ inIdx outIdx, (inIdx, outIdx) ∈ aneIn.donations.toList →
       ∀ idx, yHwx.getD idx none = none →
         (desc.inputSurfaces xs)[inIdx]!.getD idx none = none := by

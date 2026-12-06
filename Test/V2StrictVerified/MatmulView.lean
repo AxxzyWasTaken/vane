@@ -512,14 +512,14 @@ private def checkVerifiedAttentionAndTransformer (parallel : Bool) : Except Stri
 
 
 private def checkVerifiedMatmulViewNegativeAndTamper : Except String Unit := do
-  -- 1. Raw (non-normed) graph input directly to non-identity reshape / transpose MUST fail closed
+  -- 1. Raw graph input directly to non-identity reshape / transpose compiles and verifies bit-exact under EnvNeNorm
   let gRawReshape : SSAGraph CoreOp := {
     target := .h16
     inputs := #[(0, "x", mkTy 4 2 4)]
     nodes := #[{ name := "r", op := .reshape #[1, 8, 1, 4], inputs := #[0], outputs := #[(1, mkTy 8 1 4)] }]
     outputs := #[1]
   }
-  expectStrictRejected "strict-reject-raw-nonid-reshape" gRawReshape
+  let _ ← checkStrictE2E "strict-raw-nonid-reshape" gRawReshape 2391
 
   let gRawTranspose : SSAGraph CoreOp := {
     target := .h16
@@ -527,7 +527,7 @@ private def checkVerifiedMatmulViewNegativeAndTamper : Except String Unit := do
     nodes := #[{ name := "tr", op := .transpose #[0, 1, 3, 2], inputs := #[0], outputs := #[(1, mkTy 4 6 3)] }]
     outputs := #[1]
   }
-  expectStrictRejected "strict-reject-raw-nonid-transpose" gRawTranspose
+  let _ ← checkStrictE2E "strict-raw-nonid-transpose" gRawTranspose 2392
 
   -- 2. Invalid matmul scaleBits (NaN, +Inf, -Inf, +0.0, -0.0) MUST fail closed
   for (lbl, badSc) in #[
@@ -796,7 +796,7 @@ public def matmulViewStrictTasks (parallel : Bool := true) : Array (Unit → Tes
     (checkVerifiedAttentionAndTransformer parallel))
   tasks := tasks.push (fun () => checkOk "v2-strict regression: SDPA BAR 3 scratch reuse sets fresh src1DepDist (i - 1 - dist >= latestScratchWriter)"
     checkSdpaScratchReuseSrc1DepDist)
-  tasks := tasks.push (fun () => checkOk "v2-strict matmul/view negative & tamper: raw non-id view & bad scaleBits rejections, plus neMatmul & neView HWX tamper tests"
+  tasks := tasks.push (fun () => checkOk "v2-strict matmul/view raw-input, negative & tamper: raw non-id views verified, bad scaleBits rejected, plus neMatmul & neView HWX tamper tests"
     checkVerifiedMatmulViewNegativeAndTamper)
 
 

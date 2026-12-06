@@ -691,29 +691,6 @@ public def runC2Tests (parallel : Bool := true) : IO (Array TestResult) := do
     Vane.Backend.LayoutSelect.lowerCoreToAne cg
   ) "can only be consumed as a Conv weight input")
 
-  -- 16. Blocker #8 regression: emitGraphDir rejects multi-output ONNX explicitly
-  let b8Suite : Unit → IO (Array TestResult) := fun () => do
-    let name := "c2 reg B8: emitGraphDir rejects multi-output ONNX cleanly"
-    let w1 := Array.replicate (8 * 8) 0.125
-    let g := pbGraph "multi_out_emit_dir"
-      #[pbVI "x" #[1, 8, 4, 8]]
-      #[pbVI "y0" #[1, 8, 4, 8], pbVI "y1" #[1, 8, 4, 8]]
-      #[pbF32Tensor "w1" #[8, 8, 1, 1] w1]
-      #[pbNode "Conv" "c1" #["x", "w1"] #["y0"], pbNode "Relu" "r1" #["x"] #["y1"]]
-    let res ← match (do
-      let m ← parseOnnx (pbWrapModel 17 g)
-      lowerOnnx m { target := .h17 }) with
-    | .error e => pure { name := name, passed := false, detail := s!"lowerOnnx failed: {e}" }
-    | .ok lr =>
-      match ← emitGraphDir (System.FilePath.mk "/tmp/vane_test_b8_unused") lr with
-      | .ok () => pure { name := name, passed := false, detail := "expected emitGraphDir error on multi-output" }
-      | .error e =>
-        if (e.splitOn "does not yet support multi-output").length > 1 then
-          pure { name := name, passed := true, detail := e }
-        else
-          pure { name := name, passed := false, detail := s!"unexpected error: {e}" }
-    pure #[res]
-
   let mut tasksAfter : Array (Unit → TestResult) := #[]
 
   -- 17. Minor #4 regression: GraphSpec DCE prunes dead trailing nodes when explicit `outputs` are given
@@ -831,10 +808,10 @@ public def runC2Tests (parallel : Bool := true) : IO (Array TestResult) := do
       validateSectionsWithInfo cm.info cm.sections)
   ))
 
-  -- 20. Round 3 Minor #1: All-passthrough multi-output graph (nodes = #[], outputs = #["x", "y"]) compiles via 2 pack_out copies
-  tasksAfter := tasksAfter.push (fun () => checkOk "c2 reg R3-M1: all-passthrough multi-output (outputs=[x, y]) compiles and verifies on H16 & H17" (do
+  -- 20. Round 3 Minor #1: All-passthrough multi-output graph (nodes = #[], outputs = #["x", "y"]) rejected fail-closed by verified compileGraph, while normalized copy outputs compile & verify via pack_out
+  tasksAfter := tasksAfter.push (fun () => checkOk "c2 reg R3-M1: all-passthrough multi-output (outputs=[x, y]) rejected fail-closed; copy multi-output compiles & verifies on H16 & H17" (do
     runChecks parallel (#[Target.h16, Target.h17].map fun tgt => fun () => do
-      let spec : Vane.Graph.GraphSpec := {
+      let rawSpec : Vane.Graph.GraphSpec := {
         target := tgt
         inputs := #[
           { name := "x", shape := { c := 8, h := 4, w := 8 } },
@@ -843,16 +820,30 @@ public def runC2Tests (parallel : Bool := true) : IO (Array TestResult) := do
         nodes := #[]
         outputs := #["x", "y"]
       }
+      match Vane.Graph.compileGraph rawSpec with
+      | .ok _ => throw s!"{tgt.name}: expected raw all-passthrough multi-output to be rejected fail-closed"
+      | .error _ => pure ()
+      let spec : Vane.Graph.GraphSpec := {
+        target := tgt
+        inputs := #[
+          { name := "x", shape := { c := 8, h := 4, w := 8 } },
+          { name := "y", shape := { c := 8, h := 4, w := 8 } }
+        ]
+        nodes := #[
+          { id := "x0", inputs := #["x"], op := .lut .copy },
+          { id := "y0", inputs := #["y"], op := .lut .copy }
+        ]
+        outputs := #["x0", "y0"]
+      }
       let g ← Vane.Graph.compileGraph spec
-      if g.taskCount != 2 || g.info.surfaces.size != 3 then
-        throw s!"{tgt.name}: expected 2 pack_out tasks & 3 ABI v3 surfaces, got tasks={g.taskCount} surfs={g.info.surfaces.size}"
+      if g.taskCount != 4 || g.info.surfaces.size != 3 then
+        throw s!"{tgt.name}: expected 4 tasks (2 copy + 2 pack_out) & 3 ABI v3 surfaces, got tasks={g.taskCount} surfs={g.info.surfaces.size}"
       let _ ← verifyHwxTasksSummary g.hwx g.info (requireKnownTask := true)
       validateSectionsWithInfo g.info g.sections)
   ))
 
   runSuites parallel #[
     fun () => runTasks parallel tasks,
-    b8Suite,
     fun () => runTasks parallel tasksAfter
   ]
 

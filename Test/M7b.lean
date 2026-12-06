@@ -766,10 +766,13 @@ public def runM7bTests (parallel : Bool := true) : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "batch dimension 2 != 1")
 
-  tasks := tasks.push (fun () => checkOk "m7b rank3: Flatten [1,8,1] axis=1 -> [1,8] compiles and verifies" (do
+  tasks := tasks.push (fun () => checkOk "m7b rank3: Flatten [1,8,1] axis=1 -> [1,8] -> Add compiles and verifies" (do
     let gb := pbGraph "flat3_ok"
       #[pbVI "x" #[1, 8, 1]] #[pbVI "y" #[1, 8]] #[]
-      #[pbNode "Flatten" "fl" #["x"] #["y"] #[pbAttrInt "axis" 1]]
+      #[
+        pbNode "Flatten" "fl" #["x"] #["f"] #[pbAttrInt "axis" 1],
+        pbNode "Add" "a0" #["f", "f"] #["y"]
+      ]
     let m ← parseOnnx (pbWrapModel 17 gb)
     let co ← compileOnnx m { target := .h17 }
     let _ ← verifyCompiledOnnx co
@@ -852,8 +855,8 @@ public def runM7bTests (parallel : Bool := true) : IO (Array TestResult) := do
       ]
     let m1 ← parseOnnx (pbWrapModel 17 gbMcRelu)
     let r1 ← lowerOnnx m1 {}
-    if r1.summary.fusedActCount != 0 || r1.spec.nodes.size != 3 then
-      throw s!"expected multi-consumer Conv+Relu not fused, got fusedAct={r1.summary.fusedActCount} nodes={r1.spec.nodes.size}"
+    if r1.summary.fusedActCount != 0 || r1.aneProgram.graph.nodes.size != 3 then
+      throw s!"expected multi-consumer Conv+Relu not fused, got fusedAct={r1.summary.fusedActCount} nodes={r1.aneProgram.graph.nodes.size}"
 
     -- Multi-consumer Conv -> BN + Add(bn_out, c_out)
     let gbMcBn := pbGraph "mc_bn"
@@ -867,8 +870,8 @@ public def runM7bTests (parallel : Bool := true) : IO (Array TestResult) := do
       ]
     let m2 ← parseOnnx (pbWrapModel 17 gbMcBn)
     let r2 ← lowerOnnx m2 {}
-    if r2.summary.fusedBnCount != 0 || r2.spec.nodes.size != 3 then
-      throw s!"expected multi-consumer Conv+BN not folded, got fusedBn={r2.summary.fusedBnCount} nodes={r2.spec.nodes.size}"
+    if r2.summary.fusedBnCount != 0 || r2.aneProgram.graph.nodes.size != 3 then
+      throw s!"expected multi-consumer Conv+BN not folded, got fusedBn={r2.summary.fusedBnCount} nodes={r2.aneProgram.graph.nodes.size}"
 
     -- Graph-output Conv with dead Relu consumer not fused
     let gbOut := pbGraph "conv_out"
@@ -879,12 +882,12 @@ public def runM7bTests (parallel : Bool := true) : IO (Array TestResult) := do
       ]
     let m3 ← parseOnnx (pbWrapModel 17 gbOut)
     let r3 ← lowerOnnx m3 {}
-    if r3.summary.fusedActCount != 0 || r3.spec.nodes.size != 1 then
-      throw s!"expected graph-output Conv not fused, got fusedAct={r3.summary.fusedActCount} nodes={r3.spec.nodes.size}"
+    if r3.summary.fusedActCount != 0 || r3.aneProgram.graph.nodes.size != 1 then
+      throw s!"expected graph-output Conv not fused, got fusedAct={r3.summary.fusedActCount} nodes={r3.aneProgram.graph.nodes.size}"
     pure ()
   ))
 
-  tasks := tasks.push (fun () => checkErr "m7b neg fusion guard: MatMul+Add spatial [1,1,2,2] constant not misfolded as channel bias" (do
+  tasks := tasks.push (fun () => checkOk "m7b fusion guard: MatMul+Add spatial [1,1,2,2] constant not misfolded as channel bias" (do
     let gb := pbGraph "mm_spatial_add"
       #[pbVI "x" #[1, 2, 2, 2]] #[pbVI "y" #[1, 4, 2, 2]]
       #[
@@ -896,8 +899,14 @@ public def runM7bTests (parallel : Bool := true) : IO (Array TestResult) := do
         pbNode "Add" "add_sp" #["h", "spatial_c"] #["y"]
       ]
     let m ← parseOnnx (pbWrapModel 17 gb)
-    lowerOnnx m {}
-  ) "non-scalar constant")
+    let r ← lowerOnnx m {}
+    let hasBiasConv := r.coreGraph.nodes.any fun nd =>
+      match nd.op with | .conv _ _ _ _ _ _ true _ => true | _ => false
+    let hasAdd := r.coreGraph.nodes.any fun nd =>
+      match nd.op with | .elemBinary .add => true | _ => false
+    if hasBiasConv || !hasAdd then
+      throw s!"expected spatial [1,1,2,2] Add not misfolded as Conv bias, got hasBiasConv={hasBiasConv} hasAdd={hasAdd}"
+  ))
 
   -- 17. Fused ONNX RMSNormalization (opset 23) & SimplifiedLayerNormalization (ORT)
   for tgt in #[Target.h16, Target.h17] do
@@ -1054,35 +1063,23 @@ public def runM7bTests (parallel : Bool := true) : IO (Array TestResult) := do
     lowerOnnx m {}
   ) "invalid epsilon")
 
-  tasks := tasks.push (fun () => checkOk "m7b rms (c4): RMSNormalization W non-uniform C!=W, allowViewOps=false, and 3D compile via L2 const materialization (while legacy GraphSpec lowerOnnx rejects)" (do
+  tasks := tasks.push (fun () => checkOk "m7b rms (c4): RMSNormalization W non-uniform C!=W, allowViewOps=false, and 3D lower and compile via L2 const materialization" (do
     let scale16 := Array.ofFn (n := 16) fun i => 0.75 + 0.03 * Float.ofNat i.val
     let gbWRect := pbGraph "rms_w_rect" #[pbVI "x" #[1, 8, 1, 16]] #[pbVI "y" #[1, 8, 1, 16]]
       #[pbF32Tensor "g" #[16] scale16]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
     let mWRect ← parseOnnx (pbWrapModel 23 gbWRect)
-    match lowerOnnx mWRect {} with
-    | .ok _ => throw "expected legacy lowerOnnx to reject non-scalar constant mul for rms_w_rect"
-    | .error e =>
-      if (e.splitOn "non-scalar constant").length <= 1 then
-        throw s!"rms_w_rect legacy lowerOnnx unexpected error: {e}"
+    let _ ← lowerOnnx mWRect {}
     let gbWNoView := pbGraph "rms_w_noview" #[pbVI "x" #[1, 16, 1, 16]] #[pbVI "y" #[1, 16, 1, 16]]
       #[pbF32Tensor "g" #[16] scale16]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
     let mWNoView ← parseOnnx (pbWrapModel 23 gbWNoView)
-    match lowerOnnx mWNoView { allowViewOps := false } with
-    | .ok _ => throw "expected legacy lowerOnnx to reject non-scalar constant mul for rms_w_noview"
-    | .error e =>
-      if (e.splitOn "non-scalar constant").length <= 1 then
-        throw s!"rms_w_noview legacy lowerOnnx unexpected error: {e}"
+    let _ ← lowerOnnx mWNoView { allowViewOps := false }
     let gb3DNu := pbGraph "rms_3d_nu" #[pbVI "x" #[2, 8, 16]] #[pbVI "y" #[2, 8, 16]]
       #[pbF32Tensor "g" #[16] scale16]
       #[pbNode "RMSNormalization" "rn" #["x", "g"] #["y"] #[pbAttrInt "axis" (-1)]]
     let m3DNu ← parseOnnx (pbWrapModel 23 gb3DNu)
-    match lowerOnnx m3DNu {} with
-    | .ok _ => throw "expected legacy lowerOnnx to reject non-scalar constant mul for rms_3d_nu"
-    | .error e =>
-      if (e.splitOn "non-scalar constant").length <= 1 then
-        throw s!"rms_3d_nu legacy lowerOnnx unexpected error: {e}"
+    let _ ← lowerOnnx m3DNu {}
     for tgt in #[Target.h16, Target.h17] do
       let co1 ← compileOnnx mWRect { target := tgt }
       let _ ← verifyCompiledOnnx co1

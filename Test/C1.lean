@@ -2,7 +2,7 @@ module
 
 public import Test.Harness
 import Vane.IR.Pipeline
-import Vane.IR.ToGraph
+import Vane.Backend.LayoutSelect
 
 open Vane.Binary
 open Vane.Float16
@@ -342,8 +342,9 @@ public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
       }
       let pr ← runStandardPipeline gHigh {}
       validateGraph pr.coreGraph
-      let bridge ← Vane.IR.ToGraph.coreGraphToGraphSpec pr.coreGraph
-      let compiled ← Vane.Graph.compileGraph bridge.spec
+      let aneProg ← Vane.Backend.LayoutSelect.lowerCoreToAne pr.coreGraph
+      let (finalAne, cm) ← Vane.Backend.SyncAndEmit.compileAneProgram aneProg .off false
+      let compiled := Vane.Graph.compiledMachineToGraph cm (some finalAne)
       validateSections compiled.hwx compiled.sections
       let s ← verifyHwxTasksSummary compiled.hwx compiled.info (requireKnownTask := true)
       if s.peReduce != 1 || s.total != compiled.taskCount then
@@ -685,7 +686,7 @@ public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
       ]
       outputs := #[2]
     }
-    Vane.IR.ToGraph.coreGraphToGraphSpec g
+    Vane.Backend.LayoutSelect.lowerCoreToAne g
   ) "changes physical layout")
 
   -- Additional cleanups & coverage:
@@ -826,7 +827,7 @@ public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
         throw s!"{tgt.name} Conv+BN PTQ expected fusedBn=1, qCnt=1, neConv=1, got bn={coBnQ.lowered.summary.fusedBnCount} q={coBnQ.lowered.summary.quantizedConvCount} s={repr sBnQ}"
   ))
 
-  -- (c) Cleanups: CoreFuse phase 4b skips overflowing MatMul scale; rmsNorm bad scale; ToGraph rank-3 conv & bad slice len; ruleTransposeId rank mismatch
+  -- (c) Cleanups: CoreFuse phase 4b skips overflowing MatMul scale; rmsNorm bad scale; LayoutSelect rank-3 conv & bad slice len; ruleTransposeId rank mismatch
   tasks := tasks.push (fun () => checkOk "c1 reg: CoreFuse skips overflowing MatMul scale & continues; ViewSimplify preserves rank-mismatched Transpose" (do
     let mTy : TensorType := { shape := #[2, 4, 4], dtype := .fp16 }
     let g2Mm : SSAGraph CoreOp := {
@@ -875,7 +876,7 @@ public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
     runStandardPipeline gHigh {}
   ) "RMSNorm Scale shape")
 
-  tasks := tasks.push (fun () => checkErr "c1 reg neg: ToGraph rejects rank-3 input on CoreOp.conv" (do
+  tasks := tasks.push (fun () => checkErr "c1 reg neg: LayoutSelect rejects rank-3 input on CoreOp.conv" (do
     let g : SSAGraph CoreOp := {
       target := .h17
       inputs := #[(0, "x", { shape := #[4, 4, 16], dtype := .fp16 })]
@@ -887,10 +888,10 @@ public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
       ]
       outputs := #[2]
     }
-    Vane.IR.ToGraph.coreGraphToGraphSpec g
+    Vane.Backend.LayoutSelect.lowerCoreToAne g
   ) "conv requires 4D")
 
-  tasks := tasks.push (fun () => checkErr "c1 reg neg: ToGraph rejects CoreOp.slice with mismatched param length" (do
+  tasks := tasks.push (fun () => checkErr "c1 reg neg: LayoutSelect rejects CoreOp.slice with mismatched param length" (do
     let g : SSAGraph CoreOp := {
       target := .h17
       inputs := #[(0, "x", { shape := #[1, 8, 4, 4], dtype := .fp16 })]
@@ -900,7 +901,7 @@ public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
       ]
       outputs := #[1]
     }
-    Vane.IR.ToGraph.coreGraphToGraphSpec g
+    Vane.Backend.LayoutSelect.lowerCoreToAne g
   ) "slice params length mismatch")
 
   -- PR #15 review blocker: rank-increasing [1,1,1,1] Mul/Div after 3D MatMul([1,1,16], [1,16,1]) -> [1,1,1]

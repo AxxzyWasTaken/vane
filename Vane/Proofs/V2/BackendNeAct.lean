@@ -2131,22 +2131,43 @@ private theorem finalizeAneCompile_neact_sound
     (htot : cm.verifySummary.total = 1) :
     validateSingleNeActHwx aneIn cm.hwx cm.info = .ok () := by
   unfold finalizeAneCompile at h
-  simp only [Bool.false_eq_true, ↓reduceIte] at h
+  have hTailEq : ∀ (k : Except String (AneProgram × CompiledMachineProgram)),
+      (do
+        validateDonationsHwx aneIn c
+        Vane.Backend.ValidateDag.validateScratchDepDistFresh c.hwx c.info
+        Vane.Backend.ValidateDag.validateNeMatmulKeepLive c.hwx c.info
+        if a.stripCount == 1 then
+          Vane.Backend.ValidateDag.validateMultiDagHwx aneIn c.hwx c.info true
+        else if a.stripAxis == 2 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size then
+          Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn a c.hwx c.info true
+        else if a.stripAxis == 3 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size then
+          Vane.Backend.ValidateWStripDag.validateWStripDagHwx aneIn a c.hwx c.info true
+        else
+          throw s!"verified compile: unsupported strip/task configuration (stripAxis={a.stripAxis}, stripCount={a.stripCount}, total={c.verifySummary.total}, nodes={aneIn.graph.nodes.size})"
+        pure (a, c)) = k →
+      k = .ok (aneOut, cm) → cm = c := by
+    intro _ hEq hOk
+    rw [← hEq] at hOk
+    obtain ⟨_, _, hOk⟩ := except_bind_ok' hOk
+    obtain ⟨_, _, hOk⟩ := except_bind_ok' hOk
+    obtain ⟨_, _, hOk⟩ := except_bind_ok' hOk
+    split at hOk
+    · obtain ⟨_, _, hPure⟩ := except_bind_ok' hOk; cases hPure; rfl
+    · split at hOk
+      · obtain ⟨_, _, hPure⟩ := except_bind_ok' hOk; cases hPure; rfl
+      · split at hOk
+        · obtain ⟨_, _, hPure⟩ := except_bind_ok' hOk; cases hPure; rfl
+        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hOk
   by_cases h1 : (c.verifySummary.total == 1) = true
   · simp only [h1, ↓reduceIte] at h
     obtain ⟨_, _, h⟩ := except_bind_ok' h
     obtain ⟨_, hVal, h⟩ := except_bind_ok' h
-    split at h
-    · split at h <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok' h; cases hPure; exact hVal)
-    · split at h
-      · split at h <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok' h; cases hPure; exact hVal)
-      · cases h; exact hVal
+    rw [hTailEq _ rfl h]
+    exact hVal
   · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
-    split at h
-    · split at h <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok' h; cases hPure; simp [htot] at h1)
-    · split at h
-      · split at h <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok' h; cases hPure; simp [htot] at h1)
-      · cases h; simp [htot] at h1
+    have hCm := hTailEq _ rfl h
+    rw [hCm] at htot
+    simp [htot] at h1
 
 /-- Every single-task `.ok (aneOut, cm)` returned by `compileAneProgram aneIn` has passed
     `validateSingleNeActHwx` against the caller's input program `aneIn`. -/

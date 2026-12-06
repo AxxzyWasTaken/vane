@@ -4009,12 +4009,12 @@ theorem find_zip_nodup {α β : Type} {f : α → UInt64} :
     · have hne : f x ≠ f a := fun hEq => hNotMem (List.mem_map.mpr ⟨a, (List.of_mem_zip hmRest).1, hEq.symm⟩)
       simp [beq_eq_false_iff_ne.mpr hne, find_zip_nodup hndRest hmRest]
 
-private theorem initDagLoc_props :
+private theorem initDagLoc_props {inputsNormed : Bool} :
     ∀ {ss : List ValidatedSurface} {inps : List DagAneInput} {loc0 : LiveLocMap},
-      initDagLoc ss inps = .ok loc0 →
+      initDagLoc inputsNormed ss inps = .ok loc0 →
       (∀ (s : ValidatedSurface) (inp : DagAneInput), (s, inp) ∈ ss.zip inps → s.span.toNat = surfSpan inp.dims) ∧
       (∀ v reg d normed, (v, reg, d, normed) ∈ loc0 →
-        ∃ s, (s, { id := v, dims := d : DagAneInput }) ∈ ss.zip inps ∧ reg = inputSurfRegion s d ∧ normed = false)
+        ∃ s, (s, { id := v, dims := d : DagAneInput }) ∈ ss.zip inps ∧ reg = inputSurfRegion s d ∧ normed = inputsNormed)
   | [], [], _, h => by
     cases h
     exact ⟨fun _ _ hm => by simp at hm, fun _ _ _ _ hm => by simp at hm⟩
@@ -4115,7 +4115,7 @@ private theorem validateDagHwx_sound_desc
         guardOk (decide (outs.map (fun s : ValidatedSurface => s.sect.addr)).toList.Nodup)
           "DAG validator: duplicate output surface VM address"
         let out0 ← requireSome outs[0]? "DAG validator: missing output surface 0"
-        let loc0 ← initDagLoc ins.toList desc.inputs.toList
+        let loc0 ← initDagLoc false ins.toList desc.inputs.toList
         let lastUse := lastUseOf desc.nodes.toList desc.outId desc.nodes.size
         let locFinal ← validateDagSteps hwx info out0 tasks.size lastUse 0 0
           desc.nodes.toList tasks.toList loc0
@@ -4462,7 +4462,12 @@ theorem validateMultiDagHwx_sound
     (desc : MultiDagAneDesc)
     (hDesc : extractMultiDagAne? prog = some desc)
     (hVal : validateMultiDagHwx prog hwx info strict = .ok ())
-    (xs : desc.Inputs) :
+    (xs : desc.Inputs)
+    (hInputsNorm : desc.needsInputNeNorm = true →
+      ∀ (ii : Fin desc.inputs.size)
+        (ch : Fin desc.inputs[ii].dims.c) (r : Fin desc.inputs[ii].dims.h)
+        (col : Fin desc.inputs[ii].dims.w),
+        neNorm (xs ii ch r col) = xs ii ch r col) :
     ∃ y, Machine.runProgram hwx info (desc.inputSurfaces xs) = .ok #[y] ∧
       ∀ (oi : Fin desc.outputs.size)
         (ch : Fin desc.outputs[oi].dims.c) (r : Fin desc.outputs[oi].dims.h)
@@ -4486,7 +4491,7 @@ theorem validateMultiDagHwx_sound
   obtain ⟨out0, hOut0, hv8⟩ := except_bind_ok_dag hv7; clear hv7; have hOut0 := requireSome_ok_dag hOut0
   have hAfterSpan :
       (do
-        let loc0 ← initDagLoc (info.surfaces.filter (fun s : ValidatedSurface => s.direction == SurfaceDirection.input)).toList desc.inputs.toList
+        let loc0 ← initDagLoc desc.needsInputNeNorm (info.surfaces.filter (fun s : ValidatedSurface => s.direction == SurfaceDirection.input)).toList desc.inputs.toList
         let lastUse := lastUseOfMulti desc.nodes.toList desc.outputs desc.nodes.size
         validateDagStepsWithCont hwx info out0 tasks.size lastUse
           (fun tid remTasks locF =>
@@ -4556,7 +4561,7 @@ theorem validateMultiDagHwx_sound
       xs i, lookupDagVal_of_mem_nodup hEnvNd hEnvMem,
       ⟨surfaceOf desc.inputs[i].dims (xs i), hReadBuf,
         fun ch r col => surfaceOf_getD_inputPort desc.inputs[i].dims (xs i) ch r col⟩,
-      fun hc => by cases hc⟩
+      fun hc => fun ch r col => hInputsNorm hc i ch r col⟩
   obtain ⟨vEnvMid, stMid, tsCompute, remTasks, afterComputeId, locMid,
       hTasksSplit, hAfterComputeId, hEvNodes, hRunCompute, hInvMid, hPackVal, _, _⟩ :=
     validateDagStepsWithCont_sound hNodesV (initMultiDagEnv_dom desc xs) hInv0 hSteps
@@ -4611,26 +4616,82 @@ theorem validateMultiDagHwx_strict_extract
 -- 5. `compileAneProgram` Validation Gate & End-to-End `S_c2_dag`
 -- ============================================================================
 
-private theorem finalizeAneCompile_dag_sound
+private theorem extractDagAne_to_multi_bd {prog : AneProgram} {desc : DagAneDesc}
+    (h : extractDagAne? prog = some desc) :
+    extractMultiDagAne? prog = some {
+      inputs := desc.inputs
+      nodes := desc.nodes
+      outputs := #[{ id := desc.outId, dims := desc.outDims }]
+    } ∧
+    ({ inputs := desc.inputs, nodes := desc.nodes,
+       outputs := #[{ id := desc.outId, dims := desc.outDims }] } : MultiDagAneDesc).needsInputNeNorm = false := by
+  unfold extractDagAne? at h
+  unfold extractMultiDagAne?
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · rename_i _ hSz
+      cases hOuts : prog.graph.outputs.toList with
+      | nil => rw [hOuts] at h; cases h
+      | cons outId tl =>
+        cases tl with
+        | cons _ _ => rw [hOuts] at h; cases h
+        | nil =>
+          rw [hOuts] at h
+          have hOutSz : prog.graph.outputs.size = 1 := by
+            have := congrArg List.length hOuts
+            simpa using this
+          have hCond : (prog.graph.nodes.size < 1 || prog.graph.inputs.size < 1 ||
+              prog.graph.inputs.size > 3 || prog.graph.outputs.size < 1) = false := by
+            simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hSz
+            simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]
+            omega
+          simp only [hCond, Bool.false_eq_true, ↓reduceIte]
+          cases hIn : extractDagInputs prog.graph.inputs.toList with
+          | none => rw [hIn] at h; cases h
+          | some inps =>
+            rw [hIn] at h; dsimp only at h ⊢
+            cases hNd : extractDagNodes (dagInputShapeEnv inps) prog.graph.nodes.toList with
+            | none => rw [hNd] at h; cases h
+            | some pair =>
+              rcases pair with ⟨dNodes, envFinal⟩
+              rw [hNd] at h; dsimp only at h ⊢
+              split at h
+              · cases h
+              · rename_i hNorm
+                have hNormF : dagNeedsInputNeNorm dNodes [outId] = false := by
+                  cases hbn : dagNeedsInputNeNorm dNodes [outId] with
+                  | false => rfl
+                  | true => exact absurd hbn hNorm
+                split at h
+                · cases h
+                · rename_i hNotIn0
+                  cases hLu : lookupShape envFinal outId with
+                  | none => rw [hLu] at h; cases h
+                  | some outDims =>
+                    rw [hLu] at h; cases h
+                    exact ⟨by simp [extractDagOutputs, hNotIn0, hLu], by simpa [MultiDagAneDesc.needsInputNeNorm] using hNormF⟩
+
+private theorem finalizeAneCompile_multi_dag_sound
     {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
     (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm))
     (htot : cm.verifySummary.total = aneIn.graph.nodes.size) :
-    validateDagHwx aneIn cm.hwx cm.info = .ok () := by
+    validateMultiDagHwx aneIn cm.hwx cm.info true = .ok () := by
   unfold finalizeAneCompile at h
-  simp only [Bool.false_eq_true, ↓reduceIte] at h
   have hAfter :
       (do
-        if c.verifySummary.total == aneIn.graph.nodes.size then
-          if aneIn.donations.isEmpty then
-            validateDagHwx aneIn c.hwx c.info false
-          else
-            validateMultiDagHwx aneIn c.hwx c.info false
-        else if a.stripAxis == 2 && a.stripCount > 1 &&
-                c.verifySummary.total == a.stripCount * aneIn.graph.nodes.size then
-          if aneIn.donations.isEmpty then
-            Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn a c.hwx c.info false
-          else
-            Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn a c.hwx c.info false
+        validateDonationsHwx aneIn c
+        Vane.Backend.ValidateDag.validateScratchDepDistFresh c.hwx c.info
+        Vane.Backend.ValidateDag.validateNeMatmulKeepLive c.hwx c.info
+        if a.stripCount == 1 then
+          validateMultiDagHwx aneIn c.hwx c.info true
+        else if a.stripAxis == 2 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size then
+          Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn a c.hwx c.info true
+        else if a.stripAxis == 3 && a.stripCount > 1 && c.verifySummary.total > aneIn.graph.nodes.size then
+          Vane.Backend.ValidateWStripDag.validateWStripDagHwx aneIn a c.hwx c.info true
+        else
+          throw s!"verified compile: unsupported strip/task configuration (stripAxis={a.stripAxis}, stripCount={a.stripCount}, total={c.verifySummary.total}, nodes={aneIn.graph.nodes.size})"
         pure (a, c)) = .ok (aneOut, cm) := by
     by_cases h1 : (c.verifySummary.total == 1) = true
     · simp only [h1, ↓reduceIte] at h
@@ -4639,134 +4700,83 @@ private theorem finalizeAneCompile_dag_sound
       exact h
     · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
       exact h
-  have hPairEq : a = aneOut ∧ c = cm := by
-    split at hAfter
-    · split at hAfter <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩)
-    · split at hAfter
-      · split at hAfter <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩)
-      · cases hAfter; exact ⟨rfl, rfl⟩
-  rcases hPairEq with ⟨rfl, rfl⟩
-  have hCond : (c.verifySummary.total == aneIn.graph.nodes.size) = true := by
-    simp [htot]
-  simp only [hCond, ↓reduceIte] at hAfter
-  cases hDon : aneIn.donations.isEmpty with
-  | true =>
-    simp only [hDon, ↓reduceIte] at hAfter
+  obtain ⟨_, _, hAfter⟩ := except_bind_ok_dag hAfter
+  obtain ⟨_, _, hAfter⟩ := except_bind_ok_dag hAfter
+  obtain ⟨_, _, hAfter⟩ := except_bind_ok_dag hAfter
+  by_cases h1 : (a.stripCount == 1) = true
+  · simp only [h1, ↓reduceIte] at hAfter
     obtain ⟨_, hVal, hPure⟩ := except_bind_ok_dag hAfter
     cases hPure
     exact hVal
-  | false =>
-    unfold validateDagHwx extractDagAne?
-    simp [hDon]
-
-private theorem finalizeAneCompile_multi_dag_nonStrict_sound
-    {aneIn a aneOut : AneProgram} {c cm : CompiledMachineProgram}
-    (h : finalizeAneCompile aneIn a c = .ok (aneOut, cm))
-    (hDon : aneIn.donations.isEmpty = false)
-    (htot : cm.verifySummary.total = aneIn.graph.nodes.size) :
-    validateMultiDagHwx aneIn cm.hwx cm.info false = .ok () := by
-  unfold finalizeAneCompile at h
-  simp only [Bool.false_eq_true, ↓reduceIte] at h
-  have hAfter :
-      (do
-        if c.verifySummary.total == aneIn.graph.nodes.size then
-          if aneIn.donations.isEmpty then
-            validateDagHwx aneIn c.hwx c.info false
-          else
-            validateMultiDagHwx aneIn c.hwx c.info false
-        else if a.stripAxis == 2 && a.stripCount > 1 &&
-                c.verifySummary.total == a.stripCount * aneIn.graph.nodes.size then
-          if aneIn.donations.isEmpty then
-            Vane.Backend.ValidateStripDag.validateStripDagHwx aneIn a c.hwx c.info false
-          else
-            Vane.Backend.ValidateStripDag.validateMultiStripDagHwx aneIn a c.hwx c.info false
-        pure (a, c)) = .ok (aneOut, cm) := by
-    by_cases h1 : (c.verifySummary.total == 1) = true
-    · simp only [h1, ↓reduceIte] at h
-      obtain ⟨_, _, h⟩ := except_bind_ok_dag h
-      obtain ⟨_, _, h⟩ := except_bind_ok_dag h
-      exact h
-    · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
-      exact h
-  have hPairEq : a = aneOut ∧ c = cm := by
-    split at hAfter
-    · split at hAfter <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩)
-    · split at hAfter
-      · split at hAfter <;> (obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter; cases hPure; exact ⟨rfl, rfl⟩)
-      · cases hAfter; exact ⟨rfl, rfl⟩
-  rcases hPairEq with ⟨rfl, rfl⟩
-  have hCond : (c.verifySummary.total == aneIn.graph.nodes.size) = true := by
-    simp [htot]
-  simp only [hCond, hDon, Bool.false_eq_true, ↓reduceIte] at hAfter
-  obtain ⟨_, hVal, hPure⟩ := except_bind_ok_dag hAfter
-  cases hPure
-  exact hVal
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte] at hAfter
+    by_cases h2 : (a.stripAxis == 2 && decide (a.stripCount > 1) && decide (c.verifySummary.total > aneIn.graph.nodes.size)) = true
+    · simp only [h2, ↓reduceIte] at hAfter
+      obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter
+      cases hPure
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h2
+      omega
+    · simp only [h2, Bool.false_eq_true, ↓reduceIte] at hAfter
+      by_cases h3 : (a.stripAxis == 3 && decide (a.stripCount > 1) && decide (c.verifySummary.total > aneIn.graph.nodes.size)) = true
+      · simp only [h3, ↓reduceIte] at hAfter
+        obtain ⟨_, _, hPure⟩ := except_bind_ok_dag hAfter
+        cases hPure
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at h3
+        omega
+      · simp only [h3, Bool.false_eq_true, ↓reduceIte] at hAfter
+        obtain ⟨_, hE, _⟩ := except_bind_ok_dag hAfter
+        cases hE
 
 /-- Every unstripped `.ok (aneOut, cm)` returned by `compileAneProgram aneIn`
-    (`cm.verifySummary.total = aneIn.graph.nodes.size`) has passed `validateDagHwx`. -/
-theorem compileAneProgram_dag_validated
+    (`cm.verifySummary.total = aneIn.graph.nodes.size`) has passed `validateMultiDagHwx ... true`. -/
+theorem compileAneProgram_multi_dag_validated
     (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
     (aneOut : AneProgram) (cm : CompiledMachineProgram)
     (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm))
     (htot : cm.verifySummary.total = aneIn.graph.nodes.size) :
-    validateDagHwx aneIn cm.hwx cm.info = .ok () := by
+    validateMultiDagHwx aneIn cm.hwx cm.info true = .ok () := by
   unfold compileAneProgram at h
   obtain ⟨aneSplit, _, h⟩ := except_bind_ok_dag h
   cases stripMode with
   | off =>
     obtain ⟨_, _, h⟩ := except_bind_ok_dag h
     obtain ⟨_, _, h⟩ := except_bind_ok_dag h
-    exact finalizeAneCompile_dag_sound h htot
+    exact finalizeAneCompile_multi_dag_sound h htot
   | fixed hOut =>
     obtain ⟨_, _, h⟩ := except_bind_ok_dag h
     obtain ⟨_, _, h⟩ := except_bind_ok_dag h
     obtain ⟨_, _, h⟩ := except_bind_ok_dag h
-    exact finalizeAneCompile_dag_sound h htot
+    exact finalizeAneCompile_multi_dag_sound h htot
   | auto =>
     dsimp only at h
     repeat
       first
-        | exact finalizeAneCompile_dag_sound h htot
-        | (cases h; exact finalizeAneCompile_dag_sound ‹_› htot)
-        | (obtain ⟨_, _, h⟩ := except_bind_ok_dag h)
-        | split at h
-
-/-- Every unstripped donated `.ok (aneOut, cm)` returned by `compileAneProgram aneIn`
-    (`aneIn.donations.isEmpty = false`, `cm.verifySummary.total = aneIn.graph.nodes.size`)
-    has passed `validateMultiDagHwx`. -/
-theorem compileAneProgram_multi_dag_nonStrict_validated
-    (aneIn : AneProgram) (stripMode : StripMode) (allowW : Bool)
-    (aneOut : AneProgram) (cm : CompiledMachineProgram)
-    (h : compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm))
-    (hDon : aneIn.donations.isEmpty = false)
-    (htot : cm.verifySummary.total = aneIn.graph.nodes.size) :
-    validateMultiDagHwx aneIn cm.hwx cm.info false = .ok () := by
-  unfold compileAneProgram at h
-  obtain ⟨aneSplit, _, h⟩ := except_bind_ok_dag h
-  cases stripMode with
-  | off =>
-    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
-    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
-    exact finalizeAneCompile_multi_dag_nonStrict_sound h hDon htot
-  | fixed hOut =>
-    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
-    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
-    obtain ⟨_, _, h⟩ := except_bind_ok_dag h
-    exact finalizeAneCompile_multi_dag_nonStrict_sound h hDon htot
-  | auto =>
-    dsimp only at h
-    repeat
-      first
-        | exact finalizeAneCompile_multi_dag_nonStrict_sound h hDon htot
-        | (cases h; exact finalizeAneCompile_multi_dag_nonStrict_sound ‹_› hDon htot)
+        | exact finalizeAneCompile_multi_dag_sound h htot
+        | (cases h; exact finalizeAneCompile_multi_dag_sound ‹_› htot)
         | (obtain ⟨_, _, h⟩ := except_bind_ok_dag h)
         | split at h
 
 /-- End-to-end soundness of C2's `compileAneProgram` for multi-task PE + NE Act DAGs. -/
 theorem backend_dag_sound : Vane.Spec.S_c2_dag := by
   intro aneIn stripMode allowW aneOut cm hComp htot hDag xs
-  exact validateDagHwx_sound aneIn cm.hwx cm.info false
-    (compileAneProgram_dag_validated aneIn stripMode allowW aneOut cm hComp htot) hDag xs
+  have hExt : extractDagAne? aneIn = some (dagAneDesc aneIn hDag) := (Option.some_get hDag).symm
+  let mdesc : MultiDagAneDesc := {
+    inputs := (dagAneDesc aneIn hDag).inputs
+    nodes := (dagAneDesc aneIn hDag).nodes
+    outputs := #[{ id := (dagAneDesc aneIn hDag).outId, dims := (dagAneDesc aneIn hDag).outDims }]
+  }
+  obtain ⟨hExtM, hNoNorm⟩ := extractDagAne_to_multi_bd hExt
+  have hVal := compileAneProgram_multi_dag_validated aneIn stripMode allowW aneOut cm hComp htot
+  obtain ⟨y, hRun, hOut⟩ := validateMultiDagHwx_sound aneIn cm.hwx cm.info true mdesc hExtM hVal xs
+    (fun hT => absurd (hNoNorm.symm.trans hT) (by decide))
+  refine ⟨y, hRun, fun ch r col => ?_⟩
+  have h0 := hOut ⟨0, by simp [mdesc]⟩ ch r col
+  rw [packedOutOffset_zero] at h0
+  have hEvalEq : mdesc.eval (extractMultiDagAne_valid hExtM) xs ⟨0, by simp [mdesc]⟩ ch r col =
+      dagAneSem aneIn hDag xs ch r col := by
+    unfold MultiDagAneDesc.eval MultiDagAneDesc.evalTensor dagAneSem DagAneDesc.eval DagAneDesc.evalTensor
+    simp [mdesc, initMultiDagEnv, initDagEnv]
+  rw [hEvalEq] at h0
+  simpa [elemAt, elem, dagAneOutDims, mdesc] using h0
 
 /-- Unfolded form of `backend_dag_sound` (registered in `Test/Audit.lean`). -/
 theorem s_c2_dag_unfolded :

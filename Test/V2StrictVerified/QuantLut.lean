@@ -384,7 +384,7 @@ public def quantLutStrictTasks (parallel : Bool := true) : Array (Unit → TestR
       -- compileOnnx --quantize int8/int4/pal4 --strict-verified on Conv -> Gelu => 1 NE task!
       for fmt in #[QuantFormat.int8, .int4, .pal 4] do
         checks := checks.push fun () => do
-          let co ← compileOnnx model { target := tgt, quantize := some fmt, strictVerified := true }
+          let co ← compileOnnx model { target := tgt, quantize := some fmt }
           let info ← validateHwx co.compiled.hwx
           let summary ← verifyHwxTasksSummary co.compiled.hwx info (requireKnownTask := true)
           if summary.total != 1 || summary.neConv != 1 || summary.neAct != 0 then

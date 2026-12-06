@@ -86,7 +86,6 @@ structure GraphSpec where
   stripMode : StripMode := .off
   outputs : Array String := #[]
   donations : Array (Nat × Nat) := #[]
-  strictVerified : Bool := false
   allowWStrip : Bool := false
   deriving BEq
 
@@ -147,8 +146,7 @@ private def lookupAssoc {α : Type} (arr : Array (String × α)) (k : String) : 
   (arr.find? fun p => p.1 == k).map Prod.snd
 
 private def validateGraphConvWeightData (ctx : String) (cs : ConvSpec)
-    (weights : ByteArray) (bias : Option ByteArray) (quant? : Option QuantWeightSpec)
-    (strictVerified : Bool := false) :
+    (weights : ByteArray) (bias : Option ByteArray) (quant? : Option QuantWeightSpec) :
     Except String WeightData := do
   if let some b := bias then
     if b.size != 2 * cs.cout then
@@ -163,13 +161,7 @@ private def validateGraphConvWeightData (ctx : String) (cs : ConvSpec)
     pure (.fp16 weights)
   | some q =>
     validateQuantWeightSpec q cs.cout cinPerG kArea
-    let q :=
-      if strictVerified then
-        match q.materializeExactScales with
-        | .ok mat => mat
-        | .error _ => q
-      else
-        q
+    let q ← q.materializeExactScales
     pure (.quant q)
 
 /-- Translate a `GraphSpec` JSON/struct DAG into a typed `AneProgram` (`SSAGraph AneOp`). -/
@@ -233,7 +225,7 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
           cin := cin, cout := cout, stride := 1, pad := .same
         }
         validateConvShape cs
-        let wd ← validateGraphConvWeightData s!"node '{nd.id}' ({opNm})" cs weights bias quant? spec.strictVerified
+        let wd ← validateGraphConvWeightData s!"node '{nd.id}' ({opNm})" cs weights bias quant?
         let oDims : TensorDims := { c := cout, h := xDims.h, w := xDims.w }
         let ov := nextVid; nextVid := nextVid + 1
         aneNodes := aneNodes.push {
@@ -256,7 +248,7 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
           cin := cin, cout := cout, stride := stride, pad := pad
         }
         validateConvShape cs
-        let wd ← validateGraphConvWeightData s!"node '{nd.id}' (conv3x3)" cs weights bias quant? spec.strictVerified
+        let wd ← validateGraphConvWeightData s!"node '{nd.id}' (conv3x3)" cs weights bias quant?
         let oDims : TensorDims := { c := cout, h := cs.outH, w := cs.outW }
         let ov := nextVid; nextVid := nextVid + 1
         let cMode : ConvMode := match mode with | .dense => .dense | .depthwise => .depthwise
@@ -372,9 +364,14 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
           throw s!"node '{nd.id}' (transpose): output requires N=1, got {vp.outShape.n}"
         let oDims : TensorDims := { c := vp.outShape.c, h := vp.outShape.h, w := vp.outShape.w }
         let ov := nextVid; nextVid := nextVid + 1
+        let aOp : AneOp :=
+          if perm == #[0, 1, 2, 3] then
+            .neAct (.act .copy) none wgId
+          else
+            .dmaView (dmaViewSpecFromPlan inSh vp) "transpose"
         aneNodes := aneNodes.push {
           name := nd.id
-          op := .dmaView (dmaViewSpecFromPlan inSh vp) "transpose"
+          op := aOp
           inputs := #[xVid]
           outputs := #[(ov, shape4DToTensorType vp.outShape)]
         }
@@ -536,7 +533,7 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
           let ov := nextVid; nextVid := nextVid + 1
           aneNodes := aneNodes.push {
             name := s!"{nd.id}_join"
-            op := .dmaView { inShape := slShapes[0]!, outShape := fullOutSh, concatAxis? := some 1, concatInShapes := slShapes, aliasable := true } "matmul_join"
+            op := .dmaView { inShape := slShapes[0]!, outShape := fullOutSh, batchN := heads, concatAxis? := some 1, concatInShapes := slShapes, aliasable := true } "matmul_join"
             inputs := slVids
             outputs := #[(ov, shape4DToTensorType fullOutSh)]
           }
@@ -659,8 +656,7 @@ def compiledMachineToGraph
     verified HWX binary and its 4 host-built Linux LOAD sections. -/
 def compileGraph (spec : GraphSpec) : Except String CompiledGraph := do
   let aneProg ← graphSpecToAne spec
-  let allowW := if spec.strictVerified then spec.allowWStrip else true
-  let (finalAne, cm) ← compileAneProgram aneProg spec.stripMode allowW spec.strictVerified
+  let (finalAne, cm) ← compileAneProgram aneProg spec.stripMode spec.allowWStrip
   pure (compiledMachineToGraph cm (some finalAne))
 
 end Vane.Graph
