@@ -834,29 +834,19 @@ def deadCodePinnedAllowlist : List Name := [
   `Vane.Lut.lerp33
 ]
 
-def isDerivedInstPrefix (s : String) : Bool :=
-  s.startsWith "instBEq" ||
-  s.startsWith "instRepr" ||
-  s.startsWith "instInhabited" ||
-  s.startsWith "instDecidableEq" ||
-  s.startsWith "instToString" ||
-  s.startsWith "instHashable" ||
-  s.startsWith "instOrd" ||
-  s.startsWith "instLT" ||
-  s.startsWith "instLE"
+/-- Collect all registered typeclass instances (global and scoped) from Lean's
+instance extension metadata across all imported modules. -/
+def collectRegisteredInstances (env : Environment) : NameHashSet := Id.run do
+  let mut insts : NameHashSet := {}
+  for modIdx in [:env.header.moduleNames.size] do
+    for e in Lean.Meta.instanceExtension.ext.getModuleEntries env modIdx do
+      let ie := match e with | .global ie | .scoped _ ie => ie
+      if let some nm := ie.globalName? then
+        insts := insts.insert nm
+  return insts
 
-def isDerivedInstMethod (s : String) : Bool :=
-  s == "beq" || s == "decEq" || s == "repr" || s == "default" ||
-  s == "toString" || s == "hash" || s == "compare" || s == "lt" || s == "le"
-
-def isAutoGenSuffix (s : String) : Bool :=
-  s == "mk" || s == "rec" || s == "recOn" || s == "casesOn" ||
-  s == "noConfusion" || s == "noConfusionType" || s == "ctorIdx" || s == "toCtorIdx" ||
-  s == "ofNat" || s == "below" || s == "brecOn" || s == "binductionOn" ||
-  s == "sizeOf_spec" || s == "elim" || s == "ctorElim" || s == "ctorElimType" ||
-  s == "inj" || s == "injEq" || isDerivedInstPrefix s
-
-def isDeadCodeCandidate (env : Environment) (n : Name) (ci : ConstantInfo) : CoreM Bool := do
+def isDeadCodeCandidate (env : Environment) (insts : NameHashSet) (n : Name) (ci : ConstantInfo) :
+    CoreM Bool := do
   match ci with
   | .defnInfo _ | .opaqueInfo _ => pure ()
   | _ => return false
@@ -865,17 +855,29 @@ def isDeadCodeCandidate (env : Environment) (n : Name) (ci : ConstantInfo) : Cor
   if Lean.isAuxRecursor env n then return false
   if Lean.Meta.isMatcherLikeCore env n then return false
   if env.isProjectionFn n then return false
-  if Lean.Meta.isInstanceCore env n then return false
-  match u with
-  | .str parent leaf =>
-    if isAutoGenSuffix leaf then return false
-    match parent with
-    | .str _ pLeaf =>
-      if isDerivedInstPrefix pLeaf && isDerivedInstMethod leaf then
+  if insts.contains n || Lean.Meta.isInstanceCore env n then return false
+  let some dr ← findDeclarationRanges? n | return false
+  -- Exclude compiler-generated children sharing the exact source declaration range
+  -- of their actual parent registered instance, inductive type, or constructor.
+  let parentActual := n.getPrefix
+  let parentUser := u.getPrefix
+  let mut parentOwners : List Name := []
+  if insts.contains parentActual || Lean.Meta.isInstanceCore env parentActual then
+    parentOwners := parentActual :: parentOwners
+  else if insts.contains parentUser || Lean.Meta.isInstanceCore env parentUser then
+    parentOwners := parentUser :: parentOwners
+  let constOwners (p : Name) : List Name :=
+    match env.find? p with
+    | some (.inductInfo _) => [p]
+    | some (.ctorInfo ctor) => [p, ctor.induct]
+    | _ => []
+  let actualConstOwners := constOwners parentActual
+  parentOwners := parentOwners ++
+    (if actualConstOwners.isEmpty then constOwners parentUser else actualConstOwners)
+  for own in parentOwners do
+    if let some odr ← findDeclarationRanges? own then
+      if dr.range.pos == odr.range.pos && dr.range.endPos == odr.range.endPos then
         return false
-    | _ => pure ()
-  | _ => pure ()
-  if (← findDeclarationRanges? n).isNone then return false
   return true
 
 /-- Fast O(V+E) reachability over `Vane.*` and `Main` using Lean's pointer-cached
@@ -1007,9 +1009,10 @@ def auditDeadCode : CoreM DeadCodeReport := do
     if a.1 != b.1 then a.1.toString < b.1.toString
     else (privateToUserName a.2.1).toString < (privateToUserName b.2.1).toString
 
+  let insts := collectRegisteredInstances envAll
   let mut candidatesChecked := 0
   for (m, n, ci) in nonRootDecls do
-    if !(← isDeadCodeCandidate envAll n ci) then
+    if !(← isDeadCodeCandidate envAll insts n ci) then
       continue
     candidatesChecked := candidatesChecked + 1
     if !liveReachable.contains n && !allowSet.contains n then
@@ -1028,6 +1031,75 @@ def auditDeadCode : CoreM DeadCodeReport := do
     errors := r.errors
   }
 
+namespace DeadCodeSelfTest
+
+private def mk : Nat := 0
+private def noConfusion : Nat := 0
+private def instBEqDummy : Nat := 0
+private def instBEqDummy.beq : Nat := 0
+
+private inductive Sample where
+  | a
+  | b
+  deriving BEq
+
+end DeadCodeSelfTest
+
+/-- Negative self-test for `isDeadCodeCandidate`: handwritten declarations whose
+names collide with Lean's auto-generated / derived naming patterns must still be
+flagged as dead-code candidates, whereas genuine compiler-generated / derived
+declarations on `DeadCodeSelfTest.Sample` must be excluded. -/
+def deadCodeSelfTest : IO (Except String Unit) := do
+  let selfEnv ← importModules #[{ module := `Test.Audit, importAll := true }] {}
+  let envAll := selfEnv.setExporting false
+  let modules := envAll.header.moduleNames
+  let insts := collectRegisteredInstances envAll
+  let selfPrefix := "Vane.Audit.DeadCodeSelfTest."
+  let mut byUser : Std.HashMap Name (Name × ConstantInfo) := {}
+  let mut fixtureDecls : Array (Name × ConstantInfo) := #[]
+  for (n, ci) in envAll.constants.map₁.toList do
+    let some idx := envAll.getModuleIdxFor? n | continue
+    let some m := modules[idx.toNat]? | continue
+    if m == `Test.Audit then
+      let u := privateToUserName n
+      if u.toString.startsWith selfPrefix then
+        byUser := byUser.insert u (n, ci)
+        fixtureDecls := fixtureDecls.push (n, ci)
+  let (res, _) ← (show CoreM (Except String Unit) from do
+    let mustFlag : List Name := [
+      `Vane.Audit.DeadCodeSelfTest.mk,
+      `Vane.Audit.DeadCodeSelfTest.noConfusion,
+      `Vane.Audit.DeadCodeSelfTest.instBEqDummy,
+      `Vane.Audit.DeadCodeSelfTest.instBEqDummy.beq
+    ]
+    let mustExclude : List Name := [
+      `Vane.Audit.DeadCodeSelfTest.instBEqSample,
+      `Vane.Audit.DeadCodeSelfTest.instBEqSample.beq,
+      `Vane.Audit.DeadCodeSelfTest.Sample.noConfusion
+    ]
+    for u in mustFlag do
+      let some (actual, ci) := byUser[u]?
+        | return .error s!"self-test fixture {u} missing from Test.Audit"
+      if !(← isDeadCodeCandidate envAll insts actual ci) then
+        return .error s!"handwritten colliding declaration {u} was falsely excluded by isDeadCodeCandidate"
+    for u in mustExclude do
+      let some (actual, ci) := byUser[u]?
+        | return .error s!"derived/generated fixture {u} missing from Test.Audit"
+      if ← isDeadCodeCandidate envAll insts actual ci then
+        return .error s!"compiler-generated declaration {u} was falsely flagged by isDeadCodeCandidate"
+    let reachable := collectReachable envAll #[]
+    let mut flagged : Array Name := #[]
+    for (n, ci) in fixtureDecls do
+      if (← isDeadCodeCandidate envAll insts n ci) && !reachable.contains n then
+        flagged := flagged.push (privateToUserName n)
+    let flaggedSorted := flagged.qsort fun a b => a.toString < b.toString
+    let expectedSorted := mustFlag.toArray.qsort fun a b => a.toString < b.toString
+    if flaggedSorted != expectedSorted then
+      return .error s!"unexpected unreachable candidates in DeadCodeSelfTest: got {flaggedSorted.toList}, expected {expectedSorted.toList}"
+    return .ok ()
+  ).toIO { fileName := "<dead-code-selftest>", fileMap := default } { env := selfEnv }
+  return res
+
 end Vane.Audit
 
 public def main : IO UInt32 := do
@@ -1035,6 +1107,9 @@ public def main : IO UInt32 := do
     IO.eprintln s!"[FAIL] proof-audit: {e}"
     return 1
   initSearchPath (← findSysroot)
+  if let .error e := ← Vane.Audit.deadCodeSelfTest then
+    IO.eprintln s!"[FAIL] dead-code-selftest: {e}"
+    return 1
   -- `importModules` defaults to `level := .private` (already loading `.olean.private`
   -- across the transitive closure); `importAll := true` makes full private loading
   -- explicit even if a non-private level is passed later.
