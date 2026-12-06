@@ -758,14 +758,17 @@ def quantBlockBytes
   (if hasZeroPoint then n else 0) +
   packedByteCount wWidth (cin * taps * n)
 
-/-- Exact 64-byte-padded byte size of a quantized kernel chunk for a group's output-channel blocks. -/
+/-- Exact 64-byte-padded byte size of a quantized kernel chunk for a group's output-channel blocks,
+    including the optional leading 128-byte fused LUT table when `hasLut = true`. -/
 def expectedQuantChunkSize
     (wKind : UInt32) (wWidth cin taps : Nat)
     (perLaneScale biasInKernel hasZeroPoint : Bool)
-    (blocks : Array (Nat × Nat)) : Nat :=
+    (blocks : Array (Nat × Nat))
+    (hasLut : Bool := false) : Nat :=
+  let init := (if hasLut then 128 else 0) + quantTableBytes wKind wWidth
   let body := blocks.foldl
     (fun acc (_, n) => acc + quantBlockBytes wWidth cin taps perLaneScale biasInKernel hasZeroPoint n)
-    (quantTableBytes wKind wWidth)
+    init
   alignUp body 64
 
 /-- `0x4d00` src1Dep (single-task): `code[7:0]`, `task[23:16]`. -/

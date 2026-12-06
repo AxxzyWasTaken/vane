@@ -712,7 +712,7 @@ private theorem evalDagNode_wStrip_neNorm
           · simp only [hk, Bool.false_eq_true, ↓reduceIte] at hlv1 ⊢
             exact hRel v d tv1 hlv1
         · cases hEv1
-  | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
+  | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
     unfold evalDagNode at hEv1
     cases hlu1 : lookupDagVal vEnv1 inId with
     | none => simp [hlu1] at hEv1
@@ -721,7 +721,7 @@ private theorem evalDagNode_wStrip_neNorm
       simp only [hlu1] at hEv1
       split at hEv1
       · rename_i hdeq; subst hdeq; dsimp only at hEv1
-        cases hEq1 : evalNeConvQuantTensor d1 outDims kh kw pt pl qWeights bias? relu t1 with
+        cases hEq1 : evalNeConvQuantTensor d1 outDims kh kw pt pl qWeights bias? act t1 with
         | none => simp [hEq1] at hEv1
         | some outT1 =>
           simp only [hEq1, Option.some.injEq] at hEv1
@@ -737,7 +737,7 @@ private theorem evalDagNode_wStrip_neNorm
             split
             · exact hEl _ _ _
             · exact Or.inl rfl
-          have hEq2 : evalNeConvQuantTensor d1 outDims kh kw pt pl qWeights bias? relu t2 = some outT1 := by
+          have hEq2 : evalNeConvQuantTensor d1 outDims kh kw pt pl qWeights bias? act t2 = some outT1 := by
             unfold evalNeConvQuantTensor at hEq1 ⊢
             cases hQW : qWeights with
             | pal wWidth pal codes =>
@@ -749,9 +749,7 @@ private theorem evalDagNode_wStrip_neNorm
                 (weightAt := fun o ci tp => pal.getD (codes.getD ((o * d1.c + ci) * (kh * kw) + tp) 0).toNat 0x0000)
                 (biasAt := fun o => match (generalizing := false) bias? with | none => 0x0000 | some b => b.getD o 0x0000)
                 hReadRel oc.val oy.val ox.val
-              cases relu with
-              | true => simp only [↓reduceIte]; exact congrArg neRelu hPix
-              | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact hPix
+              exact congrArg act.eval hPix
             | int wKind codes storedScales scalePexp zeroPoints? fbs? =>
               simp only [hQW] at hEq1 ⊢
               cases hbi : bias? with
@@ -759,7 +757,7 @@ private theorem evalDagNode_wStrip_neNorm
                 simp only [hbi, Option.some.injEq] at hEq1 ⊢
                 rw [← hEq1]
                 funext oc oy ox
-                exact evalNeConvQuantIntPixel_neNorm hReadRel oc.val oy.val ox.val
+                exact congrArg act.eval (evalNeConvQuantIntPixel_neNorm hReadRel oc.val oy.val ox.val)
               | some b =>
                 simp only [hbi] at hEq1 ⊢
                 cases hf : Vane.Quant.foldQuantBiasesExact storedScales scalePexp b fbs? with
@@ -768,8 +766,8 @@ private theorem evalDagNode_wStrip_neNorm
                   simp only [hf, Option.some.injEq] at hEq1 ⊢
                   rw [← hEq1]
                   funext oc oy ox
-                  exact evalNeConvQuantIntPixel_neNorm hReadRel oc.val oy.val ox.val
-          have hEv2 : evalDagNode vEnv2 (.neConvQuant inId outId d1 outDims kh kw pt pl qWeights bias? relu) =
+                  exact congrArg act.eval (evalNeConvQuantIntPixel_neNorm hReadRel oc.val oy.val ox.val)
+          have hEv2 : evalDagNode vEnv2 (.neConvQuant inId outId d1 outDims kh kw pt pl qWeights bias? act) =
               some ((outId, ⟨outDims, outT1⟩) :: vEnv2) := by
             simp only [evalDagNode, hlu2, hEq2, ↓reduceDIte]
           refine ⟨_, hEv2, ?_, hDomExt outId outDims outT1⟩
@@ -903,13 +901,13 @@ private theorem dagNodeValid_stripNodeW {sEnv : List (ValueId × TensorDims)}
       hwSz, hbSz, hActV, hEff⟩
     · rw [lookupShape_stripShapeEnvW, hFresh]; rfl
     · rw [lookupShape_stripShapeEnvW, hIn]; rfl
-  | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
-    rcases hNdV with ⟨hc0, hh0, _, hFresh, hIn, hic0, hih0, _, hK, hPt, hPl, hQW, hBiasOk⟩
+  | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
+    rcases hNdV with ⟨hc0, hh0, _, hFresh, hIn, hic0, hih0, _, hK, hPt, hPl, hQW, hBiasOk, hActV, hActQ⟩
     unfold checkWStripNodeEligible at hElig
     have hE := guardOk_ws hElig
     simp only [Bool.and_eq_true, beq_iff_eq] at hE
     rcases hE with ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
-    refine ⟨hc0, hh0, hCurW, ?_, ?_, hic0, hih0, hCurW, hK, hPt, hPl, hQW, hBiasOk⟩
+    refine ⟨hc0, hh0, hCurW, ?_, ?_, hic0, hih0, hCurW, hK, hPt, hPl, hQW, hBiasOk, hActV, hActQ⟩
     · rw [lookupShape_stripShapeEnvW, hFresh]; rfl
     · rw [lookupShape_stripShapeEnvW, hIn]; rfl
   | pePool _ _ _ _ _ _ _ _ _ _ _ => cases hElig
@@ -1135,15 +1133,15 @@ private theorem evalDagNode_stripNodeW_neConvQuant
     {wFull w0 w1 : Nat} (hW1 : w1 ≤ wFull)
     {vEnvFull vEnvStrip vEnvFull' : DagEnv}
     {inId outId : ValueId} {inDims outDims : TensorDims}
-    {kh kw pt pl : Nat} {qWeights : QuantConvWeights} {bias? : Option (Array UInt16)} {relu : Bool}
+    {kh kw pt pl : Nat} {qWeights : QuantConvWeights} {bias? : Option (Array UInt16)} {act : ConvActDesc}
     (hElig : checkWStripNodeEligible wFull
-      (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu) = .ok ())
+      (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act) = .ok ())
     (hMatch : WEnvSliceMatch wFull w0 w1 hW1 vEnvFull vEnvStrip)
     (hEvFull : evalDagNode vEnvFull
-      (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu) = some vEnvFull') :
+      (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act) = some vEnvFull') :
     ∃ vEnvStrip',
       evalDagNode vEnvStrip (stripNodeW (w1 - w0)
-        (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu)) = some vEnvStrip' ∧
+        (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act)) = some vEnvStrip' ∧
       WEnvSliceMatch wFull w0 w1 hW1 vEnvFull' vEnvStrip' := by
   unfold checkWStripNodeEligible at hElig
   have hE := guardOk_ws hElig
@@ -1157,14 +1155,14 @@ private theorem evalDagNode_stripNodeW_neConvQuant
     simp only [hlu] at hEvFull
     split at hEvFull
     · rename_i hdeq; subst hdeq; dsimp only at hEvFull
-      cases hEqFull : evalNeConvQuantTensor d outDims 1 1 0 0 qWeights bias? relu t with
+      cases hEqFull : evalNeConvQuantTensor d outDims 1 1 0 0 qWeights bias? act t with
       | none => simp [hEqFull] at hEvFull
       | some outTFull =>
         simp only [hEqFull, Option.some.injEq] at hEvFull
         subst hEvFull
         have ⟨_, _, hluS⟩ := hMatch inId d t hlu
         have hEqStrip : evalNeConvQuantTensor { d with w := w1 - w0 } { outDims with w := w1 - w0 }
-            1 1 0 0 qWeights bias? relu (sliceTensorW d t w0 w1 (hInW.symm ▸ hW1)) =
+            1 1 0 0 qWeights bias? act (sliceTensorW d t w0 w1 (hInW.symm ▸ hW1)) =
             some (sliceTensorW outDims outTFull w0 w1 (hOutW.symm ▸ hW1)) := by
           unfold evalNeConvQuantTensor at hEqFull ⊢
           cases hQW : qWeights with
@@ -1177,9 +1175,7 @@ private theorem evalDagNode_stripNodeW_neConvQuant
               (weightAt := fun o ci tp => pal.getD (codes.getD ((o * d.c + ci) * (1 * 1) + tp) 0).toNat 0x0000)
               (biasAt := fun o => match (generalizing := false) bias? with | none => 0x0000 | some b => b.getD o 0x0000)
               t hInW (hInW.symm ▸ hW1) ch.val r.val dx.val dx.isLt
-            cases relu with
-            | true => simp only [↓reduceIte]; exact congrArg neRelu hPix
-            | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact hPix
+            exact congrArg act.eval hPix
           | int wKind codes storedScales scalePexp zeroPoints? fbs? =>
             simp only [hQW] at hEqFull ⊢
             cases hbi : bias? with
@@ -1188,7 +1184,8 @@ private theorem evalDagNode_stripNodeW_neConvQuant
               rw [← hEqFull]
               funext ch r dx
               dsimp only [sliceTensorW]
-              exact stripW_neConvQuantInt1x1_eval_eq t hInW (hInW.symm ▸ hW1) ch.val r.val dx.val dx.isLt
+              exact congrArg act.eval
+                (stripW_neConvQuantInt1x1_eval_eq t hInW (hInW.symm ▸ hW1) ch.val r.val dx.val dx.isLt)
             | some b =>
               simp only [hbi] at hEqFull ⊢
               cases hf : Vane.Quant.foldQuantBiasesExact storedScales scalePexp b fbs? with
@@ -1198,9 +1195,10 @@ private theorem evalDagNode_stripNodeW_neConvQuant
                 rw [← hEqFull]
                 funext ch r dx
                 dsimp only [sliceTensorW]
-                exact stripW_neConvQuantInt1x1_eval_eq t hInW (hInW.symm ▸ hW1) ch.val r.val dx.val dx.isLt
+                exact congrArg act.eval
+                  (stripW_neConvQuantInt1x1_eval_eq t hInW (hInW.symm ▸ hW1) ch.val r.val dx.val dx.isLt)
         have hEvStrip : evalDagNode vEnvStrip
-            (stripNodeW (w1 - w0) (.neConvQuant inId outId d outDims 1 1 0 0 qWeights bias? relu)) =
+            (stripNodeW (w1 - w0) (.neConvQuant inId outId d outDims 1 1 0 0 qWeights bias? act)) =
             some ((outId, ⟨{ outDims with w := w1 - w0 }, sliceTensorW outDims outTFull w0 w1 (hOutW.symm ▸ hW1)⟩) :: vEnvStrip) := by
           simp only [stripNodeW, evalDagNode, hluS, hEqStrip, ↓reduceDIte]
         refine ⟨_, hEvStrip, ?_⟩

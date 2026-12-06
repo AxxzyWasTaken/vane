@@ -365,8 +365,8 @@ theorem quantTableBytes_dvd_64 (wKind : UInt32) (wWidth : Nat) :
 theorem expectedQuantChunkSize_dvd_64
     (wKind : UInt32) (wWidth cin taps : Nat)
     (perLaneScale biasInKernel hasZeroPoint : Bool)
-    (blocks : Array (Nat × Nat)) :
-    expectedQuantChunkSize wKind wWidth cin taps perLaneScale biasInKernel hasZeroPoint blocks % 64 = 0 := by
+    (blocks : Array (Nat × Nat)) (hasLut : Bool := false) :
+    expectedQuantChunkSize wKind wWidth cin taps perLaneScale biasInKernel hasZeroPoint blocks hasLut % 64 = 0 := by
   unfold expectedQuantChunkSize
   exact alignUp_dvd _ 64 (by omega)
 
@@ -381,25 +381,26 @@ private theorem foldl_add_ge_init {α : Type} (f : α → Nat) :
 theorem expectedQuantChunkSize_ge_table
     (wKind : UInt32) (wWidth cin taps : Nat)
     (perLaneScale biasInKernel hasZeroPoint : Bool)
-    (blocks : Array (Nat × Nat)) :
+    (blocks : Array (Nat × Nat)) (hasLut : Bool := false) :
     quantTableBytes wKind wWidth ≤
-    expectedQuantChunkSize wKind wWidth cin taps perLaneScale biasInKernel hasZeroPoint blocks := by
+    expectedQuantChunkSize wKind wWidth cin taps perLaneScale biasInKernel hasZeroPoint blocks hasLut := by
   unfold expectedQuantChunkSize
-  have h1 : quantTableBytes wKind wWidth ≤
+  let init := (if hasLut then 128 else 0) + quantTableBytes wKind wWidth
+  have h0 : quantTableBytes wKind wWidth ≤ init := Nat.le_add_left _ _
+  have h1 : init ≤
       blocks.toList.foldl
         (fun acc p => acc + quantBlockBytes wWidth cin taps perLaneScale biasInKernel hasZeroPoint p.2)
-        (quantTableBytes wKind wWidth) :=
+        init :=
     foldl_add_ge_init (fun p : Nat × Nat => quantBlockBytes wWidth cin taps perLaneScale biasInKernel hasZeroPoint p.2)
-      blocks.toList (quantTableBytes wKind wWidth)
+      blocks.toList init
   have hfold : blocks.foldl
         (fun acc (_, n) => acc + quantBlockBytes wWidth cin taps perLaneScale biasInKernel hasZeroPoint n)
-        (quantTableBytes wKind wWidth) =
+        init =
       blocks.toList.foldl
         (fun acc p => acc + quantBlockBytes wWidth cin taps perLaneScale biasInKernel hasZeroPoint p.2)
-        (quantTableBytes wKind wWidth) := by
+        init := by
     rw [← Array.foldl_toList]
-  rw [hfold]
-  exact Nat.le_trans h1 (alignUp_ge _ 64)
+  exact Nat.le_trans (Nat.le_trans h0 (hfold ▸ h1)) (alignUp_ge _ 64)
 
 /-- `quantBlockBytes` is monotonic in lane count `n`. -/
 theorem quantBlockBytes_mono_lanes
@@ -489,6 +490,32 @@ theorem packQuantChunk_size_eq_expected
       perLaneScale biasInKernel hasZeroPoint p.1 p.2)
     (fun p : Nat × Nat => quantBlockBytes format.wWidth cin taps perLaneScale biasInKernel hasZeroPoint p.2)
     hstep blocks.toList (encodeQuantTable format palette)]
-  rw [encodeQuantTable_size format palette]
+  simp [encodeQuantTable_size format palette]
+
+/-- Exactness theorem with fused 128-byte LUT prepended at offset 0 of the chunk. -/
+theorem packQuantChunk_lut_size_eq_expected
+    (format : QuantFormat) (palette : Array UInt16) (codes : ByteArray) (cout cin taps : Nat)
+    (storedScales foldedBiases : Array UInt16) (zeroPoints : Option (Array UInt8))
+    (perLaneScale biasInKernel hasZeroPoint : Bool) (blocks : Array (Nat × Nat))
+    (lutBytes : ByteArray) (hLut : lutBytes.size = 128) :
+    (packQuantChunk format palette codes cout cin taps storedScales foldedBiases zeroPoints
+      perLaneScale biasInKernel hasZeroPoint blocks (some lutBytes)).size =
+    expectedQuantChunkSize format.wKind format.wWidth cin taps perLaneScale biasInKernel hasZeroPoint blocks true := by
+  unfold packQuantChunk expectedQuantChunkSize
+  rw [padToAlign_size]
+  congr 1
+  rw [← Array.foldl_toList, ← Array.foldl_toList]
+  have hstep : ∀ (p : Nat × Nat),
+      (encodeQuantBlock format.wWidth codes cout cin taps storedScales foldedBiases zeroPoints
+        perLaneScale biasInKernel hasZeroPoint p.1 p.2).size =
+      quantBlockBytes format.wWidth cin taps perLaneScale biasInKernel hasZeroPoint p.2 := fun p =>
+    encodeQuantBlock_size format.wWidth codes cout cin taps storedScales foldedBiases zeroPoints
+      perLaneScale biasInKernel hasZeroPoint p.1 p.2
+  rw [foldl_append_size
+    (fun p : Nat × Nat => encodeQuantBlock format.wWidth codes cout cin taps storedScales foldedBiases zeroPoints
+      perLaneScale biasInKernel hasZeroPoint p.1 p.2)
+    (fun p : Nat × Nat => quantBlockBytes format.wWidth cin taps perLaneScale biasInKernel hasZeroPoint p.2)
+    hstep blocks.toList (lutBytes ++ encodeQuantTable format palette)]
+  simp [ByteArray.size_append, hLut, encodeQuantTable_size format palette]
 
 end Vane.Proofs

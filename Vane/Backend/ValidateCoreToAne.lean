@@ -75,13 +75,13 @@ def matchesCoreNeConv (rel : List (ValueId × ValueId)) (aIn : ValueId)
 /-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` quantized NE conv node under `rel`. -/
 def matchesCoreNeConvQuant (rel : List (ValueId × ValueId)) (aIn : ValueId)
     (aInDims aOutDims : TensorDims) (aKh aKw aPt aPl : Nat)
-    (aQWeights : QuantConvWeights) (aBias? : Option (Array UInt16)) (aRelu : Bool) :
+    (aQWeights : QuantConvWeights) (aBias? : Option (Array UInt16)) (aAct : ConvActDesc) :
     DagAneNode → Bool
-  | .neConvQuant cIn' _ cInDims cOutDims cKh cKw cPt cPl cQWeights cBias? cRelu =>
+  | .neConvQuant cIn' _ cInDims cOutDims cKh cKw cPt cPl cQWeights cBias? cAct =>
     isRelated rel aIn cIn' &&
     cInDims == aInDims && cOutDims == aOutDims &&
     cKh == aKh && cKw == aKw && cPt == aPt && cPl == aPl &&
-    cQWeights == aQWeights && cBias? == aBias? && cRelu == aRelu
+    cQWeights == aQWeights && cBias? == aBias? && cAct == aAct
   | _ => false
 
 /-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` PE pool node under `rel`. -/
@@ -277,12 +277,12 @@ def findMatchingCoreNodes (cnodes : List DagAneNode) (an : DagAneNode)
       .error s!"validateCoreToAne: no matching CoreIR neConv node ({aKh}x{aKw}, s={aSy}x{aSx}, p={aPt},{aPl}, dw={aIsDw}) dims={repr aOutDims} aneInput=%{aIn}"
     else
       .ok cOutIds
-  | .neConvQuant aIn _ aInDims aOutDims aKh aKw aPt aPl aQWeights aBias? aRelu =>
+  | .neConvQuant aIn _ aInDims aOutDims aKh aKw aPt aPl aQWeights aBias? aAct =>
     let cOutIds :=
       (cnodes.filter (matchesCoreNeConvQuant rel aIn aInDims aOutDims aKh aKw aPt aPl
-        aQWeights aBias? aRelu)).map DagAneNode.outId
+        aQWeights aBias? aAct)).map DagAneNode.outId
     if cOutIds.isEmpty then
-      .error s!"validateCoreToAne: no matching CoreIR neConvQuant node ({aKh}x{aKw}, p={aPt},{aPl}, relu={aRelu}) dims={repr aOutDims} aneInput=%{aIn}"
+      .error s!"validateCoreToAne: no matching CoreIR neConvQuant node ({aKh}x{aKw}, p={aPt},{aPl}, act={repr aAct}) dims={repr aOutDims} aneInput=%{aIn}"
     else
       .ok cOutIds
   | .pePool aIn _ aInDims aOutDims aKh aKw aSy aSx aPt aPl aKind =>

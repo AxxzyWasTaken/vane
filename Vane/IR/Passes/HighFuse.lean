@@ -57,14 +57,6 @@ def foldBNAffineWeights (wF64 convBias factor bnBiasShift : Array Float) (cout :
     b := b.set! o (b[o]! * f + bnBiasShift[o]!)
   return (w, b)
 
-private def isDequantProducerHigh (g : SSAGraph HighOp) (v : ValueId) : Bool :=
-  match g.producerOf? v with
-  | some (_, nd, _) =>
-    match nd.op with
-    | .core (.dequantize _) => true
-    | _ => false
-  | none => false
-
 private def findFirstNodeMatchExceptHigh {β : Type}
     (f : Nat → IRNode HighOp → Except String (Option β))
     (idx : Nat) : List (IRNode HighOp) → Except String (Option β)
@@ -208,8 +200,7 @@ def fuseConvBatchNormPass (g : SSAGraph HighOp) : Except String (SSAGraph HighOp
   fuseConvBatchNormLoop (g.nodes.size + 1) g 0
 
 /-- Declarative rule: fold single-consumer `Conv(..., .none) + Gelu(.exact)` into
-    `Conv(..., .lut .gelu)` in-place at the `Gelu` node (skipping quantized `dequantize` weights
-    to respect M8A no-fused-LUT hardware legality). -/
+    `Conv(..., .lut .gelu)` in-place at the `Gelu` node (legal for fp16 and all quantized/palettized formats). -/
 private def ruleFuseConvGelu : RewriteRule HighOp where
   name := "high.fuse_conv_gelu"
   apply g :=
@@ -221,8 +212,7 @@ private def ruleFuseConvGelu : RewriteRule HighOp where
           | some convNd =>
             match convNd.op, convNd.outputs.toList with
             | .core (.conv kh kw sh sw pads groups hasBias .none), [(_, convOutTy)] =>
-              if convOutTy == geluOutTy && convNd.inputs.size >= 2 &&
-                 !isDequantProducerHigh g convNd.inputs[1]! then
+              if convOutTy == geluOutTy && convNd.inputs.size >= 2 then
                 some (rewriteNodeInPlace g idx
                   (.core (.conv kh kw sh sw pads groups hasBias (.lut .gelu)))
                   convNd.inputs (some convNd.name))
@@ -232,8 +222,7 @@ private def ruleFuseConvGelu : RewriteRule HighOp where
         else none
       | _, _, _ => none) 0 g.nodes.toList
 
-/-- Fold single-consumer `Conv + Gelu` → `CoreOp.conv` with fused `.lut .gelu` epilogue
-    (skipping quantized `dequantize` weights to respect M8A no-fused-LUT hardware legality). -/
+/-- Fold single-consumer `Conv + Gelu` → `CoreOp.conv` with fused `.lut .gelu` epilogue. -/
 def fuseConvGeluPass (g : SSAGraph HighOp) : SSAGraph HighOp × Nat :=
   let (g', fused) := applyRewritesCounted (g.nodes.size + 1) [ruleFuseConvGelu] g
   (dce g', fused)

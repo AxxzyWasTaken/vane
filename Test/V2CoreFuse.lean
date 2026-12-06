@@ -167,37 +167,74 @@ public def runV2CoreFuseTests (parallel : Bool := true) : IO (Array TestResult) 
       throw s!"expected fused conv(..., .lut .silu), got {gLut'.nodes[1]!.op.pretty}"
   ))
 
-  -- 6. Conv+Act M8A guard: dequantize + LUT rejected, dequantize + ReLU allowed
-  tasks := tasks.push (fun () => checkOk "v2 corefuse: Conv+Act M8A guard rejects dequantize+LUT and allows dequantize+ReLU" (do
+  -- 6. Conv+Act M8A guard: int8+silu/relu & pal4+exp fuse; int8+exp, int8+rsqrt(0.001), pal4+rsqrt(0.001) stay unfused
+  tasks := tasks.push (fun () => checkOk "v2 corefuse: Conv+Act M8A guard fuses legal quant/pal LUTs and blocks pre-scaled int8 & shifted LUTs" (do
     let qSpec := dummyQuantSpec 16 16
-    let gQuantLut : SSAGraph CoreOp := {
+    let qPalSpec : QuantWeightSpec := {
+      format := .pal 4
+      codes := ByteArray.mk (Array.replicate 256 0)
+      scales := #[]
+      scalePexp := 0
+      storedScales := #[]
+      zeroPoints := none
+      palette := Array.replicate 16 0x3c00
+    }
+    let wPalTy : TensorType := { shape := #[16, 16, 1, 1], dtype := .pal 4 }
+    let mkQuantActGraph (q : QuantWeightSpec) (qTy : TensorType) (actSpec : NeActSpec) : SSAGraph CoreOp := {
       target := .h17
       inputs := #[(0, "x", ty4d)]
       nodes := #[
-        { name := "wq", op := .const (.quant qSpec), inputs := #[], outputs := #[(1, wQuantTy)] },
-        { name := "wdq", op := .dequantize .int8, inputs := #[1], outputs := #[(2, wTy)] },
+        { name := "wq", op := .const (.quant q), inputs := #[], outputs := #[(1, qTy)] },
+        { name := "wdq", op := .dequantize q.format, inputs := #[1], outputs := #[(2, wTy)] },
         { name := "c0", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none, inputs := #[0, 2], outputs := #[(3, ty4d)] },
-        { name := "s0", op := .lut (.lut .silu), inputs := #[3], outputs := #[(4, ty4d)] }
+        { name := "a0", op := .lut actSpec, inputs := #[3], outputs := #[(4, ty4d)] }
       ]
       outputs := #[4]
     }
-    validateGraph gQuantLut
-    let (gQL', cntQL) := fuseConvActCore gQuantLut
-    validateGraph gQL'
-    if cntQL != 0 || gQL'.nodes.size != 4 then
-      throw s!"expected M8A guard to block dequantize+LUT fusion, got count={cntQL} nodes={gQL'.nodes.size}"
+    -- int8 + silu fuses
+    let gI8Silu := mkQuantActGraph qSpec wQuantTy (.lut .silu)
+    validateGraph gI8Silu
+    let (gI8Silu', cntI8Silu) := fuseConvActCore gI8Silu
+    validateGraph gI8Silu'
+    if cntI8Silu != 1 || gI8Silu'.nodes.size != 3 ||
+        gI8Silu'.nodes[2]!.op != .conv 1 1 1 1 #[0, 0, 0, 0] 1 false (.lut .silu) then
+      throw s!"expected int8+silu to fuse, got count={cntI8Silu} nodes={gI8Silu'.nodes.size}"
 
-    let gQuantRelu : SSAGraph CoreOp := {
-      target := .h17
-      inputs := #[(0, "x", ty4d)]
-      nodes := #[
-        { name := "wq", op := .const (.quant qSpec), inputs := #[], outputs := #[(1, wQuantTy)] },
-        { name := "wdq", op := .dequantize .int8, inputs := #[1], outputs := #[(2, wTy)] },
-        { name := "c0", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none, inputs := #[0, 2], outputs := #[(3, ty4d)] },
-        { name := "r0", op := .lut .relu, inputs := #[3], outputs := #[(4, ty4d)] }
-      ]
-      outputs := #[4]
-    }
+    -- int8 + exp (preScaleBits != 0x3c00) blocked
+    let gI8Exp := mkQuantActGraph qSpec wQuantTy (.lut .exp)
+    validateGraph gI8Exp
+    let (gI8Exp', cntI8Exp) := fuseConvActCore gI8Exp
+    validateGraph gI8Exp'
+    if cntI8Exp != 0 || gI8Exp'.nodes.size != 4 then
+      throw s!"expected int8+exp to stay unfused, got count={cntI8Exp} nodes={gI8Exp'.nodes.size}"
+
+    -- int8 + rsqrt(0.001) (shifted LUT) blocked
+    let gI8Rsqrt := mkQuantActGraph qSpec wQuantTy (.lut (.rsqrt 0.001))
+    validateGraph gI8Rsqrt
+    let (gI8Rsqrt', cntI8Rsqrt) := fuseConvActCore gI8Rsqrt
+    validateGraph gI8Rsqrt'
+    if cntI8Rsqrt != 0 || gI8Rsqrt'.nodes.size != 4 then
+      throw s!"expected int8+rsqrt(0.001) to stay unfused, got count={cntI8Rsqrt} nodes={gI8Rsqrt'.nodes.size}"
+
+    -- pal4 + exp (preScaleBits = 0x3dc5, unshifted) fuses
+    let gPalExp := mkQuantActGraph qPalSpec wPalTy (.lut .exp)
+    validateGraph gPalExp
+    let (gPalExp', cntPalExp) := fuseConvActCore gPalExp
+    validateGraph gPalExp'
+    if cntPalExp != 1 || gPalExp'.nodes.size != 3 ||
+        gPalExp'.nodes[2]!.op != .conv 1 1 1 1 #[0, 0, 0, 0] 1 false (.lut .exp) then
+      throw s!"expected pal4+exp to fuse, got count={cntPalExp} nodes={gPalExp'.nodes.size}"
+
+    -- pal4 + rsqrt(0.001) (shifted LUT) blocked
+    let gPalRsqrt := mkQuantActGraph qPalSpec wPalTy (.lut (.rsqrt 0.001))
+    validateGraph gPalRsqrt
+    let (gPalRsqrt', cntPalRsqrt) := fuseConvActCore gPalRsqrt
+    validateGraph gPalRsqrt'
+    if cntPalRsqrt != 0 || gPalRsqrt'.nodes.size != 4 then
+      throw s!"expected pal4+rsqrt(0.001) to stay unfused, got count={cntPalRsqrt} nodes={gPalRsqrt'.nodes.size}"
+
+    -- int8 + relu fuses
+    let gQuantRelu := mkQuantActGraph qSpec wQuantTy .relu
     validateGraph gQuantRelu
     let (gQR', cntQR) := fuseConvActCore gQuantRelu
     validateGraph gQR'

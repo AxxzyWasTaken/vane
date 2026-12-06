@@ -112,8 +112,8 @@ def stripNodeW (curW : Nat) : DagAneNode → DagAneNode
     .binary xId zId outId { xDims with w := curW } { zDims with w := curW } { outDims with w := curW } op rev
   | .neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
     .neConv inId outId { inDims with w := curW } { outDims with w := curW } kh kw sy sx pt pl isDw weights bias? act
-  | .neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
-    .neConvQuant inId outId { inDims with w := curW } { outDims with w := curW } kh kw pt pl qWeights bias? relu
+  | .neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
+    .neConvQuant inId outId { inDims with w := curW } { outDims with w := curW } kh kw pt pl qWeights bias? act
   | other => other
 
 /-- Validate the `#inputs` `w_slice` `.neView` copy tasks at the start of strip `s` (`[w0, w0 + curW)`),

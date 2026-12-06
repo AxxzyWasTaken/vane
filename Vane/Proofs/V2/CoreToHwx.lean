@@ -387,6 +387,7 @@ private theorem buildMatmulSliceNodes_synOk (curA curB : ValueId) (heads totalM 
 private def CoreNodeSynOk (allNodes : List DagAneNode) : DagAneNode → Prop
   | .unary _ _ _ op => op.Valid
   | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ act => act.Valid
+  | .neConvQuant _ _ _ _ _ _ _ _ _ _ act => act.Valid
   | .matmulJoin inIds _ _ _ _ _ =>
     ∀ v ∈ inIds, ∃ a b h m k n m0 tm sc, DagAneNode.neMatmul a b v h m k n m0 tm sc ∈ allNodes
   | _ => True
@@ -850,7 +851,20 @@ private theorem extractCoreDagNode_synOk
                         cases hcw : lookupCoreConst cEnv wId with
                         | none =>
                           simp only [hl, hcw] at h
-                          repeat (first | (simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, _⟩; intro cn hcn; simp only [List.mem_singleton] at hcn; subst hcn; trivial) | cases h | split at h)
+                          cases hq : lookupCoreQuant mat.qEnv wId with
+                          | none => simp [hq] at h
+                          | some qEntry =>
+                            rcases qEntry with ⟨isDeq, wShape, qWeights⟩
+                            cases isDeq with
+                            | false => simp [hq] at h
+                            | true =>
+                              simp only [hq] at h
+                              cases ha : extractConvAct? act with
+                              | none => simp [ha] at h
+                              | some actDesc =>
+                                simp only [ha] at h
+                                have hv := extractConvAct?_valid ha
+                                repeat (first | (simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, _⟩; intro cn hcn; simp only [List.mem_singleton] at hcn; subst hcn; exact hv) | cases h | split at h)
                         | some wc =>
                           rcases wc with ⟨wShape, wWords⟩
                           simp only [hl, hcw] at h
@@ -889,7 +903,20 @@ private theorem extractCoreDagNode_synOk
                           cases hcw : lookupCoreConst cEnv wId with
                           | none =>
                             simp only [hl, hcw] at h
-                            repeat (first | (simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, _⟩; intro cn hcn; simp only [List.mem_singleton] at hcn; subst hcn; trivial) | cases h | split at h)
+                            cases hq : lookupCoreQuant mat.qEnv wId with
+                            | none => simp [hq] at h
+                            | some qEntry =>
+                              rcases qEntry with ⟨isDeq, wShape, qWeights⟩
+                              cases isDeq with
+                              | false => simp [hq] at h
+                              | true =>
+                                simp only [hq] at h
+                                cases ha : extractConvAct? act with
+                                | none => simp [ha] at h
+                                | some actDesc =>
+                                  simp only [ha] at h
+                                  have hv := extractConvAct?_valid ha
+                                  repeat (first | (simp only [Option.some.injEq, Prod.mk.injEq] at h; rcases h with ⟨rfl, _⟩; intro cn hcn; simp only [List.mem_singleton] at hcn; subst hcn; exact hv) | cases h | split at h)
                           | some wc =>
                             rcases wc with ⟨wShape, wWords⟩
                             simp only [hl, hcw] at h
@@ -1493,14 +1520,14 @@ private theorem coreNodes_normed_of_dagNodesNormOk
       intro cn hcn; rcases List.mem_cons.mp hcn with rfl | hrest
       · trivial
       · exact ih cn hrest
-    | neConvQuant cIn cOut inD outD kh kw pt pl qWeights bias? relu =>
+    | neConvQuant cIn cOut inD outD kh kw pt pl qWeights bias? act =>
       unfold dagNodesNormOk at hNormOk
       have hOutN : ∀ t, cEnvExt cOut = some t → ∀ idx, neNorm (t.data idx) = t.data idx := by
         intro t ht
         rcases hSatNd with ⟨txVal, tyVal, hx, hy, _, hTy, hEvQ⟩
         have hEq := Option.some.inj (ht.symm.trans hTy); subst hEq
         exact tensorValNormed_of_logical hy fun ch r col =>
-          neNorm_evalNeConvQuantTensor hEvQ ch r col
+          neNorm_evalNeConvQuantTensor hSynNd hEvQ ch r col
       have ih := coreNodes_normed_of_dagNodesNormOk hAllSat hAllSyn hNormOk hSubRest (hExtend cOut hOutN)
       intro cn hcn; rcases List.mem_cons.mp hcn with rfl | hrest
       · trivial

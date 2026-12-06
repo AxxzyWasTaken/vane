@@ -568,15 +568,16 @@ private theorem stepNeConv_eq_decode_and_micro
             | some (.pal _ _ _) =>
               let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
               st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
-                some (neConvPostOp kern.relu none fp16OneBits.toUInt16
+                some (neConvPostOp kern.relu kern.lut? kern.neScale
                   (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
             | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
               let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cinW + ci) * taps + tp) 0
               let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
               let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
               st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
-                some (evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
-                  scalePexp biasShift kern.relu readIn codeAt zpAt scaleAt biasAt oc oy ox)
+                some (neConvPostOp kern.relu kern.lut? fp16OneBits.toUInt16
+                  (evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
+                    scalePexp biasShift false readIn codeAt zpAt scaleAt biasAt oc oy ox))
           pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }) = .ok st' := by
       cases hs2 : ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
       | none => simp only [hs2] at hStep ⊢; exact ⟨rfl, hStep⟩
@@ -640,15 +641,16 @@ private theorem stepNeConv_eq_decode_and_micro
             | some (.pal _ _ _) =>
               let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
               st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
-                some (neConvPostOp kern.relu none fp16OneBits.toUInt16
+                some (neConvPostOp kern.relu kern.lut? kern.neScale
                   (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
             | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
               let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cinW + ci) * taps + tp) 0
               let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
               let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
               st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
-                some (evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
-                  scalePexp biasShift kern.relu readIn codeAt zpAt scaleAt biasAt oc oy ox)
+                some (neConvPostOp kern.relu kern.lut? fp16OneBits.toUInt16
+                  (evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
+                    scalePexp biasShift false readIn codeAt zpAt scaleAt biasAt oc oy ox))
           pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }) = .ok st' := by
       cases hwdw : ws.find? (fun w : DecodedWrite => w.byteAddr == regDwGroups) with
       | none =>
@@ -840,7 +842,7 @@ private theorem stepNeConv_eq_decode_and_micro
           cases hPure
           refine ⟨st1, _, rfl, hWr, fun oc hoc oy hoy ox hox => ?_⟩
           simp only [hoc, hoy, hox, and_self, ↓reduceIte, evalNeConvKernelPixel, hQuant]
-          congr 1
+          congr 2
           apply evalNeConvQuantIntPixel_read_congr hCinWLe
           intro ch hch y hy x hx; simp [hch, hy, hx]
     obtain ⟨st1, pixVal, hSt'Eq, hWr, hOutValEq⟩ := hWrAndEq

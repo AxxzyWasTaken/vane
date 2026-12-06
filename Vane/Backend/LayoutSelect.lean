@@ -533,8 +533,11 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
             throw s!"{ctx}: quantized conv weight kernel dims [{qTy.shape[2]!},{qTy.shape[3]!}] != expected [{kh},{kw}]"
           let cout := qTy.shape[0]!
           let cinW := qTy.shape[1]!
+          let actOk := match act with
+            | .none | .relu => true
+            | .lut lspec => quantFormatSupportsLut qSpec.format lspec
           if groups == 1 && sh == 1 && sw == 1 && ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) &&
-             (act == .none || act == .relu) then
+             actOk then
             validateQuantWeightSpec qSpec cout cinW (kh * kw)
             weightCount := weightCount + 1
             weightBytes := weightBytes + qSpec.codes.size

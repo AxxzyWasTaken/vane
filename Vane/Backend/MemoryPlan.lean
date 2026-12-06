@@ -1097,7 +1097,11 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
   let mut taskLutPayloads : Array (Option LutPayload) := Array.mkEmpty n
   for ti in [:n] do
     let lp? ← match prepTasks[ti]!.op with
-      | .neConv _ _ _ _ _ _ _ _ (.fp16 _) _ (.lut lspec) _ _ _ => some <$> buildLutTable lspec
+      | .neConv _ _ _ _ _ _ _ _ weight _ (.lut lspec) _ _ _ =>
+        if let .quant q := weight then
+          if !quantFormatSupportsLut q.format lspec then
+            throw s!"node '{prepTasks[ti]!.name}': fused LUT activation '{lspec.name}' is not supported with {q.format.name} weights"
+        some <$> buildLutTable lspec
       | .neAct (.act (.lut lspec)) _ _ => some <$> buildLutTable lspec
       | _ => pure none
     taskLutPayloads := taskLutPayloads.push lp?
@@ -1150,7 +1154,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
             | .quant _ => bias.isSome
             | .fp16 _ => hasEffBias && !scalarBiasMode
           let qp? := match weight with
-            | .quant q => some (quantChunkParamsFor q cs.cout bias.isSome)
+            | .quant q => some (quantChunkParamsFor q cs.cout bias.isSome lp?.isSome)
             | .fp16 _ => none
           let cp ← chooseConvTaskPlan g.target cs extraLut biasInKernel srcIsL2 resIsL2 liveRanges qp?
           pure (.neConv cp lp? biasInKernel)

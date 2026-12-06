@@ -779,11 +779,21 @@ theorem foldQuantBiasesExact_slice
     simp only [Fin.getElem_fin, Array.getElem_extract]
     rw [hScaleAtEq i (by omega)]
 
+private theorem expectedLutConfig_preScale {actOp : NeActOpDesc} {tbl : LutTable}
+    {preSc : UInt16} {sh? : Option UInt16}
+    (h : expectedLutConfig? actOp = some (tbl, preSc, sh?)) :
+    preSc = actOp.preScale := by
+  cases actOp <;>
+    simp only [expectedLutConfig?, expectedPwlLut?, Option.map_none, Option.map_some,
+      Option.some.injEq, Prod.mk.injEq, NeActOpDesc.preScale] at h ⊢
+  all_goals first | exact h.2.1.symm | cases h
+
 theorem neNorm_evalNeConvQuantTensor
     {inDims outDims : TensorDims} {kh kw pt pl : Nat}
-    {qWeights : QuantConvWeights} {bias? : Option (Array UInt16)} {relu : Bool}
+    {qWeights : QuantConvWeights} {bias? : Option (Array UInt16)} {act : ConvActDesc}
     {t : Tensor UInt16 inDims} {outT : Tensor UInt16 outDims}
-    (h : evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? relu t = some outT) :
+    (hActV : act.Valid)
+    (h : evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? act t = some outT) :
     TensorNormed outDims outT := by
   intro ch r col
   unfold evalNeConvQuantTensor at h
@@ -791,15 +801,13 @@ theorem neNorm_evalNeConvQuantTensor
   | pal wWidth pal codes =>
     simp only [Option.some.injEq] at h
     rw [← h]
-    cases relu with
-    | false => exact neNorm_q15ToFp16 _
-    | true => exact neNorm_neRelu _
+    exact neNorm_convActDesc hActV (neNorm_q15ToFp16 _)
   | int wKind codes storedScales scalePexp zeroPoints? forcedBiasShift? =>
     cases bias? with
     | none =>
       simp only [Option.some.injEq] at h
       rw [← h]
-      apply neNorm_evalNeConvQuantIntPixel
+      exact neNorm_convActDesc hActV (neNorm_evalNeConvQuantIntPixel ..)
     | some b =>
       dsimp only at h
       cases hf : Vane.Quant.foldQuantBiasesExact storedScales scalePexp b forcedBiasShift? with
@@ -807,22 +815,23 @@ theorem neNorm_evalNeConvQuantTensor
       | ok p =>
         simp only [hf, Option.some.injEq] at h
         rw [← h]
-        apply neNorm_evalNeConvQuantIntPixel
+        exact neNorm_convActDesc hActV (neNorm_evalNeConvQuantIntPixel ..)
 
 theorem validateDagNeConvQuant_sound
     {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
     {totalTasks taskId : Nat} {ws : Array DecodedWrite}
     {inDims outDims : TensorDims} {kh kw pt pl : Nat}
-    {qWeights : QuantConvWeights} {bias? : Option (Array UInt16)} {relu : Bool}
+    {qWeights : QuantConvWeights} {bias? : Option (Array UInt16)} {act : ConvActDesc}
     {srcReg dst : MemRegion} {stages : List L2Range}
     {st : ProgState} {t : Tensor UInt16 inDims}
     {outT : Tensor UInt16 outDims}
     (hOutPos : 0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w)
-    (hEvalQ : evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? relu t = some outT)
+    (hActV : act.Valid)
+    (hEvalQ : evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? act t = some outT)
     (hOuts : ∃ y, st.outputs = #[(out0, y)])
     (hSrcM : RegionMatches st srcReg inDims t)
     (hVal : validateDagNeConvQuant hwx info out0 totalTasks taskId ws inDims outDims kh kw pt pl
-      qWeights bias? relu srcReg = .ok (dst, stages)) :
+      qWeights bias? act srcReg = .ok (dst, stages)) :
     RegionValid dst outDims ∧
     ∃ st', Machine.stepNeConv hwx info totalTasks taskId ws st = .ok st' ∧
       (∃ y', st'.outputs = #[(out0, y')]) ∧
@@ -869,10 +878,53 @@ theorem validateDagNeConvQuant_sound
     simp only [Bool.false_eq_true, ↓reduceIte] at hDwCheck
     exact requireNone_ok_dag hDwCheck
   obtain ⟨kern, hKern, hVal17⟩ := except_bind_ok_dag hVal16
-  obtain ⟨_, hPostOk, hVal18⟩ := except_bind_ok_dag hVal17
-  have hPostOk := guardOk_ok_dag hPostOk
-  simp only [Bool.and_eq_true, beq_iff_eq] at hPostOk
-  rcases hPostOk with ⟨hReluEq, hLutNone⟩
+  obtain ⟨_, hActSup, hVal17b⟩ := except_bind_ok_dag hVal17
+  have hActSup := guardOk_ok_dag hActSup
+  obtain ⟨_, hActOk, hVal18⟩ := except_bind_ok_dag hVal17b
+  have hPostEq : ∀ u : UInt16, neConvPostOp kern.relu kern.lut? kern.neScale u = act.eval u := by
+    intro u
+    unfold checkDagNeConvAct at hActOk
+    cases act with
+    | none =>
+      have h := guardOk_ok_dag hActOk
+      simp only [Bool.and_eq_true, beq_iff_eq] at h
+      simp [neConvPostOp, ConvActDesc.eval, h.1.1, h.1.2]
+    | relu =>
+      have h := guardOk_ok_dag hActOk
+      simp only [Bool.and_eq_true, beq_iff_eq] at h
+      simp [neConvPostOp, ConvActDesc.eval, h.1.1, h.1.2]
+    | lut actOp =>
+      obtain ⟨⟨expTbl, expPreScale, expShift?⟩, hExpCfg, hLutCheck⟩ := except_bind_ok_dag hActOk
+      have hExpCfg := requireSome_ok_dag hExpCfg
+      have h := guardOk_ok_dag hLutCheck
+      simp only [Bool.and_eq_true, beq_iff_eq] at h
+      simp only [neConvPostOp, ConvActDesc.eval, h.1.2, h.2]
+      exact lutTable_eval_eq_opPostConv hActV.1 hExpCfg u
+  have hPostEqInt : qWeights.isPalette = false →
+      ∀ u : UInt16, neConvPostOp kern.relu kern.lut? fp16OneBits.toUInt16 u = act.eval u := by
+    intro hNotPal u
+    rw [hNotPal] at hActSup
+    unfold checkDagNeConvAct at hActOk
+    cases act with
+    | none =>
+      have h := guardOk_ok_dag hActOk
+      simp only [Bool.and_eq_true, beq_iff_eq] at h
+      simp [neConvPostOp, ConvActDesc.eval, h.1.1, h.1.2]
+    | relu =>
+      have h := guardOk_ok_dag hActOk
+      simp only [Bool.and_eq_true, beq_iff_eq] at h
+      simp [neConvPostOp, ConvActDesc.eval, h.1.1, h.1.2]
+    | lut actOp =>
+      obtain ⟨⟨expTbl, expPreScale, expShift?⟩, hExpCfg, hLutCheck⟩ := except_bind_ok_dag hActOk
+      have hExpCfg := requireSome_ok_dag hExpCfg
+      have h := guardOk_ok_dag hLutCheck
+      simp only [Bool.and_eq_true, beq_iff_eq] at h
+      unfold ConvActDesc.quantSupported at hActSup
+      simp only [Bool.and_eq_true, Bool.false_or, beq_iff_eq] at hActSup
+      have hPre1 : expPreScale = fp16OneBits.toUInt16 :=
+        (expectedLutConfig_preScale hExpCfg).trans hActSup.2
+      simp only [neConvPostOp, ConvActDesc.eval, h.1.2, ← hPre1]
+      exact lutTable_eval_eq_opPostConv hActV.1 hExpCfg u
   obtain ⟨_, hQuantOk, hVal19⟩ := except_bind_ok_dag hVal18
   obtain ⟨src, hDecSrc, hVal20⟩ := except_bind_ok_dag hVal19
   obtain ⟨_, hSrcEq, hVal21⟩ := except_bind_ok_dag hVal20; have hSrcEq := guardOk_ok_dag hSrcEq
@@ -947,7 +999,7 @@ theorem validateDagNeConvQuant_sound
         unfold evalNeConvQuantTensor at hEvalQ
         simp only [hQW, Option.some.injEq] at hEvalQ
         have hPixelEq : ∀ (oc : Fin outDims.c) (oy : Fin outDims.h) (ox : Fin outDims.w),
-            some (neConvPostOp kern.relu none fp16OneBits.toUInt16
+            some (neConvPostOp kern.relu kern.lut? kern.neScale
               (evalNeConvPixel inDims.h inDims.w inDims.c kh kw 1 1 pt pl false
                 readBufIn
                 (fun o ci tp => kern.weights.getD ((o * inDims.c + ci) * (kh * kw) + tp) 0x0000)
@@ -957,44 +1009,32 @@ theorem validateDagNeConvQuant_sound
           intro oc oy ox
           rw [← hEvalQ]
           congr 1
-          simp only [neConvPostOp, hReluEq]
-          have hPix :
-              evalNeConvPixel inDims.h inDims.w inDims.c kh kw 1 1 pt pl false
-                readBufIn
-                (fun o ci tp => kern.weights.getD ((o * inDims.c + ci) * (kh * kw) + tp) 0x0000)
-                (fun o => kern.bias.getD o 0x0000)
-                oc.val oy.val ox.val =
-              evalNeConvPixel inDims.h inDims.w inDims.c kh kw 1 1 pt pl false
-                readIn
-                (fun o ci tp => pal.getD (codes.getD ((o * inDims.c + ci) * (kh * kw) + tp) 0).toNat 0x0000)
-                (fun o => match (generalizing := false) bias? with | none => 0x0000 | some b => b.getD o 0x0000)
-                oc.val oy.val ox.val := by
-            apply evalNeConvPixel_congr
-            · rw [hPalB]
-              cases bias? with
-              | none =>
-                rw [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]
-                split <;> rfl
-              | some b => rfl
-            · intro ci hci tp htp x
-              rw [hPalW]
-              unfold expectedPalWeights
-              have hIdxLt : (oc.val * inDims.c + ci) * (kh * kw) + tp < outDims.c * inDims.c * (kh * kw) := by
-                have h1 : oc.val * inDims.c + ci < outDims.c * inDims.c := by
-                  have h2 : (oc.val + 1) * inDims.c ≤ outDims.c * inDims.c := Nat.mul_le_mul_right _ oc.isLt
-                  rw [Nat.add_mul, Nat.one_mul] at h2; omega
-                have h3 : (oc.val * inDims.c + ci + 1) * (kh * kw) ≤ outDims.c * inDims.c * (kh * kw) :=
-                  Nat.mul_le_mul_right _ h1
-                rw [Nat.add_mul, Nat.one_mul] at h3; omega
-              simp only [Array.getD_eq_getD_getElem?, Array.getElem?_ofFn, hIdxLt, ↓reduceDIte, Option.getD_some]
-            · intro _ _; exact Iff.rfl
-            · intro _ _; exact Iff.rfl
-            · intro ci hci y hy x hx; exact hReadEq ci hci y hy x hx
-          rw [hPix]
-          cases relu <;> rfl
+          rw [hPostEq]
+          apply congrArg act.eval
+          apply evalNeConvPixel_congr
+          · rw [hPalB]
+            cases bias? with
+            | none =>
+              rw [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]
+              split <;> rfl
+            | some b => rfl
+          · intro ci hci tp htp x
+            rw [hPalW]
+            unfold expectedPalWeights
+            have hIdxLt : (oc.val * inDims.c + ci) * (kh * kw) + tp < outDims.c * inDims.c * (kh * kw) := by
+              have h1 : oc.val * inDims.c + ci < outDims.c * inDims.c := by
+                have h2 : (oc.val + 1) * inDims.c ≤ outDims.c * inDims.c := Nat.mul_le_mul_right _ oc.isLt
+                rw [Nat.add_mul, Nat.one_mul] at h2; omega
+              have h3 : (oc.val * inDims.c + ci + 1) * (kh * kw) ≤ outDims.c * inDims.c * (kh * kw) :=
+                Nat.mul_le_mul_right _ h1
+              rw [Nat.add_mul, Nat.one_mul] at h3; omega
+            simp only [Array.getD_eq_getD_getElem?, Array.getElem?_ofFn, hIdxLt, ↓reduceDIte, Option.getD_some]
+          · intro _ _; exact Iff.rfl
+          · intro _ _; exact Iff.rfl
+          · intro ci hci y hy x hx; exact hReadEq ci hci y hy x hx
         obtain ⟨st', hWb, hOuts', hDstM, hOutPres, hFrame⟩ := writeBuf_step hOuts hDstV hNotIn hOutMatch outT
           (fun oc oy ox =>
-            some (neConvPostOp kern.relu none fp16OneBits.toUInt16
+            some (neConvPostOp kern.relu kern.lut? kern.neScale
               (evalNeConvPixel inDims.h inDims.w inDims.c kh kw 1 1 pt pl false
                 readBufIn
                 (fun o ci tp => kern.weights.getD ((o * inDims.c + ci) * (kh * kw) + tp) 0x0000)
@@ -1051,15 +1091,17 @@ theorem validateDagNeConvQuant_sound
             simp only [Array.getD_eq_getD_getElem?, Array.getElem?_replicate, oc.isLt, ↓reduceIte, Option.getD_some]
           | some zps => rfl
         have hPixelEq : ∀ (oc : Fin outDims.c) (oy : Fin outDims.h) (ox : Fin outDims.w),
-            some (evalNeConvQuantIntPixel inDims.h inDims.w inDims.c kh kw pt pl dkKind zeroPoints?.isSome bias?.isSome
-              dkPexp dkBiasShift kern.relu readBufIn
-              (fun o ci tp => dkCodes.getD ((o * inDims.c + ci) * (kh * kw) + tp) 0)
-              (fun o => dkZps.getD o 0)
-              (fun o => dkScales.getD o 0x3c00)
-              (fun o => kern.bias.getD o 0x0000)
-              oc.val oy.val ox.val) =
+            some (neConvPostOp kern.relu kern.lut? fp16OneBits.toUInt16
+              (evalNeConvQuantIntPixel inDims.h inDims.w inDims.c kh kw pt pl dkKind zeroPoints?.isSome bias?.isSome
+                dkPexp dkBiasShift false readBufIn
+                (fun o ci tp => dkCodes.getD ((o * inDims.c + ci) * (kh * kw) + tp) 0)
+                (fun o => dkZps.getD o 0)
+                (fun o => dkScales.getD o 0x3c00)
+                (fun o => kern.bias.getD o 0x0000)
+                oc.val oy.val ox.val)) =
             some (outT oc oy ox) := by
           intro oc oy ox
+          have hPostInt := hPostEqInt (by simp [hQW, QuantConvWeights.isPalette])
           unfold evalNeConvQuantTensor at hEvalQ
           simp only [hQW] at hEvalQ
           cases bias? with
@@ -1067,7 +1109,8 @@ theorem validateDagNeConvQuant_sound
             have hBSh0 : dkBiasShift = 0 := beq_iff_eq.mp (guardOk_ok_dag hQ3)
             cases hEvalQ
             congr 1
-            rw [hReluEq, hBSh0]
+            rw [hPostInt, hBSh0]
+            apply congrArg act.eval
             apply evalNeConvQuantIntPixel_congr
             · intro hc; cases hc
             · exact hScAt oc
@@ -1085,7 +1128,8 @@ theorem validateDagNeConvQuant_sound
             rw [hFold] at hEvalQ
             cases hEvalQ
             congr 1
-            rw [hReluEq, hBShEq]
+            rw [hPostInt, hBShEq]
+            apply congrArg act.eval
             apply evalNeConvQuantIntPixel_congr
             · intro _; rw [hBiasEq]
             · exact hScAt oc
@@ -1096,13 +1140,14 @@ theorem validateDagNeConvQuant_sound
               rw [hReadEq ci hci _ hyLt _ hxLt, hZpAt oc]; rfl
         obtain ⟨st', hWb, hOuts', hDstM, hOutPres, hFrame⟩ := writeBuf_step hOuts hDstV hNotIn hOutMatch outT
           (fun oc oy ox =>
-            some (evalNeConvQuantIntPixel inDims.h inDims.w inDims.c kh kw pt pl dkKind zeroPoints?.isSome bias?.isSome
-              dkPexp dkBiasShift kern.relu readBufIn
-              (fun o ci tp => dkCodes.getD ((o * inDims.c + ci) * (kh * kw) + tp) 0)
-              (fun o => dkZps.getD o 0)
-              (fun o => dkScales.getD o 0x3c00)
-              (fun o => kern.bias.getD o 0x0000)
-              oc oy ox))
+            some (neConvPostOp kern.relu kern.lut? fp16OneBits.toUInt16
+              (evalNeConvQuantIntPixel inDims.h inDims.w inDims.c kh kw pt pl dkKind zeroPoints?.isSome bias?.isSome
+                dkPexp dkBiasShift false readBufIn
+                (fun o ci tp => dkCodes.getD ((o * inDims.c + ci) * (kh * kw) + tp) 0)
+                (fun o => dkZps.getD o 0)
+                (fun o => dkScales.getD o 0x3c00)
+                (fun o => kern.bias.getD o 0x0000)
+                oc oy ox)))
           hPixelEq
         refine ⟨hDstV, { st' with l2 := poisonRanges st'.l2 stages' }, ?_, hOuts',
           regionMatches_poisonL2 hDstV hDstM hDstStageDisj, hOutPres, ?_⟩

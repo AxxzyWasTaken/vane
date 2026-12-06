@@ -1,8 +1,8 @@
 module
 
 public import Vane.Float16
-public import Vane.Register
 public import Vane.Tiling
+public import Vane.Lut
 
 @[expose] public section
 
@@ -13,6 +13,7 @@ open Vane.Float16
 open Vane.TaskStream
 open Vane.Register
 open Vane.Tiling
+open Vane.Lut
 
 /-- Packed chunk slot metadata in `__KERN_0`. -/
 structure KernelChunkSlot where
@@ -94,6 +95,19 @@ def tableBytes (f : QuantFormat) : Nat :=
 
 end QuantFormat
 
+/-- Return `true` iff native quantized/palettized weight format `fmt` supports fusing
+    the 128-byte NE LUT `lspec` on-chip:
+    - Palette (`pal1`/`pal2`/`pal4`/`pal6`/`pal8`): any unshifted LUT (`inputShiftBits == none`),
+      including pre-scaled ops such as `exp` and `scaled_tanh`.
+    - Scaled integer (`int8`/`uint8`/`int4`/`uint4`): any unscaled, unshifted LUT
+      (`preScaleBits == 0x3c00 && inputShiftBits == none`). -/
+def quantFormatSupportsLut (fmt : QuantFormat) (lspec : LutSpec) : Bool :=
+  match buildLutTable lspec with
+  | .error _ => false
+  | .ok lp =>
+    lp.inputShiftBits.isNone &&
+    (fmt.isPalette || lp.preScaleBits == f16PosOne)
+
 /-- Static quantized or palettized weight specification for `conv1x1`, `linear`, or dense `conv3x3`. -/
 structure QuantWeightSpec where
   format : QuantFormat
@@ -121,9 +135,11 @@ structure QuantChunkParams where
   perLaneScale : Bool
   biasInKernel : Bool
   hasZeroPoint : Bool
+  hasLut : Bool := false
   deriving Repr, BEq, Inhabited
 
-/-- Result of packing quantized weights, optional scales/bias/zero-points, and decode/palette tables into `__KERN_0`. -/
+/-- Result of packing quantized weights, optional scales/bias/zero-points, decode/palette tables,
+    and optional fused 128-byte LUT into `__KERN_0`. -/
 structure PackedQuantKernel where
   bytes : ByteArray
   slots : Array KernelChunkSlot
@@ -134,6 +150,7 @@ structure PackedQuantKernel where
   tensorScaleFp16 : UInt16
   scalePexp : Nat
   biasShift : Nat
+  lutPayload : Option LutPayload := none
   deriving BEq
 
 /-- Canonical 16-byte signed 4-bit two's-complement decode table for `int4`. -/
@@ -481,7 +498,8 @@ def validateQuantWeightSpec (q : QuantWeightSpec) (cout cin taps : Nat) : Except
   pure ()
 
 /-- Compute `QuantChunkParams` for a quantized conv slice with output channel count `coutSlice`. -/
-def quantChunkParamsFor (q : QuantWeightSpec) (coutSlice : Nat) (hasBias : Bool) : QuantChunkParams :=
+def quantChunkParamsFor (q : QuantWeightSpec) (coutSlice : Nat) (hasBias : Bool)
+    (hasLut : Bool := false) : QuantChunkParams :=
   let nScales := if !q.storedScales.isEmpty then q.storedScales.size else q.scales.size
   {
     wKind := q.format.wKind
@@ -489,6 +507,7 @@ def quantChunkParamsFor (q : QuantWeightSpec) (coutSlice : Nat) (hasBias : Bool)
     perLaneScale := q.format.isInteger && nScales > 1 && coutSlice > 1
     biasInKernel := hasBias
     hasZeroPoint := q.zeroPoints.isSome
+    hasLut := hasLut
   }
 
 /-- Slice a `QuantWeightSpec` along output channels `[c0, c0 + dc)` for wide-`Cout` output splitting. -/
@@ -540,7 +559,7 @@ def checkConvQuantChunks64K
     let blocks := groupOutputBlocksConv sh t g
     if !blocks.isEmpty then
       let chunkBytes := expectedQuantChunkSize qp.wKind qp.wWidth cinW taps
-        qp.perLaneScale qp.biasInKernel qp.hasZeroPoint blocks
+        qp.perLaneScale qp.biasInKernel qp.hasZeroPoint blocks qp.hasLut
       if chunkBytes > maxKernelChunkBytes then
         throw s!"illegal quantized tiling: group {g} chunk {chunkBytes}B exceeds {maxKernelChunkBytes}B (64 KiB)"
   pure ()
@@ -708,7 +727,8 @@ def encodeQuantBlock
   let packedCodes := packBitsLSB wWidth codeArr
   scaleBytes ++ biasBytes ++ zpBytes ++ packedCodes
 
-/-- Build a single 64-byte-aligned quantized kernel chunk for one active NE group's blocks. -/
+/-- Build a single 64-byte-aligned quantized kernel chunk for one active NE group's blocks,
+    optionally prepending the 128-byte fused LUT table before the decode/palette table and blocks. -/
 def packQuantChunk
     (format : QuantFormat)
     (palette : Array UInt16)
@@ -718,27 +738,42 @@ def packQuantChunk
     (foldedBiases : Array UInt16)
     (zeroPoints : Option (Array UInt8))
     (perLaneScale biasInKernel hasZeroPoint : Bool)
-    (blocks : Array (Nat × Nat)) : ByteArray :=
+    (blocks : Array (Nat × Nat))
+    (lutBytes? : Option ByteArray := none) : ByteArray :=
+  let init := match lutBytes? with
+    | some lb => lb ++ encodeQuantTable format palette
+    | none => encodeQuantTable format palette
   let raw := blocks.foldl
     (fun acc (o0, n) =>
       acc ++ encodeQuantBlock format.wWidth codes cout cin taps
         storedScales foldedBiases zeroPoints perLaneScale biasInKernel hasZeroPoint o0 n)
-    (encodeQuantTable format palette)
+    init
   padToAlign raw 64
 
-/-- Pack quantized/palettized weights and optional fp16 bias into `__KERN_0` chunk slots
-    for dense `conv1x1`, `linear`, or stride-1 dense `conv3x3`. -/
+/-- Pack quantized/palettized weights, optional fp16 bias, and optional fused 128-byte LUT into
+    `__KERN_0` chunk slots for dense `conv1x1`, `linear`, or stride-1 dense `conv3x3`. -/
 def packQuantKernel
     (target : Target)
     (sh : ConvSpec)
     (tiling : Tiling)
     (q : QuantWeightSpec)
-    (bias : Option ByteArray) : Except String PackedQuantKernel := do
+    (bias : Option ByteArray)
+    (lutPayload? : Option LutPayload := none) : Except String PackedQuantKernel := do
   validateConvShape sh
   if sh.effMode != .dense || sh.stride != 1 then
     throw s!"packQuantKernel: quantized weights require dense stride-1 convolution (got mode={sh.mode.name}, stride={sh.stride})"
   let taps := sh.taps
   validateQuantWeightSpec q sh.cout sh.cin taps
+
+  if let some lp := lutPayload? then
+    if lp.bytes.size != lutTableBytes then
+      throw s!"packQuantKernel: fused LUT table byte size {lp.bytes.size} != expected {lutTableBytes}"
+    if lp.inputShiftBits.isSome then
+      throw s!"packQuantKernel: shifted fused LUT is not supported with {q.format.name} weights"
+    if q.format.isInteger && lp.preScaleBits != f16PosOne then
+      throw s!"packQuantKernel: pre-scaled fused LUT (neScale={toHex lp.preScaleBits.toNat}) is not supported with {q.format.name} weights"
+    if q.format.isPalette && (!f16IsFinite lp.preScaleBits || lp.preScaleBits == 0x8000) then
+      throw s!"packQuantKernel: palette fused LUT pre-scale ({toHex lp.preScaleBits.toNat}) must be finite normalized fp16"
 
   if let some b := bias then
     let expectedBiasBytes := 2 * sh.cout
@@ -755,6 +790,7 @@ def packQuantKernel
     perLaneScale := perLaneScale
     biasInKernel := biasInKernel
     hasZeroPoint := hasZeroPoint
+    hasLut := lutPayload?.isSome
   }
   validateConvSafetyQuant target sh tiling qp
 
@@ -783,7 +819,10 @@ def packQuantKernel
         let tScale : UInt16 := if perLaneScale then 0 else stored[0]!
         pure (pexp, tScale, stored)
     else
-      pure (0, f16PosOne, #[])
+      let palScale : UInt16 := match lutPayload? with
+        | some lp => lp.preScaleBits
+        | none => f16PosOne
+      pure (0, palScale, #[])
 
   -- Compute bias shift & folded kernel biases via exact zero-`Float` rational folding
   let (biasShift, foldedBiases) ← match bias with
@@ -805,6 +844,7 @@ def packQuantKernel
   if rep == 0 || groups * rep > 16 then
     throw s!"invalid chunk replication geometry: groups={groups}, rep={rep}"
 
+  let lutBytes? := lutPayload?.map (·.bytes)
   let mut slotChunks : Array (Nat × ByteArray) := Array.mkEmpty 16
   let mut totalKernelBytes : Nat := 0
 
@@ -812,7 +852,7 @@ def packQuantKernel
     let blocks := groupOutputBlocksConv sh tiling g
     if !blocks.isEmpty then
       let chunk := packQuantChunk q.format q.palette q.codes sh.cout sh.cin taps
-        storedScales foldedBiases q.zeroPoints perLaneScale biasInKernel hasZeroPoint blocks
+        storedScales foldedBiases q.zeroPoints perLaneScale biasInKernel hasZeroPoint blocks lutBytes?
       if chunk.size > maxKernelChunkBytes then
         throw s!"quantized {sh.kernelSize}x{sh.kernelSize} group {g} chunk size {chunk.size}B exceeds maximum {maxKernelChunkBytes}B (64 KiB)"
       if target.profile.replicateKernelChunkSlots then
@@ -849,6 +889,7 @@ def packQuantKernel
     tensorScaleFp16 := tensorScaleFp16
     scalePexp := scalePexp
     biasShift := biasShift
+    lutPayload := lutPayload?
   }
 
 end Vane.Quant

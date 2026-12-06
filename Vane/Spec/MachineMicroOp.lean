@@ -466,14 +466,15 @@ def evalNeConvKernelPixel (hin win cinW kh kw sy sx pt pl : Nat) (isDw : Bool)
       (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox)
   | some (.pal _ _ _) =>
     let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
-    neConvPostOp kern.relu none fp16OneBits.toUInt16
+    neConvPostOp kern.relu kern.lut? kern.neScale
       (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox)
   | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
     let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cinW + ci) * taps + tp) 0
     let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
     let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
-    evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
-      scalePexp biasShift kern.relu readIn codeAt zpAt scaleAt biasAt oc oy ox
+    neConvPostOp kern.relu kern.lut? fp16OneBits.toUInt16
+      (evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
+        scalePexp biasShift false readIn codeAt zpAt scaleAt biasAt oc oy ox)
 
 /-- Concrete 4-micro-op transition semantics matching `Machine.stepTask` and the
     4-phase hardware execution model (`s1`, `s2`, `c`, `r`). -/

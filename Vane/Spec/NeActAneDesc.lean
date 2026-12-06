@@ -72,6 +72,11 @@ def NeActOpDesc.inputShift? : NeActOpDesc → Option UInt16
   | .generalLut _ _ shift? => shift?
   | _ => none
 
+/-- Pre-LUT `neScale` (`0x4910[15:0]`) fp16 word (`0x3c00` for PWL ops; `preScale` for `.generalLut`). -/
+def NeActOpDesc.preScale : NeActOpDesc → UInt16
+  | .generalLut _ preScale _ => preScale
+  | _ => 0x3c00
+
 /-- Pure fp16 semantics of each standalone NE activation operation (`fromConv := false`):
     independent closed-form `neNorm`/`f16Ord` formulas for the 10 PWL ops, and bit-exact
     evaluation via `LutTable.eval` against Vane's compiled 128-byte ANE LUT table

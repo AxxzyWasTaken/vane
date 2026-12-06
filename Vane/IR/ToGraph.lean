@@ -271,8 +271,12 @@ def coreGraphToGraphSpec
             throw s!"{ctx}: quantized weight must be 4D, got {qTy.shape.toList}"
           let cout := qTy.shape[0]!
           let cinW := qTy.shape[1]!
+          let actOk := act == .none || act == .relu ||
+            match act with
+            | .lut ls => quantFormatSupportsLut qSpec.format ls
+            | _ => false
           if groups == 1 && sh == 1 && sw == 1 && ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) &&
-             (act == .none || act == .relu) then
+             actOk then
             validateQuantWeightSpec qSpec cout cinW (kh * kw)
             weightCount := weightCount + 1
             weightBytes := weightBytes + qSpec.codes.size

@@ -1,7 +1,6 @@
 module
 
 public import Vane.Quant
-public import Vane.Lut
 import Vane.View
 
 public section
@@ -1137,12 +1136,15 @@ def lowerConvTaskQuant
     ("hasZP", if packed.hasZeroPoint then 1 else 0),
     ("h17Flag", if target == .h17 && !packed.hasZeroPoint then 1 else 0)
   ]
+  let hasLut := packed.lutPayload.isSome
+  if hasLut && relu then
+    throw "lowerConvTaskQuant: cannot enable both relu and fused LUT activation"
   let wNeOp ← encodeWord neOpQuantLayout #[
     ("biasInKernel", if packed.biasInKernel then 1 else 0),
     ("unscaled", if packed.format.isPalette then neOpUnscaledBits else 0),
     ("perLaneScale", if packed.perLaneScale then 1 else 0),
-    ("relu", if relu then 1 else 0),
-    ("lut", 0),
+    ("relu", if relu && !hasLut then 1 else 0),
+    ("lut", if hasLut then 1 else 0),
     ("base20", 1)
   ]
   let wNeScale ← encodeWord neScaleExtLayout #[
@@ -1259,15 +1261,23 @@ def compileConvQuant
     | .none => pure (if relu then ConvActivation.relu else ConvActivation.none)
     | .relu => pure ConvActivation.relu
     | .lut spec =>
-      throw s!"compileConvQuant: fused LUT activation '{spec.name}' is not supported with quantized weights (use a separate lut graph node)"
+      if relu then
+        throw s!"compileConvQuant: cannot pass both relu=true and fused LUT activation '{spec.name}'"
+      if !quantFormatSupportsLut quant.format spec then
+        throw s!"compileConvQuant: fused LUT activation '{spec.name}' is not supported with {quant.format.name} weights"
+      pure (ConvActivation.lut spec)
+
+  let lutPayload? ← match effectiveAct with
+    | .lut spec => some <$> buildLutTable spec
+    | _ => pure none
 
   validateQuantWeightSpec quant shape.cout shape.cin shape.taps
-  let qp := quantChunkParamsFor quant shape.cout bias.isSome
+  let qp := quantChunkParamsFor quant shape.cout bias.isSome lutPayload?.isSome
   let tiling ← match tilingOverride with
     | some t => validateConvTilingQuant target shape t qp; pure t
     | none => chooseConvTilingQuant target shape qp
 
-  let packed ← packQuantKernel target shape tiling quant bias
+  let packed ← packQuantKernel target shape tiling quant bias lutPayload?
   let taskDesc ← lowerConvTaskQuant target shape tiling packed effectiveAct.isRelu
 
   let inSurf ← makeFp16Surface target "x" "input_x" .input shape.cin shape.h shape.w
@@ -1296,7 +1306,7 @@ def compileConvQuant
     hasBias := bias.isSome
     relu := effectiveAct.isRelu
     activation := effectiveAct
-    lutBytes := none
+    lutBytes := lutPayload?.map (fun lp => lp.bytes)
     direct := isDirectConv target shape tiling
     l2UseBytes := l2UseBytesConv target shape tiling
     kernelBytes := packed.bytes.size
@@ -1308,12 +1318,13 @@ def compileConvQuant
 /-- Choose contiguous output-channel slice widths partitioning `cout` for quantized `conv1x1` / `linear`. -/
 def chooseConv1x1OutputSlicesQuant
     (target : Target) (h w cin cout : Nat)
-    (quant : QuantWeightSpec) (hasBias : Bool := false) : Except String (Array Nat) := do
+    (quant : QuantWeightSpec) (hasBias : Bool := false)
+    (hasLut : Bool := false) : Except String (Array Nat) := do
   let fullSpec : ConvSpec := { kernelSize := 1, mode := .dense, h := h, w := w, cin := cin, cout := cout }
   validateConvShape fullSpec
   let canFit := fun (dc : Nat) =>
     let sh : ConvSpec := { kernelSize := 1, mode := .dense, h := h, w := w, cin := cin, cout := dc }
-    let qp := quantChunkParamsFor quant dc hasBias
+    let qp := quantChunkParamsFor quant dc hasBias hasLut
     (chooseConvTilingQuant target sh qp).isOk
 
   if canFit cout then
@@ -1422,12 +1433,15 @@ private def lowerConv1x1SliceTaskQuant
     ("hasZP", if packed.hasZeroPoint then 1 else 0),
     ("h17Flag", if target == .h17 && !packed.hasZeroPoint then 1 else 0)
   ]
+  let hasLut := packed.lutPayload.isSome
+  if hasLut && relu then
+    throw "lowerConv1x1SliceTaskQuant: cannot enable both relu and fused LUT activation"
   let wNeOp ← encodeWord neOpQuantLayout #[
     ("biasInKernel", if packed.biasInKernel then 1 else 0),
     ("unscaled", if packed.format.isPalette then neOpUnscaledBits else 0),
     ("perLaneScale", if packed.perLaneScale then 1 else 0),
-    ("relu", if relu then 1 else 0),
-    ("lut", 0),
+    ("relu", if relu && !hasLut then 1 else 0),
+    ("lut", if hasLut then 1 else 0),
     ("base20", 1)
   ]
   let wNeScale ← encodeWord neScaleExtLayout #[
@@ -1564,23 +1578,31 @@ def compileConv1x1Quant
     | .none => pure (if relu then ConvActivation.relu else ConvActivation.none)
     | .relu => pure ConvActivation.relu
     | .lut spec =>
-      throw s!"compileConv1x1Quant: fused LUT activation '{spec.name}' is not supported with quantized weights"
+      if relu then
+        throw s!"compileConv1x1Quant: cannot pass both relu=true and fused LUT activation '{spec.name}'"
+      if !quantFormatSupportsLut quant.format spec then
+        throw s!"compileConv1x1Quant: fused LUT activation '{spec.name}' is not supported with {quant.format.name} weights"
+      pure (ConvActivation.lut spec)
+
+  let lutPayload? ← match effectiveAct with
+    | .lut spec => some <$> buildLutTable spec
+    | _ => pure none
 
   if tilingOverride.isSome then
     let c ← compileConvQuant target fullSpec quant bias relu tilingOverride effectiveAct
     return {
       target := c.target, shape := shape, slices := #[shape.cout], tilings := #[c.tiling],
-      hasBias := c.hasBias, relu := c.relu, activation := c.activation, lutBytes := none,
+      hasBias := c.hasBias, relu := c.relu, activation := c.activation, lutBytes := c.lutBytes,
       direct := c.direct, l2UseBytes := c.l2UseBytes, kernelBytes := c.kernelBytes,
       hwx := c.hwx, info := c.info, sections := c.sections
     }
 
-  let slices ← chooseConv1x1OutputSlicesQuant target shape.h shape.w shape.cin shape.cout quant bias.isSome
+  let slices ← chooseConv1x1OutputSlicesQuant target shape.h shape.w shape.cin shape.cout quant bias.isSome lutPayload?.isSome
   if slices.size == 1 then
     let c ← compileConvQuant target fullSpec quant bias relu none effectiveAct
     return {
       target := c.target, shape := shape, slices := slices, tilings := #[c.tiling],
-      hasBias := c.hasBias, relu := c.relu, activation := c.activation, lutBytes := none,
+      hasBias := c.hasBias, relu := c.relu, activation := c.activation, lutBytes := c.lutBytes,
       direct := c.direct, l2UseBytes := c.l2UseBytes, kernelBytes := c.kernelBytes,
       hwx := c.hwx, info := c.info, sections := c.sections
     }
@@ -1610,9 +1632,9 @@ def compileConv1x1Quant
     }
     let qSlice ← sliceQuantWeightSpec quant c0 dc shape.cin 1
     let bSlice? := bias.map (fun b => b.extract (2 * c0) (2 * (c0 + dc)))
-    let qp_i := quantChunkParamsFor qSlice dc bias.isSome
+    let qp_i := quantChunkParamsFor qSlice dc bias.isSome lutPayload?.isSome
     let t_i ← chooseConvTilingQuant target sh_i qp_i
-    let packed_i ← packQuantKernel target sh_i t_i qSlice bSlice?
+    let packed_i ← packQuantKernel target sh_i t_i qSlice bSlice? lutPayload?
 
     let kernOff := alignUp totalKernBytes dmaLineBytes
     totalKernBytes := kernOff + packed_i.bytes.size
@@ -1663,7 +1685,7 @@ def compileConv1x1Quant
     hasBias := bias.isSome
     relu := effectiveAct.isRelu
     activation := effectiveAct
-    lutBytes := none
+    lutBytes := lutPayload?.map (fun lp => lp.bytes)
     direct := allDirect
     l2UseBytes := peakL2
     kernelBytes := kernBuf.size

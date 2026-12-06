@@ -1226,7 +1226,7 @@ def evalCoreDeqVal (fmt : QuantFormat) (qVal : TensorVal CoreQuantScalar)
 
 /-- Pure zero-`Float` tensor evaluator for `CoreOp.conv` with a `CoreOp.dequantize`-produced
     quantized/palettized weight tensor `w : TensorVal CoreQuantScalar`. -/
-def evalCoreConvQuantOutTensor? (kh kw pt pl : Nat) (relu : Bool)
+def evalCoreConvQuantOutTensor? (kh kw pt pl : Nat) (act : ConvActDesc)
     (inD outD : TensorDims) (tx : Tensor UInt16 inD) (w : TensorVal CoreQuantScalar)
     (bWords? : Option (Array UInt16)) : Option (Tensor UInt16 outD) :=
   let bFiniteOk : Bool := match bWords? with | none => true | some bs => bs.all f16IsFinite
@@ -1244,7 +1244,7 @@ def evalCoreConvQuantOutTensor? (kh kw pt pl : Nat) (relu : Bool)
               | .deqPal ww _ v => ww == wWidth && f16IsFinite v
               | _ => false
             else true
-        if !palOk then none
+        if !palOk || !act.quantSupported true then none
         else
           let readIn (ch y x : Nat) : UInt16 :=
             if hc : ch < inD.c ∧ y < inD.h ∧ x < inD.w then
@@ -1258,9 +1258,8 @@ def evalCoreConvQuantOutTensor? (kh kw pt pl : Nat) (relu : Bool)
           let biasAt (oc : Nat) : UInt16 :=
             match bWords? with | none => 0x0000 | some bs => bs.getD oc 0x0000
           some fun ch r col =>
-            let u := evalNeConvPixel inD.h inD.w inD.c kh kw 1 1 pt pl false
-              readIn weightAt biasAt ch.val r.val col.val
-            if relu then neRelu u else u
+            act.eval (evalNeConvPixel inD.h inD.w inD.c kh kw 1 1 pt pl false
+              readIn weightAt biasAt ch.val r.val col.val)
       | .deqInt wKind _ zp0? _ scalePexp forcedBiasShift? =>
         let hasZP := zp0?.isSome
         let inner := inD.c * taps
@@ -1284,7 +1283,7 @@ def evalCoreConvQuantOutTensor? (kh kw pt pl : Nat) (relu : Bool)
                   else true
               | _ => false
             else false
-        if !metaOk then none
+        if !metaOk || !act.quantSupported false then none
         else
           let codes : Array UInt8 := Array.ofFn (n := outD.c * inD.c * taps) fun i =>
             if hi : i.val < nW then
@@ -1304,7 +1303,7 @@ def evalCoreConvQuantOutTensor? (kh kw pt pl : Nat) (relu : Bool)
                 else 0)
             else none
           let qW : QuantConvWeights := .int wKind codes scales scalePexp zps? forcedBiasShift?
-          evalNeConvQuantTensor inD outD kh kw pt pl qW bWords? relu tx
+          evalNeConvQuantTensor inD outD kh kw pt pl qW bWords? act tx
       | _ => none
     else none
 
@@ -1316,11 +1315,11 @@ def evalCoreConvQuantVal (kh kw sy sx : Nat) (pads : Array Nat) (groups : Nat)
     Option (List (TensorVal CoreQuantScalar)) :=
   if outTy.dtype != .fp16 || groups != 1 || sy != 1 || sx != 1 ||
      !((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) ||
-     !(act == .none || act == .relu) ||
      !convShapePairOk x.shape outTy.shape.toList kh kw 1 1 pads 1 then
     none
-  else match hIn : logicalToDims? x.shape, hOut : logicalToDims? outTy.shape.toList with
-    | some inD, some outD =>
+  else match hIn : logicalToDims? x.shape, hOut : logicalToDims? outTy.shape.toList,
+             extractConvAct? act with
+    | some inD, some outD, some actDesc =>
       match checkCoreConvGeom? inD outD kh kw 1 1 pads 1 with
       | some (pt, pl, false) =>
         let bShapeOk : Bool := match b? with | none => true | some b => b.shape == [outD.c]
@@ -1330,11 +1329,11 @@ def evalCoreConvQuantVal (kh kw sy sx : Nat) (pads : Array Nat) (groups : Nat)
               Array.ofFn (n := outD.c) fun i =>
                 if hi : i.val < shapeProd b.shape then b.data ⟨i.val, hi⟩ else 0x0000
           let tx := tensorValToTensorLogical inD x hIn
-          (evalCoreConvQuantOutTensor? kh kw pt pl (act == .relu) inD outD tx w bWords?).map
+          (evalCoreConvQuantOutTensor? kh kw pt pl actDesc inD outD tx w bWords?).map
             fun outT => [liftFp16Tensor (tensorToTensorValLogical outTy.shape.toList outD hOut outT)]
         else none
       | _ => none
-    | _, _ => none
+    | _, _, _ => none
 
 /-- Hardware-exact compute evaluator over `CoreQuantScalar` extending `coreFp16EvalCompute`
     with native quantized/palettized `CoreOp.const (.quant q)` → `CoreOp.dequantize fmt` → `CoreOp.conv`. -/
@@ -1390,7 +1389,7 @@ private theorem evalCoreConvQuantVal_len (kh kw sy sx : Nat) (pads : Array Nat) 
   · cases h
   · rename_i _
     split at h
-    · rename_i inD outD _ _
+    · rename_i inD outD actDesc _ _ _
       split at h
       · rename_i pt pl _
         cases b? <;> (
@@ -2016,11 +2015,11 @@ def extractCoreDagNode (allowLogical : Bool) (env : CoreShapeEnv) (cEnv : CoreCo
                               else none
                             | none => none
                   | none =>
-                    match lookupCoreQuant mat.qEnv wId with
-                    | some (true, wShape, qWeights) =>
+                    match lookupCoreQuant mat.qEnv wId, extractConvAct? act with
+                    | some (true, wShape, qWeights), some actDesc =>
                       if groups != 1 || sh != 1 || sw != 1 ||
                          !((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) ||
-                         !(act == .none || act == .relu) ||
+                         !actDesc.quantSupported qWeights.isPalette ||
                          !convShapePairOk inLog outLog kh kw 1 1 pads 1 ||
                          wShape != [outDims.c, inDims.c, kh, kw] then none
                       else match checkCoreConvGeom? inDims outDims kh kw 1 1 pads 1 with
@@ -2028,18 +2027,18 @@ def extractCoreDagNode (allowLogical : Bool) (env : CoreShapeEnv) (cEnv : CoreCo
                           let rX := resolveAlias aEnv xId
                           match bId? with
                           | none =>
-                            some ([.neConvQuant rX outId inDims outDims kh kw pt pl qWeights none (act == .relu)],
+                            some ([.neConvQuant rX outId inDims outDims kh kw pt pl qWeights none actDesc],
                               (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
                           | some bId =>
                             match lookupCoreConst cEnv bId with
                             | some (bShape, bWords) =>
                               if bShape == [outDims.c] && neConvQuantBiasOk qWeights outDims.c (some bWords) then
-                                some ([.neConvQuant rX outId inDims outDims kh kw pt pl qWeights (some bWords) (act == .relu)],
+                                some ([.neConvQuant rX outId inDims outDims kh kw pt pl qWeights (some bWords) actDesc],
                                   (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
                               else none
                             | none => none
                         | _ => none
-                    | _ => none
+                    | _, _ => none
             | .pool kind kh kw sh sw pad excl =>
               if outLog.length != 4 then none
               else match nd.inputs.toList with

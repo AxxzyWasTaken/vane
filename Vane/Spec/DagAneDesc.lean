@@ -247,6 +247,21 @@ def ConvActDesc.inputShift? : ConvActDesc → Option UInt16
   | .relu => Option.none
   | .lut op => op.inputShift?
 
+/-- Pre-LUT `neScale` fp16 word for a fused convolution activation (`0x3c00` unless `.lut (.generalLut ...)`). -/
+def ConvActDesc.preScale : ConvActDesc → UInt16
+  | .none => 0x3c00
+  | .relu => 0x3c00
+  | .lut op => op.preScale
+
+/-- Pure zero-`Float` hardware legality predicate for fusing `act` into a quantized/palettized NE conv:
+    - Palette (`isPal = true`): `.none`, `.relu`, or any unshifted LUT (`inputShift? = none`).
+    - Scaled integer (`isPal = false`): `.none`, `.relu`, or any unscaled & unshifted LUT
+      (`inputShift? = none ∧ preScale = 0x3c00`). -/
+def ConvActDesc.quantSupported (isPal : Bool) : ConvActDesc → Bool
+  | .none => true
+  | .relu => true
+  | .lut op => op.inputShift?.isNone && (isPal || op.preScale == 0x3c00)
+
 /-- Shift one fp16 bias word by `shiftBits`, returning `none` if the sum overflows fp16 finite
     range (matching `Vane.Conv.resolveConvBias` bit-for-bit). -/
 def shiftBiasWord? (shiftBits orig : UInt16) : Option UInt16 :=
@@ -325,6 +340,11 @@ inductive QuantConvWeights where
         (scalePexp : Nat) (zeroPoints? : Option (Array UInt8))
         (forcedBiasShift? : Option Nat)
   deriving Repr, BEq, DecidableEq
+
+/-- `true` iff `qWeights` is a palette weight descriptor (`pal1/2/4/6/8`). -/
+def QuantConvWeights.isPalette : QuantConvWeights → Bool
+  | .pal .. => true
+  | .int .. => false
 
 /-- Well-formedness of a `QuantConvWeights` descriptor against `(cout, cin, taps)`. -/
 def QuantConvWeights.Valid (cout cin taps : Nat) : QuantConvWeights → Prop
@@ -407,9 +427,10 @@ def neConvQuantBiasOk (qWeights : QuantConvWeights) (cout : Nat)
       (foldQuantBiasesExact storedScales scalePexp b forcedBiasShift?).isOk
 
 /-- Pure zero-`Float` tensor evaluator for `DagAneNode.neConvQuant` matching `Machine.stepNeConv`
-    bit-for-bit across all 9 formats (`int8`/`uint8`/`int4`/`uint4`/`pal1`/`pal2`/`pal4`/`pal6`/`pal8`). -/
+    bit-for-bit across all 9 formats (`int8`/`uint8`/`int4`/`uint4`/`pal1`/`pal2`/`pal4`/`pal6`/`pal8`)
+    and optional fused ReLU / 128-byte NE LUT post-op (`act`). -/
 def evalNeConvQuantTensor (inDims outDims : TensorDims) (kh kw pt pl : Nat)
-    (qWeights : QuantConvWeights) (bias? : Option (Array UInt16)) (relu : Bool)
+    (qWeights : QuantConvWeights) (bias? : Option (Array UInt16)) (act : ConvActDesc)
     (t : Tensor UInt16 inDims) : Option (Tensor UInt16 outDims) :=
   let cin := inDims.c
   let taps := kh * kw
@@ -427,9 +448,8 @@ def evalNeConvQuantTensor (inDims outDims : TensorDims) (kh kw pt pl : Nat)
       | none => 0x0000
       | some b => b.getD oc 0x0000
     some fun ch r col =>
-      let u := evalNeConvPixel inDims.h inDims.w cin kh kw 1 1 pt pl false
-        readIn weightAt biasAt ch.val r.val col.val
-      if relu then neRelu u else u
+      act.eval (evalNeConvPixel inDims.h inDims.w cin kh kw 1 1 pt pl false
+        readIn weightAt biasAt ch.val r.val col.val)
   | .int wKind codes storedScales scalePexp zeroPoints? forcedBiasShift? =>
     let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cin + ci) * taps + tp) 0
     let zpAt (oc : Nat) : UInt8 :=
@@ -441,16 +461,16 @@ def evalNeConvQuantTensor (inDims outDims : TensorDims) (kh kw pt pl : Nat)
     match bias? with
     | none =>
       some fun ch r col =>
-        evalNeConvQuantIntPixel inDims.h inDims.w cin kh kw pt pl wKind zeroPoints?.isSome false
-          scalePexp 0 relu readIn codeAt zpAt scaleAt (fun _ => 0x0000) ch.val r.val col.val
+        act.eval (evalNeConvQuantIntPixel inDims.h inDims.w cin kh kw pt pl wKind zeroPoints?.isSome false
+          scalePexp 0 false readIn codeAt zpAt scaleAt (fun _ => 0x0000) ch.val r.val col.val)
     | some b =>
       match foldQuantBiasesExact storedScales scalePexp b forcedBiasShift? with
       | .error _ => none
       | .ok (bShift, folded) =>
         let biasAt (oc : Nat) : UInt16 := folded.getD oc 0x0000
         some fun ch r col =>
-          evalNeConvQuantIntPixel inDims.h inDims.w cin kh kw pt pl wKind zeroPoints?.isSome true
-            scalePexp bShift relu readIn codeAt zpAt scaleAt biasAt ch.val r.val col.val
+          act.eval (evalNeConvQuantIntPixel inDims.h inDims.w cin kh kw pt pl wKind zeroPoints?.isSome true
+            scalePexp bShift false readIn codeAt zpAt scaleAt biasAt ch.val r.val col.val)
 
 /-- Spec-owned descriptor of one node in a multi-task PE + NE Act + NE Conv + Pool + C-View DAG. -/
 inductive DagAneNode where
@@ -470,7 +490,7 @@ inductive DagAneNode where
       (kh kw pt pl : Nat)
       (qWeights : QuantConvWeights)
       (bias? : Option (Array UInt16))
-      (relu : Bool)
+      (act : ConvActDesc)
   | pePool
       (inId outId : ValueId)
       (inDims outDims : TensorDims)
@@ -653,7 +673,7 @@ def DagAneNode.Valid (env : List (ValueId × TensorDims)) : DagAneNode → Prop
     (∀ b, bias? = some b → b.size = outDims.c) ∧
     act.Valid ∧
     (effectiveConvBias? outDims.c bias? act).isSome = true
-  | .neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? _ =>
+  | .neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
     0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w ∧
     lookupShape env outId = none ∧
     lookupShape env inId = some inDims ∧
@@ -661,7 +681,9 @@ def DagAneNode.Valid (env : List (ValueId × TensorDims)) : DagAneNode → Prop
     ((kh = 1 ∧ kw = 1) ∨ (kh = 3 ∧ kw = 3)) ∧
     pt < kh ∧ pl < kw ∧
     qWeights.Valid outDims.c inDims.c (kh * kw) ∧
-    neConvQuantBiasOk qWeights outDims.c bias? = true
+    neConvQuantBiasOk qWeights outDims.c bias? = true ∧
+    act.Valid ∧
+    act.quantSupported qWeights.isPalette = true
   | .pePool inId outId inDims outDims kh kw sy sx pt pl _ =>
     0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w ∧
     lookupShape env outId = none ∧
@@ -1126,11 +1148,10 @@ def extractDagNode (env : List (ValueId × TensorDims)) (nd : IRNode AneOp) :
         | .neConv kh kw sh sw pad mode cin cout (.quant q) bias? act _ _ _ =>
           match nd.inputs.toList with
           | [inId] =>
-            match lookupShape env inId with
-            | some inDims =>
+            match lookupShape env inId, extractConvAct? act with
+            | some inDims, some actDesc =>
               if mode == .dense && sh == 1 && sw == 1 &&
                  ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) &&
-                 (act == .none || act == .relu) &&
                  inDims.c == cin && outDims.c == cout && neConvBiasBytesOk bias? cout then
                 let cs : ConvSpec := {
                   kernelSize := max kh kw, mode := .dense, h := inDims.h, w := inDims.w,
@@ -1144,14 +1165,14 @@ def extractDagNode (env : List (ValueId × TensorDims)) (nd : IRNode AneOp) :
                   match extractQuantConvWeights? q cout cin (kh * kw) with
                   | some qWeights =>
                     let bWords? := bias?.map f16BytesToWords
-                    if neConvQuantBiasOk qWeights cout bWords? then
-                      some (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bWords? (act == .relu),
+                    if neConvQuantBiasOk qWeights cout bWords? && actDesc.quantSupported qWeights.isPalette then
+                      some (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bWords? actDesc,
                         (outId, outDims) :: env)
                     else none
                   | none => none
                 else none
               else none
-            | none => none
+            | _, _ => none
           | _ => none
         | .pe (.pool op kh kw sh sw pad excl) _ =>
           match nd.inputs.toList with
@@ -1605,11 +1626,11 @@ def evalDagNode (env : DagEnv) : DagAneNode → Option DagEnv
         some ((outId, ⟨outDims, outT⟩) :: env)
       else none
     | _, _ => none
-  | .neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
+  | .neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
     match lookupDagVal env inId with
     | some ⟨d, t⟩ =>
       if h : d = inDims then
-        match evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? relu (h ▸ t) with
+        match evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? act (h ▸ t) with
         | some outT => some ((outId, ⟨outDims, outT⟩) :: env)
         | none => none
       else none
@@ -2507,9 +2528,9 @@ theorem extractQuantConvWeights_valid {q : QuantWeightSpec} {cout cin taps : Nat
 
 /-- Total evaluation of `evalNeConvQuantTensor` whenever `neConvQuantBiasOk` holds. -/
 theorem evalNeConvQuantTensor_isSome {inDims outDims : TensorDims} {kh kw pt pl : Nat}
-    {qWeights : QuantConvWeights} {bias? : Option (Array UInt16)} {relu : Bool}
+    {qWeights : QuantConvWeights} {bias? : Option (Array UInt16)} {act : ConvActDesc}
     (hb : neConvQuantBiasOk qWeights outDims.c bias? = true) (t : Tensor UInt16 inDims) :
-    ∃ outT, evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? relu t = some outT := by
+    ∃ outT, evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? act t = some outT := by
   unfold evalNeConvQuantTensor
   cases qWeights with
   | pal wWidth palette codes => exact ⟨_, rfl⟩
@@ -2720,7 +2741,7 @@ private theorem extractDagNode_valid {env : List (ValueId × TensorDims)} {nd : 
             split at h
             · rename_i inId _
               split at h
-              · rename_i inDims hin
+              · rename_i inDims actDesc hin hact
                 split at h
                 · rename_i hPre
                   dsimp only at h
@@ -2731,17 +2752,19 @@ private theorem extractDagNode_valid {env : List (ValueId × TensorDims)} {nd : 
                     | some qWeights =>
                       simp only [hq] at h
                       split at h
-                      · rename_i hbOk
+                      · rename_i hbActOk
                         cases h
                         have hinPos := lookupShape_pos_of_all hall hin
-                        simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hPre hPad
-                        rcases hPre with ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, hK⟩, _⟩, hCin⟩, hCout⟩, _⟩
+                        simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hPre hPad hbActOk
+                        rcases hPre with ⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, hK⟩, hCin⟩, hCout⟩, _⟩
                         rcases hPad with ⟨⟨⟨⟨_, _⟩, _⟩, hPt⟩, hPl⟩
+                        rcases hbActOk with ⟨hbOk, hActSup⟩
                         have hqv := extractQuantConvWeights_valid hq
                         rw [← hCout, ← hCin] at hqv
                         rw [← hCout] at hbOk
                         refine ⟨⟨houtPos.1, houtPos.2.1, houtPos.2.2, hfreshNone, hin,
-                          hinPos.1, hinPos.2.1, hinPos.2.2, hK, hPt, hPl, hqv, hbOk⟩, rfl, ?_⟩
+                          hinPos.1, hinPos.2.1, hinPos.2.2, hK, hPt, hPl, hqv, hbOk,
+                          extractConvAct_valid_dag hact, hActSup⟩, rfl, ?_⟩
                         intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
                         · exact houtPos
                         · exact hall p hm'
@@ -3158,11 +3181,11 @@ theorem evalDagNode_valid {sEnv : List (ValueId × TensorDims)} {vEnv : DagEnv} 
           exact ⟨outT, rfl⟩
         · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl ⊢
           exact hm v d hl
-  | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
-    rcases hv with ⟨_, _, _, _, hin, _, _, _, _, _, _, _, hbOk⟩
+  | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
+    rcases hv with ⟨_, _, _, _, hin, _, _, _, _, _, _, _, hbOk, _, _⟩
     obtain ⟨t, ht⟩ := hm inId inDims hin
     obtain ⟨outT, hout⟩ := evalNeConvQuantTensor_isSome (inDims := inDims) (outDims := outDims)
-      (kh := kh) (kw := kw) (pt := pt) (pl := pl) (relu := relu) hbOk t
+      (kh := kh) (kw := kw) (pt := pt) (pl := pl) (act := act) hbOk t
     refine ⟨(outId, ⟨outDims, outT⟩) :: vEnv, ?_, ?_⟩
     · simp only [evalDagNode, ht, ↓reduceDIte, hout]
     · intro v d hl
@@ -3508,13 +3531,13 @@ theorem evalDagNode_eq_cons {vEnv vEnv' : DagEnv} {nd : DagAneNode}
     · split at h
       · split at h <;> cases h; exact ⟨_, rfl⟩
       · cases h
-  | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
+  | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
     simp only [evalDagNode] at h
     cases hlu : lookupDagVal vEnv inId <;> rw [hlu] at h
     · cases h
     · dsimp only at h
       split at h
-      · cases hev : evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? relu _ <;>
+      · cases hev : evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? act _ <;>
           rw [hev] at h
         · cases h
         · cases h; exact ⟨_, rfl⟩
