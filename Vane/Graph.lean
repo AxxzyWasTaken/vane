@@ -62,6 +62,9 @@ inductive NodeOp where
   | concat (axis : Nat)
   | reshape (outDims : TensorDims)
   | matmul (heads : Nat := 1) (transposeA : Bool := false) (transposeB : Bool := false) (scaleBits : UInt16 := f16PosOne)
+  | convTranspose2x2 (cin cout : Nat) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none)
+  | depthToSpace2x (cin : Nat) (crdMode : Bool := false)
+  | conv1x1P2 (cin cout : Nat) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none)
   deriving BEq
 
 instance : Inhabited NodeOp := ⟨.pe2 .add false⟩
@@ -157,8 +160,11 @@ private def validateGraphConvWeightData (ctx : String) (cs : ConvSpec)
     let q ← q.materializeExactScales
     pure (.quant q)
 
-/-- Translate a `GraphSpec` JSON/struct DAG into a typed `AneProgram` (`SSAGraph AneOp`). -/
-def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
+/-- Translate a `GraphSpec` JSON/struct DAG into a typed `AneProgram` (`SSAGraph AneOp`)
+    plus optional `P = 2` result DMA interleave descriptors for `convTranspose2x2` /
+    `depthToSpace2x` / `conv1x1P2` nodes. -/
+def graphSpecToAneWithP2 (spec : GraphSpec) :
+    Except String (AneProgram × Array (ValueId × Vane.Backend.MemoryPlan.ResP2Spec)) := do
   if spec.inputs.isEmpty || spec.inputs.size > 3 then
     throw s!"graph must have 1..3 inputs, got {spec.inputs.size}"
   if (spec.nodes.isEmpty && spec.outputs.size < 2) || spec.nodes.size > 256 then
@@ -169,6 +175,7 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
   let mut ssaInputs : Array (ValueId × String × TensorType) := Array.mkEmpty spec.inputs.size
   let mut inShorts : Array String := Array.mkEmpty spec.inputs.size
   let mut nextVid : ValueId := 0
+  let mut p2Nodes : Array (ValueId × Vane.Backend.MemoryPlan.ResP2Spec) := #[]
 
   for i in [:spec.inputs.size] do
     let inp := spec.inputs[i]!
@@ -533,6 +540,150 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
           nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := place }
           pure (ov, oDims)
 
+      | .convTranspose2x2 cin cout weights bias act =>
+        if nd.inputs.size != 1 then
+          throw s!"node '{nd.id}' (conv_transpose2x2) expects 1 input, got {nd.inputs.size}"
+        let (xVid, xDims) ← lookup nd.id nd.inputs[0]!
+        if xDims.c != cin then
+          throw s!"node '{nd.id}' (conv_transpose2x2): input channels {xDims.c} != cin={cin}"
+        let (wEven, wOdd, bEven?, bOdd?) ← splitConvTranspose2x2Weights cin cout weights bias
+        let cout2 := 2 * cout
+        let cs : ConvSpec := {
+          kernelSize := 1, mode := .dense, h := xDims.h, w := xDims.w,
+          cin := cin, cout := cout2, stride := 1, pad := .same
+        }
+        validateConvShape cs
+        let subSh : Shape4D := { n := 1, c := cout2, h := xDims.h, w := xDims.w }
+        let outSh : Shape4D := { n := 1, c := cout, h := 2 * xDims.h, w := 2 * xDims.w }
+        let vEven := nextVid; nextVid := nextVid + 1
+        let vOdd := nextVid; nextVid := nextVid + 1
+        let ov := nextVid; nextVid := nextVid + 1
+        aneNodes := aneNodes.push {
+          name := s!"{nd.id}_dy0"
+          op := .neConv 1 1 1 1 .same .dense cin cout2 (.fp16 wEven) bEven? act none (wgId * 2) "conv1x1_p2"
+          inputs := #[xVid]
+          outputs := #[(vEven, shape4DToTensorType subSh)]
+        }
+        nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := some .dram }
+        aneNodes := aneNodes.push {
+          name := s!"{nd.id}_dy1"
+          op := .neConv 1 1 1 1 .same .dense cin cout2 (.fp16 wOdd) bOdd? act none (wgId * 2 + 1) "conv1x1_p2"
+          inputs := #[xVid]
+          outputs := #[(vOdd, shape4DToTensorType subSh)]
+        }
+        nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := some .dram }
+        aneNodes := aneNodes.push {
+          name := s!"{nd.id}_p2join"
+          op := .dmaView { inShape := subSh, outShape := outSh, aliasable := false } "p2_interleave"
+          inputs := #[vEven, vOdd]
+          outputs := #[(ov, shape4DToTensorType outSh)]
+        }
+        nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := some .dram }
+        p2Nodes := p2Nodes.push (vEven, {
+          rowSkip := 2, rowPhase := 0,
+          fullOutC := cout, fullOutH := outSh.h, fullOutW := outSh.w,
+          parentOutVid? := some ov
+        })
+        p2Nodes := p2Nodes.push (vOdd, {
+          rowSkip := 2, rowPhase := 1,
+          fullOutC := cout, fullOutH := outSh.h, fullOutW := outSh.w,
+          parentOutVid? := some ov
+        })
+        pure (ov, { c := outSh.c, h := outSh.h, w := outSh.w })
+
+      | .depthToSpace2x cin crdMode =>
+        if nd.inputs.size != 1 then
+          throw s!"node '{nd.id}' (depth_to_space2x) expects 1 input, got {nd.inputs.size}"
+        let (xVid, xDims) ← lookup nd.id nd.inputs[0]!
+        if xDims.c != cin then
+          throw s!"node '{nd.id}' (depth_to_space2x): input channels {xDims.c} != cin={cin}"
+        if cin < 4 || cin % 4 != 0 then
+          throw s!"node '{nd.id}' (depth_to_space2x): cin={cin} must be a positive multiple of 4"
+        let cout := cin / 4
+        let (wEven, wOdd) ← buildDepthToSpace2xWeights cout crdMode
+        let cout2 := 2 * cout
+        let cs : ConvSpec := {
+          kernelSize := 1, mode := .dense, h := xDims.h, w := xDims.w,
+          cin := cin, cout := cout2, stride := 1, pad := .same
+        }
+        validateConvShape cs
+        let subSh : Shape4D := { n := 1, c := cout2, h := xDims.h, w := xDims.w }
+        let outSh : Shape4D := { n := 1, c := cout, h := 2 * xDims.h, w := 2 * xDims.w }
+        let vEven := nextVid; nextVid := nextVid + 1
+        let vOdd := nextVid; nextVid := nextVid + 1
+        let ov := nextVid; nextVid := nextVid + 1
+        aneNodes := aneNodes.push {
+          name := s!"{nd.id}_dy0"
+          op := .neConv 1 1 1 1 .same .dense cin cout2 (.fp16 wEven) none .none none (wgId * 2) "conv1x1_p2"
+          inputs := #[xVid]
+          outputs := #[(vEven, shape4DToTensorType subSh)]
+        }
+        nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := some .dram }
+        aneNodes := aneNodes.push {
+          name := s!"{nd.id}_dy1"
+          op := .neConv 1 1 1 1 .same .dense cin cout2 (.fp16 wOdd) none .none none (wgId * 2 + 1) "conv1x1_p2"
+          inputs := #[xVid]
+          outputs := #[(vOdd, shape4DToTensorType subSh)]
+        }
+        nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := some .dram }
+        aneNodes := aneNodes.push {
+          name := s!"{nd.id}_p2join"
+          op := .dmaView { inShape := subSh, outShape := outSh, aliasable := false } "p2_interleave"
+          inputs := #[vEven, vOdd]
+          outputs := #[(ov, shape4DToTensorType outSh)]
+        }
+        nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := some .dram }
+        p2Nodes := p2Nodes.push (vEven, {
+          rowSkip := 2, rowPhase := 0,
+          fullOutC := cout, fullOutH := outSh.h, fullOutW := outSh.w,
+          parentOutVid? := some ov
+        })
+        p2Nodes := p2Nodes.push (vOdd, {
+          rowSkip := 2, rowPhase := 1,
+          fullOutC := cout, fullOutH := outSh.h, fullOutW := outSh.w,
+          parentOutVid? := some ov
+        })
+        pure (ov, { c := outSh.c, h := outSh.h, w := outSh.w })
+
+      | .conv1x1P2 cin cout weights bias act =>
+        if nd.inputs.size != 1 then
+          throw s!"node '{nd.id}' (conv1x1_p2) expects 1 input, got {nd.inputs.size}"
+        let (xVid, xDims) ← lookup nd.id nd.inputs[0]!
+        if xDims.c != cin then
+          throw s!"node '{nd.id}' (conv1x1_p2): input channels {xDims.c} != cin={cin}"
+        if cout < 2 || cout % 2 != 0 then
+          throw s!"node '{nd.id}' (conv1x1_p2): hardware cout={cout} must be even and >= 2"
+        let cs : ConvSpec := {
+          kernelSize := 1, mode := .dense, h := xDims.h, w := xDims.w,
+          cin := cin, cout := cout, stride := 1, pad := .same
+        }
+        validateConvShape cs
+        let wd ← validateGraphConvWeightData s!"node '{nd.id}' (conv1x1_p2)" cs weights bias none
+        let subSh : Shape4D := { n := 1, c := cout, h := xDims.h, w := xDims.w }
+        let outSh : Shape4D := { n := 1, c := cout / 2, h := xDims.h, w := 2 * xDims.w }
+        let v0 := nextVid; nextVid := nextVid + 1
+        let ov := nextVid; nextVid := nextVid + 1
+        aneNodes := aneNodes.push {
+          name := nd.id
+          op := .neConv 1 1 1 1 .same .dense cin cout wd bias act none (wgId * 2) "conv1x1_p2"
+          inputs := #[xVid]
+          outputs := #[(v0, shape4DToTensorType subSh)]
+        }
+        nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := some .dram }
+        aneNodes := aneNodes.push {
+          name := s!"{nd.id}_p2join"
+          op := .dmaView { inShape := subSh, outShape := outSh, aliasable := false } "p2_interleave"
+          inputs := #[v0]
+          outputs := #[(ov, shape4DToTensorType outSh)]
+        }
+        nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := some .dram }
+        p2Nodes := p2Nodes.push (v0, {
+          rowSkip := 1, rowPhase := 0,
+          fullOutC := outSh.c, fullOutH := outSh.h, fullOutW := outSh.w,
+          parentOutVid? := some ov
+        })
+        pure (ov, { c := outSh.c, h := outSh.h, w := outSh.w })
+
     nameToVid := nameToVid.push (nd.id, outVid)
     nameToDims := nameToDims.push (nd.id, outDims)
 
@@ -567,10 +718,10 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
       outVids := outVids.push ov
 
   -- When explicit `spec.outputs` is provided, prune any dead/unused trailing nodes via DCE
-  -- (preserving aligned `nodeMeta`) so unused nodes do not trip MemoryPlan dead-intermediate checks.
-  let (finalNodes, finalMeta) :=
+  -- (preserving aligned `nodeMeta` and `p2Nodes`) so unused nodes do not trip MemoryPlan dead-intermediate checks.
+  let (finalNodes, finalMeta, finalP2) :=
     if spec.outputs.isEmpty then
-      (aneNodes, nodeMeta)
+      (aneNodes, nodeMeta, p2Nodes)
     else Id.run do
       let mut live : Array Bool := Array.replicate (nextVid + 1) false
       for ov in outVids do
@@ -588,9 +739,10 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
         if nd.outputs.any (fun (v, _) => v < live.size && live[v]!) then
           keptNodes := keptNodes.push nd
           keptMeta := keptMeta.push (nodeMeta.getD idx {})
-      return (keptNodes, keptMeta)
+      let keptP2 := p2Nodes.filter fun (vid, _) => vid < live.size && live[vid]!
+      return (keptNodes, keptMeta, keptP2)
 
-  pure {
+  pure ({
     graph := {
       target := spec.target
       inputs := ssaInputs
@@ -602,7 +754,11 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
     inputShortNames := inShorts
     outputNames := outNames
     donations := spec.donations
-  }
+  }, finalP2)
+
+/-- Translate a `GraphSpec` JSON/struct DAG into a typed `AneProgram` (`SSAGraph AneOp`). -/
+def graphSpecToAne (spec : GraphSpec) : Except String AneProgram :=
+  (·.1) <$> graphSpecToAneWithP2 spec
 
 /-- Convert a `CompiledMachineProgram` (L4 output) into the public `CompiledGraph` record. -/
 def compiledMachineToGraph
@@ -648,8 +804,8 @@ def compiledMachineToGraph
     through L2 (`AneIR`) → L3 (`MachineIR` + `MemoryPlan`) → L4 (`SyncAndEmit`) into a statically
     verified HWX binary and its 4 host-built Linux LOAD sections. -/
 def compileGraph (spec : GraphSpec) : Except String CompiledGraph := do
-  let aneProg ← graphSpecToAne spec
-  let (finalAne, cm) ← compileAneProgram aneProg spec.stripMode spec.allowWStrip
+  let (aneProg, p2Nodes) ← graphSpecToAneWithP2 spec
+  let (finalAne, cm) ← compileAneProgramWithP2 aneProg p2Nodes spec.stripMode spec.allowWStrip
   pure (compiledMachineToGraph cm (some finalAne))
 
 end Vane.Graph

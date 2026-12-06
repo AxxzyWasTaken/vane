@@ -243,6 +243,72 @@ theorem myDecodeResPortCfg_ok {word : UInt32} {isFirst isLast : Bool} {prefixMsg
     simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
     exact ⟨mode, directU, hMode, hDir, h.1.symm, h.2.symm⟩
 
+@[expose] def myDecodeResPortCfgConv
+    (word : UInt32) (isFirst isLast : Bool) (prefixMsg : String) : Except String (Bool × Bool × Nat) := do
+  let mode ← decodeFieldChecked resCfgMultiLayout word "mode"
+  let direct ← decodeFieldChecked resCfgMultiLayout word "direct"
+  let waitNe4 ← decodeFieldChecked resCfgMultiLayout word "waitNe4"
+  let waitNe5 ← decodeFieldChecked resCfgMultiLayout word "waitNe5"
+  let dmaFlag ← decodeFieldChecked resCfgMultiLayout word "dmaFlag"
+  let p ← decodeFieldChecked resCfgMultiLayout word "P"
+  let waitPe20 ← decodeFieldChecked resCfgMultiLayout word "waitPe20"
+  let waitPe22 ← decodeFieldChecked resCfgMultiLayout word "waitPe22"
+  if p != 1 && p != 2 then
+    throw s!"{prefixMsg}: resCfg P={p} must be 1 or 2"
+  if dmaFlag != 1 then
+    throw s!"{prefixMsg}: resCfg dmaFlag must be 1 ({toHex word.toNat})"
+  if mode != portModeL2 && mode != portModeDma then
+    throw s!"{prefixMsg}: resCfg mode={mode} must be 0 (L2) or 2 (DMA)"
+  let isL2 := mode == portModeL2
+  if p == 2 && isL2 then
+    throw s!"{prefixMsg}: resCfg P=2 requires DMA mode=2 (cannot use L2-resident mode=0)"
+  if isLast && isL2 then
+    throw s!"{prefixMsg}: final task resCfg must use DMA mode=2 (cannot leave output L2-resident)"
+  if isL2 && direct != 0 then
+    throw s!"{prefixMsg}: resCfg in L2-resident mode=0 must have direct=0"
+  if isFirst then
+    if waitNe4 != 1 || waitNe5 != 1 || waitPe20 != 1 || waitPe22 != 1 then
+      throw s!"{prefixMsg}: first-task resCfg {toHex word.toNat} missing first-task mask bits"
+  else
+    if waitNe4 != 0 || waitNe5 != 0 || waitPe20 != 0 || waitPe22 != 0 then
+      throw s!"{prefixMsg}: resCfg on taskId > 0 must clear wait bits ({toHex word.toNat})"
+  pure (isL2, direct == 1, p.toNat)
+
+theorem myDecodeResPortCfgConv_ok {word : UInt32} {isFirst isLast : Bool} {prefixMsg : String}
+    {resIsL2 direct : Bool} {resP : Nat}
+    (h : myDecodeResPortCfgConv word isFirst isLast prefixMsg = .ok (resIsL2, direct, resP)) :
+    ∃ mode directU pU,
+      decodeFieldChecked resCfgMultiLayout word "mode" = .ok mode ∧
+      decodeFieldChecked resCfgMultiLayout word "direct" = .ok directU ∧
+      decodeFieldChecked resCfgMultiLayout word "P" = .ok pU ∧
+      resIsL2 = (mode == portModeL2) ∧ direct = (directU == 1) ∧ resP = pU.toNat := by
+  unfold myDecodeResPortCfgConv at h
+  obtain ⟨mode, hMode, h⟩ := ex_bind_mf h
+  obtain ⟨directU, hDir, h⟩ := ex_bind_mf h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  obtain ⟨pU, hP, h⟩ := ex_bind_mf h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  have ⟨_, h⟩ := ex_throw_ite h
+  have ⟨_, h⟩ := ex_throw_ite h
+  have ⟨_, h⟩ := ex_throw_ite h
+  have ⟨_, h⟩ := ex_throw_ite h
+  have ⟨_, h⟩ := ex_throw_ite h
+  have ⟨_, h⟩ := ex_throw_ite h
+  cases isFirst with
+  | true =>
+    simp only [↓reduceIte] at h
+    have ⟨_, h⟩ := ex_throw_ite h
+    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+    exact ⟨mode, directU, pU, hMode, hDir, hP, h.1.symm, h.2.1.symm, h.2.2.symm⟩
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte] at h
+    have ⟨_, h⟩ := ex_throw_ite h
+    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+    exact ⟨mode, directU, pU, hMode, hDir, hP, h.1.symm, h.2.1.symm, h.2.2.symm⟩
+
 @[expose] def myVerifyDmaStridesAndBounds
     (writes : Array DecodedWrite) (c h w baseOff cap : Nat) (isSurface : Bool)
     (rowAddr planeAddr : Nat) (rowName planeName dirLabel targetLabel prefixMsg : String) :
@@ -898,6 +964,24 @@ theorem decodeSrcMemPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
       exact ⟨rfl, decodeDmaMemPort_extract hOk⟩
     · have hDmaF : (mode == portModeDma) = false := beq_eq_false_iff_ne.mpr hDma
       simp [hDmaF, unsupported] at hOk
+
+theorem decodeResMemPort_P_eq_1 {info : HwxInfo} {ws : Array DecodedWrite}
+    {c h w : Nat} {label : String} {r : MemRegion} {cfgW : DecodedWrite}
+    (hOk : decodeResMemPort info ws c h w label = .ok r)
+    (hfCfg : ws.find? (fun w => w.byteAddr == regResCfg) = some cfgW) :
+    decodeFieldChecked resCfgMultiLayout cfgW.value "P" = .ok 1 := by
+  unfold decodeResMemPort at hOk
+  obtain ⟨cfgVal, hCfg, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨cfgW', hfCfg', rfl⟩ := reg_eq_find hCfg
+  rw [hfCfg] at hfCfg'; cases hfCfg'
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨pU, hP, hOk⟩ := ex_bind_mf hOk
+  have ⟨hNotNe, _⟩ := ex_ite_err hOk
+  have hEq : pU = 1 := by
+    simp only [bne_eq_false_iff_eq] at hNotNe
+    exact hNotNe
+  rw [hEq] at hP
+  exact hP
 
 theorem decodeResMemPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
     {c h w : Nat} {label : String} {r : MemRegion}

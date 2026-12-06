@@ -406,4 +406,71 @@ def chooseConv1x1OutputSlicesQuant
 
   throw s!"no legal {target.name} quantized output-channel split for conv1x1 ({h}x{w}, {cin}->{cout})"
 
+-- ============================================================================
+-- ConvTranspose2x2 (stride 2) & DepthToSpace(2x) P=2 Weight Packing Helpers
+-- ============================================================================
+
+/-- Split standard `ConvTranspose2d(Cin -> Cout, k=2, s=2, pad=0)` fp16 weights of layout
+    `[Cin, Cout, 2, 2]` (row-major `((ci * cout + co) * 2 + ky) * 2 + kx`) and optional `[Cout]`
+    fp16 bias into two `conv1x1(Cin -> 2*Cout)` weight/bias pairs `(wEven, wOdd, bEven?, bOdd?)`
+    for vertical subpixel phases `dy = 0` (even rows) and `dy = 1` (odd rows) under H16/H17
+    result DMA channel interleave `P = 2` (`(2*co + dx)` interleaved along width). -/
+def splitConvTranspose2x2Weights
+    (cin cout : Nat) (weights : ByteArray) (bias : Option ByteArray) :
+    Except String (ByteArray × ByteArray × Option ByteArray × Option ByteArray) := do
+  if cin == 0 || cout == 0 then
+    throw s!"convTranspose2x2: cin={cin} and cout={cout} must both be >= 1"
+  let expectedW := 2 * cin * cout * 4
+  if weights.size != expectedW then
+    throw s!"convTranspose2x2: weights byte size {weights.size} != expected {expectedW} (2 * Cin={cin} * Cout={cout} * 2 * 2)"
+  let cout2 := 2 * cout
+  let mut wEven := ByteArray.emptyWithCapacity (2 * cout2 * cin)
+  let mut wOdd := ByteArray.emptyWithCapacity (2 * cout2 * cin)
+  for co in [:cout] do
+    for dx in [:2] do
+      for ci in [:cin] do
+        let srcEven := 2 * (((ci * cout + co) * 2 + 0) * 2 + dx)
+        let srcOdd  := 2 * (((ci * cout + co) * 2 + 1) * 2 + dx)
+        wEven := wEven.push (← readU8 weights srcEven)
+        wEven := wEven.push (← readU8 weights (srcEven + 1))
+        wOdd := wOdd.push (← readU8 weights srcOdd)
+        wOdd := wOdd.push (← readU8 weights (srcOdd + 1))
+  let (bEven?, bOdd?) ← match bias with
+    | none => pure (none, none)
+    | some b =>
+      if b.size != 2 * cout then
+        throw s!"convTranspose2x2: bias byte size {b.size} != expected {2 * cout} (2 * Cout={cout})"
+      let mut bd := ByteArray.emptyWithCapacity (2 * cout2)
+      for co in [:cout] do
+        let lo ← readU8 b (2 * co)
+        let hi ← readU8 b (2 * co + 1)
+        -- Broadcast channel `co` bias to both `(2*co, 2*co + 1)` horizontal subpixels
+        bd := bd.push lo
+        bd := bd.push hi
+        bd := bd.push lo
+        bd := bd.push hi
+      pure (some bd, some bd)
+  pure (wEven, wOdd, bEven?, bOdd?)
+
+/-- Build exact 1-hot fp16 `conv1x1(4*Cout -> 2*Cout)` weight pairs `(wEven, wOdd)` implementing
+    `DepthToSpace(blocksize=2)` under H16/H17 result DMA channel interleave `P = 2`.
+    - `crdMode = false` (ONNX default `"DCR"`): input channel `(dy * 2 + dx) * cout + co`.
+    - `crdMode = true` (PyTorch PixelShuffle `"CRD"`): input channel `(co * 2 + dy) * 2 + dx`. -/
+def buildDepthToSpace2xWeights (cout : Nat) (crdMode : Bool := false) :
+    Except String (ByteArray × ByteArray) := do
+  if cout == 0 then
+    throw "depthToSpace2x: output channels must be >= 1"
+  let cin := 4 * cout
+  let cout2 := 2 * cout
+  let mut wEven := ByteArray.emptyWithCapacity (2 * cout2 * cin)
+  let mut wOdd := ByteArray.emptyWithCapacity (2 * cout2 * cin)
+  for co in [:cout] do
+    for dx in [:2] do
+      let inEven := if crdMode then (co * 2 + 0) * 2 + dx else (0 * 2 + dx) * cout + co
+      let inOdd  := if crdMode then (co * 2 + 1) * 2 + dx else (1 * 2 + dx) * cout + co
+      for ci in [:cin] do
+        wEven := pushU16LE wEven (if ci == inEven then f16PosOne else f16PosZero)
+        wOdd  := pushU16LE wOdd  (if ci == inOdd  then f16PosOne else f16PosZero)
+  pure (wEven, wOdd)
+
 end Vane.Conv

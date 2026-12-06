@@ -2,7 +2,7 @@ module
 
 public import Vane.Machine.Types
 import Vane.Backend.ChannelSplit
-import Vane.Backend.MemoryPlan
+public import Vane.Backend.MemoryPlan
 import Vane.Backend.ValidateStripDag
 import Vane.Backend.ValidateWStripDag
 
@@ -69,6 +69,18 @@ def encodeResPortCfgMulti (isFirst isL2 direct : Bool) : Except String UInt32 :=
     ("waitNe5", if isFirst then 1 else 0),
     ("dmaFlag", 1),
     ("P", 1),
+    ("waitPe20", if isFirst then 1 else 0),
+    ("waitPe22", if isFirst then 1 else 0)
+  ]
+
+def encodeResPortCfgMultiP2 (isFirst direct : Bool) : Except String UInt32 :=
+  encodeWord resCfgMultiLayout #[
+    ("mode", portModeDma),
+    ("direct", if direct then 1 else 0),
+    ("waitNe4", if isFirst then 1 else 0),
+    ("waitNe5", if isFirst then 1 else 0),
+    ("dmaFlag", 1),
+    ("P", 2),
     ("waitPe20", if isFirst then 1 else 0),
     ("waitPe22", if isFirst then 1 else 0)
   ]
@@ -146,7 +158,12 @@ private def surfNameAt (allSurfs : Array SurfaceSpec) (idx : Nat) : String :=
   | some s => s.shortName
   | none => s!"s{idx}"
 
-private def buildPreparedEmitTasks (mp : MachineProgram) :
+private def lookupTaskP2 (p2Tasks : Array (Nat × Vane.Backend.MemoryPlan.ResP2Spec)) (tid : Nat) :
+    Option Vane.Backend.MemoryPlan.ResP2Spec :=
+  (p2Tasks.find? fun e => e.1 == tid).map Prod.snd
+
+private def buildPreparedEmitTasksWithP2 (mp : MachineProgram)
+    (p2Tasks : Array (Nat × Vane.Backend.MemoryPlan.ResP2Spec)) :
     Except String (Array PreparedEmitTask × ByteArray) := do
   let allSurfs := mp.allSurfaces
   let n := mp.tasks.size
@@ -255,20 +272,40 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
 
       match resSt with
       | .l2 base bytes =>
+        if (lookupTaskP2 p2Tasks i).isSome then
+          throw s!"internal error: P=2 conv task '{mt.name}' cannot write to L2-resident buffer"
         l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := true, role := .resL2 }
       | .dramScratch off _ =>
         let sz := if cp.direct then ((1 : Nat) <<< (cp.tiling.f + effOcgConv sh cp.tiling + cp.tiling.fat)) * 512
                   else cp.tiling.tileHeight * resRowStrideConv sh cp.tiling
         l2Accs := l2Accs.push { lo := cp.resStageBase, hi := cp.resStageBase + sz, isWrite := true, role := .resStage }
-        let span := dramSpanDims sh.cout sh.outH sh.outW
-        dramAccs := dramAccs.push { resource := .scratch, lo := off, hi := off + span, isWrite := true, port := .resDma, coverage := .dense off (off + span) }
+        match lookupTaskP2 p2Tasks i with
+        | some p2 =>
+          let rs := alignUp (4 * sh.outW) dmaLineBytes
+          let outRowSt := p2.rowSkip * rs
+          let outPlaneSt := p2.fullOutH * rs
+          let ext := (p2.fullOutC - 1) * outPlaneSt + (sh.outH - 1) * outRowSt + rs
+          let cov := classifyStridedWriteCoverage 1 1 p2.fullOutC sh.outH (2 * sh.outW) off 0 0 outPlaneSt outRowSt
+          dramAccs := dramAccs.push { resource := .scratch, lo := off, hi := off + ext, isWrite := true, port := .resDma, coverage := cov }
+        | none =>
+          let span := dramSpanDims sh.cout sh.outH sh.outW
+          dramAccs := dramAccs.push { resource := .scratch, lo := off, hi := off + span, isWrite := true, port := .resDma, coverage := .dense off (off + span) }
       | .surface idx _ _ bOff win _ =>
         let sz := if cp.direct then ((1 : Nat) <<< (cp.tiling.f + effOcgConv sh cp.tiling + cp.tiling.fat)) * 512
                   else cp.tiling.tileHeight * resRowStrideConv sh cp.tiling
         l2Accs := l2Accs.push { lo := cp.resStageBase, hi := cp.resStageBase + sz, isWrite := true, role := .resStage }
-        let (wOff, _, _, ext) := surfaceDmaWindow win sh.cout sh.outH sh.outW
-        let actOff := bOff + wOff
-        dramAccs := dramAccs.push { resource := .surface idx (surfNameAt allSurfs idx), lo := actOff, hi := actOff + ext, isWrite := true, port := .resDma }
+        match lookupTaskP2 p2Tasks i with
+        | some p2 =>
+          let rs := alignUp (4 * sh.outW) dmaLineBytes
+          let outRowSt := p2.rowSkip * rs
+          let outPlaneSt := p2.fullOutH * rs
+          let ext := (p2.fullOutC - 1) * outPlaneSt + (sh.outH - 1) * outRowSt + rs
+          let cov := classifyStridedWriteCoverage 1 1 p2.fullOutC sh.outH (2 * sh.outW) bOff 0 0 outPlaneSt outRowSt
+          dramAccs := dramAccs.push { resource := .surface idx (surfNameAt allSurfs idx), lo := bOff, hi := bOff + ext, isWrite := true, port := .resDma, coverage := cov }
+        | none =>
+          let (wOff, _, _, ext) := surfaceDmaWindow win sh.cout sh.outH sh.outW
+          let actOff := bOff + wOff
+          dramAccs := dramAccs.push { resource := .surface idx (surfNameAt allSurfs idx), lo := actOff, hi := actOff + ext, isWrite := true, port := .resDma }
 
     | .pe (.unary _) _, .pe pp =>
       let dims := pp.outDims
@@ -629,6 +666,10 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
       extProducerTask? := extProd?
     }
   pure (out, kernBuf)
+
+private def buildPreparedEmitTasks (mp : MachineProgram) :
+    Except String (Array PreparedEmitTask × ByteArray) :=
+  buildPreparedEmitTasksWithP2 mp #[]
 
 -- ============================================================================
 -- Phase 2: Unified S1–S5 Synchronization & Barrier Fixpoint Solver
@@ -1115,7 +1156,8 @@ private def resolvedToPoolPortLoc (ctx : String) : ResolvedStorage → Except St
 /-- Emitter 1: `AneOp.neConv` (fp16 1x1, 3x3 dense/depthwise, stride-1/2, quantized M8A, fused ReLU/LUT). -/
 private def emitNeConvTask
     (target : Target) (totalTasks : Nat) (kernelBarSlot : UInt8)
-    (pt : PreparedEmitTask) (sync : TaskSyncInfo) (act : ConvActivation) (cp : ConvTaskPlan) :
+    (pt : PreparedEmitTask) (sync : TaskSyncInfo) (act : ConvActivation) (cp : ConvTaskPlan)
+    (p2? : Option Vane.Backend.MemoryPlan.ResP2Spec := none) :
     Except String TaskDesc := do
   let taskId := pt.task.id
   let isFirst := taskId == 0
@@ -1184,7 +1226,9 @@ private def emitNeConvTask
 
   let wNeCommon ← encodeNeConvCommonWord cp.tiling.shPref cp.tiling.shMax cp.tiling.f bit27Val
   let wNeTile ← encodeNeConvTileWord (effOcgConv sh cp.tiling) cp.tiling.fat cp.tiling.wu
-  let wResCfg ← encodeResPortCfgMulti isFirst resIsL2 cp.direct
+  let wResCfg ← match p2? with
+    | some _ => encodeResPortCfgMultiP2 isFirst cp.direct
+    | none => encodeResPortCfgMulti isFirst resIsL2 cp.direct
   let wKernStage ← encodeKernelStageMulti taskId isLast sparse
 
   let mut plain : Array RegWrite := #[
@@ -1251,19 +1295,29 @@ private def emitNeConvTask
       { byteAddr := regResRowStride, value := ← natToU32Checked (sh.cout * l2Chs) "resRowStride" }
     ]
   | st =>
-    let (slot, off, depCode, outRowSt, outPlaneSt) := match st with
-      | .surface _ _ s bOff win _ =>
-        let (wOff, rSt, pSt, _) := surfaceDmaWindow win sh.cout ho wo
-        (s, bOff + wOff, resDepCode target, rSt, pSt)
-      | .dramScratch o _ =>
-        let rSt := alignUp (2 * wo) dmaLineBytes
-        (barSlotScratch, o, resDepCode target ||| resDepScratchFlags, rSt, ho * rSt)
-      | .l2 _ _ => (0, 0, resDepCode target, 0, 0)
+    let (slot, off, depCode, outRowSt, outPlaneSt, resFmtW) := match p2? with
+      | some p2 =>
+        let rs := alignUp (4 * wo) dmaLineBytes
+        let rSt := p2.rowSkip * rs
+        let pSt := p2.fullOutH * rs
+        match st with
+        | .surface _ _ s bOff _ _ => (s, bOff, resDepCode target, rSt, pSt, resFmtWordP2)
+        | .dramScratch o _ => (barSlotScratch, o, resDepCode target ||| resDepScratchFlags, rSt, pSt, resFmtWordP2)
+        | .l2 _ _ => (0, 0, resDepCode target, 0, 0, resFmtWordP2)
+      | none =>
+        match st with
+        | .surface _ _ s bOff win _ =>
+          let (wOff, rSt, pSt, _) := surfaceDmaWindow win sh.cout ho wo
+          (s, bOff + wOff, resDepCode target, rSt, pSt, resFmtWordP1)
+        | .dramScratch o _ =>
+          let rSt := alignUp (2 * wo) dmaLineBytes
+          (barSlotScratch, o, resDepCode target ||| resDepScratchFlags, rSt, ho * rSt, resFmtWordP1)
+        | .l2 _ _ => (0, 0, resDepCode target, 0, 0, resFmtWordP1)
     plain := plain ++ #[
       { byteAddr := regResBase, value := ← natToU32Checked cp.resStageBase "resBase" },
       { byteAddr := regResDmaRowStride, value := ← natToU32Checked outRowSt "resDmaRowStride" },
       { byteAddr := regResDmaPlaneStride, value := ← natToU32Checked outPlaneSt "resDmaPlaneStride" },
-      { byteAddr := regResFmt, value := resFmtWordP1 }
+      { byteAddr := regResFmt, value := resFmtW }
     ]
     if !cp.direct then
       let resRowBytesU32 ← natToU32Checked (sh.cout * dchs) "resRowBytes"
@@ -2179,5 +2233,119 @@ def compileAneProgram
     let mp ← unstrippedMpRes
     let cm ← syncAndEmit mp
     finalizeAneCompile aneIn aneSplit cm
+
+/-- Run unified S1–S5 synchronization, emit `ProgramSpec` (with optional `P = 2` result DMA
+    interleave on selected `neConv 1x1` tasks), and independently verify the resulting HWX
+    with `Vane.Verify.verifyHwxTasksSummary`. -/
+def syncAndEmitWithP2
+    (mp : MachineProgram)
+    (p2Tasks : Array (Nat × Vane.Backend.MemoryPlan.ResP2Spec)) :
+    Except String CompiledMachineProgram := do
+  if p2Tasks.isEmpty then
+    return ← syncAndEmit mp
+  let n := mp.tasks.size
+  let allSurfs := mp.allSurfaces
+  let kernelBarSlot : UInt8 := barSlotFirstSurface + allSurfs.size.toUInt8
+
+  let (preTasks, kernBuf) ← buildPreparedEmitTasksWithP2 mp p2Tasks
+  let syncs := computeSynchronization preTasks mp.donations
+
+  let mut taskDescs : Array TaskDesc := Array.mkEmpty n
+  let mut syncedTasks : Array MachineTask := Array.mkEmpty n
+  for i in [:n] do
+    let pt := preTasks[i]!
+    let sync := syncs[i]!
+    let kernKeepLive : Bool := match pt.kernStorage? with
+      | some (.dramScratch off bytes) => Id.run do
+          for j in [i + 1 : n] do
+            if preTasks[j]!.dramAccesses.any (fun a => a.resource == .scratch && a.port == .kernel && intervalsOverlap off (off + bytes) a.lo a.hi) then
+              return true
+            if preTasks[j]!.dramAccesses.any (fun a => a.resource == .scratch && a.isWrite && intervalsOverlap off (off + bytes) a.lo a.hi) then
+              return false
+          return false
+      | _ => false
+
+    let td ← match pt.task.op, pt.task.tilePlan with
+      | .neConv _ _ _ _ _ _ _ _ _ _ act _ _ _, .neConv cp _ _ =>
+        emitNeConvTask mp.target n kernelBarSlot pt sync act cp (lookupTaskP2 p2Tasks i)
+      | .neAct kind _ _, _ =>
+        emitNeActTask mp.target n kernelBarSlot mp.buffers pt sync kind
+      | .neMatmul heads m k nCols _ _ scaleBits m0 totalM, .neMatmul mmPlan =>
+        emitNeMatmulTask mp.target n pt sync heads m k nCols scaleBits m0 totalM mmPlan kernKeepLive
+      | .dmaView _ _, .dmaView vp cp _ _ =>
+        emitDmaViewTask mp.target n pt sync vp cp
+      | .pe peOp _, _ =>
+        emitPeTask mp.target n mp.buffers pt sync peOp
+      | _, _ =>
+        throw s!"internal error: op/tilePlan mismatch on task '{pt.task.name}'"
+
+    taskDescs := taskDescs.push td
+    syncedTasks := syncedTasks.push {
+      pt.task with
+      sync := sync
+      extProducerTask := pt.extProducerTask?
+    }
+
+  let scratchSpec? : Option ScratchSpec ←
+    if mp.scratchBytes == 0 then pure none
+    else
+      let szU64 ← natToU64Checked mp.scratchBytes "scratch size"
+      let usU32 ← natToU32Checked mp.scratchBytes "scratch usable"
+      pure (some { size := szU64, usable := usU32 })
+
+  let kernelOpt? : Option ByteArray := if kernBuf.isEmpty then none else some kernBuf
+
+  let emitted ← emitProgram {
+    target := mp.target
+    surfaces := allSurfs
+    tasks := taskDescs
+    kernel := kernelOpt?
+    scratch := scratchSpec?
+    constants := zeroBytes textConstBytes
+    ident := some "vane"
+  }
+
+  let summary ← verifyHwxTasksSummary emitted.hwx emitted.info (requireKnownTask := true)
+  if summary.total != n then
+    throw s!"internal error: verifier checked {summary.total} tasks != {n}"
+
+  let finalMachine : MachineProgram := {
+    mp with
+    tasks := syncedTasks
+    kernelBytes := kernBuf.size
+  }
+
+  pure {
+    machine := finalMachine
+    hwx := emitted.hwx
+    info := emitted.info
+    sections := emitted.sections
+    verifySummary := summary
+  }
+
+/-- End-to-end backend driver supporting `P = 2` result DMA channel interleave nodes
+    (`ConvTranspose2x2` / `DepthToSpace(2x)` / `conv1x1P2`). When `p2Nodes` is empty,
+    delegates directly to `compileAneProgram` with full translation validation. -/
+def compileAneProgramWithP2
+    (aneIn : AneProgram)
+    (p2Nodes : Array (Vane.IR.ValueId × Vane.Backend.MemoryPlan.ResP2Spec))
+    (stripMode : StripMode := .off)
+    (allowSequenceWStrip : Bool := true) : Except String (AneProgram × CompiledMachineProgram) := do
+  if p2Nodes.isEmpty then
+    return ← compileAneProgram aneIn stripMode allowSequenceWStrip
+  let aneSplit ← Vane.Backend.ChannelSplit.channelSplitPass aneIn
+  for (vid, _) in p2Nodes do
+    let preserved := aneSplit.graph.nodes.any fun nd =>
+      match nd.outputs[0]? with
+      | some (ov, _) => ov == vid
+      | none => false
+    if !preserved then
+      throw s!"P = 2 conv1x1 node %{vid} exceeded 64 KiB kernel limit and was channel-split (unsupported for P = 2)"
+  let (mp, p2Tasks) ← Vane.Backend.MemoryPlan.planMemoryWithP2 aneSplit p2Nodes
+  let cm ← syncAndEmitWithP2 mp p2Tasks
+  validateDonationsHwx aneIn cm
+  Vane.Backend.ValidateDag.validateScratchDepDistFresh cm.hwx cm.info
+  Vane.Backend.ValidateDag.validateNeMatmulKeepLive cm.hwx cm.info
+  pure (aneSplit, cm)
 
 end Vane.Backend.SyncAndEmit

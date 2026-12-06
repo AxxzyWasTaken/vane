@@ -907,6 +907,7 @@ def srcFmtPayloadP1 : UInt32 := 0x002031
 def resFmtPayloadP1 : UInt32 := 0x302031
 def srcFmtWordP1 : UInt32 := ((1 : UInt32) <<< 24) ||| srcFmtPayloadP1
 def resFmtWordP1 : UInt32 := ((1 : UInt32) <<< 24) ||| resFmtPayloadP1
+def resFmtWordP2 : UInt32 := ((2 : UInt32) <<< 24) ||| resFmtPayloadP1
 def out2FormValue : UInt32 := 0xe0
 def barSlotScratch : UInt8 := 3
 def barSlotConfigZero : UInt8 := 4

@@ -701,5 +701,146 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     pure ()
   ) "staged mode (direct=false) requires D=1")
 
+  -- 27. Positive: P = 2 result DMA channel interleave (`conv1x1P2`, `convTranspose2x2`, `depthToSpace2x`) on H16 & H17
+  let makeDummyWeights (n : Nat) : ByteArray := Id.run do
+    let mut b := ByteArray.emptyWithCapacity (2 * n)
+    for i in [:n] do
+      let bits : UInt16 := if i % 2 == 0 then 0x3800 else 0x3400 -- 0.5 and 0.25 in fp16
+      b := pushU16LE b bits
+    return b
+
+  tasks := tasks.push (fun () => checkOk "p2: conv1x1P2 1-task probe on H16 & H17 emits resCfg.P=2 and resFmtWordP2" (do
+    let cin := 4; let cout := 8; let h := 4; let w := 16
+    let wBytes := makeDummyWeights (cout * cin)
+    for tgt in #[Target.h16, Target.h17] do
+      let cg ← Vane.Graph.compileGraph {
+        target := tgt
+        inputs := #[{ name := "x", shape := { c := cin, h := h, w := w } }]
+        nodes := #[{ id := "y", inputs := #["x"], op := .conv1x1P2 cin cout wBytes }]
+      }
+      if cg.taskCount != 1 then
+        throw s!"expected 1 task for conv1x1P2, got {cg.taskCount}"
+      let outS := cg.info.surfaces[1]!
+      if outS.channels.toNat != cout / 2 || outS.height.toNat != h || outS.width.toNat != 2 * w then
+        throw s!"unexpected output surface shape ({outS.channels}x{outS.height}x{outS.width})"
+      let fCfg ← findM5aTaskRegOffset cg.hwx cg.info 0 regResCfg
+      let cfgW ← readU32LE cg.hwx fCfg
+      let pField ← decodeFieldChecked resCfgMultiLayout cfgW "P"
+      if pField != 2 then throw s!"expected resCfg.P=2, got {pField}"
+      let fFmt ← findM5aTaskRegOffset cg.hwx cg.info 0 regResFmt
+      let fmtW ← readU32LE cg.hwx fFmt
+      if fmtW != resFmtWordP2 then throw s!"expected resFmtWordP2, got {toHex fmtW.toNat}"
+      matrixVerify tgt cg.hwx cg.sections { total := 1, neConv := 1, neAct := 0, peOp := 0, neView := 0 }
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "p2: convTranspose2x2 output & intermediate (S5 periodic coverage union) on H16 & H17" (do
+    let cin := 16; let cout := 8; let h := 8; let w := 16
+    let ctW := makeDummyWeights (cin * cout * 4)
+    let ctB := makeDummyWeights cout
+    let c3W := makeDummyWeights (cout * cout * 9)
+    for tgt in #[Target.h16, Target.h17] do
+      -- Direct output surface
+      let cgOut ← Vane.Graph.compileGraph {
+        target := tgt
+        inputs := #[{ name := "x", shape := { c := cin, h := h, w := w } }]
+        nodes := #[{ id := "up", inputs := #["x"], op := .convTranspose2x2 cin cout ctW (some ctB) .relu }]
+      }
+      if cgOut.taskCount != 2 then
+        throw s!"expected 2 tasks for convTranspose2x2, got {cgOut.taskCount}"
+      let outS := cgOut.info.surfaces[1]!
+      if outS.channels.toNat != cout || outS.height.toNat != 2 * h || outS.width.toNat != 2 * w then
+        throw s!"unexpected convTranspose2x2 output surface ({outS.channels}x{outS.height}x{outS.width})"
+      matrixVerify tgt cgOut.hwx cgOut.sections { total := 2, neConv := 2, neAct := 0, peOp := 0, neView := 0 }
+      -- Intermediate scratch consumed by conv3x3 (exercises S5 [B1] periodic coverage union!)
+      let cgMid ← Vane.Graph.compileGraph {
+        target := tgt
+        inputs := #[{ name := "x", shape := { c := cin, h := h, w := w } }]
+        nodes := #[
+          { id := "up", inputs := #["x"], op := .convTranspose2x2 cin cout ctW (some ctB) },
+          { id := "c3", inputs := #["up"], op := .conv3x3 .dense cout cout 1 .same c3W }
+        ]
+      }
+      if cgMid.taskCount != 3 then
+        throw s!"expected 3 tasks for convTranspose2x2 + conv3x3, got {cgMid.taskCount}"
+      matrixVerify tgt cgMid.hwx cgMid.sections { total := 3, neConv := 3, neAct := 0, peOp := 0, neView := 0 }
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "p2: depthToSpace2x (DCR & CRD) on H16 & H17" (do
+    let cin := 16; let h := 6; let w := 16
+    for tgt in #[Target.h16, Target.h17] do
+      for crd in #[false, true] do
+        let cg ← Vane.Graph.compileGraph {
+          target := tgt
+          inputs := #[{ name := "x", shape := { c := cin, h := h, w := w } }]
+          nodes := #[{ id := "d2s", inputs := #["x"], op := .depthToSpace2x cin crd }]
+        }
+        if cg.taskCount != 2 then
+          throw s!"expected 2 tasks for depthToSpace2x, got {cg.taskCount}"
+        let outS := cg.info.surfaces[1]!
+        if outS.channels.toNat != cin / 4 || outS.height.toNat != 2 * h || outS.width.toNat != 2 * w then
+          throw s!"unexpected depthToSpace2x output shape ({outS.channels}x{outS.height}x{outS.width})"
+        matrixVerify tgt cg.hwx cg.sections { total := 2, neConv := 2, neAct := 0, peOp := 0, neView := 0 }
+    pure ()
+  ))
+
+  -- 28. Negative tamper tests for P = 2 verifier rules
+  let baseP2Probe : Vane.Graph.CompiledGraph ← match Vane.Graph.compileGraph {
+    target := .h16
+    inputs := #[{ name := "x", shape := { c := 4, h := 4, w := 16 } }]
+    nodes := #[{ id := "y", inputs := #["x"], op := .conv1x1P2 4 8 (makeDummyWeights (8 * 4)) }]
+  } with
+    | .ok cg => pure cg
+    | .error e => throw (IO.userError s!"baseP2Probe build failed: {e}")
+
+  tasks := tasks.push (fun () => checkErr "p2 neg tamper: resCfg P=3 rejected by verifier" (do
+    let fCfg ← findM5aTaskRegOffset baseP2Probe.hwx baseP2Probe.info 0 regResCfg
+    let orig ← readU32LE baseP2Probe.hwx fCfg
+    -- P field in resCfgMultiLayout is bits [11:8]
+    let bad := (orig &&& (~~~((0xF : UInt32) <<< 8))) ||| ((3 : UInt32) <<< 8)
+    tamperM5aTaskReg baseP2Probe.hwx baseP2Probe.info 0 regResCfg bad
+  ) "must be 1 or 2")
+
+  tasks := tasks.push (fun () => checkErr "p2 neg tamper: resCfg P=2 with resFmtWordP1 rejected" (do
+    tamperM5aTaskReg baseP2Probe.hwx baseP2Probe.info 0 regResFmt resFmtWordP1
+  ) "!= expected 0x2302031")
+
+  tasks := tasks.push (fun () => checkErr "p2 neg tamper: resCfg P=2 with odd Cout=7 rejected" (do
+    tamperM5aTaskReg baseP2Probe.hwx baseP2Probe.info 0 regCout 7
+  ) "requires 1x1 stride-1 conv with even Cout >= 2")
+
+  tasks := tasks.push (fun () => checkErr "p2 neg tamper: resCfg P=2 with resDmaRowStride < 4*Wout rejected" (do
+    -- Wout=16 -> 4*Wout = 64; rowStride=0 fails `rs < 4 * wout`
+    tamperM5aTaskReg baseP2Probe.hwx baseP2Probe.info 0 regResDmaRowStride 0
+  ) "P=2 row stride")
+
+  tasks := tasks.push (fun () => checkErr "p2 neg tamper: resCfg P=2 surface plane bleed rejected" (do
+    -- Output surface [1, 4, 8, 32] (cap=2048), rowStride=128, minRowSpan=64, planeMinBytes=3*128+64=448.
+    -- Tamper planeStride=448 and baseOff=64: 64 + (3*448 + 448) = 1856 <= 2048 (fits total surface),
+    -- but (64 % 448) + 448 = 512 > 448 -> P=2 plane bleed!
+    let baseCt ← Vane.Graph.compileGraph {
+      target := .h16
+      inputs := #[{ name := "x", shape := { c := 4, h := 4, w := 16 } }]
+      nodes := #[{ id := "up", inputs := #["x"], op := .convTranspose2x2 4 4 (makeDummyWeights (4 * 4 * 4)) }]
+    }
+    let fPs ← findM5aTaskRegOffset baseCt.hwx baseCt.info 0 regResDmaPlaneStride
+    let h1 ← putU32LE baseCt.hwx fPs 448
+    tamperM5aTaskReg h1 baseCt.info 0 regResBaseLo 64
+  ) "P=2 plane bleed")
+
+  tasks := tasks.push (fun () => checkErr "p2 neg tamper: missing dy=1 odd-row writer rejected by S5 [B1] periodic coverage" (do
+    let baseMid ← Vane.Graph.compileGraph {
+      target := .h16
+      inputs := #[{ name := "x", shape := { c := 8, h := 4, w := 16 } }]
+      nodes := #[
+        { id := "up", inputs := #["x"], op := .convTranspose2x2 8 4 (makeDummyWeights (8 * 4 * 4)) },
+        { id := "c3", inputs := #["up"], op := .conv3x3 .dense 4 4 1 .same (makeDummyWeights (4 * 4 * 9)) }
+      ]
+    }
+    -- Tamper task 1 (dy=1) resBaseLo back to 0 (same as dy=0), leaving all odd rows uncovered!
+    tamperM5aTaskReg baseMid.hwx baseMid.info 1 regResBaseLo 0
+  ) "partially covered")
+
   runTasks parallel tasks
 

@@ -370,6 +370,24 @@ def chooseDmaViewTaskPlan
 -- Zero-Copy Subview Expansion & Flat Task Preparation
 -- ============================================================================
 
+/-- Hardware result DMA channel interleave (`P = 2`) geometry descriptor for a `conv1x1` task
+    implementing horizontal 2x (`rowSkip = 1`) or 2x2 (`rowSkip = 2`, `rowPhase ∈ {0, 1}`)
+    `ConvTranspose2x2` / `DepthToSpace(2x)` upsampling directly into `[1, fullOutC, fullOutH, fullOutW]`. -/
+structure ResP2Spec where
+  /-- Output row stride multiplier (`1` for 1-task horizontal 2x, `2` for 2-task even/odd rows). -/
+  rowSkip : Nat := 2
+  /-- Vertical subpixel phase (`0` for even rows, `1` for odd rows; must be `< rowSkip`). -/
+  rowPhase : Nat := 0
+  /-- Logical output channel count (`task.cout / 2`). -/
+  fullOutC : Nat
+  /-- Logical output height (`rowSkip * task.H`). -/
+  fullOutH : Nat
+  /-- Logical output width (`2 * task.W`). -/
+  fullOutW : Nat
+  /-- Optional shared logical output `ValueId` when paired (`dy = 0` and `dy = 1`). -/
+  parentOutVid? : Option ValueId := none
+  deriving Repr, BEq, DecidableEq, Inhabited
+
 private structure PrepTask where
   name : String
   logicalId : String
@@ -388,6 +406,8 @@ private structure PrepTask where
   stripOutputIdx? : Option Nat := none
   /-- Explicit `ViewCopy` when expanded from non-aliased concat/view. -/
   explicitViewCopy? : Option ViewCopy := none
+  /-- Optional `P = 2` result DMA interleave spec for this task. -/
+  resP2? : Option ResP2Spec := none
   deriving Inhabited
 
 private def lookupAssoc {α : Type} (arr : Array (ValueId × α)) (v : ValueId) : Option α :=
@@ -482,7 +502,7 @@ private def isLogicalBufL2Eligible
     (sharedParents : Array ValueId)
     (repIdx : Nat) : Bool := Id.run do
   let pt := tasks[repIdx]!
-  if pt.parentVid?.isSome || sharedParents.contains pt.outVid then
+  if pt.parentVid?.isSome || pt.resP2?.isSome || sharedParents.contains pt.outVid then
     return false
   if l2ResidentBytes4D pt.outShape >= l2CapacityBytes then
     return false
@@ -624,8 +644,10 @@ def validateDonations
 /-- Run L3 bufferization, zero-copy subview resolution, exact live-interval analysis,
     `Vane.Alloc.allocate` L2 rolling/ping-pong slot packing, selective L2↔DRAM BAR 3 spilling,
     and ABI v3 single-output-surface multi-output packing on a value-semantic `AneProgram`,
-    emitting a `MachineProgram` with explicit `MemoryPlanWitness`. -/
-def planMemory (prog : AneProgram) : Except String MachineProgram := do
+    supporting optional `P = 2` result DMA interleave tasks (`p2Nodes`).
+    Returns `(machineProgram, taskP2Map)` mapping each `P = 2` `taskId` to its `ResP2Spec`. -/
+def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)) :
+    Except String (MachineProgram × Array (Nat × ResP2Spec)) := do
   let g := prog.graph
   if g.inputs.isEmpty || g.inputs.size > 3 then
     throw s!"MemoryPlan: graph must have 1..3 network inputs, got {g.inputs.size}"
@@ -680,8 +702,15 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
   for ni in [:g.nodes.size] do
     let nd := g.nodes[ni]!
     match nd.op with
-    | .dmaView desc _ =>
-      if desc.aliasable then
+    | .dmaView desc lbl =>
+      if lbl == "p2_interleave" then
+        -- Zero-copy hardware P = 2 interleave join: elide this node because its `neConv`
+        -- producer(s) write directly into `outVid` via `ResP2Spec` (`parentOutVid? = some outVid`).
+        let outVid := nd.outputs[0]!.1
+        skippedNodes := skippedNodes.set! ni true
+        if !sharedParents.contains outVid then
+          sharedParents := sharedParents.push outVid
+      else if desc.aliasable then
         match desc.concatAxis? with
         | some 1 =>
           -- Zero-copy concat(axis=1) if every input has a single consumer (this concat)
@@ -697,7 +726,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           let mut cCursor : Nat := 0
           for si in [:nd.inputs.size] do
             let iv := nd.inputs[si]!
-            if getUses iv != 1 then
+            if getUses iv != 1 || (lookupAssoc p2Nodes iv).isSome then
               canAlias := false
             match lookupAssoc prodNodeOf iv with
             | none => canAlias := false
@@ -812,9 +841,22 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           explicitViewCopy? := some desc.toViewCopy
         }
     | _ =>
-      let (pVid?, subOff) := match prodSubviewOf[ni]! with
-        | some (pv, off) => (some pv, off)
-        | none => (none, 0)
+      let (pVid?, subOff, p2Spec?) ← match lookupAssoc p2Nodes outVid with
+        | some p2 =>
+          if p2.rowSkip == 0 || p2.rowPhase >= p2.rowSkip || p2.fullOutC == 0 || p2.fullOutH == 0 || p2.fullOutW == 0 then
+            throw s!"MemoryPlan: invalid ResP2Spec on '{nd.name}' ({repr p2})"
+          let rs := alignUp (2 * p2.fullOutW) dmaLineBytes
+          let baseOff := p2.rowPhase * rs
+          if let some par := p2.parentOutVid? then
+            if !sharedParents.contains par then
+              sharedParents := sharedParents.push par
+            pure (some par, baseOff, some p2)
+          else
+            pure (none, baseOff, some p2)
+        | none =>
+          match prodSubviewOf[ni]! with
+          | some (pv, off) => pure (some pv, off, none)
+          | none => pure (none, 0, none)
       prepTasks := prepTasks.push {
         name := nd.name
         logicalId := logicalId
@@ -829,6 +871,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         src2Win := s2Win
         resWin := rWin
         stripOutputIdx? := ndMeta.stripOutputIdx?
+        resP2? := p2Spec?
       }
 
   -- Determine full logical output shapes and canonical 64B-strided `OutputSlot` packing
@@ -1595,7 +1638,12 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
   if !witness.l2WithinCapacity then
     throw s!"MemoryPlan witness violation: l2Peak={peakL2}B exceeds {l2CapacityBytes}B"
 
-  pure {
+  let mut taskP2Map : Array (Nat × ResP2Spec) := #[]
+  for ti in [:n] do
+    if let some p2 := prepTasks[ti]!.resP2? then
+      taskP2Map := taskP2Map.push (ti, p2)
+
+  pure ({
     target := g.target
     inputSurfaces := inputSurfs
     outputSurfaces := outputSurfs
@@ -1609,6 +1657,11 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     stripHeight := prog.stripHeight
     donations := donations
     witness := witness
-  }
+  }, taskP2Map)
+
+/-- Run L3 bufferization on a standard (`P = 1`) `AneProgram`, emitting a `MachineProgram`
+    with explicit `MemoryPlanWitness`. -/
+def planMemory (prog : AneProgram) : Except String MachineProgram :=
+  (·.1) <$> planMemoryWithP2 prog #[]
 
 end Vane.Backend.MemoryPlan

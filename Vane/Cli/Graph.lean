@@ -724,8 +724,86 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
           | .error e => IO.eprintln s!"error: {e}"; return 1
         pure parsed
 
+      | "conv_transpose2x2" =>
+        let parsed ← match (do
+            if ndInputs.size != 1 then throw s!"{ctx} (conv_transpose2x2): expected 1 input"
+            let some inDims := lookupShape ndInputs[0]!
+              | throw s!"{ctx} (conv_transpose2x2): unknown input '{ndInputs[0]!}'"
+            let cin := (← jsonOptPosNat nj "cin" ctx).getD inDims.c
+            let cout ← jsonReqPosNat nj "cout" ctx
+            let wRel ← jsonReqStr nj "weights" ctx
+            let bRel? ← jsonOptStr nj "bias" ctx
+            let reluFlag ← jsonOptBool nj "relu" ctx
+            let actInfo? ← parseJsonActField nj ctx
+            let act ← match actInfo? with
+              | none => parseConvAct reluFlag none {}
+              | some (nm, p) => parseConvAct reluFlag (some nm) p
+            pure (cin, cout, wRel, bRel?, act, { c := cout, h := 2 * inDims.h, w := 2 * inDims.w : TensorDims })) with
+          | .ok v => pure v
+          | .error e => IO.eprintln s!"error: {e}"; return 1
+        let (cin, cout, wRel, bRel?, act, outDims) := parsed
+        let wPath := resolveSpecRelPath specDir wRel
+        let weightsBytes ← try IO.FS.readBinFile wPath catch e =>
+          IO.eprintln s!"error: {ctx}: failed to read weights '{wPath}': {e}"; return 1
+        let biasBytes? ← match bRel? with
+          | none => pure none
+          | some bRel =>
+            let bPath := resolveSpecRelPath specDir bRel
+            try some <$> IO.FS.readBinFile bPath catch e =>
+              IO.eprintln s!"error: {ctx}: failed to read bias '{bPath}': {e}"; return 1
+        pure (NodeOp.convTranspose2x2 cin cout weightsBytes biasBytes? act, outDims)
+
+      | "depth_to_space2x" =>
+        let parsed ← match (do
+            if ndInputs.size != 1 then throw s!"{ctx} (depth_to_space2x): expected 1 input"
+            let some inDims := lookupShape ndInputs[0]!
+              | throw s!"{ctx} (depth_to_space2x): unknown input '{ndInputs[0]!}'"
+            let cin := (← jsonOptPosNat nj "cin" ctx).getD inDims.c
+            if cin < 4 || cin % 4 != 0 then
+              throw s!"{ctx} (depth_to_space2x): cin={cin} must be a positive multiple of 4"
+            let modeStr := ((← jsonOptStr nj "mode" ctx).getD "dcr").toLower
+            let crdMode ← match modeStr with
+              | "dcr" => pure false
+              | "crd" => pure true
+              | other => throw s!"{ctx} (depth_to_space2x): unknown mode '{other}' (expected dcr or crd)"
+            pure (NodeOp.depthToSpace2x cin crdMode, { c := cin / 4, h := 2 * inDims.h, w := 2 * inDims.w : TensorDims })) with
+          | .ok v => pure v
+          | .error e => IO.eprintln s!"error: {e}"; return 1
+        pure parsed
+
+      | "conv1x1_p2" =>
+        let parsed ← match (do
+            if ndInputs.size != 1 then throw s!"{ctx} (conv1x1_p2): expected 1 input"
+            let some inDims := lookupShape ndInputs[0]!
+              | throw s!"{ctx} (conv1x1_p2): unknown input '{ndInputs[0]!}'"
+            let cin := (← jsonOptPosNat nj "cin" ctx).getD inDims.c
+            let cout ← jsonReqPosNat nj "cout" ctx
+            if cout < 2 || cout % 2 != 0 then
+              throw s!"{ctx} (conv1x1_p2): hardware cout={cout} must be even and >= 2"
+            let wRel ← jsonReqStr nj "weights" ctx
+            let bRel? ← jsonOptStr nj "bias" ctx
+            let reluFlag ← jsonOptBool nj "relu" ctx
+            let actInfo? ← parseJsonActField nj ctx
+            let act ← match actInfo? with
+              | none => parseConvAct reluFlag none {}
+              | some (nm, p) => parseConvAct reluFlag (some nm) p
+            pure (cin, cout, wRel, bRel?, act, { c := cout / 2, h := inDims.h, w := 2 * inDims.w : TensorDims })) with
+          | .ok v => pure v
+          | .error e => IO.eprintln s!"error: {e}"; return 1
+        let (cin, cout, wRel, bRel?, act, outDims) := parsed
+        let wPath := resolveSpecRelPath specDir wRel
+        let weightsBytes ← try IO.FS.readBinFile wPath catch e =>
+          IO.eprintln s!"error: {ctx}: failed to read weights '{wPath}': {e}"; return 1
+        let biasBytes? ← match bRel? with
+          | none => pure none
+          | some bRel =>
+            let bPath := resolveSpecRelPath specDir bRel
+            try some <$> IO.FS.readBinFile bPath catch e =>
+              IO.eprintln s!"error: {ctx}: failed to read bias '{bPath}': {e}"; return 1
+        pure (NodeOp.conv1x1P2 cin cout weightsBytes biasBytes? act, outDims)
+
       | other =>
-        IO.eprintln s!"error: {ctx}: unsupported node op '{other}' (expected conv1x1, linear, conv3x3, pe, lut, max_pool, avg_pool, reduce, transpose, slice, concat, reshape, or matmul)"
+        IO.eprintln s!"error: {ctx}: unsupported node op '{other}' (expected conv1x1, linear, conv3x3, conv_transpose2x2, depth_to_space2x, conv1x1_p2, pe, lut, max_pool, avg_pool, reduce, transpose, slice, concat, reshape, or matmul)"
         return 1
 
     graphNodes := graphNodes.push {

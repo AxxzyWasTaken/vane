@@ -909,6 +909,40 @@ private def vDecodeSrcPortCfg
       handoffPe := handoffPe == 1
     }
 
+/-- Decode and validate `0x4148` (`resCfg`) in single- or multi-task mode for NE conv tasks,
+    permitting DMA result channel interleave `P = 1` (default) or `P = 2` (2x horizontal interleave,
+    DMA mode only). Returns `(isL2, direct, resP)`. -/
+private def vDecodeResPortCfgConv
+    (word : UInt32) (isFirst isLast : Bool) (prefixMsg : String) : Except String (Bool × Bool × Nat) := do
+  let mode ← decodeFieldChecked resCfgMultiLayout word "mode"
+  let direct ← decodeFieldChecked resCfgMultiLayout word "direct"
+  let waitNe4 ← decodeFieldChecked resCfgMultiLayout word "waitNe4"
+  let waitNe5 ← decodeFieldChecked resCfgMultiLayout word "waitNe5"
+  let dmaFlag ← decodeFieldChecked resCfgMultiLayout word "dmaFlag"
+  let p ← decodeFieldChecked resCfgMultiLayout word "P"
+  let waitPe20 ← decodeFieldChecked resCfgMultiLayout word "waitPe20"
+  let waitPe22 ← decodeFieldChecked resCfgMultiLayout word "waitPe22"
+  if p != 1 && p != 2 then
+    throw s!"{prefixMsg}: resCfg P={p} must be 1 or 2"
+  if dmaFlag != 1 then
+    throw s!"{prefixMsg}: resCfg dmaFlag must be 1 ({toHex word.toNat})"
+  if mode != portModeL2 && mode != portModeDma then
+    throw s!"{prefixMsg}: resCfg mode={mode} must be 0 (L2) or 2 (DMA)"
+  let isL2 := mode == portModeL2
+  if p == 2 && isL2 then
+    throw s!"{prefixMsg}: resCfg P=2 requires DMA mode=2 (cannot use L2-resident mode=0)"
+  if isLast && isL2 then
+    throw s!"{prefixMsg}: final task resCfg must use DMA mode=2 (cannot leave output L2-resident)"
+  if isL2 && direct != 0 then
+    throw s!"{prefixMsg}: resCfg in L2-resident mode=0 must have direct=0"
+  if isFirst then
+    if waitNe4 != 1 || waitNe5 != 1 || waitPe20 != 1 || waitPe22 != 1 then
+      throw s!"{prefixMsg}: first-task resCfg {toHex word.toNat} missing first-task mask bits"
+  else
+    if waitNe4 != 0 || waitNe5 != 0 || waitPe20 != 0 || waitPe22 != 0 then
+      throw s!"{prefixMsg}: resCfg on taskId > 0 must clear wait bits ({toHex word.toNat})"
+  pure (isL2, direct == 1, p.toNat)
+
 /-- Decode and validate `0x4148` (`resCfg`) in single- or multi-task mode. Returns `(isL2, direct)`. -/
 private def vDecodeResPortCfg
     (word : UInt32) (isFirst isLast : Bool) (prefixMsg : String) : Except String (Bool × Bool) := do
@@ -1009,6 +1043,50 @@ private def vVerifyDmaStridesAndBounds
   if isSurface && c > 1 && planeStride > 0 && (baseOff % planeStride) + h * rowStride > planeStride then
     throw s!"{prefixMsg}: {dirLabel} {targetLabel} plane bleed: (baseOff % planeStride) ({toHex (baseOff % planeStride)}) + H * rowStride ({h * rowStride}) > planeStride ({planeStride})"
   let cov := classifyStridedWriteCoverage 1 1 c h w baseOff 0 0 planeStride rowStride
+  pure (extent, cov)
+
+/-- Verify a `P = 2` channel-interleaved result DMA stride pair `(rowStride, planeStride)` for
+    task output `(cout, hout, wout)` against capacity `cap` (matching Linux `ane_hx_dma_tile` in
+    `drivers/accel/ane/ane_h16_tasks.h`: `rowBytes = 4 * wout`, `numPlanes = cout / 2`). -/
+private def vVerifyDmaStridesAndBoundsP2
+    (writes : Array DecodedWrite)
+    (cout hout wout baseOff cap : Nat)
+    (isSurface : Bool)
+    (rowAddr planeAddr : Nat)
+    (rowName planeName dirLabel targetLabel prefixMsg : String) : Except String (Nat × WriteCoverage) := do
+  if cout < 2 || cout % 2 != 0 then
+    throw s!"{prefixMsg}: {dirLabel} P=2 requires even Cout >= 2, got {cout}"
+  if baseOff % vDmaLineBytes != 0 then
+    throw s!"{prefixMsg}: {dirLabel} {targetLabel} base offset {toHex baseOff} is not {vDmaLineBytes}-byte aligned"
+  let numPlanes := cout / 2
+  let rowBytes := 4 * wout
+  let minRowSpan := alignUp rowBytes vDmaLineBytes
+  let rowStride ← match findDecodedWrite writes rowAddr with
+    | some wr =>
+      let rs := wr.value.toNat
+      if rs < rowBytes || rs % vDmaLineBytes != 0 then
+        throw s!"{prefixMsg}: {dirLabel} P=2 row stride {rowName} ({rs}) must be >= {rowBytes} and {vDmaLineBytes}-byte aligned"
+      pure rs
+    | none =>
+      if hout == 1 then pure minRowSpan
+      else throw s!"{prefixMsg}: missing required register {rowName} ({toHex rowAddr}) for H={hout} > 1"
+  let planeMinBytes := if hout == 0 then 0 else (hout - 1) * rowStride + minRowSpan
+  let planeStride ← match findDecodedWrite writes planeAddr with
+    | some wp =>
+      let ps := wp.value.toNat
+      if ps < planeMinBytes || ps % vDmaLineBytes != 0 then
+        throw s!"{prefixMsg}: {dirLabel} P=2 plane stride ({planeName}={ps}) must be >= {planeMinBytes} and {vDmaLineBytes}-byte aligned"
+      pure ps
+    | none =>
+      if numPlanes == 1 then pure planeMinBytes
+      else throw s!"{prefixMsg}: missing required register {planeName} ({toHex planeAddr}) for P=2 planes={numPlanes} > 1"
+  let extent := if numPlanes == 0 || hout == 0 then 0 else (numPlanes - 1) * planeStride + (hout - 1) * rowStride + minRowSpan
+  if extent == 0 || baseOff + extent > cap then
+    throw s!"{prefixMsg}: {dirLabel} P=2 range [{toHex baseOff}, {toHex (baseOff + extent)}) exceeds {targetLabel} capacity {cap}"
+  if isSurface && numPlanes > 1 && planeStride > 0 &&
+     (baseOff % planeStride) + (hout - 1) * rowStride + minRowSpan > planeStride then
+    throw s!"{prefixMsg}: {dirLabel} {targetLabel} P=2 plane bleed: (baseOff % planeStride) ({toHex (baseOff % planeStride)}) + {planeMinBytes} > planeStride ({planeStride})"
+  let cov := classifyStridedWriteCoverage 1 1 numPlanes hout (2 * wout) baseOff 0 0 planeStride rowStride
   pure (extent, cov)
 
 /-- Verify that a set of register addresses are all absent (omitted). -/
@@ -1206,7 +1284,9 @@ def verifyConvTaskMulti
     vCheckOmitted task.writes #[(regSrc2Cfg, "src2Cfg")] "NE conv taskId > 0" prefixMsg
 
   let wResCfg ← requireDecodedWrite task.writes regResCfg "resCfg"
-  let (resIsL2, direct) ← vDecodeResPortCfg wResCfg.value isFirst isLast prefixMsg
+  let (resIsL2, direct, resP) ← vDecodeResPortCfgConv wResCfg.value isFirst isLast prefixMsg
+  if resP == 2 && (kw != 1 || kh != 1 || sx != 1 || sy != 1 || cout < 2 || cout % 2 != 0) then
+    throw s!"{prefixMsg}: resCfg P=2 requires 1x1 stride-1 conv with even Cout >= 2 (got {kh}x{kw} s={sy}x{sx} Cout={cout})"
 
   -- 5. Resolve DMA endpoints (when DMA-backed) and determine full input dims `(fullH, fullW)`
   let mut dramAccs : Array VerifiedDramAccess := #[]
@@ -1280,9 +1360,13 @@ def verifyConvTaskMulti
         let outHeightOk :=
           if kw == 3 && sx == 2 then s.height.toNat == hout
           else hout <= s.height.toNat
-        let outChanOk := if kw == 1 && kh == 1 then cout <= s.channels.toNat else s.channels.toNat == cout
-        if !outChanOk || !outHeightOk || s.width.toNat != wout then
-          throw s!"{prefixMsg}: output dims ({cout}x{hout}x{wout}) incompatible with bound output surface ({s.channels}x{s.height}x{s.width})"
+        let outChanOk :=
+          if resP == 2 then cout / 2 <= s.channels.toNat
+          else if kw == 1 && kh == 1 then cout <= s.channels.toNat
+          else s.channels.toNat == cout
+        let outWidthOk := if resP == 2 then s.width.toNat == 2 * wout else s.width.toNat == wout
+        if !outChanOk || !outHeightOk || !outWidthOk then
+          throw s!"{prefixMsg}: output dims ({cout}x{hout}x{wout}, P={resP}) incompatible with bound output surface ({s.channels}x{s.height}x{s.width})"
         pure (some (outBarSlot, outTarget, resBaseOff))
       | .scratch _ =>
         if outBarSlot != barSlotScratch then
@@ -1742,14 +1826,20 @@ def verifyConvTaskMulti
     if (resDepDirect == 1) != direct then
       throw s!"{prefixMsg}: resDep direct bit {resDepDirect} != resCfg direct={direct}"
     let wResFmt ← requireDecodedWrite task.writes regResFmt "resFmt"
-    if wResFmt.value != resFmtWordP1 then
-      throw s!"{prefixMsg}: resFmt {toHex wResFmt.value.toNat} != expected {toHex resFmtWordP1.toNat}"
+    let expResFmt := if resP == 2 then resFmtWordP2 else resFmtWordP1
+    if wResFmt.value != expResFmt then
+      throw s!"{prefixMsg}: resFmt {toHex wResFmt.value.toNat} != expected {toHex expResFmt.toNat}"
     let (resId, cap, isSurf, lbl) := match outTarget with
       | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
       | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
       | _ => (BarResource.scratch, 0, false, "invalid")
-    let (outExtent, outCov) ← vVerifyDmaStridesAndBounds task.writes cout hout wout resBaseOff cap isSurf
-      regResDmaRowStride regResDmaPlaneStride "resDmaRowStride" "resDmaPlaneStride" "output DMA" lbl prefixMsg
+    let (outExtent, outCov) ←
+      if resP == 2 then
+        vVerifyDmaStridesAndBoundsP2 task.writes cout hout wout resBaseOff cap isSurf
+          regResDmaRowStride regResDmaPlaneStride "resDmaRowStride" "resDmaPlaneStride" "output DMA" lbl prefixMsg
+      else
+        vVerifyDmaStridesAndBounds task.writes cout hout wout resBaseOff cap isSurf
+          regResDmaRowStride regResDmaPlaneStride "resDmaRowStride" "resDmaPlaneStride" "output DMA" lbl prefixMsg
     dramAccs := dramAccs.push { resource := resId, lo := resBaseOff, hi := resBaseOff + outExtent, isWrite := true, port := .resDma, coverage := outCov }
 
   -- 11. Output stage block (only on final task)

@@ -90,9 +90,14 @@ theorem verifyConvTaskMulti_footprint
   dsimp -zeta only [jpS2Cfg] at hVer1; clear hVer; try clear jpS2Cfg
   obtain ⟨wResCfg, hResCfgW, hVer1_⟩ := ex_bind_mf hVer1; clear hVer1; revert hVer1_; intro hVer1
   have hfResCfg := myRequireDecodedWrite_ok hResCfgW; clear hResCfgW
-  obtain ⟨⟨resIsL2, direct⟩, hResCfg, hVer1⟩ := ex_bind_mf hVer1
-  obtain ⟨mResV, dirU, hmResV, hDirU, hResIsL2, hDirectEq⟩ := myDecodeResPortCfg_ok hResCfg
-  clear hResCfg
+  obtain ⟨⟨resIsL2, direct, resP⟩, hResCfg, hVer1⟩ := ex_bind_mf hVer1
+  have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1; dsimp -zeta only at hVer1
+  obtain ⟨mResV, dirU, pResU, hmResV, hDirU, hpResU, hResIsL2, hDirectEq, hResPEq⟩ := myDecodeResPortCfgConv_ok hResCfg
+  have hP1 := decodeResMemPort_P_eq_1 hDst hfResCfg
+  rw [hP1] at hpResU; cases hpResU
+  have hResP1 : resP = 1 := hResPEq
+  subst hResP1
+  clear hResCfg hP1 hResPEq
   -- Match all decoded dims/cfg/th/neCommon/neTile/ports
   obtain ⟨wW', winU', wH', hinU', wC', wWo', woutU', wHo', houtU', wCo',
     hfW', hWin', rfl, hfH', hHin', rfl, hfC', rfl, hfWo', hWout', rfl, hfHo', hHout', rfl, hfCo', rfl⟩ :=
@@ -550,6 +555,7 @@ theorem verifyConvTaskMulti_footprint
         have hVer7_ := (ex_throw_ite hVer7).2; clear hVer7; revert hVer7_; intro hVer7
         obtain ⟨_, _, hVer7_⟩ := ex_bind_mf hVer7; clear hVer7; revert hVer7_; intro hVer7
         have hVer7_ := (ex_throw_ite hVer7).2; clear hVer7; revert hVer7_; intro hVer7
+        simp only [show ((1 : Nat) == 2) = false from rfl, Bool.false_eq_true, ↓reduceIte] at hVer7
         obtain ⟨⟨ext, cov⟩, hExt, hVer7⟩ := ex_bind_mf hVer7
         have hModeNe : mResV ≠ portModeL2 := beq_eq_false_iff_ne.mp (hResIsL2.symm.trans hRL2)
         have hExtGe := myVerifyDmaStridesAndBounds_extent_ge hExt (hResDmaEx hModeNe).2.2.1 hsDst hcout0 hhout0 (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _)
