@@ -229,9 +229,10 @@ private def loadQuantWeightSpecIO
       zeroPoints := zp?
       palette := #[]
     }
-    match rawSpec.materializeExactScales with
-    | .ok matSpec => return .ok (some matSpec)
-    | .error e => return .error s!"{ctx}: {e}"
+    let matSpec := match rawSpec.materializeExactScales with
+      | .ok mat => mat
+      | .error _ => rawSpec
+    return .ok (some matSpec)
   else
     if scalesPath?.isSome || zpPath?.isSome then
       return .error s!"{ctx}: palette weight format '{fmt.name}' cannot specify scales or zero-points"

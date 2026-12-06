@@ -698,7 +698,91 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
       outputs := #[3]
     }
     checkNeg "quant-neg-grouped-conv" "grouped conv3x3 (group=2, cin=4, cout=4) is not supported" gGrp
+    -- 6o. Wide-dynamic-range [2^-46; 160] ++ [1.0; 160] quantized 3x3 conv (unmaterialized storedScales)
+    --     STILL fails closed under --strict-verified while succeeding in non-strict SOK splitting!
+    let wideScales : Array Float := Array.ofFn (n := 320) fun i =>
+      if i.val < 160 then ldexp 1.0 (-46) else 1.0
+    let qWide : QuantWeightSpec := {
+      format := .int8
+      codes := ByteArray.mk (Array.replicate (320 * 400 * 9) (1 : UInt8))
+      scales := wideScales
+      scalePexp := 0
+      storedScales := #[]
+      zeroPoints := none
+      palette := #[]
+    }
+    let gWide := mkQuantConvGraph .h16 (mkTy 400 3 4) (mkTy 320 3 4) 3 3 #[1, 1, 1, 1] qWide none .none
+    checkNeg "quant-neg-wide-range-sok-strict" "CoreIR graph is outside the formally verified fp16 DAG subset" gWide
     pure ()
+  )),
+
+  -- 7. PR #41 review regression: wide-dynamic-range H16 3x3 SAME int8 SOK split succeeds in non-strict
+  --    mode for BOTH direct AneProgram (`compileAneProgram`) AND CoreOp graph (`lowerCoreToAne` + `compileAneProgram`),
+  --    splitting into 2 slices with independent exponents: pexp=30 (0x0100) on slice 0 and pexp=0 (0x3c00) on slice 1!
+  (fun () => checkOk "v2-strict quant reg: non-strict wide-range H16 3x3 SAME int8 SOK split (AneProgram & CoreOp) emits independent pexp=30/0x0100 and pexp=0/0x3c00" (do
+    let wideScales : Array Float := Array.ofFn (n := 320) fun i =>
+      if i.val < 160 then ldexp 1.0 (-46) else 1.0
+    let qWide : QuantWeightSpec := {
+      format := .int8
+      codes := ByteArray.mk (Array.replicate (320 * 400 * 9) (1 : UInt8))
+      scales := wideScales
+      scalePexp := 0
+      storedScales := #[]
+      zeroPoints := none
+      palette := #[]
+    }
+    let checkWideSokResult (label : String) (aneOut : AneProgram) (cm : CompiledMachineProgram) :
+        Except String Unit := do
+      let convCoutSlices : Array Nat := aneOut.graph.nodes.filterMap fun nd =>
+        match nd.op with
+        | .neConv 3 3 1 1 .same .dense 400 cout (.quant _) none .none _ _ _ => some cout
+        | _ => none
+      if convCoutSlices != #[160, 160] then
+        throw s!"{label}: expected 2 SOK slices #[160, 160], got {convCoutSlices.toList}"
+      let info ← Vane.Hwx.validateHwx cm.hwx
+      let summary ← Vane.Verify.verifyHwxTasksSummary cm.hwx info (requireKnownTask := true)
+      if summary.neConv != 2 then
+        throw s!"{label}: expected 2 verified neConv tasks, got {repr summary}"
+      let some kSec := info.kernelSection
+        | throw s!"{label}: missing __KERN_0 section"
+      for (taskIdx, expPexp, expScaleWord) in #[(0, (30 : UInt32), (0x0100 : UInt16)), (1, (0 : UInt32), (0x3c00 : UInt16))] do
+        let wSc ← readU32LE cm.hwx (← findM5aTaskRegOffset cm.hwx info taskIdx Vane.Register.regNeScale)
+        let gotPexp := wSc >>> 16
+        let gotVal := wSc &&& 0xffff
+        if gotPexp != expPexp || gotVal != 0 then
+          throw s!"{label} slice {taskIdx}: expected regNeScale pexp={expPexp}, val=0, got pexp={gotPexp}, val={toHex gotVal.toNat}"
+        let kLo := (← readU32LE cm.hwx (← findM5aTaskRegOffset cm.hwx info taskIdx Vane.Register.regKernelBaseLo)).toNat
+        let kHi := (← readU32LE cm.hwx (← findM5aTaskRegOffset cm.hwx info taskIdx Vane.Register.regKernelBaseHi)).toNat
+        let kBase := (kHi <<< 32) ||| kLo
+        let cOff0 := (← readU32LE cm.hwx (← findM5aTaskRegOffset cm.hwx info taskIdx (Vane.Register.regChunkOffset 0))).toNat
+        let gotScaleWord ← readU16LE cm.hwx (kSec.offset.toNat + kBase + cOff0)
+        if gotScaleWord != expScaleWord then
+          throw s!"{label} slice {taskIdx}: expected chunk0 storedScale={toHex expScaleWord.toNat}, got {toHex gotScaleWord.toNat}"
+      pure ()
+
+    -- (a1) Direct AneProgram path (`compileAneProgram`)
+    let directProg : AneProgram := {
+      graph := {
+        target := .h16
+        inputs := #[(0, "x", mkTy 400 3 4)]
+        nodes := #[{
+          name := "wide_qconv"
+          op := .neConv 3 3 1 1 .same .dense 400 320 (.quant qWide) none .none none 0 "conv3x3"
+          inputs := #[0]
+          outputs := #[(1, mkTy 320 3 4)]
+        }]
+        outputs := #[1]
+      }
+      outputNames := #["y"]
+    }
+    let (aneOutDirect, cmDirect) ← compileAneProgram directProg .off true false
+    checkWideSokResult "direct-AneProgram" aneOutDirect cmDirect
+
+    -- (a2) CoreOp graph path (`lowerCoreToAne` non-strict + `compileAneProgram`)
+    let gWide := mkQuantConvGraph .h16 (mkTy 400 3 4) (mkTy 320 3 4) 3 3 #[1, 1, 1, 1] qWide none .none
+    let aneFromCore ← lowerCoreToAne gWide { strictVerified := false }
+    let (aneOutCore, cmCore) ← compileAneProgram aneFromCore .off true false
+    checkWideSokResult "CoreOp-non-strict" aneOutCore cmCore
   ))
 ]
 

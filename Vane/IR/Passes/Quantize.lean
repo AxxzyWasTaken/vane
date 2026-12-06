@@ -30,14 +30,28 @@ def dequantizeSpecToFp16 (q : QuantWeightSpec) (cout inner : Nat) : Except Strin
       let h := q.palette.getD idx 0
       out := pushU16LE out h
   else
-    let pexp := computePexp q.scales
     let mut effScales : Array Float := Array.mkEmpty cout
-    for o in [:cout] do
-      let rawS := if q.scales.size == 1 then q.scales[0]! else q.scales[o]!
-      let h := floatToF16CanonicalZero (ldexp rawS (pexp : Int))
-      if !f16IsFinite h || h == 0 || (h &&& 0x8000) != 0 then
-        throw s!"dequantize: scale[{o}]={rawS} with pexp={pexp} is not finite positive fp16"
-      effScales := effScales.push (ldexp (f16ToFloat h) (-(pexp : Int)))
+    if !q.storedScales.isEmpty then
+      for o in [:cout] do
+        let h := if q.storedScales.size == 1 then q.storedScales[0]! else q.storedScales[o]!
+        effScales := effScales.push (ldexp (f16ToFloat h) (-(q.scalePexp : Int)))
+    else
+      let pexp := computePexp q.scales
+      let mut pexpOk := true
+      let mut pexpScales : Array Float := Array.mkEmpty cout
+      for o in [:cout] do
+        let rawS := if q.scales.size == 1 then q.scales[0]! else q.scales[o]!
+        let h := floatToF16CanonicalZero (ldexp rawS (pexp : Int))
+        if !f16IsFinite h || h == 0 || (h &&& 0x8000) != 0 then
+          pexpOk := false
+        else
+          pexpScales := pexpScales.push (ldexp (f16ToFloat h) (-(pexp : Int)))
+      if pexpOk then
+        effScales := pexpScales
+      else
+        for o in [:cout] do
+          let rawS := if q.scales.size == 1 then q.scales[0]! else q.scales[o]!
+          effScales := effScales.push rawS
     for o in [:cout] do
       let s := effScales[o]!
       let zpInt : Int := match q.zeroPoints with
@@ -111,7 +125,9 @@ def quantizeWeightsInt8 (vals : Array Float) (cout inner : Nat) : Except String 
     zeroPoints := none
     palette := #[]
   }
-  let spec ← spec.materializeExactScales
+  let spec := match spec.materializeExactScales with
+    | .ok mat => mat
+    | .error _ => spec
   validateQuantWeightSpec spec cout inner 1
   pure spec
 
@@ -149,7 +165,9 @@ def quantizeWeightsInt4 (vals : Array Float) (cout inner : Nat) : Except String 
     zeroPoints := none
     palette := #[]
   }
-  let spec ← spec.materializeExactScales
+  let spec := match spec.materializeExactScales with
+    | .ok mat => mat
+    | .error _ => spec
   validateQuantWeightSpec spec cout inner 1
   pure spec
 

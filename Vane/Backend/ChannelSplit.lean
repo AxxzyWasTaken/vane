@@ -128,14 +128,17 @@ private def chooseConv3x3OutputSlicesQuant
   let numSlices := ceilDiv cout bestDc
   pure (balancedSlices cout numSlices).toArray
 
-/-- Materialize exact scales and pin global `forcedBiasShift?` before SOK output-channel slicing
-    so every channel slice uses the exact same `biasShift` as the unsplit quantized convolution. -/
+/-- Validate exact scales and pin global `forcedBiasShift?` before SOK output-channel slicing
+    when exact `storedScales` are pre-populated (including all `--strict-verified` graphs),
+    while preserving per-slice `pexp` and `biasShift` packing for non-strict / direct inputs
+    where `storedScales` is empty. -/
 private def prepareQuantForSokSplit (q : QuantWeightSpec) (cout : Nat) (bias : Option ByteArray) :
     Except String QuantWeightSpec := do
-  let q ← q.materializeExactScales
-  if !q.format.isInteger then
+  if !q.format.isInteger || q.storedScales.isEmpty then
     pure q
-  else match bias with
+  else
+    let q ← q.materializeExactScales
+    match bias with
     | none => pure q
     | some bBytes =>
       let mut rawH : Array UInt16 := Array.mkEmpty cout

@@ -536,7 +536,6 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
           if groups == 1 && sh == 1 && sw == 1 && ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) &&
              (act == .none || act == .relu) then
             validateQuantWeightSpec qSpec cout cinW (kh * kw)
-            let qSpec ← qSpec.materializeExactScales
             weightCount := weightCount + 1
             weightBytes := weightBytes + qSpec.codes.size
             pure (qTy, WeightData.quant qSpec)
