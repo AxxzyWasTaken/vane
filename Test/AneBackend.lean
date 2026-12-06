@@ -18,8 +18,6 @@ open Vane.Pe
 open Vane.Lut
 open Vane.Pool
 open Vane.Conv
-open Vane.Conv1x1
-open Vane.Conv3x3
 open Vane.View
 open Vane.Matmul
 open Vane.Frontend.SafeTensors
@@ -44,7 +42,7 @@ private def compileOnnxBytes (bytes : ByteArray) (opts : LowerOptions := {}) : E
   compileOnnx (← parseOnnx bytes) opts
 
 private def mkFp16Weights (n : Nat) (val : UInt16 := 0x3400) : ByteArray :=
-  Vane.Graph.u16ArrayToBytes (Array.replicate n val)
+  u16ArrayToBytes (Array.replicate n val)
 
 public def runAneBackendTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]

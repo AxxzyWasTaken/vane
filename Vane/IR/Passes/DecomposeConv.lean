@@ -64,33 +64,6 @@ def assignConvAxisShiftTap (basePad : Nat) (minD maxD d : Int) : Int × Nat :=
       let m : Nat := d.toNat
       ((3 * (m / 3) : Int), m % 3)
 
-/-- Check whether `pads` on input `(h, w)` with `3x3` stride `s ∈ {1, 2}` matches
-    native hardware `valid` or `same` padding. -/
-def isNativeConv3x3Pads (h w s : Nat) (pads : Array Nat) : Bool :=
-  if pads.size != 4 || (s != 1 && s != 2) then
-    false
-  else
-    let pt := pads[0]!; let pl := pads[1]!; let pb := pads[2]!; let pr := pads[3]!
-    if h + pt + pb < 3 || w + pl + pr < 3 then
-      false
-    else
-      let onnxHo := (h + pt + pb - 3) / s + 1
-      let onnxWo := (w + pl + pr - 3) / s + 1
-      let validOk :=
-        h >= 3 && w >= 3 &&
-        pt == 0 && pl == 0 && pb == 0 && pr == 0 &&
-        onnxHo == (h - 3) / s + 1 && onnxWo == (w - 3) / s + 1
-      let sameHo := ceilDiv h s
-      let sameWo := ceilDiv w s
-      let padTotalH := if (sameHo - 1) * s + 3 > h then (sameHo - 1) * s + 3 - h else 0
-      let padTotalW := if (sameWo - 1) * s + 3 > w then (sameWo - 1) * s + 3 - w else 0
-      let ptS := padTotalH / 2
-      let plS := padTotalW / 2
-      let sameOk :=
-        onnxHo == sameHo && onnxWo == sameWo &&
-        pt == ptS && pl == plS && pb == padTotalH - ptS && pr == padTotalW - plS
-      validOk || sameOk
-
 /-- Return `true` iff a `CoreOp.conv` node is already natively supported by `Vane.Verify`
     (`1x1 s=(1,1)` dense unpadded, or general `1 ≤ kh ≤ 16`, `1 ≤ kw ≤ 8`, `sh,sw ∈ {1,2}`,
     dense or true depthwise, `pt,pb < kh`, `pl,pr < kw`, passing the H16 `2x2` overhang guard). -/

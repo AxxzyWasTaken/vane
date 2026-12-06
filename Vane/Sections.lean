@@ -323,9 +323,4 @@ def validateSectionsWithInfo (info : HwxInfo) (secs : LoadSections) : Except Str
 
   pure ()
 
-/-- Validate all four host-built LOAD sections against raw HWX bytes. -/
-def validateSections (hwxBytes : ByteArray) (secs : LoadSections) : Except String Unit := do
-  let info ← validateHwx hwxBytes
-  validateSectionsWithInfo info secs
-
 end Vane.Sections

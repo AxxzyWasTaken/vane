@@ -200,7 +200,7 @@ private def checkRealSiliconFixes : Except String Unit := do
           let want := tblSt.eval lpSt.preScaleBits none u false
           if got != some want then
             throw s!"8a standalone HWX scaled_tanh(1,1e-6) mismatch on {toHex u.toNat}: got={repr got}, want={toHex want.toNat}"
-  let wBig := Vane.Graph.u16ArrayToBytes #[0x7bff, 0x7bff, 0x7bff, 0x7bff]
+  let wBig := u16ArrayToBytes #[0x7bff, 0x7bff, 0x7bff, 0x7bff]
   let gFcSt : SSAGraph CoreOp := {
     target := .h17
     inputs := #[(0, "x", mkTy 2 2 4)]

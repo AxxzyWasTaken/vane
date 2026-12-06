@@ -672,10 +672,6 @@ def classifyTask (task : DecodedTask) : TaskKind :=
   else
     .unknown
 
-/-- Return `true` iff a decoded task is an NE convolution task. -/
-def isNeConvTask (task : DecodedTask) : Bool :=
-  classifyTask task == .neConv
-
 private def resolveBarSlotVmBase (info : HwxInfo) (slot : UInt8) : Except String UInt64 := do
   if slot.toNat > 63 then
     throw s!"BAR slot {slot} out of range 0..63"
@@ -1815,32 +1811,6 @@ def verifyConvTaskMulti
     sync := sync
   }
 
-/-- Single-task compatibility wrapper for `verifyConvTaskMulti`. -/
-def verifyConvTask (info : HwxInfo) (task : DecodedTask) (kernelBytes? : Option ByteArray := none) :
-    Except String Unit := do
-  let _ ← verifyConvTaskMulti 1 false false info task kernelBytes?
-  pure ()
-
-/-- Verify a decoded task is specifically a legal 1x1 conv task. -/
-def verifyConv1x1Task (info : HwxInfo) (task : DecodedTask) (kernelBytes? : Option ByteArray := none) :
-    Except String Unit := do
-  let wConvCfg ← requireDecodedWrite task.writes regConvCfg "convCfg"
-  let kw := (← decodeFieldChecked convCfgLayout wConvCfg.value "kw").toNat
-  let kh := (← decodeFieldChecked convCfgLayout wConvCfg.value "kh").toNat
-  if kw != 1 || kh != 1 then
-    throw s!"task {task.taskIndex}: expected 1x1 conv, got {kh}x{kw}"
-  verifyConvTask info task kernelBytes?
-
-/-- Verify a decoded task is specifically a legal 3x3 conv task. -/
-def verifyConv3x3Task (info : HwxInfo) (task : DecodedTask) (kernelBytes? : Option ByteArray := none) :
-    Except String Unit := do
-  let wConvCfg ← requireDecodedWrite task.writes regConvCfg "convCfg"
-  let kw := (← decodeFieldChecked convCfgLayout wConvCfg.value "kw").toNat
-  let kh := (← decodeFieldChecked convCfgLayout wConvCfg.value "kh").toNat
-  if kw != 3 || kh != 3 then
-    throw s!"task {task.taskIndex}: expected 3x3 conv, got {kh}x{kw}"
-  verifyConvTask info task kernelBytes?
-
 -- ============================================================================
 -- Multi-Task Planar Engine (PE) static safety verifier (S1-S4, [DL])
 -- ============================================================================
@@ -2350,11 +2320,6 @@ def verifyPeTaskMulti
     sync := sync
   }
 
-/-- Single-task compatibility wrapper for `verifyPeTaskMulti`. -/
-def verifyPeTask (info : HwxInfo) (task : DecodedTask) : Except String Unit := do
-  let _ ← verifyPeTaskMulti 1 false false info task
-  pure ()
-
 -- ============================================================================
 -- Multi-Task Standalone NE Activation / LUT static safety verifier (S1-S4)
 -- ============================================================================
@@ -2747,12 +2712,6 @@ def verifyNeActTaskMulti
     dramAccesses := dramAccs
     sync := sync
   }
-
-/-- Single-task compatibility wrapper for `verifyNeActTaskMulti`. -/
-def verifyNeActTask (info : HwxInfo) (task : DecodedTask) (kernelBytes? : Option ByteArray := none) :
-    Except String Unit := do
-  let _ ← verifyNeActTaskMulti 1 false false info task kernelBytes?
-  pure ()
 
 -- ============================================================================
 -- Multi-Task PE Pool, PE Reduce, Weightless NE Pool & NE Channel Reduce (S1-S4)
@@ -5855,10 +5814,5 @@ def verifyHwxTasks (hwxBytes : ByteArray) (info : HwxInfo) (requireKnownTask : B
     Except String Nat := do
   let s ← verifyHwxTasksSummary hwxBytes info (requireKnownTask := requireKnownTask)
   pure s.total
-
-/-- Compatibility wrapper verifying all recognized tasks decoded from a validated HWX binary. -/
-def verifyConvHwxTasks (hwxBytes : ByteArray) (info : HwxInfo) (requireConvTask : Bool := true) :
-    Except String Nat :=
-  verifyHwxTasks hwxBytes info (requireKnownTask := requireConvTask)
 
 end Vane.Verify

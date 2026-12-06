@@ -17,8 +17,6 @@ open Vane.Pe
 open Vane.Lut
 open Vane.Pool
 open Vane.Conv
-open Vane.Conv1x1
-open Vane.Conv3x3
 open Vane.View
 open Vane.Matmul
 open Vane.Frontend.SafeTensors

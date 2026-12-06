@@ -25,32 +25,15 @@ def wireFixed32 : UInt8 := 5
 def maxProtoDepth : Nat := 32
 
 -- ONNX TensorProto.DataType enum values per onnx.proto3.
-def onnxUndefined : Nat := 0
 def onnxFloat     : Nat := 1
 def onnxUint8     : Nat := 2
 def onnxInt8      : Nat := 3
-def onnxUint16    : Nat := 4
-def onnxInt16     : Nat := 5
 def onnxInt32     : Nat := 6
 def onnxInt64     : Nat := 7
-def onnxString    : Nat := 8
 def onnxBool      : Nat := 9
 def onnxFloat16   : Nat := 10
 def onnxDouble    : Nat := 11
-def onnxUint32    : Nat := 12
-def onnxUint64    : Nat := 13
 def onnxBFloat16  : Nat := 16
-
--- ONNX AttributeProto.AttributeType enum values per onnx.proto3.
-def attrUndefined : Nat := 0
-def attrFloat     : Nat := 1
-def attrInt       : Nat := 2
-def attrString    : Nat := 3
-def attrTensor    : Nat := 4
-def attrGraph     : Nat := 5
-def attrFloats    : Nat := 6
-def attrInts      : Nat := 7
-def attrStrings   : Nat := 8
 
 -- ONNX TensorProto.DataLocation enum values per onnx.proto3.
 def onnxDataDefault  : Nat := 0
@@ -292,11 +275,6 @@ def attrInts? (nd : OnnxNode) (name : String) : Option (Array Int) :=
 def attrFloats? (nd : OnnxNode) (name : String) : Option (Array Float) :=
   (nd.attr? name).map fun a => a.floats
 
-def attrString (nd : OnnxNode) (name : String) (defaultVal : String) : String :=
-  match nd.attr? name with
-  | some a => (String.fromUTF8? a.s).getD defaultVal
-  | none => defaultVal
-
 def attrStringChecked (nd : OnnxNode) (name : String) (defaultVal : String) : Except String String :=
   match nd.attr? name with
   | some a =>
@@ -311,19 +289,6 @@ def attrTensor? (nd : OnnxNode) (name : String) : Option OnnxTensor :=
   | none => none
 
 end OnnxNode
-
-/-- Convert a `Float` array to finite IEEE-754 binary16 values, rejecting `NaN`/`Inf`/overflow. -/
-def float64ArrayToFp16 (vals : Array Float) (name : String) : Except String (Array UInt16) := do
-  let mut out : Array UInt16 := Array.mkEmpty vals.size
-  for i in [:vals.size] do
-    let f := vals[i]!
-    if f.isNaN || f.isInf then
-      throw s!"tensor '{name}': non-finite value at index {i} ({f})"
-    let h := floatToF16 f
-    if !f16IsFinite h then
-      throw s!"tensor '{name}': value {f} at index {i} overflows fp16"
-    out := out.push h
-  pure out
 
 namespace OnnxTensor
 
@@ -489,11 +454,6 @@ def toInt64 (t : OnnxTensor) : Except String (Array Int) := do
       pure (t.int32Data.map fun v => if v != 0 then 1 else 0)
   else
     throw s!"tensor '{t.name}': unsupported integer data_type {t.dataType}"
-
-/-- Convert a float `OnnxTensor` to finite IEEE-754 binary16 bit patterns. -/
-def toFp16 (t : OnnxTensor) : Except String (Array UInt16) := do
-  let vals ← t.toFloat64
-  float64ArrayToFp16 vals t.name
 
 /-- Extract raw 8-bit code bytes from an `INT8` (`dataType=3`) or `UINT8` (`dataType=2`) `OnnxTensor`. -/
 def toByteCodes (t : OnnxTensor) : Except String ByteArray := do
@@ -965,80 +925,5 @@ def loadOnnx (path : System.FilePath) : IO (Except String OnnxModel) := do
   catch e =>
     return .error s!"read onnx '{path}': {e}"
   return parseOnnx data
-
--- ============================================================================
--- Pure `ProtoBuilder` Encoder (for Self-Contained Binary `.onnx` Tests)
--- ============================================================================
-
-structure ProtoBuilder where
-  buf : ByteArray := ByteArray.empty
-  deriving BEq, Inhabited
-
-namespace ProtoBuilder
-
-def empty : ProtoBuilder := { buf := ByteArray.empty }
-
-def appendVarint (b : ProtoBuilder) (v0 : UInt64) : ProtoBuilder := Id.run do
-  let mut out := b.buf
-  let mut v := v0
-  for _ in [:10] do
-    if v < 0x80 then
-      out := out.push v.toUInt8
-      return { buf := out }
-    out := out.push ((v &&& 0x7f).toUInt8 ||| 0x80)
-    v := v >>> 7
-  return { buf := out }
-
-def appendTag (b : ProtoBuilder) (fieldNum : Nat) (wireType : UInt8) : ProtoBuilder :=
-  b.appendVarint ((fieldNum.toUInt64 <<< 3) ||| wireType.toUInt64)
-
-def writeVarint (b : ProtoBuilder) (fieldNum : Nat) (v : UInt64) : ProtoBuilder :=
-  (b.appendTag fieldNum wireVarint).appendVarint v
-
-def writeInt64 (b : ProtoBuilder) (fieldNum : Nat) (v : Int) : ProtoBuilder :=
-  b.writeVarint fieldNum (int64ToU64 v)
-
-def writeFloat32 (b : ProtoBuilder) (fieldNum : Nat) (v : Float) : ProtoBuilder :=
-  let b1 := b.appendTag fieldNum wireFixed32
-  { buf := pushU32LE b1.buf (floatToF32Bits v) }
-
-def writeFloat64 (b : ProtoBuilder) (fieldNum : Nat) (v : Float) : ProtoBuilder :=
-  let b1 := b.appendTag fieldNum wireFixed64
-  { buf := pushU64LE b1.buf v.toBits }
-
-def writeBytes (b : ProtoBuilder) (fieldNum : Nat) (data : ByteArray) : ProtoBuilder :=
-  let b1 := (b.appendTag fieldNum wireBytes).appendVarint data.size.toUInt64
-  { buf := b1.buf ++ data }
-
-def writeString (b : ProtoBuilder) (fieldNum : Nat) (s : String) : ProtoBuilder :=
-  b.writeBytes fieldNum s.toUTF8
-
-def writeMessage (b : ProtoBuilder) (fieldNum : Nat) (sub : ProtoBuilder) : ProtoBuilder :=
-  b.writeBytes fieldNum sub.buf
-
-def writePackedInt64 (b : ProtoBuilder) (fieldNum : Nat) (vals : Array Int) : ProtoBuilder :=
-  let sub := vals.foldl (fun acc v => acc.appendVarint (int64ToU64 v)) ProtoBuilder.empty
-  b.writeBytes fieldNum sub.buf
-
-def writePackedInt32 (b : ProtoBuilder) (fieldNum : Nat) (vals : Array Int) : ProtoBuilder :=
-  let sub := vals.foldl (fun acc v => acc.appendVarint (int64ToU64 v)) ProtoBuilder.empty
-  b.writeBytes fieldNum sub.buf
-
-def writePackedFloat32 (b : ProtoBuilder) (fieldNum : Nat) (vals : Array Float) : ProtoBuilder := Id.run do
-  let mut raw := ByteArray.emptyWithCapacity (4 * vals.size)
-  for v in vals do
-    raw := pushU32LE raw (floatToF32Bits v)
-  return b.writeBytes fieldNum raw
-
-def writePackedFloat64 (b : ProtoBuilder) (fieldNum : Nat) (vals : Array Float) : ProtoBuilder := Id.run do
-  let mut raw := ByteArray.emptyWithCapacity (8 * vals.size)
-  for v in vals do
-    raw := pushU64LE raw v.toBits
-  return b.writeBytes fieldNum raw
-
-def bytes (b : ProtoBuilder) : ByteArray :=
-  b.buf
-
-end ProtoBuilder
 
 end Vane.Frontend.Onnx

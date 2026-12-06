@@ -583,11 +583,12 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
         let qVid := nextId
         let dqVid := nextId + 1
         nextId := nextId + 2
-        let qTy : TensorType := { shape := xCs.dims, dtype := DType.ofQuantFormat fmt }
+        let qPay : ConstPayload := .quant qSpec
+        let qTy : TensorType := { shape := xCs.dims, dtype := qPay.dtype }
         let dqTy : TensorType := { shape := xCs.dims, dtype := .fp16 }
         nodes := nodes.push {
           name := s!"{lbl}_qconst"
-          op := .core (.const (.quant qSpec))
+          op := .core (.const qPay)
           inputs := #[]
           outputs := #[(qVid, qTy)]
         }

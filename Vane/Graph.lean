@@ -33,7 +33,7 @@ export Vane.Ane.EdgePlacementMode (auto l2 dram name parse?)
 end EdgePlacementMode
 
 namespace StripMode
-export Vane.Ane.StripMode (off auto fixed name parse?)
+export Vane.Ane.StripMode (off auto fixed parse?)
 end StripMode
 
 -- ============================================================================
@@ -130,13 +130,6 @@ structure CompiledGraph where
   sections : LoadSections
   aneProgram : Option AneProgram := none
   machineProgram : Option MachineProgram := none
-
-/-- Convert an `Array UInt16` of fp16 bit patterns into little-endian bytes. -/
-def u16ArrayToBytes (arr : Array UInt16) : ByteArray := Id.run do
-  let mut bs := ByteArray.emptyWithCapacity (2 * arr.size)
-  for w in arr do
-    bs := pushU16LE bs w
-  return bs
 
 -- ============================================================================
 -- Adapter: `GraphSpec` -> `AneProgram` (L2 Value-Semantic ANE Engine IR)

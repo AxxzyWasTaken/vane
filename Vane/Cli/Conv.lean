@@ -1,19 +1,50 @@
 module
 
 import Vane.Cli.Common
-import Vane.Conv1x1
-import Vane.Conv3x3
 
 namespace Vane.Cli
 
 open Vane.TaskStream
+open Vane.Hwx
+open Vane.Sections
 open Vane.Tiling
 open Vane.Quant
 open Vane.Lut
 open Vane.Conv
-open Vane.Conv1x1
-open Vane.Conv3x3
 open Vane.Graph
+
+private structure CompiledConv1x1 where
+  target : Target
+  shape : Conv1x1Shape
+  tiling : Tiling
+  slices : Array Nat := #[0]
+  hasBias : Bool
+  relu : Bool
+  activation : ConvActivation := .none
+  lutBytes : Option ByteArray := none
+  direct : Bool
+  l2UseBytes : Nat
+  kernelBytes : Nat
+  hwx : ByteArray
+  info : HwxInfo
+  sections : LoadSections
+
+private structure CompiledConv3x3 where
+  target : Target
+  shape : Conv3x3Shape
+  tiling : Tiling
+  sparse : Bool
+  wide3x3 : Bool
+  hasBias : Bool
+  relu : Bool
+  activation : ConvActivation := .none
+  lutBytes : Option ByteArray := none
+  direct : Bool
+  l2UseBytes : Nat
+  kernelBytes : Nat
+  hwx : ByteArray
+  info : HwxInfo
+  sections : LoadSections
 
 private def compileConv1x1Verified
     (target : Target) (shape : Conv1x1Shape) (weights : ByteArray)

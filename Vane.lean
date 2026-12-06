@@ -16,8 +16,6 @@ public import Vane.Pe
 public import Vane.Lut
 public import Vane.Pool
 public import Vane.Conv
-public import Vane.Conv1x1
-public import Vane.Conv3x3
 public import Vane.View
 public import Vane.Matmul
 public import Vane.IR.Ops

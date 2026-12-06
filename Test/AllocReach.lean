@@ -16,8 +16,6 @@ open Vane.Pe
 open Vane.Lut
 open Vane.Pool
 open Vane.Conv
-open Vane.Conv1x1
-open Vane.Conv3x3
 open Vane.View
 open Vane.Matmul
 open Vane.Frontend.SafeTensors
@@ -628,10 +626,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
   tasks := tasks.push (fun () => checkErr "m4 neg #11: PE direct write with k=4, outW=64 > 16 ([DL]) rejected" (do
     let d : TensorDims := { c := 4, h := 4, w := 64 }
     let t : PeTiling := { k := 4, tileHeight := 4 }
-    let td ← lowerPeTask .h17 .abs d d none 6 none t
-    let sX ← makeFp16Surface .h17 "x" "input_x" .input 4 4 64
-    let sY ← makeFp16Surface .h17 "y" "output_y" .output 4 4 64
-    let em ← emitProgram { target := .h17, surfaces := #[sX, sY], tasks := #[td] }
+    let em ← compilePe .h17 .abs d (tilingOverride := some t)
     let _ ← verifyHwxTasks em.hwx em.info (requireKnownTask := true)
     let fResCfg ← findTaskRegFileOffset em.hwx em.info 0 regResCfg
     let origCfg ← readU32LE em.hwx fResCfg

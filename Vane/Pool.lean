@@ -2,6 +2,7 @@ module
 
 public import Vane.Alloc
 public import Vane.Pe
+public import Vane.Program
 public import Vane.Verify
 import Vane.Float16
 import Vane.Tiling
@@ -104,11 +105,6 @@ def name : PoolBackend → String
   | .pePool => "pe_pool"
   | .nePool => "ne_pool"
   | .peReduceGlobal => "pe_reduce"
-
-def engine : PoolBackend → Engine
-  | .pePool => .pe
-  | .nePool => .ne
-  | .peReduceGlobal => .pe
 
 end PoolBackend
 
@@ -243,10 +239,6 @@ namespace ReduceBackend
 def name : ReduceBackend → String
   | .peReduce => "pe_reduce"
   | .neChannelReduce => "ne_channel_reduce"
-
-def engine : ReduceBackend → Engine
-  | .peReduce => .pe
-  | .neChannelReduce => .ne
 
 end ReduceBackend
 
@@ -581,10 +573,6 @@ def choosePePoolTilingForL2
   | some (winner, _, _, _) => pure winner
   | none => throw s!"no legal {target.name} PE pool tiling fits available L2 budget (C={c}, out={gh.out}x{gw.out})"
 
-/-- Standalone O(1) tile chooser for `pePool`. -/
-def choosePePoolTiling (target : Target) (c : Nat) (gh gw : PoolAxisGeom) : Except String PePoolPlan :=
-  choosePePoolTilingForL2 target c gh gw false false []
-
 /-- Budget-aware O(1) tile chooser for `peReduce` respecting `occupied` live L2 ranges. -/
 def choosePeReduceTilingForL2
     (target : Target) (w : Nat) (ax : PeReduceAxisMap)
@@ -661,10 +649,6 @@ def choosePeReduceTilingForL2
   | some (winner, _, _, _) => pure winner
   | none => throw s!"no legal {target.name} PE reduce tiling fits available L2 budget (sC={ax.sC}, sH={ax.sH}, sD={ax.sD}, W={w})"
 
-/-- Standalone O(1) tile chooser for `peReduce`. -/
-def choosePeReduceTiling (target : Target) (w : Nat) (ax : PeReduceAxisMap) : Except String PeReducePlan :=
-  choosePeReduceTilingForL2 target w ax false false []
-
 /-- Budget-aware O(1) tile chooser for weightless `nePool` respecting `occupied` live L2 ranges. -/
 def chooseNePoolTilingForL2
     (target : Target) (c : Nat) (gh gw : PoolAxisGeom)
@@ -722,10 +706,6 @@ def chooseNePoolTilingForL2
   | some (winner, _, _, _) => pure winner
   | none => throw s!"no legal {target.name} NE pool tiling fits available L2 budget (C={c}, out={gh.out}x{gw.out})"
 
-/-- Standalone O(1) tile chooser for weightless `nePool`. -/
-def chooseNePoolTiling (target : Target) (c : Nat) (gh gw : PoolAxisGeom) : Except String NeWeightlessPlan :=
-  chooseNePoolTilingForL2 target c gh gw false false []
-
 /-- Budget-aware O(1) tile chooser for weightless `neChannelReduce` respecting `occupied` live L2 ranges. -/
 def chooseNeChannelReduceTilingForL2
     (target : Target) (dims : TensorDims)
@@ -782,10 +762,6 @@ def chooseNeChannelReduceTilingForL2
   match best? with
   | some (winner, _, _, _) => pure winner
   | none => throw s!"no legal {target.name} NE channel reduce tiling fits available L2 budget (dims={repr dims})"
-
-/-- Standalone O(1) tile chooser for weightless `neChannelReduce`. -/
-def chooseNeChannelReduceTiling (target : Target) (dims : TensorDims) : Except String NeWeightlessPlan :=
-  chooseNeChannelReduceTilingForL2 target dims false false []
 
 -- ============================================================================
 -- Multi-Task Builders (shared by single-task compilers & Vane/Graph.lean)
@@ -1483,99 +1459,5 @@ structure CompiledReduce where
   hwx : ByteArray
   info : HwxInfo
   sections : LoadSections
-
-/-- Compile a single-task 2D pooling operation into a statically verified HWX binary
-    and its 4 host-built Linux LOAD sections. -/
-def compilePool (spec : PoolSpec) : Except String CompiledPool := do
-  let (backend, gh, gw) ← resolvePoolBackend spec
-  let outDims : TensorDims := { c := spec.dims.c, h := gh.out, w := gw.out }
-  let noSync : TaskSyncInfo := { hasSrc1Dma := true }
-  let (taskDesc, direct, l2Peak) ← match backend with
-    | .pePool =>
-      let plan ← choosePePoolTiling spec.target spec.dims.c gh gw
-      let td ← buildPePoolTaskMulti spec.target spec.op spec.excludePad spec.dims gh gw plan
-        0 1 (.surface barSlotFirstSurface) (.surface (barSlotFirstSurface + 1)) noSync
-      pure (td, plan.direct, plan.l2TaskPeak)
-    | .nePool =>
-      let plan ← chooseNePoolTiling spec.target spec.dims.c gh gw
-      let td ← buildNePoolTaskMulti spec.target spec.op spec.dims gh gw plan
-        0 1 (.surface barSlotFirstSurface) (.surface (barSlotFirstSurface + 1)) noSync
-      pure (td, plan.direct, plan.l2TaskPeak)
-    | .peReduceGlobal =>
-      let redOp : ReduceOp := match spec.op with | .max => .max | .avg => .mean
-      let axes : ReduceAxes := { reduceH := true, reduceW := true }
-      let ax := peReduceAxes spec.dims.c spec.dims.h false true
-      let plan ← choosePeReduceTiling spec.target spec.dims.w ax
-      let td ← buildPeReduceTaskMulti spec.target redOp axes 0 spec.dims plan
-        0 1 (.surface barSlotFirstSurface) (.surface (barSlotFirstSurface + 1)) noSync
-      pure (td, true, plan.l2TaskPeak)
-
-  let sX ← makeFp16Surface spec.target "x" "input_x" .input spec.dims.c spec.dims.h spec.dims.w
-  let sY ← makeFp16Surface spec.target "y" "output_y" .output outDims.c outDims.h outDims.w
-  let emitted ← emitProgram {
-    target := spec.target
-    surfaces := #[sX, sY]
-    tasks := #[taskDesc]
-    kernel := none
-    scratch := none
-    constants := zeroBytes textConstBytes
-    ident := some "vane"
-  }
-  let summary ← verifyHwxTasksSummary emitted.hwx emitted.info (requireKnownTask := true)
-  if summary.total != 1 then
-    throw s!"internal error: verifier checked {summary.total} tasks != 1"
-  pure {
-    spec := spec
-    backend := backend
-    outDims := outDims
-    direct := direct
-    l2UseBytes := l2Peak
-    hwx := emitted.hwx
-    info := emitted.info
-    sections := emitted.sections
-  }
-
-/-- Compile a single-task tensor reduction operation into a statically verified HWX binary
-    and its 4 host-built Linux LOAD sections. -/
-def compileReduce (spec : ReduceSpec) : Except String CompiledReduce := do
-  let (backend, outDims) ← resolveReduceBackend spec
-  let noSync : TaskSyncInfo := { hasSrc1Dma := true }
-  let (taskDesc, direct, l2Peak) ← match backend with
-    | .peReduce =>
-      let ax := peReduceAxes spec.dims.c spec.dims.h spec.axes.reduceC spec.axes.reduceH
-      let plan ← choosePeReduceTiling spec.target spec.dims.w ax
-      let td ← buildPeReduceTaskMulti spec.target spec.op spec.axes spec.eps spec.dims plan
-        0 1 (.surface barSlotFirstSurface) (.surface (barSlotFirstSurface + 1)) noSync
-      pure (td, true, plan.l2TaskPeak)
-    | .neChannelReduce =>
-      let plan ← chooseNeChannelReduceTiling spec.target spec.dims
-      let td ← buildNeChannelReduceTaskMulti spec.target spec.op spec.dims plan
-        0 1 (.surface barSlotFirstSurface) (.surface (barSlotFirstSurface + 1)) noSync
-      pure (td, plan.direct, plan.l2TaskPeak)
-
-  let sX ← makeFp16Surface spec.target "x" "input_x" .input spec.dims.c spec.dims.h spec.dims.w
-  let sY ← makeFp16Surface spec.target "y" "output_y" .output outDims.c outDims.h outDims.w
-  let emitted ← emitProgram {
-    target := spec.target
-    surfaces := #[sX, sY]
-    tasks := #[taskDesc]
-    kernel := none
-    scratch := none
-    constants := zeroBytes textConstBytes
-    ident := some "vane"
-  }
-  let summary ← verifyHwxTasksSummary emitted.hwx emitted.info (requireKnownTask := true)
-  if summary.total != 1 then
-    throw s!"internal error: verifier checked {summary.total} tasks != 1"
-  pure {
-    spec := spec
-    backend := backend
-    outDims := outDims
-    direct := direct
-    l2UseBytes := l2Peak
-    hwx := emitted.hwx
-    info := emitted.info
-    sections := emitted.sections
-  }
 
 end Vane.Pool
