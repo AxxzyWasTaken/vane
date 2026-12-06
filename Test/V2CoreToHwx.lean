@@ -278,9 +278,9 @@ public def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult)
     pure ()
   ))
 
-  -- 6. Out-of-scope CoreIR passthrough (`log`, `softplus`, multi-output, non-fp16 dtype)
-  --    has zero regressions (while `silu` and `div` are now in-scope)
-  tasks := tasks.push (fun () => checkOk "v2-core2hwx positive: out-of-scope CoreIR passthrough (log, softplus, multi-out, non-fp16) and silu/div modelled" (do
+  -- 6. Out-of-scope CoreIR passthrough (multi-output on single-out extractor, non-fp16 dtype,
+  --    9x9 conv, zero-scale matmul) has zero regressions (while `silu`, `div`, `log`, `softplus` are modelled)
+  tasks := tasks.push (fun () => checkOk "v2-core2hwx positive: out-of-scope CoreIR passthrough (9x9 conv, multi-out, non-fp16) and silu/div/log/softplus modelled" (do
     let ty := mkTy 4 3 8
     let gSilu : SSAGraph CoreOp := {
       target := .h17
@@ -308,7 +308,7 @@ public def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult)
       nodes := #[{ name := "log", op := .elemUnary .log, inputs := #[0], outputs := #[(1, ty)] }]
       outputs := #[1]
     }
-    if (extractCoreDag? gLog).isSome then throw "expected extractCoreDag? gLog = none"
+    if (extractCoreDag? gLog).isNone then throw "expected extractCoreDag? gLog = some"
     let aneLog ← lowerCoreToAne gLog
     let _ ← compileAneProgram aneLog .off true
 
@@ -318,7 +318,7 @@ public def runV2CoreToHwxTests (parallel : Bool := true) : IO (Array TestResult)
       nodes := #[{ name := "sp", op := .elemUnary .softplus, inputs := #[0], outputs := #[(1, ty)] }]
       outputs := #[1]
     }
-    if (extractCoreDag? gSoftplus).isSome then throw "expected extractCoreDag? gSoftplus = none"
+    if (extractCoreDag? gSoftplus).isNone then throw "expected extractCoreDag? gSoftplus = some"
     let aneSp ← lowerCoreToAne gSoftplus
     let _ ← compileAneProgram aneSp .off true
 
