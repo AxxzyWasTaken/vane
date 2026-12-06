@@ -4,6 +4,7 @@ public import Vane.Spec.FrozenFusion
 import all Vane.Conv
 import all Vane.IR.Passes.CoreFuse
 import all Vane.IR.Passes.HighFuse
+import Vane.Proofs.ProofHelpers
 import Vane.Proofs.CoreIR
 import Vane.Proofs.ViewSimplify
 import Vane.Proofs.CoreFuse
@@ -27,6 +28,7 @@ open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine
 open Vane.Spec.MachineMicroOp
 open Vane.Proofs
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- 1. Shared Generic Graph-Insertion, Fresh-ID & Producer Helpers
@@ -50,29 +52,29 @@ private theorem allDefinedIdsBefore_sub_all {Op : Type} {g : SSAGraph Op} {k : N
   rw [allDefinedIds_split g k]
   exact List.mem_append_left _ hv
 
+private theorem defBeforeUse_of_lt {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
+    {j idx : Nat} (hj : j < idx) (hjSz : j < g.nodes.size) {v : ValueId}
+    (hv : v ∈ (g.nodes[j]'hjSz).inputs.toList) : v ∈ g.allDefinedIdsBefore idx :=
+  allDefinedIdsBefore_mono_f (Nat.le_of_lt hj) (hwf.defBeforeUse j hjSz v hv)
+
 private theorem dtype_eq_of_beq_f {a b : DType} (h : (a == b) = true) : a = b := by
   cases a <;> cases b <;> first | rfl | cases h | exact congrArg DType.pal (beq_iff_eq.mp h)
 
 private theorem tensorType_eq_of_beq_f {a b : TensorType} (h : (a == b) = true) : a = b := by
-  cases a with
-  | mk sa da =>
-    cases b with
-    | mk sb db =>
-      change ((sa == sb) && (da == db)) = true at h
-      rw [Bool.and_eq_true] at h
-      rw [beq_iff_eq.mp h.1, dtype_eq_of_beq_f h.2]
+  cases a with | mk sa da =>
+  cases b with | mk sb db =>
+  change ((sa == sb) && (da == db)) = true at h
+  rw [Bool.and_eq_true] at h
+  rw [beq_iff_eq.mp h.1, dtype_eq_of_beq_f h.2]
 
 private theorem list_foldl_max_ge_init {α : Type} (f : α → Nat) (xs : List α) (init : Nat) :
     init ≤ xs.foldl (fun a x => max a (f x)) init := by
   induction xs generalizing init with
   | nil => exact Nat.le_refl _
-  | cons x rest ih =>
-    simp only [List.foldl_cons]
-    exact Nat.le_trans (Nat.le_max_left _ _) (ih _)
+  | cons x rest ih => simp only [List.foldl_cons]; exact Nat.le_trans (Nat.le_max_left _ _) (ih _)
 
 private theorem list_foldl_max_ge_mem {α : Type} (f : α → Nat) (xs : List α) (init : Nat)
-    {x : α} (hx : x ∈ xs) :
-    f x ≤ xs.foldl (fun a y => max a (f y)) init := by
+    {x : α} (hx : x ∈ xs) : f x ≤ xs.foldl (fun a y => max a (f y)) init := by
   induction xs generalizing init with
   | nil => cases hx
   | cons a rest ih =>
@@ -111,15 +113,12 @@ theorem nextValueId_gt_allDefinedIds {Op : Type} (g : SSAGraph Op)
     intro xs init
     induction xs generalizing init with
     | nil => rfl
-    | cons nd rest ih =>
-      rw [List.foldl_cons, List.foldl_cons, ← Array.foldl_toList]
-      exact ih _
+    | cons nd rest ih => rw [List.foldl_cons, List.foldl_cons, ← Array.foldl_toList]; exact ih _
   rw [hconv]
   unfold SSAGraph.allDefinedIds SSAGraph.inputIds at hv
   rcases List.mem_append.mp hv with hvIn | hvNd
   · obtain ⟨e, he, rfl⟩ := List.mem_map.mp hvIn
-    have h1 := list_foldl_max_ge_mem (fun e : ValueId × String × TensorType => e.1 + 1)
-      g.inputs.toList 0 he
+    have h1 := list_foldl_max_ge_mem (fun e : ValueId × String × TensorType => e.1 + 1) g.inputs.toList 0 he
     have h2 := list_foldl_nested_ge_init (fun nd : IRNode Op => nd.outputs.toList)
       (fun o : ValueId × TensorType => o.1 + 1) g.nodes.toList
       (g.inputs.toList.foldl (fun acc (e : ValueId × String × TensorType) => max acc (e.1 + 1)) 0)
@@ -135,10 +134,6 @@ private theorem not_mem_allDefinedIds_of_ge_nextValueId {Op : Type} (g : SSAGrap
     {v : ValueId} (hge : g.nextValueId ≤ v) : v ∉ g.allDefinedIds :=
   fun hv => Nat.not_lt_of_ge hge (nextValueId_gt_allDefinedIds g hv)
 
-private theorem except_bind_ok_f {ε α β : Type} {x : Except ε α} {f : α → Except ε β} {b : β}
-    (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b := by
-  cases x with | error _ => cases h | ok a => exact ⟨a, rfl, h⟩
-
 private theorem findFirstNodeMatchExcept_some {Op β : Type}
     {f : Nat → IRNode Op → Except String (Option β)}
     {base : Nat} {xs : List (IRNode Op)} {y : β}
@@ -148,11 +143,9 @@ private theorem findFirstNodeMatchExcept_some {Op β : Type}
   | nil => cases h
   | cons nd rest ih =>
     unfold findFirstNodeMatchExcept at h
-    obtain ⟨opt, hf, hrest⟩ := except_bind_ok_f h
+    obtain ⟨opt, hf, hrest⟩ := except_bind_ok h
     cases opt with
-    | some z =>
-      cases hrest
-      exact ⟨0, by simp, by simpa using hf⟩
+    | some z => cases hrest; exact ⟨0, by simp, by simpa using hf⟩
     | none =>
       obtain ⟨k, hk, hfk⟩ := ih hrest
       exact ⟨k + 1, by simp; omega, by simpa [Nat.add_assoc, Nat.add_comm 1 k] using hfk⟩
@@ -166,30 +159,58 @@ private theorem findFirstNodeMatchExceptHigh_some {β : Type}
   | nil => cases h
   | cons nd rest ih =>
     unfold findFirstNodeMatchExceptHigh at h
-    obtain ⟨opt, hf, hrest⟩ := except_bind_ok_f h
+    obtain ⟨opt, hf, hrest⟩ := except_bind_ok h
     cases opt with
-    | some z =>
-      cases hrest
-      exact ⟨0, by simp, by simpa using hf⟩
+    | some z => cases hrest; exact ⟨0, by simp, by simpa using hf⟩
     | none =>
       obtain ⟨k, hk, hfk⟩ := ih hrest
       exact ⟨k + 1, by simp; omega, by simpa [Nat.add_assoc, Nat.add_comm 1 k] using hfk⟩
 
-private theorem valueType_eq_of_soleProducer {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
+private theorem unique_node_index_of_outputId {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
+    {j j' : Nat} (hj : j < g.nodes.size) (hj' : j' < g.nodes.size) {v : ValueId}
+    (hv1 : v ∈ g.nodes[j].outputIds) (hv2 : v ∈ g.nodes[j'].outputIds) : j = j' := by
+  have hnd : (g.nodes.toList.flatMap IRNode.outputIds).Nodup :=
+    (List.nodup_append.mp hwf.uniqueIds).2.1
+  have hlt_absurd : ∀ {a b : Nat} (_ : a < b) (_ : b < g.nodes.size),
+      v ∈ g.nodes[a].outputIds → v ∈ g.nodes[b].outputIds → False := by
+    intro a b hab hb hva hvb
+    have hnd' := hnd
+    rw [(List.take_append_drop b g.nodes.toList).symm, List.flatMap_append] at hnd'
+    have hInL : v ∈ (g.nodes.toList.take b).flatMap IRNode.outputIds :=
+      List.mem_flatMap.mpr ⟨g.nodes[a], by
+        have : (g.nodes.toList.take b)[a]'(by simp; omega) = g.nodes[a] := by simp [List.getElem_take]
+        rw [← this]; exact List.getElem_mem _, hva⟩
+    have hInR : v ∈ (g.nodes.toList.drop b).flatMap IRNode.outputIds :=
+      List.mem_flatMap.mpr ⟨g.nodes[b], by
+        have : (g.nodes.toList.drop b)[0]'(by simp; omega) = g.nodes[b] := by simp [List.getElem_drop]
+        rw [← this]; exact List.getElem_mem _, hvb⟩
+    exact nodup_append_disjoint hnd' v hInL hInR
+  rcases Nat.lt_trichotomy j j' with h | h | h
+  · exact False.elim (hlt_absurd h hj' hv1 hv2)
+  · exact h
+  · exact False.elim (hlt_absurd h hj hv2 hv1)
+
+private theorem list_split_at_idx {α : Type} (xs : List α) {idx : Nat} (hidx : idx < xs.length) :
+    xs = xs.take idx ++ [xs[idx]] ++ xs.drop (idx + 1) := by
+  have hdrop : xs.drop idx = xs[idx] :: xs.drop (idx + 1) := List.drop_eq_getElem_cons hidx
+  calc xs
+      = xs.take idx ++ xs.drop idx := (List.take_append_drop idx xs).symm
+    _ = xs.take idx ++ (xs[idx] :: xs.drop (idx + 1)) := by rw [hdrop]
+    _ = xs.take idx ++ [xs[idx]] ++ xs.drop (idx + 1) := by simp
+
+private theorem valueType?_of_mem_node_outputs {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
     {j : Nat} (hj : j < g.nodes.size) {v : ValueId} {ty1 ty2 : TensorType}
-    (hOut : g.nodes[j].outputs.toList = [(v, ty1)])
+    (hmem : (v, ty1) ∈ g.nodes[j].outputs.toList)
     (hVT : g.valueType? v = some ty2) : ty1 = ty2 := by
   unfold SSAGraph.valueType? at hVT
-  have hvInNodes : v ∈ g.nodes.toList.flatMap IRNode.outputIds := by
-    refine List.mem_flatMap.mpr ⟨g.nodes[j], ?_, ?_⟩
-    · exact Array.mem_def.mp (Array.getElem_mem hj)
-    · unfold IRNode.outputIds; rw [hOut]; exact List.mem_cons_self ..
+  have hvOut : v ∈ g.nodes[j].outputIds := List.mem_map.mpr ⟨(v, ty1), hmem, rfl⟩
+  have hvInNodes : v ∈ g.nodes.toList.flatMap IRNode.outputIds :=
+    List.mem_flatMap.mpr ⟨g.nodes[j], Array.mem_def.mp (Array.getElem_mem hj), hvOut⟩
   cases hIn : g.inputs.find? (fun e => e.1 == v) with
   | some e =>
     have heMem := Array.mem_def.mp (Array.mem_of_find?_eq_some hIn)
     have heId : e.1 = v := beq_iff_eq.mp (Array.find?_some (p := fun x : ValueId × String × TensorType => x.1 == v) hIn)
-    have hvIn : v ∈ g.inputIds := List.mem_map.mpr ⟨e, heMem, heId⟩
-    exact absurd hvInNodes (nodup_append_disjoint hwf.uniqueIds v hvIn)
+    exact absurd hvInNodes (nodup_append_disjoint hwf.uniqueIds v (List.mem_map.mpr ⟨e, heMem, heId⟩))
   | none =>
     simp only [hIn] at hVT
     rw [← Array.findSome?_toList] at hVT
@@ -199,45 +220,128 @@ private theorem valueType_eq_of_soleProducer {Op : Type} {g : SSAGraph Op} (hwf 
     have ho'Mem := Array.mem_def.mp (Array.mem_of_find?_eq_some ho'Find)
     have ho'Id : o'.1 = v := beq_iff_eq.mp (Array.find?_some (p := fun x : ValueId × TensorType => x.1 == v) ho'Find)
     obtain ⟨j', hj', hj'Eq⟩ := List.mem_iff_getElem.mp hnd'Mem
-    have hjEqJ' : j = j' := by
+    have hj'Sz : j' < g.nodes.size := by simpa using hj'
+    have hndEq : g.nodes[j']'hj'Sz = nd' := hj'Eq
+    have hvOut' : v ∈ (g.nodes[j']'hj'Sz).outputIds := by
+      rw [hndEq]; exact List.mem_map.mpr ⟨o', ho'Mem, ho'Id⟩
+    have hjEqJ' : j = j' := unique_node_index_of_outputId hwf hj hj'Sz hvOut hvOut'
+    subst hjEqJ'; subst hndEq
+    have hNodeOutNd : g.nodes[j].outputIds.Nodup := by
       have hndAllNodes : (g.nodes.toList.flatMap IRNode.outputIds).Nodup :=
         (List.nodup_append.mp hwf.uniqueIds).2.1
-      rcases Nat.lt_trichotomy j j' with hlt | heq | hgt
-      · exfalso
-        have hsplit := (List.take_append_drop j' g.nodes.toList).symm
-        rw [hsplit, List.flatMap_append] at hndAllNodes
-        have hInL : v ∈ (g.nodes.toList.take j').flatMap IRNode.outputIds :=
-          List.mem_flatMap.mpr ⟨g.nodes[j], by
-            have : (g.nodes.toList.take j')[j]'(by simp [Array.length_toList]; omega) = g.nodes[j] := by
-              simp [List.getElem_take]
-            rw [← this]; exact List.getElem_mem _, by unfold IRNode.outputIds; rw [hOut]; exact List.mem_cons_self ..⟩
-        have hInR : v ∈ (g.nodes.toList.drop j').flatMap IRNode.outputIds :=
-          List.mem_flatMap.mpr ⟨nd', by
-            have : (g.nodes.toList.drop j')[0]'(by simp only [List.length_drop]; omega) = nd' := by
-              simpa [List.getElem_drop] using hj'Eq
-            rw [← this]; exact List.getElem_mem _, List.mem_map.mpr ⟨o', ho'Mem, ho'Id⟩⟩
-        exact nodup_append_disjoint hndAllNodes v hInL hInR
-      · exact heq
-      · exfalso
-        have hsplit := (List.take_append_drop j g.nodes.toList).symm
-        rw [hsplit, List.flatMap_append] at hndAllNodes
-        have hInL : v ∈ (g.nodes.toList.take j).flatMap IRNode.outputIds :=
-          List.mem_flatMap.mpr ⟨nd', by
-            have : (g.nodes.toList.take j)[j']'(by simp only [List.length_take]; omega) = nd' := by
-              simpa [List.getElem_take] using hj'Eq
-            rw [← this]; exact List.getElem_mem _, List.mem_map.mpr ⟨o', ho'Mem, ho'Id⟩⟩
-        have hInR : v ∈ (g.nodes.toList.drop j).flatMap IRNode.outputIds :=
-          List.mem_flatMap.mpr ⟨g.nodes[j], by
-            have : (g.nodes.toList.drop j)[0]'(by simp only [List.length_drop, Array.length_toList]; omega) = g.nodes[j] := by
-              simp [List.getElem_drop]
-            rw [← this]; exact List.getElem_mem _, by unfold IRNode.outputIds; rw [hOut]; exact List.mem_cons_self ..⟩
-        exact nodup_append_disjoint hndAllNodes v hInL hInR
-    subst hjEqJ'
-    have hndEq : nd' = g.nodes[j] := by simpa using hj'Eq.symm
-    subst hndEq
-    rw [hOut] at ho'Mem
-    simp only [List.mem_singleton] at ho'Mem
-    rw [ho'Mem]
+      rw [list_split_at_idx g.nodes.toList (by simpa using hj), List.flatMap_append, List.flatMap_append,
+        List.flatMap_cons, List.flatMap_nil, List.append_nil] at hndAllNodes
+      exact (List.nodup_append.mp (List.nodup_append.mp hndAllNodes).1).2.1
+    obtain ⟨k1, hk1, hk1Eq⟩ := List.mem_iff_getElem.mp hmem
+    obtain ⟨k2, hk2, hk2Eq⟩ := List.mem_iff_getElem.mp ho'Mem
+    have hkEq : k1 = k2 := list_nodup_getElem_inj hNodeOutNd (by simp [IRNode.outputIds]; exact hk1)
+      (by simp [IRNode.outputIds]; exact hk2) (by simp [IRNode.outputIds, hk1Eq, hk2Eq, ho'Id])
+    subst hkEq
+    exact congrArg Prod.snd (hk1Eq.symm.trans hk2Eq)
+
+private theorem valueType_eq_of_soleProducer {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
+    {j : Nat} (hj : j < g.nodes.size) {v : ValueId} {ty1 ty2 : TensorType}
+    (hOut : g.nodes[j].outputs.toList = [(v, ty1)])
+    (hVT : g.valueType? v = some ty2) : ty1 = ty2 :=
+  valueType?_of_mem_node_outputs hwf hj (by rw [hOut]; exact List.mem_cons_self ..) hVT
+
+private theorem lookupAll_cons_elim {α : Type} {env : Env α} {id : ValueId} {rest : List ValueId}
+    {vals : List (TensorVal α)} (h : lookupAll env (id :: rest) = some vals) :
+    ∃ v vs, env id = some v ∧ lookupAll env rest = some vs ∧ vals = v :: vs := by
+  unfold lookupAll at h
+  cases h1 : env id with
+  | none => simp [h1] at h
+  | some v =>
+    cases h2 : lookupAll env rest with
+    | none => simp [h1, h2] at h
+    | some vs => simp only [h1, h2, Option.some.injEq] at h; exact ⟨v, vs, rfl, rfl, h.symm⟩
+
+private theorem lookupAll_one_elim {α : Type} {env : Env α} {id : ValueId}
+    {vals : List (TensorVal α)} (h : lookupAll env [id] = some vals) :
+    ∃ v, env id = some v ∧ vals = [v] := by
+  obtain ⟨v, vs, h1, h2, rfl⟩ := lookupAll_cons_elim h
+  cases h2; exact ⟨v, h1, rfl⟩
+
+private theorem lookupAll_two_elim {α : Type} {env : Env α} {a b : ValueId}
+    {vals : List (TensorVal α)} (h : lookupAll env [a, b] = some vals) :
+    ∃ va vb, env a = some va ∧ env b = some vb ∧ vals = [va, vb] := by
+  obtain ⟨va, vs, h1, h2, rfl⟩ := lookupAll_cons_elim h
+  obtain ⟨vb, h3, rfl⟩ := lookupAll_one_elim h2
+  exact ⟨va, vb, h1, h3, rfl⟩
+
+private theorem evalNode_elim {Op α : Type} {sem : OpSemantics Op α} {env envAfter : Env α}
+    {nd : IRNode Op} (h : evalNode sem env nd = some envAfter) :
+    ∃ inVals outVals,
+      lookupAll env nd.inputs.toList = some inVals ∧
+      sem.evalOp nd.op inVals (nd.outputs.toList.map Prod.snd) = some outVals ∧
+      shapesMatch nd.outputs.toList outVals = true ∧
+      envAfter = bindOutputs env nd.outputs.toList outVals := by
+  unfold evalNode at h
+  cases hlu : lookupAll env nd.inputs.toList with
+  | none => simp [hlu] at h
+  | some inVals =>
+    simp only [hlu] at h
+    cases hop : sem.evalOp nd.op inVals (nd.outputs.toList.map Prod.snd) with
+    | none => simp [hop] at h
+    | some outVals =>
+      simp only [hop] at h
+      split at h
+      · rename_i hsm; simp only [Option.some.injEq] at h
+        exact ⟨inVals, outVals, rfl, hop, hsm, h.symm⟩
+      · cases h
+
+private theorem evalNode_singleOut_elim {Op α : Type} {sem : OpSemantics Op α} {env envAfter : Env α}
+    {nd : IRNode Op} {outId : ValueId} {outTy : TensorType}
+    (hOut : nd.outputs.toList = [(outId, outTy)])
+    (h : evalNode sem env nd = some envAfter) :
+    ∃ inVals y,
+      lookupAll env nd.inputs.toList = some inVals ∧
+      sem.evalOp nd.op inVals [outTy] = some [y] ∧
+      shapesMatch [(outId, outTy)] [y] = true ∧
+      envAfter = bindOutputs env [(outId, outTy)] [y] := by
+  obtain ⟨inVals, outVals, hlu, hop, hsm, hEq⟩ := evalNode_elim h
+  rw [hOut] at hop hsm hEq
+  match outVals, hop, hsm, hEq with
+  | [y], hop, hsm, hEq => exact ⟨inVals, y, hlu, hop, hsm, hEq⟩
+  | [], _, hsm, _ | _ :: _ :: _, _, hsm, _ => simp [shapesMatch] at hsm
+
+private theorem evalNode_singleOut_intro {Op α : Type} {sem : OpSemantics Op α} {env : Env α}
+    {nd : IRNode Op} {outId : ValueId} {outTy : TensorType}
+    {inVals : List (TensorVal α)} {y : TensorVal α}
+    (hOut : nd.outputs.toList = [(outId, outTy)])
+    (hlu : lookupAll env nd.inputs.toList = some inVals)
+    (hop : sem.evalOp nd.op inVals [outTy] = some [y])
+    (hsm : shapesMatch [(outId, outTy)] [y] = true) :
+    evalNode sem env nd = some (bindOutputs env [(outId, outTy)] [y]) := by
+  unfold evalNode
+  rw [hlu, hOut]
+  simp only [List.map_cons, List.map_nil, hop, hsm, ↓reduceIte]
+
+private theorem evalNodes_take_const_at_j {Op α : Type} (sem : OpSemantics Op α)
+    {g : SSAGraph Op} (hwf : WellFormed g) {env envIdx : Env α}
+    {j idx : Nat} (hj : j < idx) (hidx : idx < g.nodes.size)
+    {cid : ValueId} {cTy : TensorType}
+    (hJIn : (g.nodes[j]'(by omega)).inputs.toList = [])
+    (hJOut : (g.nodes[j]'(by omega)).outputs.toList = [(cid, cTy)])
+    (hevPre : evalNodes sem env (g.nodes.toList.take idx) = some envIdx) :
+    ∃ tc, envIdx cid = some tc ∧ sem.evalOp (g.nodes[j]'(by omega)).op [] [cTy] = some [tc] := by
+  obtain ⟨ins, tc, hlu, hEnv, hop⟩ := evalNodes_take_node_at_j sem hwf hj hidx hJOut hevPre
+  rw [hJIn] at hlu; cases hlu
+  exact ⟨tc, hEnv, hop⟩
+
+private theorem rewriteNodeInPlace_getElem {Op : Type} (g : SSAGraph Op) (fIdx : Nat)
+    (newOp : Op) (newInputs : Array ValueId) (newName? : Option String := none)
+    {k : Nat} (hk : k < (rewriteNodeInPlace g fIdx newOp newInputs newName?).nodes.size) :
+    (rewriteNodeInPlace g fIdx newOp newInputs newName?).nodes[k]'hk =
+      if fIdx = k then
+        { g.nodes[k]'(by simpa [rewriteNodeInPlace] using hk) with
+          name := newName?.getD (g.nodes[k]'(by simpa [rewriteNodeInPlace] using hk)).name
+          op := newOp
+          inputs := newInputs }
+      else g.nodes[k]'(by simpa [rewriteNodeInPlace] using hk) := by
+  have hkSz : k < g.nodes.size := by simpa [rewriteNodeInPlace] using hk
+  change (g.nodes.modify fIdx _)[k]'(by simp [hkSz]) = _
+  rw [Array.getElem_modify]
 
 private theorem evalNodes_agree_on {Op α : Type} (sem : OpSemantics Op α)
     (S : List ValueId) (nodes : List (IRNode Op)) (env1 env2 final1 : Env α)
@@ -246,53 +350,22 @@ private theorem evalNodes_agree_on {Op α : Type} (sem : OpSemantics Op α)
     (hev : evalNodes sem env1 nodes = some final1) :
     ∃ final2, evalNodes sem env2 nodes = some final2 ∧ ∀ v ∈ S, final2 v = final1 v := by
   induction nodes generalizing env1 env2 with
-  | nil =>
-    simp only [evalNodes, Option.some.injEq] at hev ⊢
-    subst hev
-    exact ⟨env2, rfl, hagree⟩
+  | nil => simp only [evalNodes, Option.some.injEq] at hev ⊢; subst hev; exact ⟨env2, rfl, hagree⟩
   | cons nd rest ih =>
     simp only [evalNodes] at hev ⊢
     cases hnd1 : evalNode sem env1 nd with
     | none => simp [hnd1] at hev
     | some env1' =>
       simp only [hnd1] at hev
-      unfold evalNode at hnd1
-      cases hlu : lookupAll env1 nd.inputs.toList with
-      | none => simp [hlu] at hnd1
-      | some inVals =>
-        simp only [hlu] at hnd1
-        cases hop : sem.evalOp nd.op inVals (nd.outputs.toList.map Prod.snd) with
-        | none => simp [hop] at hnd1
-        | some outVals =>
-          simp only [hop] at hnd1
-          split at hnd1
-          · rename_i hsm
-            simp only [Option.some.injEq] at hnd1
-            subst hnd1
-            have hnd2 : evalNode sem env2 nd = some (bindOutputs env2 nd.outputs.toList outVals) := by
-              unfold evalNode
-              rw [lookupAll_congr (fun v hv => hagree v (hInS nd (List.mem_cons_self ..) v hv)), hlu]
-              dsimp only
-              rw [hop]
-              dsimp only
-              rw [hsm]
-              rfl
-            rw [hnd2]
-            exact ih (bindOutputs env1 nd.outputs.toList outVals)
-              (bindOutputs env2 nd.outputs.toList outVals)
-              (fun v hv => bindOutputs_agree env1 env2 nd.outputs.toList outVals v (hagree v hv))
-              (fun m hm => hInS m (List.mem_cons_of_mem _ hm))
-              hev
-          · cases hnd1
-
-private theorem list_split_at_idx {α : Type} (xs : List α) {idx : Nat} (hidx : idx < xs.length) :
-    xs = xs.take idx ++ [xs[idx]] ++ xs.drop (idx + 1) := by
-  have hdrop : xs.drop idx = xs[idx] :: xs.drop (idx + 1) := by
-    rw [List.drop_eq_getElem_cons hidx]
-  calc xs
-      = xs.take idx ++ xs.drop idx := (List.take_append_drop idx xs).symm
-    _ = xs.take idx ++ (xs[idx] :: xs.drop (idx + 1)) := by rw [hdrop]
-    _ = xs.take idx ++ [xs[idx]] ++ xs.drop (idx + 1) := by simp
+      obtain ⟨inVals, outVals, hlu, hop, hsm, rfl⟩ := evalNode_elim hnd1
+      have hnd2 : evalNode sem env2 nd = some (bindOutputs env2 nd.outputs.toList outVals) := by
+        unfold evalNode
+        rw [lookupAll_congr (fun v hv => hagree v (hInS nd (List.mem_cons_self ..) v hv)), hlu]
+        dsimp only; rw [hop]; dsimp only; rw [hsm]; rfl
+      rw [hnd2]
+      exact ih _ _
+        (fun v hv => bindOutputs_agree env1 env2 nd.outputs.toList outVals v (hagree v hv))
+        (fun m hm => hInS m (List.mem_cons_of_mem _ hm)) hev
 
 private theorem nodup_insert_middle {α : Type} {l1 l2 m : List α}
     (h12 : (l1 ++ l2).Nodup) (hm : m.Nodup)
@@ -302,12 +375,8 @@ private theorem nodup_insert_middle {α : Type} {l1 l2 m : List α}
   have h12' := List.nodup_append.mp h12
   refine ⟨h12'.1, ?_, ?_⟩
   · rw [List.nodup_append]
-    refine ⟨hm, h12'.2.1, ?_⟩
-    intro x hx y hy heq
-    subst heq
-    exact hdisj x hx (List.mem_append_right _ hy)
-  · intro x hx y hy heq
-    subst heq
+    exact ⟨hm, h12'.2.1, fun x hx y hy heq => by subst heq; exact hdisj x hx (List.mem_append_right _ hy)⟩
+  · intro x hx y hy heq; subst heq
     rcases List.mem_append.mp hy with hxm | hx2
     · exact hdisj x hxm (List.mem_append_left _ hx)
     · exact h12'.2.2 x hx x hx2 rfl
@@ -326,8 +395,7 @@ private theorem insertBeforeAndRewrite_preservesWF {Op : Type}
   let nodes' := g.nodes.toList.take idx ++ prefixNodes ++ [newNd] ++ g.nodes.toList.drop (idx + 1)
   let g' : SSAGraph Op := { g with nodes := nodes'.toArray }
   have hlenTake : (g.nodes.toList.take idx).length = idx := by simp; omega
-  have hnewOutIds : newNd.outputIds = g.nodes[idx].outputIds := by
-    unfold IRNode.outputIds; rw [hOutSame]
+  have hnewOutIds : newNd.outputIds = g.nodes[idx].outputIds := by unfold IRNode.outputIds; rw [hOutSame]
   have hsplitG : g.nodes.toList = g.nodes.toList.take idx ++ [g.nodes[idx]] ++ g.nodes.toList.drop (idx + 1) :=
     list_split_at_idx g.nodes.toList (by simpa using hidx)
   have hallG : g.allDefinedIds =
@@ -335,12 +403,7 @@ private theorem insertBeforeAndRewrite_preservesWF {Op : Type}
     have hfm : g.nodes.toList.flatMap IRNode.outputIds =
         (g.nodes.toList.take idx).flatMap IRNode.outputIds ++
         ([g.nodes[idx]].flatMap IRNode.outputIds ++ (g.nodes.toList.drop (idx + 1)).flatMap IRNode.outputIds) := by
-      calc g.nodes.toList.flatMap IRNode.outputIds
-          = (g.nodes.toList.take idx ++ [g.nodes[idx]] ++ g.nodes.toList.drop (idx + 1)).flatMap IRNode.outputIds :=
-            congrArg (List.flatMap IRNode.outputIds) hsplitG
-        _ = (g.nodes.toList.take idx).flatMap IRNode.outputIds ++
-            ([g.nodes[idx]].flatMap IRNode.outputIds ++ (g.nodes.toList.drop (idx + 1)).flatMap IRNode.outputIds) := by
-            rw [List.flatMap_append, List.flatMap_append, List.append_assoc]
+      rw [congrArg (List.flatMap IRNode.outputIds) hsplitG, List.flatMap_append, List.flatMap_append, List.append_assoc]
     unfold SSAGraph.allDefinedIds SSAGraph.allDefinedIdsBefore
     rw [hfm, List.append_assoc]
   have hallG' : g'.allDefinedIds =
@@ -349,105 +412,62 @@ private theorem insertBeforeAndRewrite_preservesWF {Op : Type}
     unfold SSAGraph.allDefinedIds SSAGraph.allDefinedIdsBefore g' nodes'
     simp [SSAGraph.inputIds, List.flatMap_append, List.append_assoc, hnewOutIds]
   refine ⟨hwf.inputsDense, hwf.inputsPositive, ?_, ?_, ?_, ?_⟩
-  · -- uniqueIds
-    rw [hallG']
-    apply nodup_insert_middle _ hPreNodup
-    · intro x hx hmem; exact hPreFresh x hx (hallG.symm ▸ hmem)
-    · rw [← hallG]; exact hwf.uniqueIds
-  · -- defBeforeUse
-    intro k hk v hv
+  · rw [hallG']
+    exact nodup_insert_middle (hallG ▸ hwf.uniqueIds) hPreNodup (fun x hx hmem => hPreFresh x hx (hallG.symm ▸ hmem))
+  · intro k hk v hv
     have hk' : k < nodes'.length := by simpa only [List.size_toArray] using hk
     have hv' : v ∈ nodes'[k].inputs.toList := by simpa only [List.getElem_toArray] using hv
-    change v ∈ g'.inputIds ++ (nodes'.take k).flatMap IRNode.outputIds
-    have hInEq : g'.inputIds = g.inputIds := rfl
-    rw [hInEq]
+    change v ∈ g.inputIds ++ (nodes'.take k).flatMap IRNode.outputIds
     by_cases hlt : k < idx
     · have hndEq : nodes'[k] = g.nodes[k] := by
-        simp only [nodes', List.append_assoc]
-        rw [List.getElem_append_left (by omega), List.getElem_take]; rfl
+        simp only [nodes', List.append_assoc]; rw [List.getElem_append_left (by omega), List.getElem_take]; rfl
       have htakeEq : nodes'.take k = g.nodes.toList.take k := by
         simp only [nodes', List.append_assoc]
         rw [List.take_append_of_le_length (by omega), List.take_take, Nat.min_eq_left (Nat.le_of_lt hlt)]
-      rw [hndEq] at hv'
-      rw [htakeEq]
-      exact hwf.defBeforeUse k (by omega) v hv'
+      rw [hndEq] at hv'; rw [htakeEq]; exact hwf.defBeforeUse k (by omega) v hv'
     · by_cases hpre : k < idx + prefixNodes.length
       · have hndEq : nodes'[k] = prefixNodes[k - idx]'(by omega) := by
           simp only [nodes', List.append_assoc]
-          rw [List.getElem_append_right (by omega)]
-          rw [List.getElem_append_left (by omega)]
-          simp [hlenTake]
-        rw [hndEq] at hv'
-        rw [hPreNoIn _ (List.getElem_mem _)] at hv'
-        cases hv'
+          rw [List.getElem_append_right (by omega), List.getElem_append_left (by omega)]; simp [hlenTake]
+        rw [hndEq, hPreNoIn _ (List.getElem_mem _)] at hv'; cases hv'
       · by_cases heq : k = idx + prefixNodes.length
         · subst heq
           have hndEq : nodes'[idx + prefixNodes.length] = newNd := by
             simp only [nodes', List.append_assoc]
-            rw [List.getElem_append_right (by omega), List.getElem_append_right (by simp [hlenTake])]
-            rw [List.getElem_append_left (by simp [hlenTake])]
-            simp [hlenTake]
+            rw [List.getElem_append_right (by omega), List.getElem_append_right (by simp [hlenTake]),
+                List.getElem_append_left (by simp [hlenTake])]; simp [hlenTake]
           have htakeEq : nodes'.take (idx + prefixNodes.length) = g.nodes.toList.take idx ++ prefixNodes := by
             simp only [nodes', List.append_assoc]
-            rw [List.take_append, hlenTake]
-            have hsub : idx + prefixNodes.length - idx = prefixNodes.length := by omega
-            rw [List.take_of_length_le (by omega), hsub, List.take_append_of_le_length (Nat.le_refl _),
-                List.take_of_length_le (Nat.le_refl _)]
-          rw [hndEq] at hv'
-          rw [htakeEq, List.flatMap_append, ← List.append_assoc]
-          exact hNewIn v hv'
-        · have hgt : idx + prefixNodes.length < k := by omega
-          let k0 := k - prefixNodes.length
-          have hk0Gt : idx < k0 := by omega
+            rw [List.take_append, hlenTake, List.take_of_length_le (by omega),
+                show idx + prefixNodes.length - idx = prefixNodes.length by omega,
+                List.take_append_of_le_length (Nat.le_refl _), List.take_of_length_le (Nat.le_refl _)]
+          rw [hndEq] at hv'; rw [htakeEq, List.flatMap_append, ← List.append_assoc]; exact hNewIn v hv'
+        · let k0 := k - prefixNodes.length
           have hk0Lt : k0 < g.nodes.size := by
-            have hlenN : nodes'.length = g.nodes.size + prefixNodes.length := by
-              simp [nodes', hlenTake]; omega
+            have : nodes'.length = g.nodes.size + prefixNodes.length := by simp [nodes', hlenTake]; omega
             omega
           have hndEq : nodes'[k] = g.nodes[k0] := by
             simp only [nodes', List.append_assoc]
-            rw [List.getElem_append_right (by omega), List.getElem_append_right (by simp [hlenTake]; omega)]
-            rw [List.getElem_append_right (by simp [hlenTake]; omega)]
-            simp only [hlenTake, List.length_singleton, List.getElem_drop]
-            have hadd : idx + 1 + (k - idx - prefixNodes.length - 1) = k0 := by omega
-            simp only [hadd]; rfl
+            rw [List.getElem_append_right (by omega), List.getElem_append_right (by simp [hlenTake]; omega),
+                List.getElem_append_right (by simp [hlenTake]; omega)]
+            simp only [hlenTake, List.length_singleton, List.getElem_drop,
+              show idx + 1 + (k - idx - prefixNodes.length - 1) = k0 by omega]; rfl
           rw [hndEq] at hv'
           have hdef0 := hwf.defBeforeUse k0 hk0Lt v hv'
-          have htakeIdxK0 : (g.nodes.toList.take idx).take k0 = g.nodes.toList.take idx :=
-            List.take_of_length_le (by omega)
-          have htakeOneK0 : [g.nodes[idx]].take (k0 - idx) = [g.nodes[idx]] :=
-            List.take_of_length_le (by simp; omega)
           have hsubTake : g.nodes.toList.take k0 =
               g.nodes.toList.take idx ++ [g.nodes[idx]] ++ (g.nodes.toList.drop (idx + 1)).take (k0 - idx - 1) := by
-            calc g.nodes.toList.take k0
-                = (g.nodes.toList.take idx ++ ([g.nodes[idx]] ++ g.nodes.toList.drop (idx + 1))).take k0 := by
-                  rw [← List.append_assoc, ← hsplitG]
-              _ = (g.nodes.toList.take idx).take k0 ++ ([g.nodes[idx]] ++ g.nodes.toList.drop (idx + 1)).take (k0 - idx) := by
-                  rw [List.take_append, hlenTake]
-              _ = g.nodes.toList.take idx ++ ([g.nodes[idx]].take (k0 - idx) ++ (g.nodes.toList.drop (idx + 1)).take (k0 - idx - 1)) := by
-                  rw [htakeIdxK0, List.take_append, List.length_singleton]
-              _ = g.nodes.toList.take idx ++ [g.nodes[idx]] ++ (g.nodes.toList.drop (idx + 1)).take (k0 - idx - 1) := by
-                  rw [htakeOneK0, List.append_assoc]
-          have htakeIdxK : (g.nodes.toList.take idx).take k = g.nodes.toList.take idx :=
-            List.take_of_length_le (by omega)
-          have htakePreK : prefixNodes.take (k - idx) = prefixNodes :=
-            List.take_of_length_le (by omega)
-          have htakeNewK : [newNd].take (k - idx - prefixNodes.length) = [newNd] :=
-            List.take_of_length_le (by simp; omega)
+            rw [congrArg (List.take k0) hsplitG]
+            simp only [List.append_assoc, List.take_append, hlenTake, List.length_singleton,
+              List.take_of_length_le (show (g.nodes.toList.take idx).length ≤ k0 by omega),
+              List.take_of_length_le (show ([g.nodes[idx]] : List (IRNode Op)).length ≤ k0 - idx by simp; omega)]
           have htakeG' : nodes'.take k =
               g.nodes.toList.take idx ++ prefixNodes ++ [newNd] ++
               (g.nodes.toList.drop (idx + 1)).take (k0 - idx - 1) := by
-            have hrem : k - idx - prefixNodes.length - 1 = k0 - idx - 1 := by omega
-            calc nodes'.take k
-                = (g.nodes.toList.take idx ++ (prefixNodes ++ ([newNd] ++ g.nodes.toList.drop (idx + 1)))).take k := by
-                  simp [nodes', List.append_assoc]
-              _ = (g.nodes.toList.take idx).take k ++ (prefixNodes ++ ([newNd] ++ g.nodes.toList.drop (idx + 1))).take (k - idx) := by
-                  rw [List.take_append, hlenTake]
-              _ = g.nodes.toList.take idx ++ (prefixNodes.take (k - idx) ++ ([newNd] ++ g.nodes.toList.drop (idx + 1)).take (k - idx - prefixNodes.length)) := by
-                  rw [htakeIdxK, List.take_append]
-              _ = g.nodes.toList.take idx ++ (prefixNodes ++ ([newNd].take (k - idx - prefixNodes.length) ++ (g.nodes.toList.drop (idx + 1)).take (k - idx - prefixNodes.length - 1))) := by
-                  rw [htakePreK, List.take_append, List.length_singleton]
-              _ = g.nodes.toList.take idx ++ prefixNodes ++ [newNd] ++ (g.nodes.toList.drop (idx + 1)).take (k0 - idx - 1) := by
-                  rw [htakeNewK, hrem, List.append_assoc, List.append_assoc]
+            simp only [nodes', List.append_assoc, List.take_append, hlenTake, List.length_singleton,
+              List.take_of_length_le (show (g.nodes.toList.take idx).length ≤ k by omega),
+              List.take_of_length_le (show prefixNodes.length ≤ k - idx by omega),
+              List.take_of_length_le (show ([newNd] : List (IRNode Op)).length ≤ k - idx - prefixNodes.length by simp; omega),
+              show k - idx - prefixNodes.length - 1 = k0 - idx - 1 by omega]
           rw [htakeG']
           unfold SSAGraph.allDefinedIdsBefore at hdef0
           rw [hsubTake] at hdef0
@@ -458,33 +478,23 @@ private theorem insertBeforeAndRewrite_preservesWF {Op : Type}
           · exact Or.inr (Or.inl (Or.inl (Or.inl h1)))
           · exact Or.inr (Or.inl (Or.inr h2))
           · exact Or.inr (Or.inr h3)
-  · -- nodeOutputsPositive
-    intro k hk o ho d hd
+  · intro k hk o ho d hd
     have hk' : k < nodes'.length := by simpa only [List.size_toArray] using hk
-    have hndEq : g'.nodes[k] = nodes'[k]'hk' := List.getElem_toArray hk
     have hmem : nodes'[k]'hk' ∈ nodes' := List.getElem_mem hk'
-    have ho' : o ∈ (nodes'[k]'hk').outputs.toList := by rwa [← hndEq]
+    have ho' : o ∈ (nodes'[k]'hk').outputs.toList := by rwa [← List.getElem_toArray hk]
     simp only [nodes', List.mem_append, List.mem_singleton] at hmem
     rcases hmem with ((hTake | hPre) | hNew) | hDrop
     · obtain ⟨j, hj, hjEq⟩ := List.mem_iff_getElem.mp (List.mem_of_mem_take hTake)
-      have hjSz : j < g.nodes.size := by simpa using hj
-      have hjNd : g.nodes[j]'hjSz = nodes'[k]'hk' := hjEq
-      exact hwf.nodeOutputsPositive j hjSz o (by rw [hjNd]; exact ho') d hd
+      exact hwf.nodeOutputsPositive j (by simpa using hj) o (by rw [show g.nodes[j]'(by simpa using hj) = nodes'[k]'hk' from hjEq]; exact ho') d hd
     · exact hPrePos _ hPre o ho' d hd
     · exact hwf.nodeOutputsPositive idx hidx o (by rw [← hOutSame, ← hNew]; exact ho') d hd
     · obtain ⟨j, hj, hjEq⟩ := List.mem_iff_getElem.mp (List.mem_of_mem_drop hDrop)
-      have hjSz : j < g.nodes.size := by simpa using hj
-      have hjNd : g.nodes[j]'hjSz = nodes'[k]'hk' := hjEq
-      exact hwf.nodeOutputsPositive j hjSz o (by rw [hjNd]; exact ho') d hd
-  · -- outputsValid
-    intro v hv
+      exact hwf.nodeOutputsPositive j (by simpa using hj) o (by rw [show g.nodes[j]'(by simpa using hj) = nodes'[k]'hk' from hjEq]; exact ho') d hd
+  · intro v hv
     have hvG := hwf.outputsValid v hv
-    rw [hallG] at hvG
-    rw [hallG']
+    rw [hallG] at hvG; rw [hallG']
     simp only [List.mem_append] at hvG ⊢
-    rcases hvG with h1 | h2
-    · exact Or.inl (Or.inl h1)
-    · exact Or.inr h2
+    exact hvG.imp Or.inl id
 
 private theorem insertBeforeAndRewrite_preservesSem {Op α : Type} (sem : OpSemantics Op α)
     {g : SSAGraph Op} (hwf : WellFormed g) {idx : Nat} (hidx : idx < g.nodes.size)
@@ -526,9 +536,8 @@ private theorem insertBeforeAndRewrite_preservesSem {Op α : Type} (sem : OpSema
           have hDropIn : ∀ nd ∈ g.nodes.toList.drop (idx + 1), ∀ v ∈ nd.inputs.toList, v ∈ g.allDefinedIds := by
             intro nd hnd v hv
             obtain ⟨j, hj, hjEq⟩ := List.mem_iff_getElem.mp (List.mem_of_mem_drop hnd)
-            have hjSz : j < g.nodes.size := by simpa using hj
-            have hndEq : g.nodes[j]'hjSz = nd := hjEq
-            exact allDefinedIdsBefore_sub_all (hwf.defBeforeUse j hjSz v (by rw [hndEq]; exact hv))
+            exact allDefinedIdsBefore_sub_all (hwf.defBeforeUse j (by simpa using hj) v
+              (by rw [show g.nodes[j]'(by simpa using hj) = nd from hjEq]; exact hv))
           obtain ⟨final2, hev2, hFinalAgree⟩ :=
             evalNodes_agree_on sem g.allDefinedIds (g.nodes.toList.drop (idx + 1)) envAfter envAfter' final1
               hAgree hDropIn hev
@@ -556,31 +565,19 @@ private theorem isChannelBiasShapeCore_shapeProd {bSh cSh : Array Nat}
     shapeProd bSh.toList = cSh[1]! ∧ (cSh.size = 2 ∨ cSh.size = 4) := by
   unfold isChannelBiasShapeCore at h
   split at h
-  · rename_i hsz2
-    have h2 : cSh.size = 2 := beq_iff_eq.mp hsz2
-    dsimp only at h
+  · rename_i hsz2; dsimp only at h
     split at h
     · cases h
     · simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, Array.isEmpty_iff] at h
-      refine ⟨?_, Or.inl h2⟩
-      rcases h with (hEq | hEq) | ⟨hc1, hEmp⟩
-      · rw [hEq]; simp [shapeProd]
-      · rw [hEq]; simp [shapeProd]
-      · rw [hEmp, hc1]; simp [shapeProd]
+      refine ⟨?_, Or.inl (beq_iff_eq.mp hsz2)⟩
+      rcases h with (hEq | hEq) | ⟨hc1, hEmp⟩ <;> simp [*, shapeProd]
   · split at h
-    · rename_i hsz4
-      have h4 : cSh.size = 4 := beq_iff_eq.mp hsz4
-      dsimp only at h
+    · rename_i hsz4; dsimp only at h
       split at h
       · cases h
       · simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, Array.isEmpty_iff] at h
-        refine ⟨?_, Or.inr h4⟩
-        rcases h with (hEq | hEq) | ⟨hc1, (hEmp | hEq1) | hEq2⟩
-        · rw [hEq]; simp [shapeProd]
-        · rw [hEq]; simp [shapeProd]
-        · rw [hEmp, hc1]; simp [shapeProd]
-        · rw [hEq1, hc1]; simp [shapeProd]
-        · rw [hEq2, hc1]; simp [shapeProd]
+        refine ⟨?_, Or.inr (beq_iff_eq.mp hsz4)⟩
+        rcases h with (hEq | hEq) | ⟨hc1, (hEmp | hEq1) | hEq2⟩ <;> simp [*, shapeProd]
     · cases h
 
 private theorem inputShapesMatch_typed {α : Type} {env : Env α}
@@ -619,10 +616,8 @@ private theorem bindOutputs_typed_of_shapesMatch {α : Type} (env : Env α)
       simp only [bindOutputs]
       rcases List.mem_cons.mp hmem with hEq | hRest
       · cases hEq
-        have hnot : ∀ o' ∈ rest, o'.1 ≠ v := by
-          intro o' ho' heq
-          exact hnd.1 (List.mem_map.mpr ⟨o', ho', heq⟩)
-        rw [bindOutputs_not_mem (Env.set env v t) rest ts' v hnot]
+        rw [bindOutputs_not_mem (Env.set env v t) rest ts' v
+          (fun o' ho' heq => hnd.1 (List.mem_map.mpr ⟨o', ho', heq⟩))]
         exact ⟨t, by simp [Env.set], hsm.1⟩
       · exact ih (Env.set env oid t) ts' hnd.2 hsm.2 hRest
 
@@ -633,100 +628,19 @@ private theorem valueType?_of_mem_inputs {Op : Type} {g : SSAGraph Op} (hwf : We
   unfold SSAGraph.valueType? at hVT
   cases hFind : g.inputs.find? (fun e => e.1 == v) with
   | none =>
-    exfalso
     have hnone := Array.find?_eq_none.mp hFind (v, nm, ty1) (Array.mem_def.mpr hmem)
     simp at hnone
   | some e =>
-    rw [hFind] at hVT
-    simp only [Option.some.injEq] at hVT
+    rw [hFind] at hVT; simp only [Option.some.injEq] at hVT
     have heMem := Array.mem_def.mp (Array.mem_of_find?_eq_some hFind)
     have heId : e.1 = v := beq_iff_eq.mp (Array.find?_some (p := fun x : ValueId × String × TensorType => x.1 == v) hFind)
     obtain ⟨i1, hi1, hi1Eq⟩ := List.mem_iff_getElem.mp hmem
     obtain ⟨i2, hi2, hi2Eq⟩ := List.mem_iff_getElem.mp heMem
     have hInNd : (g.inputs.toList.map Prod.fst).Nodup := (List.nodup_append.mp hwf.uniqueIds).1
-    have hIdEq : (g.inputs.toList.map Prod.fst)[i1]'(by simp; exact hi1) =
-        (g.inputs.toList.map Prod.fst)[i2]'(by simp; exact hi2) := by
-      simp [hi1Eq, hi2Eq, heId]
-    have hiEq : i1 = i2 := list_nodup_getElem_inj hInNd (by simp; exact hi1) (by simp; exact hi2) hIdEq
+    have hiEq : i1 = i2 := list_nodup_getElem_inj hInNd
+      (by simp; exact hi1) (by simp; exact hi2) (by simp [hi1Eq, hi2Eq, heId])
     subst hiEq
-    have heEq : (v, nm, ty1) = e := hi1Eq.symm.trans hi2Eq
-    rw [← heEq] at hVT
-    exact hVT
-
-private theorem valueType?_of_mem_node_outputs {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
-    {j : Nat} (hj : j < g.nodes.size) {v : ValueId} {ty1 ty2 : TensorType}
-    (hmem : (v, ty1) ∈ g.nodes[j].outputs.toList)
-    (hVT : g.valueType? v = some ty2) : ty1 = ty2 := by
-  unfold SSAGraph.valueType? at hVT
-  have hvInNodes : v ∈ g.nodes.toList.flatMap IRNode.outputIds :=
-    List.mem_flatMap.mpr ⟨g.nodes[j], Array.mem_def.mp (Array.getElem_mem hj),
-      List.mem_map.mpr ⟨(v, ty1), hmem, rfl⟩⟩
-  cases hIn : g.inputs.find? (fun e => e.1 == v) with
-  | some e =>
-    have heMem := Array.mem_def.mp (Array.mem_of_find?_eq_some hIn)
-    have heId : e.1 = v := beq_iff_eq.mp (Array.find?_some (p := fun x : ValueId × String × TensorType => x.1 == v) hIn)
-    have hvIn : v ∈ g.inputIds := List.mem_map.mpr ⟨e, heMem, heId⟩
-    exact absurd hvInNodes (nodup_append_disjoint hwf.uniqueIds v hvIn)
-  | none =>
-    simp only [hIn] at hVT
-    rw [← Array.findSome?_toList] at hVT
-    obtain ⟨nd', hnd'Mem, hmap⟩ := List.exists_of_findSome?_eq_some hVT
-    simp only [Option.map_eq_some_iff] at hmap
-    obtain ⟨o', ho'Find, rfl⟩ := hmap
-    have ho'Mem := Array.mem_def.mp (Array.mem_of_find?_eq_some ho'Find)
-    have ho'Id : o'.1 = v := beq_iff_eq.mp (Array.find?_some (p := fun x : ValueId × TensorType => x.1 == v) ho'Find)
-    obtain ⟨j', hj', hj'Eq⟩ := List.mem_iff_getElem.mp hnd'Mem
-    have hndAllNodes : (g.nodes.toList.flatMap IRNode.outputIds).Nodup :=
-      (List.nodup_append.mp hwf.uniqueIds).2.1
-    have hjEqJ' : j = j' := by
-      rcases Nat.lt_trichotomy j j' with hlt | heq | hgt
-      · exfalso
-        have hsplit := (List.take_append_drop j' g.nodes.toList).symm
-        rw [hsplit, List.flatMap_append] at hndAllNodes
-        have hInL : v ∈ (g.nodes.toList.take j').flatMap IRNode.outputIds :=
-          List.mem_flatMap.mpr ⟨g.nodes[j], by
-            have : (g.nodes.toList.take j')[j]'(by simp [Array.length_toList]; omega) = g.nodes[j] := by
-              simp [List.getElem_take]
-            rw [← this]; exact List.getElem_mem _, List.mem_map.mpr ⟨(v, ty1), hmem, rfl⟩⟩
-        have hInR : v ∈ (g.nodes.toList.drop j').flatMap IRNode.outputIds :=
-          List.mem_flatMap.mpr ⟨nd', by
-            have : (g.nodes.toList.drop j')[0]'(by simp only [List.length_drop]; omega) = nd' := by
-              simpa [List.getElem_drop] using hj'Eq
-            rw [← this]; exact List.getElem_mem _, List.mem_map.mpr ⟨o', ho'Mem, ho'Id⟩⟩
-        exact nodup_append_disjoint hndAllNodes v hInL hInR
-      · exact heq
-      · exfalso
-        have hsplit := (List.take_append_drop j g.nodes.toList).symm
-        rw [hsplit, List.flatMap_append] at hndAllNodes
-        have hInL : v ∈ (g.nodes.toList.take j).flatMap IRNode.outputIds :=
-          List.mem_flatMap.mpr ⟨nd', by
-            have : (g.nodes.toList.take j)[j']'(by simp only [List.length_take]; omega) = nd' := by
-              simpa [List.getElem_take] using hj'Eq
-            rw [← this]; exact List.getElem_mem _, List.mem_map.mpr ⟨o', ho'Mem, ho'Id⟩⟩
-        have hInR : v ∈ (g.nodes.toList.drop j).flatMap IRNode.outputIds :=
-          List.mem_flatMap.mpr ⟨g.nodes[j], by
-            have : (g.nodes.toList.drop j)[0]'(by simp only [List.length_drop, Array.length_toList]; omega) = g.nodes[j] := by
-              simp [List.getElem_drop]
-            rw [← this]; exact List.getElem_mem _, List.mem_map.mpr ⟨(v, ty1), hmem, rfl⟩⟩
-        exact nodup_append_disjoint hndAllNodes v hInL hInR
-    subst hjEqJ'
-    have hndEq : nd' = g.nodes[j] := by simpa using hj'Eq.symm
-    subst hndEq
-    have hNodeOutNd : g.nodes[j].outputIds.Nodup := by
-      have hsplit := list_split_at_idx g.nodes.toList (by simpa using hj)
-      rw [hsplit, List.flatMap_append, List.flatMap_append, List.flatMap_cons, List.flatMap_nil,
-        List.append_nil] at hndAllNodes
-      exact (List.nodup_append.mp (List.nodup_append.mp hndAllNodes).1).2.1
-    obtain ⟨k1, hk1, hk1Eq⟩ := List.mem_iff_getElem.mp hmem
-    obtain ⟨k2, hk2, hk2Eq⟩ := List.mem_iff_getElem.mp ho'Mem
-    have hIdEq : g.nodes[j].outputIds[k1]'(by simp [IRNode.outputIds]; exact hk1) =
-        g.nodes[j].outputIds[k2]'(by simp [IRNode.outputIds]; exact hk2) := by
-      simp [IRNode.outputIds, hk1Eq, hk2Eq, ho'Id]
-    have hkEq : k1 = k2 := list_nodup_getElem_inj hNodeOutNd (by simp [IRNode.outputIds]; exact hk1)
-      (by simp [IRNode.outputIds]; exact hk2) hIdEq
-    subst hkEq
-    have hoEq : (v, ty1) = o' := hk1Eq.symm.trans hk2Eq
-    exact congrArg Prod.snd hoEq
+    rw [← hi1Eq.symm.trans hi2Eq] at hVT; exact hVT
 
 private theorem evalNodes_take_typed {Op α : Type} (sem : OpSemantics Op α)
     {g : SSAGraph Op} (hwf : WellFormed g) {env envIdx : Env α} {idx : Nat}
@@ -744,10 +658,8 @@ private theorem evalNodes_take_typed {Op α : Type} (sem : OpSemantics Op α)
     dsimp only at hvid; subst vid
     have hTyEq : ty1 = ty := valueType?_of_mem_inputs hwf hmem hVT
     subst hTyEq
-    have hnotTake : v ∉ (g.nodes.toList.take idx).flatMap IRNode.outputIds := by
-      intro hmemTake
-      have hsub := sublist_flatMap IRNode.outputIds (List.take_sublist idx g.nodes.toList)
-      exact nodup_append_disjoint hwf.uniqueIds v hvIn (hsub.subset hmemTake)
+    have hnotTake : v ∉ (g.nodes.toList.take idx).flatMap IRNode.outputIds := fun hmemTake =>
+      nodup_append_disjoint hwf.uniqueIds v hvIn ((sublist_flatMap IRNode.outputIds (List.take_sublist idx _)).subset hmemTake)
     rw [evalNodes_not_mem_preserved sem _ _ _ v hnotTake hevPre] at hEnv
     obtain ⟨t0, ht0, hsh0⟩ := inputShapesMatch_typed hIn hmem
     rw [ht0] at hEnv; cases hEnv; exact hsh0
@@ -763,14 +675,8 @@ private theorem evalNodes_take_typed {Op α : Type} (sem : OpSemantics Op α)
     subst hTyEq
     have hsplitPre : g.nodes.toList.take idx =
         g.nodes.toList.take j ++ [g.nodes[j]] ++ (g.nodes.toList.take idx).drop (j + 1) := by
-      have hdrop : (g.nodes.toList.take idx).drop j = g.nodes[j] :: (g.nodes.toList.take idx).drop (j + 1) := by
-        rw [List.drop_eq_getElem_cons hjTake]; simp [List.getElem_take]
-      calc g.nodes.toList.take idx
-          = (g.nodes.toList.take idx).take j ++ (g.nodes.toList.take idx).drop j := (List.take_append_drop j _).symm
-        _ = g.nodes.toList.take j ++ (g.nodes[j] :: (g.nodes.toList.take idx).drop (j + 1)) := by
-            rw [List.take_take, Nat.min_eq_left (Nat.le_of_lt hjLt), hdrop]
-        _ = g.nodes.toList.take j ++ [g.nodes[j]] ++ (g.nodes.toList.take idx).drop (j + 1) := by
-            simp [List.append_assoc]
+      have hsp := list_split_at_idx (g.nodes.toList.take idx) hjTake
+      simpa [List.take_take, Nat.min_eq_left (Nat.le_of_lt hjLt), List.getElem_take] using hsp
     rw [hsplitPre, evalNodes_append, evalNodes_append] at hevPre
     cases hevJPre : evalNodes sem env (g.nodes.toList.take j) with
     | none => simp [hevJPre] at hevPre
@@ -785,36 +691,21 @@ private theorem evalNodes_take_typed {Op α : Type} (sem : OpSemantics Op α)
           rw [← allDefinedIds_split g (j + 1)]; exact hwf.uniqueIds
         have hsubMid : ((g.nodes.toList.take idx).drop (j + 1)).Sublist (g.nodes.toList.drop (j + 1)) := by
           rw [List.drop_take]; exact List.take_sublist _ _
-        have hnotDrop : v ∉ ((g.nodes.toList.take idx).drop (j + 1)).flatMap IRNode.outputIds := by
-          intro hmemD
-          apply nodup_append_disjoint hnodupJ v _ ((sublist_flatMap IRNode.outputIds hsubMid).subset hmemD)
-          unfold SSAGraph.allDefinedIdsBefore
-          refine List.mem_append_right _ (List.mem_flatMap.mpr ⟨g.nodes[j], ?_, hvOut⟩)
-          have : (g.nodes.toList.take (j + 1))[j]'(by simp; omega) = g.nodes[j] := by simp [List.getElem_take]
-          rw [← this]; exact List.getElem_mem _
+        have hnotDrop : v ∉ ((g.nodes.toList.take idx).drop (j + 1)).flatMap IRNode.outputIds := fun hmemD =>
+          nodup_append_disjoint hnodupJ v
+            (List.mem_append_right _ (List.mem_flatMap.mpr ⟨g.nodes[j], by
+              have : (g.nodes.toList.take (j + 1))[j]'(by simp; omega) = g.nodes[j] := by simp [List.getElem_take]
+              rw [← this]; exact List.getElem_mem _, hvOut⟩))
+            ((sublist_flatMap IRNode.outputIds hsubMid).subset hmemD)
         rw [evalNodes_not_mem_preserved sem _ _ _ v hnotDrop hevPre] at hEnv
-        unfold evalNode at hevJNd
-        cases hlu : lookupAll envJ g.nodes[j].inputs.toList with
-        | none => simp [hlu] at hevJNd
-        | some inVals =>
-          simp only [hlu] at hevJNd
-          cases hop : sem.evalOp g.nodes[j].op inVals (g.nodes[j].outputs.toList.map Prod.snd) with
-          | none => simp [hop] at hevJNd
-          | some outVals =>
-            simp only [hop] at hevJNd
-            split at hevJNd
-            · rename_i hsm
-              simp only [Option.some.injEq] at hevJNd; subst hevJNd
-              have hOutNd : (g.nodes[j].outputs.toList.map Prod.fst).Nodup := by
-                have hndAllNodes : (g.nodes.toList.flatMap IRNode.outputIds).Nodup :=
-                  (List.nodup_append.mp hwf.uniqueIds).2.1
-                have hsplit := list_split_at_idx g.nodes.toList (by simpa using hjSz)
-                rw [hsplit, List.flatMap_append, List.flatMap_append, List.flatMap_cons,
-                  List.flatMap_nil, List.append_nil] at hndAllNodes
-                exact (List.nodup_append.mp (List.nodup_append.mp hndAllNodes).1).2.1
-              obtain ⟨t0, ht0, hsh0⟩ := bindOutputs_typed_of_shapesMatch envJ _ outVals hOutNd hsm hoMem
-              rw [ht0] at hEnv; cases hEnv; exact hsh0
-            · cases hevJNd
+        obtain ⟨_, outVals, _, _, hsm, rfl⟩ := evalNode_elim hevJNd
+        have hOutNd : (g.nodes[j].outputs.toList.map Prod.fst).Nodup := by
+          have hndAllNodes := (List.nodup_append.mp hwf.uniqueIds).2.1
+          rw [list_split_at_idx g.nodes.toList (by simpa using hjSz), List.flatMap_append, List.flatMap_append,
+            List.flatMap_cons, List.flatMap_nil, List.append_nil] at hndAllNodes
+          exact (List.nodup_append.mp (List.nodup_append.mp hndAllNodes).1).2.1
+        obtain ⟨t0, ht0, hsh0⟩ := bindOutputs_typed_of_shapesMatch envJ _ outVals hOutNd hsm hoMem
+        rw [ht0] at hEnv; cases hEnv; exact hsh0
 
 private theorem valueType?_isSome_of_mem_allDefinedIds {Op : Type} {g : SSAGraph Op}
     {v : ValueId} (hv : v ∈ g.allDefinedIds) : (g.valueType? v).isSome = true := by
@@ -824,8 +715,7 @@ private theorem valueType?_isSome_of_mem_allDefinedIds {Op : Type} {g : SSAGraph
   | none =>
     unfold SSAGraph.allDefinedIds SSAGraph.inputIds at hv
     rcases List.mem_append.mp hv with hvIn | hvNd
-    · exfalso
-      obtain ⟨e, heMem, heId⟩ := List.mem_map.mp hvIn
+    · obtain ⟨e, heMem, heId⟩ := List.mem_map.mp hvIn
       have hnone := Array.find?_eq_none.mp hIn e (Array.mem_def.mpr heMem)
       simp [heId] at hnone
     · obtain ⟨nd, hndMem, hvOut⟩ := List.mem_flatMap.mp hvNd
@@ -834,13 +724,10 @@ private theorem valueType?_isSome_of_mem_allDefinedIds {Op : Type} {g : SSAGraph
       cases hfs : g.nodes.toList.findSome? (fun nd => (nd.outputs.find? fun o => o.1 == v).map Prod.snd) with
       | some _ => rfl
       | none =>
-        exfalso
         have hnone := List.findSome?_eq_none_iff.mp hfs nd hndMem
         cases hof : nd.outputs.find? (fun o => o.1 == v) with
         | some _ => simp [hof] at hnone
-        | none =>
-          have hno := Array.find?_eq_none.mp hof o (Array.mem_def.mpr hoMem)
-          simp [hoId] at hno
+        | none => have hno := Array.find?_eq_none.mp hof o (Array.mem_def.mpr hoMem); simp [hoId] at hno
 
 private theorem findSoleProducerBefore_of_unique {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
     {j limit : Nat} (hjLt : j < limit) (hjSz : j < g.nodes.size)
@@ -852,14 +739,11 @@ private theorem findSoleProducerBefore_of_unique {Op : Type} {g : SSAGraph Op} (
   cases hf : (g.nodes.toList.take limit).find? (fun nd =>
       match nd.outputs.toList with | [(vid, _)] => vid == v | _ => false) with
   | none =>
-    exfalso
     have hnone := List.find?_eq_none.mp hf g.nodes[j] (hget ▸ List.getElem_mem hjTake)
     simp [hOut] at hnone
   | some nd' =>
-    have hmem' := List.mem_of_find?_eq_some hf
     have hpred' := List.find?_some hf
-    obtain ⟨j', hj'Take, hj'Eq⟩ := List.mem_iff_getElem.mp hmem'
-    have hj'Lt : j' < limit := by simp at hj'Take; omega
+    obtain ⟨j', hj'Take, hj'Eq⟩ := List.mem_iff_getElem.mp (List.mem_of_find?_eq_some hf)
     have hj'Sz : j' < g.nodes.size := by simp at hj'Take; omega
     have hnd'Eq : g.nodes[j'] = nd' := by simpa [List.getElem_take] using hj'Eq
     have hvOut' : v ∈ nd'.outputIds := by
@@ -872,36 +756,28 @@ private theorem findSoleProducerBefore_of_unique {Op : Type} {g : SSAGraph Op} (
           rcases o with ⟨vid, oty⟩
           simp only [ho, beq_iff_eq] at hpred'
           unfold IRNode.outputIds; rw [ho, hpred']; exact List.mem_cons_self ..
-    have hjEqJ' : j = j' := by
-      have hndAllNodes : (g.nodes.toList.flatMap IRNode.outputIds).Nodup :=
-        (List.nodup_append.mp hwf.uniqueIds).2.1
-      rcases Nat.lt_trichotomy j j' with hlt | heq | hgt
-      · exfalso
-        have hsplit := (List.take_append_drop j' g.nodes.toList).symm
-        rw [hsplit, List.flatMap_append] at hndAllNodes
-        have hInL : v ∈ (g.nodes.toList.take j').flatMap IRNode.outputIds :=
-          List.mem_flatMap.mpr ⟨g.nodes[j], by
-            have : (g.nodes.toList.take j')[j]'(by simp; omega) = g.nodes[j] := by simp [List.getElem_take]
-            rw [← this]; exact List.getElem_mem _, by unfold IRNode.outputIds; rw [hOut]; exact List.mem_cons_self ..⟩
-        have hInR : v ∈ (g.nodes.toList.drop j').flatMap IRNode.outputIds :=
-          List.mem_flatMap.mpr ⟨nd', by
-            have : (g.nodes.toList.drop j')[0]'(by simp; omega) = nd' := by simpa [List.getElem_drop] using hnd'Eq
-            rw [← this]; exact List.getElem_mem _, hvOut'⟩
-        exact nodup_append_disjoint hndAllNodes v hInL hInR
-      · exact heq
-      · exfalso
-        have hsplit := (List.take_append_drop j g.nodes.toList).symm
-        rw [hsplit, List.flatMap_append] at hndAllNodes
-        have hInL : v ∈ (g.nodes.toList.take j).flatMap IRNode.outputIds :=
-          List.mem_flatMap.mpr ⟨nd', by
-            have : (g.nodes.toList.take j)[j']'(by simp; omega) = nd' := by simpa [List.getElem_take] using hnd'Eq
-            rw [← this]; exact List.getElem_mem _, hvOut'⟩
-        have hInR : v ∈ (g.nodes.toList.drop j).flatMap IRNode.outputIds :=
-          List.mem_flatMap.mpr ⟨g.nodes[j], by
-            have : (g.nodes.toList.drop j)[0]'(by simp; omega) = g.nodes[j] := by simp [List.getElem_drop]
-            rw [← this]; exact List.getElem_mem _, by unfold IRNode.outputIds; rw [hOut]; exact List.mem_cons_self ..⟩
-        exact nodup_append_disjoint hndAllNodes v hInL hInR
+    have hjEqJ' : j = j' := unique_node_index_of_outputId hwf hjSz hj'Sz
+      (by unfold IRNode.outputIds; rw [hOut]; exact List.mem_cons_self ..) (hnd'Eq.symm ▸ hvOut')
     subst hjEqJ'; exact hf.trans (congrArg some hnd'Eq.symm)
+
+private theorem findSoleProducerBefore_rewriteNodeInPlace_of_ne {Op : Type}
+    {g : SSAGraph Op} (hwf : WellFormed g) {fIdx k : Nat}
+    {newOp : Op} {newInputs : Array ValueId} {newName? : Option String}
+    {v : ValueId} {nd : IRNode Op}
+    (hfp : findSoleProducerBefore (rewriteNodeInPlace g fIdx newOp newInputs newName?).nodes.toList k v = some nd)
+    (hne : ∀ (hfSz : fIdx < g.nodes.size),
+      nd ≠ { g.nodes[fIdx]'hfSz with
+        name := newName?.getD (g.nodes[fIdx]'hfSz).name, op := newOp, inputs := newInputs }) :
+    findSoleProducerBefore g.nodes.toList k v = some nd := by
+  obtain ⟨j, hjLt, hjLen, midTy, hgetJ', hJOut'⟩ := findSoleProducerBefore_some hfp
+  have hjSz : j < g.nodes.size := by simpa [rewriteNodeInPlace] using hjLen
+  have hgetJ := rewriteNodeInPlace_getElem g fIdx newOp newInputs newName?
+    (k := j) (by simpa [rewriteNodeInPlace] using hjSz)
+  have hndEq : _ = nd := hgetJ.symm.trans hgetJ'
+  by_cases hje : fIdx = j
+  · subst hje; simp only [↓reduceIte] at hndEq; exact absurd hndEq.symm (hne hjSz)
+  · simp only [hje, ↓reduceIte] at hndEq
+    rw [← hndEq]; exact findSoleProducerBefore_of_unique hwf hjLt hjSz (hndEq.symm ▸ hJOut')
 
 private theorem dceNodes_sublist_f {Op : Type} (nodes : List (IRNode Op)) (needed : List ValueId) :
     (dceNodes nodes needed).1.Sublist nodes := by
@@ -930,9 +806,7 @@ private theorem sublist_lift_pair {α : Type} {xs ys : List α} (hsub : xs.Subli
     | succ k1 =>
       cases j with
       | zero =>
-        have hk1 : k1 < l1.length := by simpa using hk
-        have hmem : l1[k1]'hk1 ∈ l2 := hsub'.subset (List.getElem_mem hk1)
-        obtain ⟨k', hk', heqK⟩ := List.mem_iff_getElem.mp hmem
+        obtain ⟨k', hk', heqK⟩ := List.mem_iff_getElem.mp (hsub'.subset (List.getElem_mem (by simpa using hk : k1 < l1.length)))
         exact ⟨0, k' + 1, by omega, by simp; omega, rfl, by simpa using heqK⟩
       | succ j1 =>
         obtain ⟨j', k', hjk', hk', heqJ, heqK⟩ := ih (by omega : j1 < k1) (by simpa using hk)
@@ -941,14 +815,11 @@ private theorem sublist_lift_pair {α : Type} {xs ys : List α} (hsub : xs.Subli
 private theorem valueType?_dce_eq {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
     {v : ValueId} {ty : TensorType} (h : (dce g).valueType? v = some ty) :
     g.valueType? v = some ty := by
-  unfold dce at h
-  unfold SSAGraph.valueType? at h ⊢
-  dsimp only at h ⊢
+  unfold dce at h; unfold SSAGraph.valueType? at h ⊢; dsimp only at h ⊢
   cases hIn : g.inputs.find? (fun e => e.1 == v) with
   | some e => rw [hIn] at h; exact h
   | none =>
-    rw [hIn] at h
-    rw [← Array.findSome?_toList] at h
+    rw [hIn] at h; rw [← Array.findSome?_toList] at h
     obtain ⟨nd, hndMem, hmap⟩ := List.exists_of_findSome?_eq_some h
     simp only [Option.map_eq_some_iff] at hmap
     obtain ⟨o, hoFind, rfl⟩ := hmap
@@ -957,21 +828,48 @@ private theorem valueType?_dce_eq {Op : Type} {g : SSAGraph Op} (hwf : WellForme
     have hndMemG : nd ∈ g.nodes.toList := (dceNodes_sublist_f _ _).subset (by simpa using hndMem)
     obtain ⟨j, hj, hjEq⟩ := List.mem_iff_getElem.mp hndMemG
     have hjSz : j < g.nodes.size := by simpa using hj
-    have hvDef : v ∈ g.allDefinedIds := by
-      unfold SSAGraph.allDefinedIds
-      exact List.mem_append_right _ (List.mem_flatMap.mpr ⟨nd, hndMemG, List.mem_map.mpr ⟨o, hoMem, hoId⟩⟩)
+    have hvDef : v ∈ g.allDefinedIds :=
+      List.mem_append_right _ (List.mem_flatMap.mpr ⟨nd, hndMemG, List.mem_map.mpr ⟨o, hoMem, hoId⟩⟩)
     have hSome := valueType?_isSome_of_mem_allDefinedIds hvDef
     cases hG : g.valueType? v with
     | none => simp [hG] at hSome
     | some tyG =>
       have hoMemJ : (v, o.2) ∈ g.nodes[j].outputs.toList := by
         have : (v, o.2) = o := by cases o; simp at hoId; subst hoId; rfl
-        rw [this]
-        change o ∈ g.nodes.toList[j].outputs.toList
-        rw [hjEq]; exact hoMem
+        rw [this]; change o ∈ g.nodes.toList[j].outputs.toList; rw [hjEq]; exact hoMem
       have hTyEq : o.2 = tyG := valueType?_of_mem_node_outputs hwf hjSz hoMemJ hG
-      unfold SSAGraph.valueType? at hG
-      rw [hIn] at hG; rw [hTyEq]; exact hG
+      unfold SSAGraph.valueType? at hG; rw [hIn] at hG; rw [hTyEq]; exact hG
+
+private theorem flat2D_lt {a b i j : Nat} (hi : i < a) (hj : j < b) : i * b + j < a * b := by
+  have h1 : (i + 1) * b ≤ a * b := Nat.mul_le_mul_right b hi
+  rw [Nat.add_mul, Nat.one_mul] at h1; omega
+
+private theorem flat3D_lt {h r c bi ri ci : Nat} (hbi : bi < h) (hri : ri < r) (hci : ci < c) :
+    bi * (r * c) + ri * c + ci < h * (r * c) := by
+  have h1 := flat2D_lt hri hci
+  have h2 := flat2D_lt hbi h1
+  omega
+
+private theorem div_mul_add_eq {a b c : Nat} (hb : 0 < b) (hc : c < b) : (a * b + c) / b = a := by
+  rw [Nat.mul_comm a b, Nat.mul_add_div hb, Nat.div_eq_of_lt hc, Nat.add_zero]
+
+private theorem mod_mul_add_eq {a b c : Nat} (hc : c < b) : (a * b + c) % b = c := by
+  rw [Nat.mul_comm a b, Nat.mul_add_mod, Nat.mod_eq_of_lt hc]
+
+private theorem evalTranspose_shape_eq {α : Type} {perm : Array Nat} {orig tT : TensorVal α}
+    (hTr : evalTranspose perm orig = some tT) :
+    tT.shape = transposeShape orig.shape perm ∧
+    orig.shape.length = perm.size ∧
+    (orig.shape.all (· > 0)) = true := by
+  unfold evalTranspose at hTr
+  split at hTr
+  · rename_i hcond; dsimp only at hTr
+    split at hTr
+    · simp only [Option.some.injEq] at hTr; subst hTr
+      simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+      exact ⟨rfl, hcond.1.2.symm, hcond.2⟩
+    · cases hTr
+  · cases hTr
 
 private theorem evalTranspose_021_data {α : Type} {h r c : Nat} (hh : 0 < h) (hr : 0 < r) (hc : 0 < c)
     {orig tT : TensorVal α} (hSh : orig.shape = [h, r, c])
@@ -979,61 +877,34 @@ private theorem evalTranspose_021_data {α : Type} {h r c : Nat} (hh : 0 < h) (h
     ∃ hTSh : tT.shape = [h, c, r],
       ∀ (bi : Fin h) (ci : Fin c) (ri : Fin r),
         tT.data ⟨bi.val * (c * r) + ci.val * r + ri.val, by
-          rw [hTSh]; simp only [shapeProd, Nat.mul_one]
-          have h1 : (ci.val + 1) * r ≤ c * r := Nat.mul_le_mul_right r ci.isLt
-          have h2 : (bi.val + 1) * (c * r) ≤ h * (c * r) := Nat.mul_le_mul_right (c * r) bi.isLt
-          rw [Nat.add_mul, Nat.one_mul] at h1 h2; omega⟩ =
+          rw [hTSh]; simp only [shapeProd, Nat.mul_one]; exact flat3D_lt bi.isLt ci.isLt ri.isLt⟩ =
         orig.data ⟨bi.val * (r * c) + ri.val * c + ci.val, by
-          rw [hSh]; simp only [shapeProd, Nat.mul_one]
-          have h1 : (ri.val + 1) * c ≤ r * c := Nat.mul_le_mul_right c ri.isLt
-          have h2 : (bi.val + 1) * (r * c) ≤ h * (r * c) := Nat.mul_le_mul_right (r * c) bi.isLt
-          rw [Nat.add_mul, Nat.one_mul] at h1 h2; omega⟩ := by
+          rw [hSh]; simp only [shapeProd, Nat.mul_one]; exact flat3D_lt bi.isLt ri.isLt ci.isLt⟩ := by
   cases orig with | mk oSh oData =>
-  dsimp only at hSh; subst hSh
-  unfold evalTranspose at hTr
-  have hPermValid : isValidPerm #[0, 2, 1] = true := by
-    unfold isValidPerm; rw [← Array.all_toList]; decide
+  dsimp only at hSh; subst hSh; unfold evalTranspose at hTr
+  have hPermValid : isValidPerm #[0, 2, 1] = true := by unfold isValidPerm; rw [← Array.all_toList]; decide
   have hInv : invPerm #[0, 2, 1] = #[0, 2, 1] := by decide
   have hAllPos : ([h, r, c].all (· > 0)) = true := by simp [hh, hr, hc]
-  have hLen3 : (#[0, 2, 1].size == [h, r, c].length) = true := rfl
   have hnPos : 0 < shapeProd [h, r, c] := by simp [shapeProd]; exact Nat.mul_pos hh (Nat.mul_pos hr hc)
-  simp only [hPermValid, hLen3, hAllPos, Bool.and_self, ↓reduceIte, hnPos, ↓reduceDIte,
-    Option.some.injEq] at hTr
-  subst hTr
-  refine ⟨rfl, ?_⟩
-  intro bi ci ri
-  dsimp only
-  rw [hInv]
-  have hcrPos : 0 < c * r := Nat.mul_pos hc hr
-  have hcrLt : ci.val * r + ri.val < c * r := by
-    have h1 : (ci.val + 1) * r ≤ c * r := Nat.mul_le_mul_right r ci.isLt
-    rw [Nat.add_mul, Nat.one_mul] at h1; omega
+  simp only [hPermValid, show (#[0, 2, 1].size == [h, r, c].length) = true from rfl,
+    hAllPos, Bool.and_self, ↓reduceIte, hnPos, ↓reduceDIte, Option.some.injEq] at hTr
+  subst hTr; refine ⟨rfl, fun bi ci ri => ?_⟩
+  dsimp only; rw [hInv]
+  have hcrLt : ci.val * r + ri.val < c * r := flat2D_lt ci.isLt ri.isLt
   have hUnf : unflatten (transposeShape [h, r, c] #[0, 2, 1])
       (bi.val * (c * r) + ci.val * r + ri.val) = [bi.val, ci.val, ri.val] := by
-    change unflatten [h, c, r] (bi.val * (c * r) + ci.val * r + ri.val) = [bi.val, ci.val, ri.val]
-    have hAssoc : bi.val * (c * r) + ci.val * r + ri.val = bi.val * (c * r) + (ci.val * r + ri.val) :=
-      Nat.add_assoc ..
-    have hDiv1 : (bi.val * (c * r) + ci.val * r + ri.val) / (c * r) = bi.val := by
-      rw [hAssoc, Nat.mul_comm bi.val (c * r), Nat.mul_add_div hcrPos, Nat.div_eq_of_lt hcrLt, Nat.add_zero]
-    have hMod1 : (bi.val * (c * r) + ci.val * r + ri.val) % (c * r) = ci.val * r + ri.val := by
-      rw [hAssoc, Nat.mul_comm bi.val (c * r), Nat.mul_add_mod, Nat.mod_eq_of_lt hcrLt]
-    have hDiv2 : (ci.val * r + ri.val) / r = ci.val := by
-      rw [Nat.mul_comm ci.val r, Nat.mul_add_div hr, Nat.div_eq_of_lt ri.isLt, Nat.add_zero]
-    have hMod2 : (ci.val * r + ri.val) % r = ri.val := by
-      rw [Nat.mul_comm ci.val r, Nat.mul_add_mod, Nat.mod_eq_of_lt ri.isLt]
-    simp only [unflatten, shapeProd, Nat.mul_one, hDiv1, hMod1, hDiv2, hMod2, Nat.div_one]
+    change unflatten [h, c, r] (bi.val * (c * r) + ci.val * r + ri.val) = _
+    simp only [unflatten, shapeProd, Nat.mul_one, Nat.add_assoc,
+      div_mul_add_eq (Nat.mul_pos hc hr) hcrLt, mod_mul_add_eq hcrLt,
+      div_mul_add_eq hr ri.isLt, mod_mul_add_eq ri.isLt, Nat.div_one]
   rw [hUnf]
   have hInCoords : (List.range [h, r, c].length).map (fun a => [bi.val, ci.val, ri.val].getD (#[0, 2, 1].getD a 0) 0) =
       [bi.val, ri.val, ci.val] := rfl
-  rw [hInCoords]
   have hFlat : flatIndex [h, r, c] [bi.val, ri.val, ci.val] = bi.val * (r * c) + ri.val * c + ci.val := by
     simp [flatIndex, shapeProd, Nat.mul_one, Nat.add_assoc]
-  rw [hFlat]
+  rw [hInCoords, hFlat]
   have hlt : bi.val * (r * c) + ri.val * c + ci.val < shapeProd [h, r, c] := by
-    simp only [shapeProd, Nat.mul_one]
-    have h1 : (ri.val + 1) * c ≤ r * c := Nat.mul_le_mul_right c ri.isLt
-    have h2 : (bi.val + 1) * (r * c) ≤ h * (r * c) := Nat.mul_le_mul_right (r * c) bi.isLt
-    rw [Nat.add_mul, Nat.one_mul] at h1 h2; omega
+    simp only [shapeProd, Nat.mul_one]; exact flat3D_lt bi.isLt ri.isLt ci.isLt
   simp only [hlt, ↓reduceDIte]
 
 private theorem evalTranspose_0132_data_poly {α : Type} {h r c : Nat} (hh : 0 < h) (hr : 0 < r) (hc : 0 < c)
@@ -1046,58 +917,34 @@ private theorem evalTranspose_0132_data_poly {α : Type} {h r c : Nat} (hh : 0 <
         orig.data ⟨flatIdx4D { c := h, h := r, w := c } bi.val ri.val ci.val,
           hSh ▸ flatIdx4D_lt { c := h, h := r, w := c } bi ri ci⟩ := by
   cases orig with | mk oSh oData =>
-  dsimp only at hSh; subst hSh
-  unfold evalTranspose at hTr
-  have hPermValid : isValidPerm #[0, 1, 3, 2] = true := by
-    unfold isValidPerm; rw [← Array.all_toList]; decide
+  dsimp only at hSh; subst hSh; unfold evalTranspose at hTr
+  have hPermValid : isValidPerm #[0, 1, 3, 2] = true := by unfold isValidPerm; rw [← Array.all_toList]; decide
   have hInv : invPerm #[0, 1, 3, 2] = #[0, 1, 3, 2] := by decide
   have hAllPos : ([1, h, r, c].all (· > 0)) = true := by simp [hh, hr, hc]
-  have hLen4 : (#[0, 1, 3, 2].size == [1, h, r, c].length) = true := rfl
   have hnPos : 0 < shapeProd [1, h, r, c] := by
-    rw [shapeProd_dimsToShape4D { c := h, h := r, w := c }]
-    exact Nat.mul_pos hh (Nat.mul_pos hr hc)
-  simp only [hPermValid, hLen4, hAllPos, Bool.and_self, ↓reduceIte, hnPos, ↓reduceDIte,
-    Option.some.injEq] at hTr
-  subst hTr
-  refine ⟨rfl, ?_⟩
-  intro bi ci ri
-  dsimp only
-  rw [hInv]
-  have hcrPos : 0 < c * r := Nat.mul_pos hc hr
-  have hcrLt : ci.val * r + ri.val < c * r := by
-    have h1 : (ci.val + 1) * r ≤ c * r := Nat.mul_le_mul_right r ci.isLt
-    rw [Nat.add_mul, Nat.one_mul] at h1; omega
-  have hidxLt : flatIdx4D { c := h, h := c, w := r } bi.val ci.val ri.val < h * (c * r) := by
-    have := flatIdx4D_lt { c := h, h := c, w := r } bi ci ri
-    rwa [shapeProd_dimsToShape4D] at this
+    rw [shapeProd_dimsToShape4D { c := h, h := r, w := c }]; exact Nat.mul_pos hh (Nat.mul_pos hr hc)
+  simp only [hPermValid, show (#[0, 1, 3, 2].size == [1, h, r, c].length) = true from rfl,
+    hAllPos, Bool.and_self, ↓reduceIte, hnPos, ↓reduceDIte, Option.some.injEq] at hTr
+  subst hTr; refine ⟨rfl, fun bi ci ri => ?_⟩
+  dsimp only; rw [hInv]
+  have hcrLt : ci.val * r + ri.val < c * r := flat2D_lt ci.isLt ri.isLt
+  have hidxLt : bi.val * (c * r) + (ci.val * r + ri.val) < h * (c * r) := by
+    have := flat3D_lt bi.isLt ci.isLt ri.isLt; omega
   have hUnf : unflatten (transposeShape [1, h, r, c] #[0, 1, 3, 2])
       (flatIdx4D { c := h, h := c, w := r } bi.val ci.val ri.val) = [0, bi.val, ci.val, ri.val] := by
-    change unflatten [1, h, c, r] (bi.val * (c * r) + ci.val * r + ri.val) = [0, bi.val, ci.val, ri.val]
-    have hAssoc : bi.val * (c * r) + ci.val * r + ri.val = bi.val * (c * r) + (ci.val * r + ri.val) :=
-      Nat.add_assoc ..
-    have hDiv0 : (bi.val * (c * r) + ci.val * r + ri.val) / (h * (c * r)) = 0 :=
-      Nat.div_eq_of_lt hidxLt
-    have hMod0 : (bi.val * (c * r) + ci.val * r + ri.val) % (h * (c * r)) =
-        bi.val * (c * r) + ci.val * r + ri.val := Nat.mod_eq_of_lt hidxLt
-    have hDiv1 : (bi.val * (c * r) + ci.val * r + ri.val) / (c * r) = bi.val := by
-      rw [hAssoc, Nat.mul_comm bi.val (c * r), Nat.mul_add_div hcrPos, Nat.div_eq_of_lt hcrLt, Nat.add_zero]
-    have hMod1 : (bi.val * (c * r) + ci.val * r + ri.val) % (c * r) = ci.val * r + ri.val := by
-      rw [hAssoc, Nat.mul_comm bi.val (c * r), Nat.mul_add_mod, Nat.mod_eq_of_lt hcrLt]
-    have hDiv2 : (ci.val * r + ri.val) / r = ci.val := by
-      rw [Nat.mul_comm ci.val r, Nat.mul_add_div hr, Nat.div_eq_of_lt ri.isLt, Nat.add_zero]
-    have hMod2 : (ci.val * r + ri.val) % r = ri.val := by
-      rw [Nat.mul_comm ci.val r, Nat.mul_add_mod, Nat.mod_eq_of_lt ri.isLt]
-    simp only [unflatten, shapeProd, Nat.mul_one, hDiv0, hMod0, hDiv1, hMod1, hDiv2, hMod2, Nat.div_one]
+    change unflatten [1, h, c, r] (bi.val * (c * r) + ci.val * r + ri.val) = _
+    rw [Nat.add_assoc]
+    simp only [unflatten, shapeProd, Nat.mul_one, Nat.div_eq_of_lt hidxLt, Nat.mod_eq_of_lt hidxLt,
+      div_mul_add_eq (Nat.mul_pos hc hr) hcrLt, mod_mul_add_eq hcrLt,
+      div_mul_add_eq hr ri.isLt, mod_mul_add_eq ri.isLt, Nat.div_one]
   rw [hUnf]
+  have hInCoords : (List.range [1, h, r, c].length).map (fun a => [0, bi.val, ci.val, ri.val].getD (#[0, 1, 3, 2].getD a 0) 0) =
+      [0, bi.val, ri.val, ci.val] := rfl
   have hFlat : flatIndex [1, h, r, c] [0, bi.val, ri.val, ci.val] =
       flatIdx4D { c := h, h := r, w := c } bi.val ri.val ci.val := by
     simp [flatIndex, flatIdx4D, shapeProd, Nat.mul_one, Nat.zero_add, Nat.add_assoc]
-  have hInCoords : (List.range [1, h, r, c].length).map (fun a => [0, bi.val, ci.val, ri.val].getD (#[0, 1, 3, 2].getD a 0) 0) =
-      [0, bi.val, ri.val, ci.val] := rfl
   rw [hInCoords, hFlat]
-  have hlt : flatIdx4D { c := h, h := r, w := c } bi.val ri.val ci.val < shapeProd [1, h, r, c] :=
-    flatIdx4D_lt { c := h, h := r, w := c } bi ri ci
-  simp only [hlt, ↓reduceDIte]
+  simp only [flatIdx4D_lt { c := h, h := r, w := c } bi ri ci, ↓reduceDIte]
 
 private theorem evalTranspose_0321_data {α : Type} {r c : Nat} (hr : 0 < r) (hc : 0 < c)
     {orig tT : TensorVal α} (hSh : orig.shape = [1, r, 1, c])
@@ -1105,55 +952,34 @@ private theorem evalTranspose_0321_data {α : Type} {r c : Nat} (hr : 0 < r) (hc
     ∃ hTSh : tT.shape = [1, c, 1, r],
       ∀ (ci : Fin c) (ri : Fin r),
         tT.data ⟨ci.val * r + ri.val, by
-          rw [hTSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
-          have h1 : (ci.val + 1) * r ≤ c * r := Nat.mul_le_mul_right r ci.isLt
-          rw [Nat.add_mul, Nat.one_mul] at h1; omega⟩ =
+          rw [hTSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]; exact flat2D_lt ci.isLt ri.isLt⟩ =
         orig.data ⟨ri.val * c + ci.val, by
-          rw [hSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
-          have h1 : (ri.val + 1) * c ≤ r * c := Nat.mul_le_mul_right c ri.isLt
-          rw [Nat.add_mul, Nat.one_mul] at h1; omega⟩ := by
+          rw [hSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]; exact flat2D_lt ri.isLt ci.isLt⟩ := by
   cases orig with | mk oSh oData =>
-  dsimp only at hSh; subst hSh
-  unfold evalTranspose at hTr
-  have hPermValid : isValidPerm #[0, 3, 2, 1] = true := by
-    unfold isValidPerm; rw [← Array.all_toList]; decide
+  dsimp only at hSh; subst hSh; unfold evalTranspose at hTr
+  have hPermValid : isValidPerm #[0, 3, 2, 1] = true := by unfold isValidPerm; rw [← Array.all_toList]; decide
   have hInv : invPerm #[0, 3, 2, 1] = #[0, 3, 2, 1] := by decide
   have hAllPos : ([1, r, 1, c].all (· > 0)) = true := by simp [hr, hc]
-  have hLen4 : (#[0, 3, 2, 1].size == [1, r, 1, c].length) = true := rfl
   have hnPos : 0 < shapeProd [1, r, 1, c] := by simp [shapeProd]; exact Nat.mul_pos hr hc
-  simp only [hPermValid, hLen4, hAllPos, Bool.and_self, ↓reduceIte, hnPos, ↓reduceDIte,
-    Option.some.injEq] at hTr
-  subst hTr
-  refine ⟨rfl, ?_⟩
-  intro ci ri
-  dsimp only
-  rw [hInv]
-  have hcrLt : ci.val * r + ri.val < c * r := by
-    have h1 : (ci.val + 1) * r ≤ c * r := Nat.mul_le_mul_right r ci.isLt
-    rw [Nat.add_mul, Nat.one_mul] at h1; omega
+  simp only [hPermValid, show (#[0, 3, 2, 1].size == [1, r, 1, c].length) = true from rfl,
+    hAllPos, Bool.and_self, ↓reduceIte, hnPos, ↓reduceDIte, Option.some.injEq] at hTr
+  subst hTr; refine ⟨rfl, fun ci ri => ?_⟩
+  dsimp only; rw [hInv]
+  have hcrLt : ci.val * r + ri.val < c * r := flat2D_lt ci.isLt ri.isLt
   have hUnf : unflatten (transposeShape [1, r, 1, c] #[0, 3, 2, 1]) (ci.val * r + ri.val) =
       [0, ci.val, 0, ri.val] := by
-    change unflatten [1, c, 1, r] (ci.val * r + ri.val) = [0, ci.val, 0, ri.val]
-    have hDiv0 : (ci.val * r + ri.val) / (c * r) = 0 := Nat.div_eq_of_lt hcrLt
-    have hMod0 : (ci.val * r + ri.val) % (c * r) = ci.val * r + ri.val := Nat.mod_eq_of_lt hcrLt
-    have hDiv1 : (ci.val * r + ri.val) / r = ci.val := by
-      rw [Nat.mul_comm ci.val r, Nat.mul_add_div hr, Nat.div_eq_of_lt ri.isLt, Nat.add_zero]
-    have hMod1 : (ci.val * r + ri.val) % r = ri.val := by
-      rw [Nat.mul_comm ci.val r, Nat.mul_add_mod, Nat.mod_eq_of_lt ri.isLt]
-    have hDiv2 : ri.val / r = 0 := Nat.div_eq_of_lt ri.isLt
-    have hMod2 : ri.val % r = ri.val := Nat.mod_eq_of_lt ri.isLt
-    simp only [unflatten, shapeProd, Nat.one_mul, Nat.mul_one, hDiv0, hMod0, hDiv1, hMod1, hDiv2, hMod2, Nat.div_one]
+    change unflatten [1, c, 1, r] (ci.val * r + ri.val) = _
+    simp only [unflatten, shapeProd, Nat.one_mul, Nat.mul_one, Nat.div_eq_of_lt hcrLt,
+      Nat.mod_eq_of_lt hcrLt, div_mul_add_eq hr ri.isLt, mod_mul_add_eq ri.isLt,
+      Nat.div_eq_of_lt ri.isLt, Nat.mod_eq_of_lt ri.isLt, Nat.div_one]
   rw [hUnf]
   have hInCoords : (List.range [1, r, 1, c].length).map (fun a => [0, ci.val, 0, ri.val].getD (#[0, 3, 2, 1].getD a 0) 0) =
       [0, ri.val, 0, ci.val] := rfl
-  rw [hInCoords]
   have hFlat : flatIndex [1, r, 1, c] [0, ri.val, 0, ci.val] = ri.val * c + ci.val := by
     simp [flatIndex, shapeProd, Nat.one_mul, Nat.mul_one, Nat.zero_add]
-  rw [hFlat]
+  rw [hInCoords, hFlat]
   have hlt : ri.val * c + ci.val < shapeProd [1, r, 1, c] := by
-    simp only [shapeProd, Nat.one_mul, Nat.mul_one]
-    have h1 : (ri.val + 1) * c ≤ r * c := Nat.mul_le_mul_right c ri.isLt
-    rw [Nat.add_mul, Nat.one_mul] at h1; omega
+    simp only [shapeProd, Nat.one_mul, Nat.mul_one]; exact flat2D_lt ri.isLt ci.isLt
   simp only [hlt, ↓reduceDIte]
 
 -- ============================================================================
@@ -1833,27 +1659,16 @@ private theorem ratMatmul3D_trA_eq (trB : Bool) (qSc : Rat) (h m k n : Nat)
     (hTr : evalTranspose #[0, 2, 1] origA = some aT) :
     ratMatmul3D false trB qSc h m k n aT b = ratMatmul3D true trB qSc h m k n origA b := by
   obtain ⟨haTSh, haTData⟩ := evalTranspose_021_data hh hk hm hOrigSh hTr
-  refine tensorVal_eq_of_data rfl ?_
-  intro outIdx
-  dsimp only [ratMatmul3D]
-  congr 1
-  apply ratSum_congr
-  intro ki
+  refine tensorVal_eq_of_data rfl fun outIdx => ?_
+  dsimp only [ratMatmul3D]; congr 1; apply ratSum_congr; intro ki
   have hmnPos : 0 < m * n := Nat.mul_pos hm hn
   have hOutLt : outIdx.val < h * (m * n) := by simpa [ratMatmul3D, shapeProd, Nat.mul_one] using outIdx.isLt
   have hbiLt : outIdx.val / (m * n) < h := (Nat.div_lt_iff_lt_mul hmnPos).mpr hOutLt
-  have hremLt : outIdx.val % (m * n) < m * n := Nat.mod_lt _ hmnPos
-  have hmiLt : outIdx.val % (m * n) / n < m := (Nat.div_lt_iff_lt_mul hn).mpr hremLt
+  have hmiLt : outIdx.val % (m * n) / n < m := (Nat.div_lt_iff_lt_mul hn).mpr (Nat.mod_lt _ hmnPos)
   have hltA1 : outIdx.val / (m * n) * (m * k) + outIdx.val % (m * n) / n * k + ki.val < shapeProd aT.shape := by
-    rw [haTSh]; simp only [shapeProd, Nat.mul_one]
-    have h1 : (outIdx.val % (m * n) / n + 1) * k ≤ m * k := Nat.mul_le_mul_right k hmiLt
-    have h2 : (outIdx.val / (m * n) + 1) * (m * k) ≤ h * (m * k) := Nat.mul_le_mul_right (m * k) hbiLt
-    rw [Nat.add_mul, Nat.one_mul] at h1 h2; omega
+    rw [haTSh]; simp only [shapeProd, Nat.mul_one]; exact flat3D_lt hbiLt hmiLt ki.isLt
   have hltA2 : outIdx.val / (m * n) * (k * m) + ki.val * m + outIdx.val % (m * n) / n < shapeProd origA.shape := by
-    rw [hOrigSh]; simp only [shapeProd, Nat.mul_one]
-    have h1 : (ki.val + 1) * m ≤ k * m := Nat.mul_le_mul_right m ki.isLt
-    have h2 : (outIdx.val / (m * n) + 1) * (k * m) ≤ h * (k * m) := Nat.mul_le_mul_right (k * m) hbiLt
-    rw [Nat.add_mul, Nat.one_mul] at h1 h2; omega
+    rw [hOrigSh]; simp only [shapeProd, Nat.mul_one]; exact flat3D_lt hbiLt ki.isLt hmiLt
   simp only [Bool.false_eq_true, ↓reduceIte, hltA1, hltA2, ↓reduceDIte]
   rw [haTData ⟨outIdx.val / (m * n), hbiLt⟩ ⟨outIdx.val % (m * n) / n, hmiLt⟩ ki]
 
@@ -1864,26 +1679,16 @@ private theorem ratMatmul3D_trB_eq (trA : Bool) (qSc : Rat) (h m k n : Nat)
     (hTr : evalTranspose #[0, 2, 1] origB = some bT) :
     ratMatmul3D trA false qSc h m k n a bT = ratMatmul3D trA true qSc h m k n a origB := by
   obtain ⟨hbTSh, hbTData⟩ := evalTranspose_021_data hh hn hk hOrigSh hTr
-  refine tensorVal_eq_of_data rfl ?_
-  intro outIdx
-  dsimp only [ratMatmul3D]
-  congr 1
-  apply ratSum_congr
-  intro ki
+  refine tensorVal_eq_of_data rfl fun outIdx => ?_
+  dsimp only [ratMatmul3D]; congr 1; apply ratSum_congr; intro ki
   have hmnPos : 0 < m * n := Nat.mul_pos hm hn
   have hOutLt : outIdx.val < h * (m * n) := by simpa [ratMatmul3D, shapeProd, Nat.mul_one] using outIdx.isLt
   have hbiLt : outIdx.val / (m * n) < h := (Nat.div_lt_iff_lt_mul hmnPos).mpr hOutLt
   have hniLt : outIdx.val % (m * n) % n < n := Nat.mod_lt _ hn
   have hltB1 : outIdx.val / (m * n) * (k * n) + ki.val * n + outIdx.val % (m * n) % n < shapeProd bT.shape := by
-    rw [hbTSh]; simp only [shapeProd, Nat.mul_one]
-    have h1 : (ki.val + 1) * n ≤ k * n := Nat.mul_le_mul_right n ki.isLt
-    have h2 : (outIdx.val / (m * n) + 1) * (k * n) ≤ h * (k * n) := Nat.mul_le_mul_right (k * n) hbiLt
-    rw [Nat.add_mul, Nat.one_mul] at h1 h2; omega
+    rw [hbTSh]; simp only [shapeProd, Nat.mul_one]; exact flat3D_lt hbiLt ki.isLt hniLt
   have hltB2 : outIdx.val / (m * n) * (n * k) + outIdx.val % (m * n) % n * k + ki.val < shapeProd origB.shape := by
-    rw [hOrigSh]; simp only [shapeProd, Nat.mul_one]
-    have h1 : (outIdx.val % (m * n) % n + 1) * k ≤ n * k := Nat.mul_le_mul_right k hniLt
-    have h2 : (outIdx.val / (m * n) + 1) * (n * k) ≤ h * (n * k) := Nat.mul_le_mul_right (n * k) hbiLt
-    rw [Nat.add_mul, Nat.one_mul] at h1 h2; omega
+    rw [hOrigSh]; simp only [shapeProd, Nat.mul_one]; exact flat3D_lt hbiLt hniLt ki.isLt
   simp only [Bool.false_eq_true, ↓reduceIte, hltB1, hltB2, ↓reduceDIte]
   rw [hbTData ⟨outIdx.val / (m * n), hbiLt⟩ ki ⟨outIdx.val % (m * n) % n, hniLt⟩]
 
@@ -1894,25 +1699,18 @@ private theorem ratMatmul4D_trA_eq (trB : Bool) (qSc : Rat) (h m k n : Nat)
     (hTr : evalTranspose #[0, 1, 3, 2] origA = some aT) :
     ratMatmul4D false trB qSc h m k n aT b = ratMatmul4D true trB qSc h m k n origA b := by
   obtain ⟨haTSh, haTData⟩ := evalTranspose_0132_data_poly hh hk hm hOrigSh hTr
-  refine tensorVal_eq_of_data rfl ?_
-  intro outIdx
-  dsimp only [ratMatmul4D]
-  congr 1
-  apply ratSum_congr
-  intro ki
+  refine tensorVal_eq_of_data rfl fun outIdx => ?_
+  dsimp only [ratMatmul4D]; congr 1; apply ratSum_congr; intro ki
   have hmnPos : 0 < m * n := Nat.mul_pos hm hn
   have hOutLt : outIdx.val < h * (m * n) := by simpa [ratMatmul4D, shapeProd, Nat.one_mul, Nat.mul_one] using outIdx.isLt
   have hbiLt : outIdx.val / (m * n) < h := (Nat.div_lt_iff_lt_mul hmnPos).mpr hOutLt
-  have hremLt : outIdx.val % (m * n) < m * n := Nat.mod_lt _ hmnPos
-  have hmiLt : outIdx.val % (m * n) / n < m := (Nat.div_lt_iff_lt_mul hn).mpr hremLt
+  have hmiLt : outIdx.val % (m * n) / n < m := (Nat.div_lt_iff_lt_mul hn).mpr (Nat.mod_lt _ hmnPos)
   have hltA1 : outIdx.val / (m * n) * (m * k) + outIdx.val % (m * n) / n * k + ki.val < shapeProd aT.shape := by
     rw [haTSh]; exact flatIdx4D_lt { c := h, h := m, w := k } ⟨_, hbiLt⟩ ⟨_, hmiLt⟩ ki
   have hltA2 : outIdx.val / (m * n) * (k * m) + ki.val * m + outIdx.val % (m * n) / n < shapeProd origA.shape := by
     rw [hOrigSh]; exact flatIdx4D_lt { c := h, h := k, w := m } ⟨_, hbiLt⟩ ki ⟨_, hmiLt⟩
   simp only [Bool.false_eq_true, ↓reduceIte, hltA1, hltA2, ↓reduceDIte]
-  have hdat := haTData ⟨outIdx.val / (m * n), hbiLt⟩ ⟨outIdx.val % (m * n) / n, hmiLt⟩ ki
-  dsimp only [flatIdx4D] at hdat
-  rw [hdat]
+  exact congrArg (· * _) (haTData ⟨outIdx.val / (m * n), hbiLt⟩ ⟨outIdx.val % (m * n) / n, hmiLt⟩ ki)
 
 private theorem ratMatmul4D_trB_eq (trA : Bool) (qSc : Rat) (h m k n : Nat)
     (hh : 0 < h) (hm : 0 < m) (hk : 0 < k) (hn : 0 < n)
@@ -1921,12 +1719,8 @@ private theorem ratMatmul4D_trB_eq (trA : Bool) (qSc : Rat) (h m k n : Nat)
     (hTr : evalTranspose #[0, 1, 3, 2] origB = some bT) :
     ratMatmul4D trA false qSc h m k n a bT = ratMatmul4D trA true qSc h m k n a origB := by
   obtain ⟨hbTSh, hbTData⟩ := evalTranspose_0132_data_poly hh hn hk hOrigSh hTr
-  refine tensorVal_eq_of_data rfl ?_
-  intro outIdx
-  dsimp only [ratMatmul4D]
-  congr 1
-  apply ratSum_congr
-  intro ki
+  refine tensorVal_eq_of_data rfl fun outIdx => ?_
+  dsimp only [ratMatmul4D]; congr 1; apply ratSum_congr; intro ki
   have hmnPos : 0 < m * n := Nat.mul_pos hm hn
   have hOutLt : outIdx.val < h * (m * n) := by simpa [ratMatmul4D, shapeProd, Nat.one_mul, Nat.mul_one] using outIdx.isLt
   have hbiLt : outIdx.val / (m * n) < h := (Nat.div_lt_iff_lt_mul hmnPos).mpr hOutLt
@@ -1936,9 +1730,7 @@ private theorem ratMatmul4D_trB_eq (trA : Bool) (qSc : Rat) (h m k n : Nat)
   have hltB2 : outIdx.val / (m * n) * (n * k) + outIdx.val % (m * n) % n * k + ki.val < shapeProd origB.shape := by
     rw [hOrigSh]; exact flatIdx4D_lt { c := h, h := n, w := k } ⟨_, hbiLt⟩ ⟨_, hniLt⟩ ki
   simp only [Bool.false_eq_true, ↓reduceIte, hltB1, hltB2, ↓reduceDIte]
-  have hdat := hbTData ⟨outIdx.val / (m * n), hbiLt⟩ ki ⟨outIdx.val % (m * n) % n, hniLt⟩
-  dsimp only [flatIdx4D] at hdat
-  rw [hdat]
+  exact congrArg (_ * ·) (hbTData ⟨outIdx.val / (m * n), hbiLt⟩ ki ⟨outIdx.val % (m * n) % n, hniLt⟩)
 
 private theorem ratMatmulStacked_trA_eq (trB : Bool) (qSc : Rat) (m k n : Nat)
     (hm : 0 < m) (hk : 0 < k) (hn : 0 < n)
@@ -1947,25 +1739,15 @@ private theorem ratMatmulStacked_trA_eq (trB : Bool) (qSc : Rat) (m k n : Nat)
     (hTr : evalTranspose #[0, 3, 2, 1] origA = some aT) :
     ratMatmulStacked false trB qSc 1 m k n aT b = ratMatmulStacked true trB qSc 1 m k n origA b := by
   obtain ⟨haTSh, haTData⟩ := evalTranspose_0321_data hk hm hOrigSh hTr
-  refine tensorVal_eq_of_data rfl ?_
-  intro outIdx
-  dsimp only [ratMatmulStacked]
-  congr 1
-  apply ratSum_congr
-  intro ki
+  refine tensorVal_eq_of_data rfl fun outIdx => ?_
+  dsimp only [ratMatmulStacked]; congr 1; apply ratSum_congr; intro ki
   have hOutLt : outIdx.val < m * n := by simpa [ratMatmulStacked, shapeProd, Nat.one_mul, Nat.mul_one] using outIdx.isLt
   have hrowLt : outIdx.val / n < m := (Nat.div_lt_iff_lt_mul hn).mpr hOutLt
-  have hbi0 : outIdx.val / n / m = 0 := Nat.div_eq_of_lt hrowLt
-  have hmiEq : outIdx.val / n % m = outIdx.val / n := Nat.mod_eq_of_lt hrowLt
-  simp only [Bool.false_eq_true, ↓reduceIte, hbi0, hmiEq, Nat.zero_mul, Nat.zero_add]
+  simp only [Bool.false_eq_true, ↓reduceIte, Nat.div_eq_of_lt hrowLt, Nat.mod_eq_of_lt hrowLt, Nat.zero_mul, Nat.zero_add]
   have hltA1 : outIdx.val / n * k + ki.val < shapeProd aT.shape := by
-    rw [haTSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
-    have h1 : (outIdx.val / n + 1) * k ≤ m * k := Nat.mul_le_mul_right k hrowLt
-    rw [Nat.add_mul, Nat.one_mul] at h1; omega
+    rw [haTSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]; exact flat2D_lt hrowLt ki.isLt
   have hltA2 : ki.val * m + outIdx.val / n < shapeProd origA.shape := by
-    rw [hOrigSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
-    have h1 : (ki.val + 1) * m ≤ k * m := Nat.mul_le_mul_right m ki.isLt
-    rw [Nat.add_mul, Nat.one_mul] at h1; omega
+    rw [hOrigSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]; exact flat2D_lt ki.isLt hrowLt
   simp only [hltA1, hltA2, ↓reduceDIte]
   rw [haTData ⟨outIdx.val / n, hrowLt⟩ ki]
 
@@ -1976,89 +1758,566 @@ private theorem ratMatmulStacked_trB_eq (trA : Bool) (qSc : Rat) (m k n : Nat)
     (hTr : evalTranspose #[0, 3, 2, 1] origB = some bT) :
     ratMatmulStacked trA false qSc 1 m k n a bT = ratMatmulStacked trA true qSc 1 m k n a origB := by
   obtain ⟨hbTSh, hbTData⟩ := evalTranspose_0321_data hn hk hOrigSh hTr
-  refine tensorVal_eq_of_data rfl ?_
-  intro outIdx
-  dsimp only [ratMatmulStacked]
-  congr 1
-  apply ratSum_congr
-  intro ki
+  refine tensorVal_eq_of_data rfl fun outIdx => ?_
+  dsimp only [ratMatmulStacked]; congr 1; apply ratSum_congr; intro ki
   have hOutLt : outIdx.val < m * n := by simpa [ratMatmulStacked, shapeProd, Nat.one_mul, Nat.mul_one] using outIdx.isLt
   have hrowLt : outIdx.val / n < m := (Nat.div_lt_iff_lt_mul hn).mpr hOutLt
-  have hbi0 : outIdx.val / n / m = 0 := Nat.div_eq_of_lt hrowLt
   have hniLt : outIdx.val % n < n := Nat.mod_lt _ hn
-  simp only [Bool.false_eq_true, ↓reduceIte, hbi0, Nat.zero_mul, Nat.zero_add]
+  simp only [Bool.false_eq_true, ↓reduceIte, Nat.div_eq_of_lt hrowLt, Nat.zero_mul, Nat.zero_add]
   have hltB1 : ki.val * n + outIdx.val % n < shapeProd bT.shape := by
-    rw [hbTSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
-    have h1 : (ki.val + 1) * n ≤ k * n := Nat.mul_le_mul_right n ki.isLt
-    rw [Nat.add_mul, Nat.one_mul] at h1; omega
+    rw [hbTSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]; exact flat2D_lt ki.isLt hniLt
   have hltB2 : outIdx.val % n * k + ki.val < shapeProd origB.shape := by
-    rw [hOrigSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
-    have h1 : (outIdx.val % n + 1) * k ≤ n * k := Nat.mul_le_mul_right k hniLt
-    rw [Nat.add_mul, Nat.one_mul] at h1; omega
+    rw [hOrigSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]; exact flat2D_lt hniLt ki.isLt
   simp only [hltB1, hltB2, ↓reduceDIte]
   rw [hbTData ki ⟨outIdx.val % n, hniLt⟩]
 
 private theorem evalTranspose_021_orig_shape {α : Type} {orig tT : TensorVal α} {h r c : Nat}
     (hTr : evalTranspose #[0, 2, 1] orig = some tT) (hTSh : tT.shape = [h, r, c]) :
     orig.shape = [h, c, r] := by
-  unfold evalTranspose at hTr
-  split at hTr
-  · rename_i hcond
-    dsimp only at hTr
-    split at hTr
-    · simp only [Option.some.injEq] at hTr; subst hTr
-      simp only [Bool.and_eq_true, beq_iff_eq] at hcond
-      have hlen : orig.shape.length = 3 := hcond.1.2.symm
-      match hs : orig.shape, hlen with
-      | [d0, d1, d2], _ =>
-        simp [transposeShape, hs] at hTSh
-        rcases hTSh with ⟨rfl, rfl, rfl⟩; rfl
-    · cases hTr
-  · cases hTr
+  obtain ⟨hsh, hlen, _⟩ := evalTranspose_shape_eq hTr
+  match hs : orig.shape, hlen with
+  | [d0, d1, d2], _ =>
+    rw [hTSh] at hsh; simp [transposeShape, hs] at hsh; rcases hsh with ⟨rfl, rfl, rfl⟩; rfl
 
 private theorem evalTranspose_0132_orig_shape {α : Type} {orig tT : TensorVal α} {b0 h r c : Nat}
     (hTr : evalTranspose #[0, 1, 3, 2] orig = some tT) (hTSh : tT.shape = [b0, h, r, c]) :
     orig.shape = [b0, h, c, r] := by
-  unfold evalTranspose at hTr
-  split at hTr
-  · rename_i hcond
-    dsimp only at hTr
-    split at hTr
-    · simp only [Option.some.injEq] at hTr; subst hTr
-      simp only [Bool.and_eq_true, beq_iff_eq] at hcond
-      have hlen : orig.shape.length = 4 := hcond.1.2.symm
-      match hs : orig.shape, hlen with
-      | [d0, d1, d2, d3], _ =>
-        simp [transposeShape, hs] at hTSh
-        rcases hTSh with ⟨rfl, rfl, rfl, rfl⟩; rfl
-    · cases hTr
-  · cases hTr
+  obtain ⟨hsh, hlen, _⟩ := evalTranspose_shape_eq hTr
+  match hs : orig.shape, hlen with
+  | [d0, d1, d2, d3], _ =>
+    rw [hTSh] at hsh; simp [transposeShape, hs] at hsh; rcases hsh with ⟨rfl, rfl, rfl, rfl⟩; rfl
 
 private theorem evalTranspose_0321_orig_shape {α : Type} {orig tT : TensorVal α} {b0 r mid c : Nat}
     (hTr : evalTranspose #[0, 3, 2, 1] orig = some tT) (hTSh : tT.shape = [b0, r, mid, c]) :
     orig.shape = [b0, c, mid, r] := by
-  unfold evalTranspose at hTr
-  split at hTr
-  · rename_i hcond
-    dsimp only at hTr
-    split at hTr
-    · simp only [Option.some.injEq] at hTr; subst hTr
-      simp only [Bool.and_eq_true, beq_iff_eq] at hcond
-      have hlen : orig.shape.length = 4 := hcond.1.2.symm
-      match hs : orig.shape, hlen with
-      | [d0, d1, d2, d3], _ =>
-        simp [transposeShape, hs] at hTSh
-        rcases hTSh with ⟨rfl, rfl, rfl, rfl⟩; rfl
-    · cases hTr
-  · cases hTr
+  obtain ⟨hsh, hlen, _⟩ := evalTranspose_shape_eq hTr
+  match hs : orig.shape, hlen with
+  | [d0, d1, d2, d3], _ =>
+    rw [hTSh] at hsh; simp [transposeShape, hs] at hsh; rcases hsh with ⟨rfl, rfl, rfl, rfl⟩; rfl
 
 private theorem ratMatmul4D_eq_stacked_11k1 (qSc : Rat) (k : Nat) (a origB : TensorVal Rat) :
     ratMatmul4D false true qSc 1 1 k 1 a origB = ratMatmulStacked false true qSc 1 1 k 1 a origB := by
-  refine tensorVal_eq_of_data rfl ?_
-  intro outIdx
-  have h0 : outIdx.val = 0 := by
-    have hlt := outIdx.isLt; simp [ratMatmul4D, shapeProd] at hlt; omega
+  refine tensorVal_eq_of_data rfl fun outIdx => ?_
+  have h0 : outIdx.val = 0 := by have hlt := outIdx.isLt; simp [ratMatmul4D, shapeProd] at hlt; omega
   simp [ratMatmul4D, ratMatmulStacked, h0]
+
+private theorem ratEvalConst_elim {p : ConstPayload} {outTy : TensorType} {v : TensorVal Rat}
+    (h : ratEvalConst p outTy = some [v]) :
+    outTy.hasPositiveDims = true ∧ ∃ fs qs,
+      p.toFloat64? = some fs ∧ f64ArrayToRat? fs = some qs ∧
+      qs.size = shapeProd outTy.shape.toList ∧
+      v = { shape := outTy.shape.toList, data := fun i => qs.getD i.val 0 } := by
+  unfold ratEvalConst at h
+  cases hpos : outTy.hasPositiveDims with
+  | false => simp [hpos] at h
+  | true =>
+    simp only [hpos, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+    cases hf : p.toFloat64? with
+    | none => simp [hf] at h
+    | some fs =>
+      simp only [hf] at h
+      cases hq : f64ArrayToRat? fs with
+      | none => simp [hq] at h
+      | some qs =>
+        simp only [hq] at h
+        split at h
+        · rename_i hsz
+          simp only [Option.some.injEq, List.cons.injEq, and_true] at h
+          exact ⟨rfl, fs, qs, rfl, hq, beq_iff_eq.mp hsz, h.symm⟩
+        · cases h
+
+private theorem ratEvalConst_elim_known {p : ConstPayload} {fs : Array Float} {qs : Array Rat}
+    {ty : TensorType} {v : TensorVal Rat}
+    (hpf : p.toFloat64? = some fs) (hq : f64ArrayToRat? fs = some qs)
+    (hc : ratEvalConst p ty = some [v]) :
+    ty.hasPositiveDims = true ∧ qs.size = shapeProd ty.shape.toList ∧
+    v = { shape := ty.shape.toList, data := fun i => qs.getD i.val 0 } := by
+  obtain ⟨hpos, fs', qs', hpf', hq', hsz, hv⟩ := ratEvalConst_elim hc
+  rcases Option.some.inj (hpf.symm.trans hpf') with rfl
+  rcases Option.some.inj (hq.symm.trans hq') with rfl
+  exact ⟨hpos, hsz, hv⟩
+
+private theorem ratEvalConst_singleton (f : Float) (q : Rat) (ty : TensorType)
+    (hq : f64ToRat? f = some q) (hpos : ty.hasPositiveDims = true)
+    (hsp : shapeProd ty.shape.toList = 1) :
+    ratEvalConst (.f32 #[f]) ty = some [ratConstTensorF ty.shape.toList q] := by
+  unfold ratEvalConst
+  simp only [hpos, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ConstPayload.toFloat64?,
+    f64ArrayToRat?, f64ListToRat?, hq, hsp, Option.map_some, List.size_toArray,
+    List.length_cons, List.length_nil, beq_self_eq_true, Option.some.injEq, List.cons.injEq, and_true]
+  refine tensorVal_eq_of_data rfl fun i => ?_
+  have hi0 : i.val = 0 := by have := i.isLt; dsimp only at this; omega
+  simp [ratConstTensorF, hi0]
+
+private theorem ratEvalConv_act_fuse {convAct : ConvActivation} {x w c y : TensorVal Rat}
+    {b? : Option (TensorVal Rat)} {convTy : TensorType}
+    (hC : ratEvalConv .none x w b? convTy = some [c])
+    (hy : y = ratMapTensorF (ratActFnF convAct) c) :
+    ratEvalConv convAct x w b? convTy = some [y] := by
+  obtain ⟨hOutOk, hx, cW, d1, d2, d3, hW, hWOk, hBias, hcEq⟩ := ratEvalConv_elim hC
+  cases w with | mk wSh wData =>
+  dsimp only at hW; subst hW
+  simp only [List.cons.injEq, and_true] at hcEq; subst hcEq; subst hy
+  unfold ratEvalConv
+  simp only [hOutOk, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hx, ↓reduceDIte, hWOk, hBias]
+  rfl
+
+private theorem ratEvalConv_unit (qx qw : Rat) (b? : Option Rat) :
+    ratEvalConv .none (ratConstTensorF [1, 1, 1, 1] qx) (ratConstTensorF [1, 1, 1, 1] qw)
+      (b?.map (ratConstTensorF [1])) { shape := #[1, 1, 1, 1], dtype := .fp16 } =
+    some [ratConstTensorF [1, 1, 1, 1] (qx * qw + b?.getD 0)] := by
+  unfold ratEvalConv ratBiasOk
+  have h1 : (({ shape := #[1, 1, 1, 1], dtype := .fp16 } : TensorType).hasPositiveDims &&
+      ((#[1, 1, 1, 1] : Array Nat).size == 2 || (#[1, 1, 1, 1] : Array Nat).size == 4)) = true := by
+    simp [TensorType.hasPositiveDims]
+  have hC1 : (#[1, 1, 1, 1] : Array Nat)[1]! = 1 := rfl
+  have hx : 0 < 1 := by omega
+  cases b? with
+  | none =>
+    simp only [Option.map_none, Option.getD_none, h1, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      ratConstTensorF, shapeProd, Nat.mul_one, hx, ↓reduceDIte, hC1, beq_self_eq_true, decide_true,
+      Bool.and_self, Option.some.injEq, List.cons.injEq, and_true]
+    refine tensorVal_eq_of_data rfl fun i => ?_
+    have hi0 : i.val = 0 := by have := i.isLt; simp [shapeProd] at this; omega
+    simp [ratChannelIdx, ratSum, List.finRange, ratActFnF, hi0, Rat.zero_add]
+  | some qb =>
+    simp only [Option.map_some, Option.getD_some, h1, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      ratConstTensorF, shapeProd, Nat.mul_one, hx, ↓reduceDIte, hC1, beq_self_eq_true, decide_true,
+      Bool.and_self, Option.some.injEq, List.cons.injEq, and_true]
+    refine tensorVal_eq_of_data rfl fun i => ?_
+    have hi0 : i.val = 0 := by have := i.isLt; simp [shapeProd] at this; omega
+    simp [ratChannelIdx, ratSum, List.finRange, ratActFnF, hi0, Rat.zero_add]
+
+private theorem ratTensor_data0_eq {a b : TensorVal Rat} (heq : a = b)
+    (ha : 0 < shapeProd a.shape) (hb : 0 < shapeProd b.shape) :
+    a.data ⟨0, ha⟩ = b.data ⟨0, hb⟩ := by
+  subst heq; rfl
+
+private theorem ratConstTensorF_ne {sh : List Nat} {q1 q2 : Rat}
+    (hpos : 0 < shapeProd sh) (hne : q1 ≠ q2) :
+    ratConstTensorF sh q1 ≠ ratConstTensorF sh q2 :=
+  fun heq => hne (ratTensor_data0_eq heq hpos hpos)
+
+private theorem ratCoreAll_convAddBiasLaw : ConvAddBiasFusionLaw ratCoreAllSemantics := by
+  intro kh kw sh sw pads groups bPay bTy convOutTy x w bOrig c y hShapeOk _ hConst hConv hAdd
+  have ⟨hbProd, hOutRank⟩ := isChannelBiasShapeCore_shapeProd hShapeOk
+  have hCoutPos : convOutTy.shape[1]! > 0 := isChannelBiasShapeCore_cout_pos hShapeOk
+  obtain ⟨_, fs, qs, hF64Val, hQVal, hQSz, rfl⟩ := ratEvalConst_elim hConst
+  have hQSzEq : qs.size = convOutTy.shape[1]! := hQSz.trans hbProd
+  obtain ⟨hOutOk, hxPos, cW, d1, d2, d3, hWSh, hWOk, _, hcEq⟩ := ratEvalConv_elim hConv
+  simp only [List.cons.injEq, and_true] at hcEq; subst hcEq
+  have hbShEq : bTy.shape.toList.toArray = bTy.shape := Array.toArray_toList
+  have hocLtCout : ∀ i : Fin (shapeProd convOutTy.shape.toList),
+      ratChannelIdx convOutTy.shape.toList i.val < convOutTy.shape[1]! := fun i => by
+    have h1Eq := array_toList_getElem!_one convOutTy.shape hOutRank
+    have hlt := ratChannelIdx_lt (by simpa using hOutRank) (h1Eq ▸ hCoutPos) i.val
+    rwa [h1Eq] at hlt
+  have hYEq : y = {
+      shape := convOutTy.shape.toList
+      data := fun i =>
+        let oc := ratChannelIdx convOutTy.shape.toList i.val
+        let lin : Rat := ratSum (d1 * (d2 * d3)) fun k =>
+          let xi := x.data ⟨(i.val + k.val) % shapeProd x.shape, Nat.mod_lt _ hxPos⟩
+          let wIdx := oc * (d1 * (d2 * d3)) + k.val
+          let wi := if hw : wIdx < shapeProd w.shape then w.data ⟨wIdx, hw⟩ else 0
+          xi * wi
+        lin + qs.getD oc 0
+    } := by
+    have hocLt : ∀ i : Fin (shapeProd convOutTy.shape.toList),
+        ratChannelIdx convOutTy.shape.toList i.val < shapeProd bTy.shape.toList :=
+      fun i => hbProd ▸ hocLtCout i
+    rcases hAdd with hAdd | hAdd
+    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hAdd
+      simp only [beq_self_eq_true, hbShEq, hShapeOk, Bool.and_self, ↓reduceIte,
+        Option.some.injEq, List.cons.injEq, and_true] at hAdd; subst hAdd
+      refine tensorVal_eq_of_data rfl fun i => ?_
+      simp only [ratActFnF, id, ratBiasVal, Rat.add_zero, hocLt i, ↓reduceDIte]
+    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hAdd
+      by_cases hSame : bTy.shape.toList = convOutTy.shape.toList
+      · have hSameArr : bTy.shape = convOutTy.shape := by
+          rw [← Array.toArray_toList (xs := bTy.shape), ← Array.toArray_toList (xs := convOutTy.shape), hSame]
+        have hSelfOk : isChannelBiasShapeCore convOutTy.shape convOutTy.shape = true := hSameArr ▸ hShapeOk
+        simp only [hSame, beq_self_eq_true, Array.toArray_toList, hSelfOk, Bool.and_self,
+          ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true] at hAdd; subst hAdd
+        refine tensorVal_eq_of_data hSame fun i => ?_
+        have hiSame := ratChannelIdx_eq_of_selfBias hOutRank hSelfOk (Nat.lt_of_lt_of_eq i.isLt hbProd)
+        have hltI : i.val < shapeProd convOutTy.shape.toList := Nat.lt_of_lt_of_eq i.isLt (congrArg shapeProd hSame)
+        dsimp only; simp only [ratActFnF, id, ratBiasVal, Rat.add_zero, hiSame, hltI, ↓reduceDIte]
+        exact Rat.add_comm _ _
+      · simp only [beq_eq_false_iff_ne.mpr hSame, Bool.false_and, Bool.false_eq_true, ↓reduceIte,
+          beq_self_eq_true, hbShEq, hShapeOk, Bool.and_self, Option.some.injEq, List.cons.injEq, and_true] at hAdd
+        subst hAdd
+        refine tensorVal_eq_of_data rfl fun i => ?_
+        simp only [ratActFnF, id, ratBiasVal, Rat.add_zero, hocLt i, ↓reduceDIte]
+        exact Rat.add_comm _ _
+  subst hYEq
+  have hConvWithBias : ∀ (bSh : List Nat) (hbP : shapeProd bSh = convOutTy.shape[1]!),
+      ratEvalConv .none x w (some { shape := bSh, data := fun i => qs.getD i.val 0 }) convOutTy =
+      some [{ shape := convOutTy.shape.toList, data := fun i =>
+        let oc := ratChannelIdx convOutTy.shape.toList i.val
+        let lin : Rat := ratSum (d1 * (d2 * d3)) fun k =>
+          let xi := x.data ⟨(i.val + k.val) % shapeProd x.shape, Nat.mod_lt _ hxPos⟩
+          let wIdx := oc * (d1 * (d2 * d3)) + k.val
+          let wi := if hw : wIdx < shapeProd w.shape then w.data ⟨wIdx, hw⟩ else 0
+          xi * wi
+        lin + qs.getD oc 0 }] := by
+    intro bSh hbP
+    unfold ratEvalConv ratBiasOk
+    simp only [hOutOk, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hxPos, ↓reduceDIte, hWSh, hWOk,
+      hbP, beq_self_eq_true, Option.some.injEq, List.cons.injEq, and_true]
+    refine tensorVal_eq_of_data rfl fun i => ?_
+    simp only [hocLtCout i, ↓reduceDIte, ratActFnF, id]
+  split
+  · exact hConvWithBias bTy.shape.toList hbProd
+  · have hPos1D : ({ shape := #[convOutTy.shape[1]!], dtype := bTy.dtype } : TensorType).hasPositiveDims = true := by
+      simp [TensorType.hasPositiveDims, hCoutPos]
+    have hProd1D : shapeProd [convOutTy.shape[1]!] = convOutTy.shape[1]! := by simp [shapeProd]
+    refine ⟨{ shape := [convOutTy.shape[1]!], data := fun i => qs.getD i.val 0 }, rfl, ?_, hConvWithBias [convOutTy.shape[1]!] hProd1D⟩
+    dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]; unfold ratEvalConst
+    simp only [hPos1D, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hF64Val, hQVal, hProd1D, hQSzEq, beq_self_eq_true]
+
+private theorem stacked_cB_eq_wA {aTy bTy : TensorType} {cA wA cB wB : Nat}
+    (ha : aTy.shape.toList = [1, cA, 1, wA]) (hb : bTy.shape.toList = [1, cB, 1, wB])
+    (hwApos : wA > 0) (hcBpos : cB > 0) (hMod0 : cB % wA = 0)
+    (hNotMhs : (!(decide (aTy.shape[3]! > 0) && decide (bTy.shape[1]! > aTy.shape[3]!) &&
+      (bTy.shape[1]! % aTy.shape[3]! == 0))) = true) : cB = wA := by
+  have hA3 : aTy.shape[3]! = wA := by rw [← Array.toArray_toList (xs := aTy.shape), ha]; rfl
+  have hB1 : bTy.shape[1]! = cB := by rw [← Array.toArray_toList (xs := bTy.shape), hb]; rfl
+  have hNotGt : ¬(cB > wA) := fun hgt => by simp [hA3, hB1, hwApos, hgt, hMod0] at hNotMhs
+  have hGe : wA ≤ cB := Nat.le_of_dvd hcBpos (Nat.dvd_of_mod_eq_zero hMod0)
+  omega
+
+private theorem ratCoreAll_matmulTransposeLaw : MatmulTransposeFusionLaw ratCoreAllSemantics := by
+  have h4D_h2 : ∀ (ty : TensorType) (c h w : Nat), ty.shape.toList = [1, c, h, w] →
+      ty.shape.size = 4 ∧ ty.shape[2]! = h := fun ty c h w hs =>
+    ⟨by simpa using congrArg List.length hs, by rw [← Array.toArray_toList (xs := ty.shape), hs]; rfl⟩
+  constructor
+  · -- LHS fold (`trA = false -> true`)
+    intro trB scaleBits perm aTy bTy outTy origA aT b y haTSh hbSh hValid hTr hMm
+    dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hTr hMm ⊢
+    simp only [Option.map_eq_some_iff, List.cons.injEq, and_true] at hTr
+    obtain ⟨aT', hTr', rfl⟩ := hTr
+    unfold ratEvalMatmul at hMm ⊢
+    cases hSc : f16ToRat? scaleBits with
+    | none => rw [hSc] at hMm; cases hMm
+    | some qSc =>
+      rw [hSc] at hMm; dsimp only at hMm ⊢; unfold isValidMatmulTrPerm at hValid
+      split at hMm
+      · rename_i hA m kA hB rB cB hO mO nO hsA hsB hsO
+        have h3a : aTy.shape.size = 3 := by simpa using congrArg List.length (haTSh.symm.trans hsA)
+        have h3b : bTy.shape.size = 3 := by simpa using congrArg List.length (hbSh.symm.trans hsB)
+        simp only [h3a, h3b, beq_self_eq_true, Bool.and_self, ↓reduceIte, beq_iff_eq] at hValid; subst hValid
+        have hOrigSh : origA.shape = [hA, kA, m] := evalTranspose_021_orig_shape hTr' hsA
+        rw [hOrigSh, hsB, hsO]; dsimp only
+        cases trB <;> simp only [Bool.false_eq_true, ↓reduceIte] at hMm ⊢ <;>
+          (split at hMm
+           · rename_i hcond
+             simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
+             simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hcond
+             obtain ⟨⟨⟨⟨⟨⟨⟨⟨hhPos, hmPos⟩, hkPos⟩, hnPos⟩, hHEq⟩, hKEq⟩, hHOEq⟩, hMOEq⟩, hNOEq⟩ := hcond
+             subst hHEq hKEq hHOEq hMOEq hNOEq
+             simp only [hhPos, hmPos, hkPos, hnPos, decide_true, beq_self_eq_true, Bool.and_self,
+               ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true]
+             exact (ratMatmul3D_trA_eq _ qSc _ _ _ _ hhPos hmPos hkPos hnPos origA aT' b hOrigSh hTr').symm
+           · cases hMm)
+      · rename_i cA hA wA cB hB wB cO hO wO hsA hsB hsO
+        obtain ⟨h4a, hA2⟩ := h4D_h2 aTy cA hA wA (haTSh.symm.trans hsA)
+        obtain ⟨h4b, hB2⟩ := h4D_h2 bTy cB hB wB (hbSh.symm.trans hsB)
+        simp only [h4a, h4b, show (4 == 3 && 4 == 3) = false from rfl, Bool.false_eq_true, ↓reduceIte,
+          beq_self_eq_true, Bool.true_and, hA2, hB2] at hValid
+        split at hMm
+        · rename_i hGt
+          simp only [hGt, ↓reduceIte, beq_iff_eq] at hValid; subst hValid
+          have hOrigSh : origA.shape = [1, cA, wA, hA] := evalTranspose_0132_orig_shape hTr' hsA
+          rw [hOrigSh, hsB, hsO]
+          cases trB <;> simp only [Bool.false_eq_true, ↓reduceIte] at hMm ⊢ <;>
+            (split at hMm
+             · rename_i hcond
+               simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
+               simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hcond
+               obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hcPos, hmPos⟩, hkGt1⟩, hnPos⟩, hNonAmb⟩, hCEq⟩, hKEq⟩, hCOEq⟩, hHOEq⟩, hWOEq⟩ := hcond
+               subst hCEq hKEq hCOEq hHOEq hWOEq
+               simp only [hkGt1, decide_true, Bool.true_or, ↓reduceIte, hcPos, hmPos, hnPos, hNonAmb,
+                 beq_self_eq_true, Bool.and_self, Option.some.injEq, List.cons.injEq, and_true]
+               exact (ratMatmul4D_trA_eq _ qSc _ _ _ _ hcPos hmPos (by omega) hnPos origA aT' b hOrigSh hTr').symm
+             · cases hMm)
+        · rename_i hNotGt
+          have hNotGtB : (decide (hA > 1) || decide (hB > 1)) = false := Bool.eq_false_iff.mpr hNotGt
+          simp only [hNotGtB, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at hValid
+          rcases hValid with ⟨hNotMhs, rfl⟩
+          split at hMm
+          · rename_i hAll1
+            simp only [Bool.and_eq_true, beq_iff_eq] at hAll1; obtain ⟨⟨rfl, rfl⟩, rfl⟩ := hAll1
+            have hOrigSh : origA.shape = [1, wA, 1, cA] := evalTranspose_0321_orig_shape hTr' hsA
+            cases trB with
+            | false =>
+              simp only [Bool.not_false, Bool.and_self, ↓reduceIte] at hMm
+              by_cases hDiv : wA > 0 ∧ cB > 0 ∧ cB % wA = 0
+              · obtain ⟨hwApos, hcBpos, hMod0⟩ := hDiv
+                simp only [hwApos, hcBpos, hMod0, decide_true, beq_self_eq_true, Bool.and_self, ↓reduceIte] at hMm
+                have hEqCB := stacked_cB_eq_wA (haTSh.symm.trans hsA) (hbSh.symm.trans hsB) hwApos hcBpos hMod0 hNotMhs
+                have hH1 : cB / wA = 1 := by rw [hEqCB, Nat.div_self hwApos]
+                simp only [hH1, show (1 : Nat) > 0 by omega, decide_true, Nat.div_one, Nat.mod_one,
+                  beq_self_eq_true, Bool.true_and, Bool.and_true] at hMm
+                by_cases hcApos : cA > 0
+                · simp only [hcApos, decide_true, ↓reduceIte] at hMm
+                  split at hMm
+                  · rename_i hcond
+                    simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
+                    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hcond
+                    rw [hOrigSh, hsB, hsO]
+                    simp only [show (decide (1 > 1) || decide (1 > 1)) = false from rfl, Bool.false_eq_true,
+                      Bool.not_true, Bool.not_false, Bool.false_and, hEqCB, beq_self_eq_true, ↓reduceIte,
+                      Bool.and_self, show (1 : Nat) > 0 by omega, hcApos, hwApos, hcond.1.1.2, hcond.1.2,
+                      hcond.2, decide_true, Nat.one_mul, Option.some.injEq, List.cons.injEq, and_true]
+                    exact (ratMatmulStacked_trA_eq false qSc cA wA wB hcApos hwApos hcond.1.1.2 origA aT' b hOrigSh hTr').symm
+                  · cases hMm
+                · simp [hcApos] at hMm
+              · have hDivF : (decide (wA > 0) && decide (cB > 0) && cB % wA == 0) = false := by
+                  cases h1 : decide (wA > 0) <;> cases h2 : decide (cB > 0) <;> cases h3 : (cB % wA == 0) <;> simp_all
+                simp [hDivF] at hMm
+            | true =>
+              simp only [Bool.not_false, Bool.not_true, Bool.and_false, Bool.false_eq_true, Bool.true_and, ↓reduceIte] at hMm
+              by_cases hWAEq : wA = wB
+              · simp only [hWAEq, beq_self_eq_true, ↓reduceIte] at hMm
+                split at hMm
+                · rename_i hcond
+                  simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
+                  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Nat.one_mul] at hcond
+                  rw [hOrigSh, hsB, hsO]
+                  simp only [show (decide (1 > 1) || decide (1 > 1)) = false from rfl, Bool.false_eq_true,
+                    Bool.not_true, Bool.false_and, Bool.and_false, hWAEq, beq_self_eq_true, ↓reduceIte,
+                    Bool.and_self, show (1 : Nat) > 0 by omega, hcond.1.1.1.2, hcond.1.1.2, hcond.1.2,
+                    hcond.2, hcond.1.1.1.1.2, decide_true, Nat.one_mul, Option.some.injEq, List.cons.injEq, and_true]
+                  subst hWAEq
+                  exact (ratMatmulStacked_trA_eq true qSc cA wA cB hcond.1.1.1.1.2 hcond.1.1.1.2 hcond.1.1.2 origA aT' b hOrigSh hTr').symm
+                · cases hMm
+              · simp [beq_eq_false_iff_ne.mpr hWAEq] at hMm
+          · cases hMm
+      · cases hMm
+  · -- RHS fold (`trB = false -> true`)
+    intro trA scaleBits perm aTy bTy outTy a origB bT y haSh hbTSh hValid hTr hMm
+    dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hTr hMm ⊢
+    simp only [Option.map_eq_some_iff, List.cons.injEq, and_true] at hTr
+    obtain ⟨bT', hTr', rfl⟩ := hTr
+    unfold ratEvalMatmul at hMm ⊢
+    cases hSc : f16ToRat? scaleBits with
+    | none => rw [hSc] at hMm; cases hMm
+    | some qSc =>
+      rw [hSc] at hMm; dsimp only at hMm ⊢; unfold isValidMatmulTrPerm at hValid
+      split at hMm
+      · rename_i hA rA cA hB kB n hO mO nO hsA hsB hsO
+        have h3a : aTy.shape.size = 3 := by simpa using congrArg List.length (haSh.symm.trans hsA)
+        have h3b : bTy.shape.size = 3 := by simpa using congrArg List.length (hbTSh.symm.trans hsB)
+        simp only [h3a, h3b, beq_self_eq_true, Bool.and_self, ↓reduceIte, beq_iff_eq] at hValid; subst hValid
+        have hOrigSh : origB.shape = [hB, n, kB] := evalTranspose_021_orig_shape hTr' hsB
+        rw [hsA, hOrigSh, hsO]; dsimp only
+        cases trA <;> simp only [Bool.false_eq_true, ↓reduceIte] at hMm ⊢ <;>
+          (split at hMm
+           · rename_i hcond
+             simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
+             simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hcond
+             obtain ⟨⟨⟨⟨⟨⟨⟨⟨hhPos, hmPos⟩, hkPos⟩, hnPos⟩, hHEq⟩, hKEq⟩, hHOEq⟩, hMOEq⟩, hNOEq⟩ := hcond
+             subst hHEq hKEq hHOEq hMOEq hNOEq
+             simp only [hhPos, hmPos, hkPos, hnPos, decide_true, beq_self_eq_true, Bool.and_self,
+               ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true]
+             exact (ratMatmul3D_trB_eq _ qSc _ _ _ _ hhPos hmPos hkPos hnPos a origB bT' hOrigSh hTr').symm
+           · cases hMm)
+      · rename_i cA hA wA cB hB wB cO hO wO hsA hsB hsO
+        obtain ⟨h4a, hA2⟩ := h4D_h2 aTy cA hA wA (haSh.symm.trans hsA)
+        obtain ⟨h4b, hB2⟩ := h4D_h2 bTy cB hB wB (hbTSh.symm.trans hsB)
+        simp only [h4a, h4b, show (4 == 3 && 4 == 3) = false from rfl, Bool.false_eq_true, ↓reduceIte,
+          beq_self_eq_true, Bool.true_and, hA2, hB2] at hValid
+        split at hMm
+        · rename_i hGt
+          simp only [hGt, ↓reduceIte, beq_iff_eq] at hValid; subst hValid
+          have hOrigSh : origB.shape = [1, cB, wB, hB] := evalTranspose_0132_orig_shape hTr' hsB
+          rw [hsA, hOrigSh, hsO]
+          cases trA with
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte] at hMm ⊢
+            split at hMm
+            · rename_i hcond
+              simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
+              simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hcond
+              obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hcPos, hmPos⟩, hkGt1⟩, hnPos⟩, hNonAmb⟩, hCEq⟩, hKEq⟩, hCOEq⟩, hHOEq⟩, hWOEq⟩ := hcond
+              subst hCEq hKEq hCOEq hHOEq hWOEq
+              have hkPos : 0 < wA := by omega
+              by_cases hGtAfter : (decide (hO > 1) || decide (wO > 1)) = true
+              · simp only [hGtAfter, ↓reduceIte, hcPos, hmPos, hkGt1, hnPos, Bool.true_or,
+                  decide_true, beq_self_eq_true, Bool.and_self, Option.some.injEq, List.cons.injEq, and_true]
+                exact (ratMatmul4D_trB_eq false qSc _ _ _ _ hcPos hmPos hkPos hnPos a origB bT' hOrigSh hTr').symm
+              · simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hGtAfter
+                have hA1 : hO = 1 := by omega
+                have hn1 : wO = 1 := by omega
+                have hcA1 : cO = 1 := by
+                  simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at hNonAmb
+                  rcases hNonAmb with (h1 | h2) | h3 <;> first | omega | exact h3
+                subst hcA1 hn1 hA1
+                simp only [show (decide (1 > 1) || decide (1 > 1)) = false from rfl, Bool.false_eq_true,
+                  Bool.not_false, Bool.not_true, Bool.and_false, ↓reduceIte, beq_self_eq_true, Bool.and_self,
+                  show (1 : Nat) > 0 by omega, hkPos, decide_true, Nat.one_mul, Option.some.injEq, List.cons.injEq, and_true]
+                rw [← ratMatmul4D_eq_stacked_11k1 qSc wA a origB]
+                exact (ratMatmul4D_trB_eq false qSc 1 1 wA 1 (by omega) (by omega) hkPos (by omega) a origB bT' hOrigSh hTr').symm
+            · cases hMm
+          | true =>
+            simp only [Bool.false_eq_true, ↓reduceIte] at hMm ⊢
+            split at hMm
+            · rename_i hcond
+              simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
+              simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hcond
+              obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hcPos, hmPos⟩, hkGt1⟩, hnPos⟩, hNonAmb⟩, hCEq⟩, hKEq⟩, hCOEq⟩, hHOEq⟩, hWOEq⟩ := hcond
+              subst hCEq hKEq hCOEq hHOEq hWOEq
+              simp only [hkGt1, decide_true, Bool.true_or, ↓reduceIte, hcPos, hmPos, hnPos, hNonAmb,
+                beq_self_eq_true, Bool.and_self, Option.some.injEq, List.cons.injEq, and_true]
+              exact (ratMatmul4D_trB_eq true qSc _ _ _ _ hcPos hmPos (by omega) hnPos a origB bT' hOrigSh hTr').symm
+            · cases hMm
+        · rename_i hNotGt
+          have hNotGtB : (decide (hA > 1) || decide (hB > 1)) = false := Bool.eq_false_iff.mpr hNotGt
+          simp only [hNotGtB, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at hValid
+          rcases hValid with ⟨hNotMhs, rfl⟩
+          split at hMm
+          · rename_i hAll1
+            simp only [Bool.and_eq_true, beq_iff_eq] at hAll1; obtain ⟨⟨rfl, rfl⟩, rfl⟩ := hAll1
+            have hOrigSh : origB.shape = [1, wB, 1, cB] := evalTranspose_0321_orig_shape hTr' hsB
+            cases trA with
+            | false =>
+              simp only [Bool.not_false, Bool.and_self, ↓reduceIte] at hMm
+              by_cases hDiv : wA > 0 ∧ cB > 0 ∧ cB % wA = 0
+              · obtain ⟨hwApos, hcBpos, hMod0⟩ := hDiv
+                simp only [hwApos, hcBpos, hMod0, decide_true, beq_self_eq_true, Bool.and_self, ↓reduceIte] at hMm
+                have hEqCB := stacked_cB_eq_wA (haSh.symm.trans hsA) (hbTSh.symm.trans hsB) hwApos hcBpos hMod0 hNotMhs
+                have hH1 : cB / wA = 1 := by rw [hEqCB, Nat.div_self hwApos]
+                simp only [hH1, show (1 : Nat) > 0 by omega, decide_true, Nat.div_one, Nat.mod_one,
+                  beq_self_eq_true, Bool.true_and, Bool.and_true] at hMm
+                by_cases hcApos : cA > 0
+                · simp only [hcApos, decide_true, ↓reduceIte] at hMm
+                  split at hMm
+                  · rename_i hcond
+                    simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
+                    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hcond
+                    rw [hsA, hOrigSh, hsO]
+                    simp only [show (decide (1 > 1) || decide (1 > 1)) = false from rfl, Bool.false_eq_true,
+                      Bool.not_false, Bool.not_true, Bool.and_false, hEqCB, beq_self_eq_true, ↓reduceIte,
+                      Bool.and_self, show (1 : Nat) > 0 by omega, hcApos, hwApos, hcond.1.1.2, hcond.1.2,
+                      hcond.2, decide_true, Nat.one_mul, Option.some.injEq, List.cons.injEq, and_true]
+                    subst hEqCB
+                    exact (ratMatmulStacked_trB_eq false qSc cA cB wB hcApos hwApos hcond.1.1.2 a origB bT' hOrigSh hTr').symm
+                  · cases hMm
+                · simp [hcApos] at hMm
+              · have hDivF : (decide (wA > 0) && decide (cB > 0) && cB % wA == 0) = false := by
+                  cases h1 : decide (wA > 0) <;> cases h2 : decide (cB > 0) <;> cases h3 : (cB % wA == 0) <;> simp_all
+                simp [hDivF] at hMm
+            | true =>
+              simp only [Bool.not_false, Bool.not_true, Bool.false_and, Bool.false_eq_true, Bool.true_and, ↓reduceIte] at hMm
+              by_cases hCEq : cA = cB
+              · simp only [hCEq, beq_self_eq_true, ↓reduceIte] at hMm
+                split at hMm
+                · rename_i hcond
+                  simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
+                  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Nat.one_mul] at hcond
+                  rw [hsA, hOrigSh, hsO]
+                  simp only [show (decide (1 > 1) || decide (1 > 1)) = false from rfl, Bool.false_eq_true,
+                    Bool.not_true, Bool.false_and, Bool.and_false, hCEq, beq_self_eq_true, ↓reduceIte,
+                    Bool.and_self, show (1 : Nat) > 0 by omega, hcond.1.1.1.2, hcond.1.1.2, hcond.1.2,
+                    hcond.2, hcond.1.1.1.1.2, decide_true, Nat.one_mul, Option.some.injEq, List.cons.injEq, and_true]
+                  subst hCEq
+                  exact (ratMatmulStacked_trB_eq true qSc wA cA wB hcond.1.1.1.1.2 hcond.1.1.1.2 hcond.1.1.2 a origB bT' hOrigSh hTr').symm
+                · cases hMm
+              · simp [beq_eq_false_iff_ne.mpr hCEq] at hMm
+          · cases hMm
+      · cases hMm
+
+private theorem ratCoreAll_matmulScaleLaw : MatmulScaleFusionLaw ratCoreAllSemantics := by
+  have hConst1 : ∀ {cPay : ConstPayload} {vs : Array Float} {cTy : TensorType} {c : TensorVal Rat} {qSc : Rat},
+      cPay.toFloat64? = some vs → vs.size = 1 → f64ToRat? vs[0]! = some qSc →
+      ratEvalConst cPay cTy = some [c] →
+      ∃ qs : Array Rat, shapeProd cTy.shape.toList = 1 ∧ qs.getD 0 0 = qSc ∧
+        c = { shape := cTy.shape.toList, data := fun i => qs.getD i.val 0 } := by
+    intro cPay vs cTy c qSc hF64 hVs1 hSc hConst
+    obtain ⟨_, fs', qs, hF64', hQ, hQSz, hcEq⟩ := ratEvalConst_elim hConst
+    rcases Option.some.inj (hF64.symm.trans hF64') with rfl
+    have hQSz1 : qs.size = 1 := (f64ArrayToRat?_size hQ).trans hVs1
+    have h0 := f64ArrayToRat?_getD hQ (by omega : 0 < vs.size)
+    have hvs0 : vs[0]'(by omega) = vs[0]! := by
+      simp [Array.getElem!_eq_getD, Array.getElem?_eq_getElem (by omega : 0 < vs.size)]
+    rw [hvs0, hSc] at h0
+    exact ⟨qs, hQSz.symm.trans hQSz1, (Option.some.inj h0).symm, hcEq⟩
+  have hMulAlg : ∀ (qOld qSc qNew d : Rat), qNew = qOld * qSc → (qOld * d) * qSc = qNew * d := fun qOld qSc qNew d hEq => by
+    rw [hEq, Rat.mul_comm (qOld * d) qSc, ← Rat.mul_assoc, Rat.mul_comm qSc qOld]
+  have hDivAlg : ∀ (qOld qSc qNew d : Rat), qNew = qOld / qSc → (qOld * d) / qSc = qNew * d := fun qOld qSc qNew d hEq => by
+    rw [hEq, Rat.div_def, Rat.div_def, Rat.mul_comm (qOld * d) qSc⁻¹, ← Rat.mul_assoc, Rat.mul_comm qSc⁻¹ qOld]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro trA trB oldBits scBits newBits qOld qSc qNew a b m y outTy hOld hSc hNew hEq hMm hUn
+    dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hMm hUn ⊢
+    split at hUn
+    · rw [hSc] at hUn; simp only [Option.some.injEq, List.cons.injEq, and_true] at hUn; subst hUn
+      exact ratEvalMatmul_scale_eq trA trB oldBits newBits qOld qNew a b m outTy hOld hNew hMm (· * qSc) (hMulAlg _ _ _ · hEq)
+    · cases hUn
+  · intro trA trB oldBits scBits newBits qOld qSc qNew a b m y outTy hOld hSc hNew hScNe hEq hMm hUn
+    dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hMm hUn ⊢
+    split at hUn
+    · rw [hSc] at hUn
+      simp only [beq_eq_false_iff_ne.mpr hScNe, Bool.false_eq_true, ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true] at hUn
+      subst hUn
+      exact ratEvalMatmul_scale_eq trA trB oldBits newBits qOld qNew a b m outTy hOld hNew hMm (· / qSc) (hDivAlg _ _ _ · hEq)
+    · cases hUn
+  · intro trA trB oldBits newBits qOld qSc qNew cPay vs cTy outTy a b m c y
+      _ hF64 hVs1 hOld hSc hNew hScNe hEq hConst hMm hDiv
+    obtain ⟨qs, _, hq0, rfl⟩ := hConst1 hF64 hVs1 hSc hConst
+    dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hDiv
+    split at hDiv
+    · split at hDiv
+      · simp only [hq0, beq_eq_false_iff_ne.mpr hScNe, Bool.false_eq_true, ↓reduceIte,
+          Option.some.injEq, List.cons.injEq, and_true] at hDiv; subst hDiv
+        exact ratEvalMatmul_scale_eq trA trB oldBits newBits qOld qNew a b m outTy hOld hNew hMm (· / qSc) (hDivAlg _ _ _ · hEq)
+      · cases hDiv
+    · cases hDiv
+  · intro trA trB oldBits newBits qOld qSc qNew cPay vs cTy outTy a b m c y
+      _ hF64 hVs1 hOld hSc hNew hEq hConst hMm hMul
+    obtain ⟨qs, hCProd1, hq0, rfl⟩ := hConst1 hF64 hVs1 hSc hConst
+    have hYEq : y = ratMapTensorF (· * qSc) m := by
+      rcases hMul with hMul | hMul <;> dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hMul
+      · split at hMul
+        · rename_i hEqSh
+          split at hMul
+          · simp only [Option.some.injEq, List.cons.injEq, and_true] at hMul; subst hMul
+            refine tensorVal_eq_of_data rfl fun ⟨iv, ilt⟩ => ?_
+            have hi0 : iv = 0 := by have := Nat.lt_of_lt_of_eq ilt (by rw [hEqSh, hCProd1]); omega
+            simp [ratMapTensorF, hi0, hq0]
+          · cases hMul
+        · split at hMul
+          · split at hMul
+            · simp only [Option.some.injEq, List.cons.injEq, and_true] at hMul; subst hMul
+              refine tensorVal_eq_of_data rfl fun ⟨_, _⟩ => by simp [ratMapTensorF, hq0]
+            · cases hMul
+          · split at hMul
+            · split at hMul
+              · rename_i hne _ hcond _
+                simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+                exact absurd ((ratEvalMatmul_shape trA trB oldBits a b m outTy hMm).trans hcond.1.symm) hne
+              · cases hMul
+            · cases hMul
+      · split at hMul
+        · rename_i hEqSh
+          split at hMul
+          · simp only [Option.some.injEq, List.cons.injEq, and_true] at hMul; subst hMul
+            apply tensorVal_eq_of_data hEqSh; intro i
+            have hi0 : i.val = 0 := by have := Nat.lt_of_lt_of_eq i.isLt hCProd1; omega
+            simp only [ratMapTensorF, hi0, hq0]; exact Rat.mul_comm qSc _
+          · cases hMul
+        · split at hMul
+          · rename_i hne hcond
+            simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+            exact absurd (hcond.1.trans (ratEvalMatmul_shape trA trB oldBits a b m outTy hMm).symm) hne
+          · split at hMul
+            · split at hMul
+              · simp only [Option.some.injEq, List.cons.injEq, and_true] at hMul; subst hMul
+                refine tensorVal_eq_of_data rfl fun i => by simp only [ratMapTensorF, hq0]; exact Rat.mul_comm qSc _
+              · cases hMul
+            · cases hMul
+    subst hYEq
+    exact ratEvalMatmul_scale_eq trA trB oldBits newBits qOld qNew a b m outTy hOld hNew hMm (· * qSc) (hMulAlg _ _ _ · hEq)
 
 theorem coreFusionAllLawsInhabited : CoreFusionAllLawsInhabited := by
   let ty1 : TensorType := { shape := #[1, 1, 1, 1], dtype := .fp16 }
@@ -2070,7 +2329,8 @@ theorem coreFusionAllLawsInhabited : CoreFusionAllLawsInhabited := by
   let w3 := ratConstTensorF [1, 1, 1, 1] 3
   let b0 := ratConstTensorF [1] 0
   let b5 := ratConstTensorF [1] 5
-  refine ⟨ratCoreAllSemantics, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨ratCoreAllSemantics, ?_, ?_, ratCoreAll_convAddBiasLaw, ratCoreAll_matmulTransposeLaw,
+    ratCoreAll_matmulScaleLaw, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · -- 1. SiluFusionLaw
     intro x s y sigTy outTy _ hsig hmul
     dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hsig
@@ -2095,820 +2355,126 @@ theorem coreFusionAllLawsInhabited : CoreFusionAllLawsInhabited := by
     subst hTyEq
     have hfn : ratNeActFnF neAct = ratActFnF convAct := by
       cases neAct <;> simp [neActToConvAct] at hAct <;> subst hAct <;> rfl
-    have hConvStep : ∀ (x w : TensorVal Rat) (b? : Option (TensorVal Rat)),
-        ratEvalConv .none x w b? convTy = some [c] →
-        ratEvalConv convAct x w b? convTy = some [y] := by
+    have hStep : ∀ (x w : TensorVal Rat) (b? : Option (TensorVal Rat)),
+        ratEvalConv .none x w b? convTy = some [c] → ratEvalConv convAct x w b? convTy = some [y] := by
       intro x w b? hC
-      obtain ⟨hOutOk, hx, cW, d1, d2, d3, hW, hWOk, hBias, hcEq⟩ := ratEvalConv_elim hC
-      cases w with | mk wSh wData =>
-      dsimp only at hW; subst hW
+      obtain ⟨_, _, _, _, _, _, _, _, _, hcEq⟩ := ratEvalConv_elim hC
       simp only [List.cons.injEq, and_true] at hcEq
-      rw [hcEq] at hLut
+      have hCSh : c.shape = convTy.shape.toList := by rw [hcEq]
       dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hLut
-      simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true] at hLut
-      rw [← hLut]
-      unfold ratEvalConv
-      simp only [hOutOk, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hx, ↓reduceDIte, hWOk,
-        hBias, Option.some.injEq, List.cons.injEq, and_true, hfn]
-      rfl
+      simp only [hCSh, beq_self_eq_true, ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true, hfn] at hLut
+      exact ratEvalConv_act_fuse hC hLut.symm
     cases hasBias with
     | false =>
       match convIns, hConv with
-      | [x, w], hC => exact hConvStep x w none hC
+      | [x, w], hC => exact hStep x w none hC
       | [], hC | [_], hC | _ :: _ :: _ :: _, hC => cases hC
     | true =>
       match convIns, hConv with
-      | [x, w, b], hC => exact hConvStep x w (some b) hC
+      | [x, w, b], hC => exact hStep x w (some b) hC
       | [], hC | [_], hC | [_, _], hC | _ :: _ :: _ :: _ :: _, hC => cases hC
-  · -- 3. ConvAddBiasFusionLaw
-    intro kh kw sh sw pads groups bPay bTy convOutTy x w bOrig c y hShapeOk hF64 hConst hConv hAdd
-    have ⟨hbProd, hOutRank⟩ := isChannelBiasShapeCore_shapeProd hShapeOk
-    have hCoutPos : convOutTy.shape[1]! > 0 := isChannelBiasShapeCore_cout_pos hShapeOk
-    dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hConst hConv
-    unfold ratEvalConst at hConst
-    split at hConst
-    · cases hConst
-    · cases hF64Val : bPay.toFloat64? with
-      | none => rw [hF64Val] at hConst; cases hConst
-      | some fs =>
-        rw [hF64Val] at hConst; dsimp only at hConst
-        cases hQVal : f64ArrayToRat? fs with
-        | none => rw [hQVal] at hConst; cases hConst
-        | some qs =>
-          rw [hQVal] at hConst; dsimp only at hConst
-          split at hConst
-          · rename_i hQSz
-            simp only [Option.some.injEq, List.cons.injEq, and_true] at hConst; subst hConst
-            have hQSzEq : qs.size = convOutTy.shape[1]! := (beq_iff_eq.mp hQSz).trans hbProd
-            obtain ⟨hOutOk, hxPos, cW, d1, d2, d3, hWSh, hWOk, _, hcEq⟩ := ratEvalConv_elim hConv
-            simp only [List.cons.injEq, and_true] at hcEq; subst hcEq
-            have hbShEq : bTy.shape.toList.toArray = bTy.shape := Array.toArray_toList
-            have hYEq : y = {
-                shape := convOutTy.shape.toList
-                data := fun i =>
-                  let oc := ratChannelIdx convOutTy.shape.toList i.val
-                  let lin : Rat := ratSum (d1 * (d2 * d3)) fun k =>
-                    let xi := x.data ⟨(i.val + k.val) % shapeProd x.shape, Nat.mod_lt _ hxPos⟩
-                    let wIdx := oc * (d1 * (d2 * d3)) + k.val
-                    let wi := if hw : wIdx < shapeProd w.shape then w.data ⟨wIdx, hw⟩ else 0
-                    xi * wi
-                  lin + qs.getD oc 0
-              } := by
-              have hocLt : ∀ i : Fin (shapeProd convOutTy.shape.toList),
-                  ratChannelIdx convOutTy.shape.toList i.val < shapeProd bTy.shape.toList := by
-                intro i; rw [hbProd]
-                have hlen : convOutTy.shape.toList.length = 2 ∨ convOutTy.shape.toList.length = 4 := by
-                  simpa using hOutRank
-                have h1Eq : convOutTy.shape.toList[1]! = convOutTy.shape[1]! :=
-                  array_toList_getElem!_one convOutTy.shape hOutRank
-                have hlt := ratChannelIdx_lt hlen (h1Eq ▸ hCoutPos) i.val
-                rwa [h1Eq] at hlt
-              rcases hAdd with hAdd | hAdd
-              · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hAdd
-                simp only [beq_self_eq_true, hbShEq, hShapeOk, Bool.and_self, ↓reduceIte,
-                  Option.some.injEq, List.cons.injEq, and_true] at hAdd
-                subst hAdd
-                refine tensorVal_eq_of_data rfl ?_; intro i
-                simp only [ratActFnF, id, ratBiasVal, Rat.add_zero, hocLt i, ↓reduceDIte]
-              · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hAdd
-                by_cases hSame : bTy.shape.toList = convOutTy.shape.toList
-                · have hSameArr : bTy.shape = convOutTy.shape := by
-                    rw [← Array.toArray_toList (xs := bTy.shape), ← Array.toArray_toList (xs := convOutTy.shape), hSame]
-                  have hSelfOk : isChannelBiasShapeCore convOutTy.shape convOutTy.shape = true :=
-                    hSameArr ▸ hShapeOk
-                  simp only [hSame, beq_self_eq_true, Array.toArray_toList, hSelfOk, Bool.and_self,
-                    ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true] at hAdd
-                  subst hAdd
-                  refine tensorVal_eq_of_data hSame ?_; intro i
-                  have hiLt : i.val < convOutTy.shape[1]! := Nat.lt_of_lt_of_eq i.isLt hbProd
-                  have hiSame : ratChannelIdx convOutTy.shape.toList i.val = i.val :=
-                    ratChannelIdx_eq_of_selfBias hOutRank hSelfOk hiLt
-                  have hltI : i.val < shapeProd convOutTy.shape.toList :=
-                    Nat.lt_of_lt_of_eq i.isLt (congrArg shapeProd hSame)
-                  dsimp only
-                  simp only [ratActFnF, id, ratBiasVal, Rat.add_zero, hiSame, hltI, ↓reduceDIte]
-                  exact Rat.add_comm _ _
-                · have hBNe : (bTy.shape.toList == convOutTy.shape.toList) = false :=
-                    beq_eq_false_iff_ne.mpr hSame
-                  simp only [hBNe, Bool.false_and, Bool.false_eq_true, ↓reduceIte,
-                    beq_self_eq_true, hbShEq, hShapeOk, Bool.and_self,
-                    Option.some.injEq, List.cons.injEq, and_true] at hAdd
-                  subst hAdd
-                  refine tensorVal_eq_of_data rfl ?_; intro i
-                  simp only [ratActFnF, id, ratBiasVal, Rat.add_zero, hocLt i, ↓reduceDIte]
-                  exact Rat.add_comm _ _
-            subst hYEq
-            split
-            · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]
-              unfold ratEvalConv ratBiasOk
-              simp only [hOutOk, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hxPos, ↓reduceDIte, hWSh, hWOk,
-                hbProd, beq_self_eq_true, Option.some.injEq, List.cons.injEq, and_true]
-              refine tensorVal_eq_of_data rfl ?_; intro i
-              have hocLt : ratChannelIdx convOutTy.shape.toList i.val < convOutTy.shape[1]! := by
-                have hlen : convOutTy.shape.toList.length = 2 ∨ convOutTy.shape.toList.length = 4 := by
-                  simpa using hOutRank
-                have h1Eq : convOutTy.shape.toList[1]! = convOutTy.shape[1]! :=
-                  array_toList_getElem!_one convOutTy.shape hOutRank
-                have hlt := ratChannelIdx_lt hlen (h1Eq ▸ hCoutPos) i.val
-                rwa [h1Eq] at hlt
-              simp only [hocLt, ↓reduceDIte, ratActFnF, id]
-            · have hPos1D : ({ shape := #[convOutTy.shape[1]!], dtype := bTy.dtype } : TensorType).hasPositiveDims = true := by
-                simp [TensorType.hasPositiveDims, hCoutPos]
-              have hProd1D : shapeProd [convOutTy.shape[1]!] = convOutTy.shape[1]! := by simp [shapeProd]
-              refine ⟨{ shape := [convOutTy.shape[1]!], data := fun i => qs.getD i.val 0 }, rfl, ?_, ?_⟩
-              · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]
-                unfold ratEvalConst
-                simp only [hPos1D, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hF64Val, hQVal,
-                  hProd1D, hQSzEq, beq_self_eq_true]
-              · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]
-                unfold ratEvalConv ratBiasOk
-                simp only [hOutOk, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hxPos, ↓reduceDIte, hWSh, hWOk,
-                  hProd1D, beq_self_eq_true, Option.some.injEq, List.cons.injEq, and_true]
-                refine tensorVal_eq_of_data rfl ?_; intro i
-                have hocLt : ratChannelIdx convOutTy.shape.toList i.val < convOutTy.shape[1]! := by
-                  have hlen : convOutTy.shape.toList.length = 2 ∨ convOutTy.shape.toList.length = 4 := by
-                    simpa using hOutRank
-                  have h1Eq : convOutTy.shape.toList[1]! = convOutTy.shape[1]! :=
-                    array_toList_getElem!_one convOutTy.shape hOutRank
-                  have hlt := ratChannelIdx_lt hlen (h1Eq ▸ hCoutPos) i.val
-                  rwa [h1Eq] at hlt
-                simp only [hocLt, ↓reduceDIte, ratActFnF, id]
-          · cases hConst
-  · -- 4. MatmulTransposeFusionLaw
-    constructor
-    · -- LHS fold (`trA = false -> true`)
-      intro trB scaleBits perm aTy bTy outTy origA aT b y haTSh hbSh hValid hTr hMm
-      dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hTr hMm ⊢
-      simp only [Option.map_eq_some_iff, List.cons.injEq, and_true] at hTr
-      obtain ⟨aT', hTr', rfl⟩ := hTr
-      unfold ratEvalMatmul at hMm ⊢
-      cases hSc : f16ToRat? scaleBits with
-      | none => rw [hSc] at hMm; cases hMm
-      | some qSc =>
-        rw [hSc] at hMm; dsimp only at hMm ⊢
-        unfold isValidMatmulTrPerm at hValid
-        split at hMm
-        · -- 3D matmul: `aT'.shape = [hA, m, kA]`
-          rename_i hA m kA hB rB cB hO mO nO hsA hsB hsO
-          have h3a : aTy.shape.size = 3 := by
-            have := congrArg List.length (haTSh.symm.trans hsA); simpa using this
-          have h3b : bTy.shape.size = 3 := by
-            have := congrArg List.length (hbSh.symm.trans hsB); simpa using this
-          simp only [h3a, h3b, beq_self_eq_true, Bool.and_self, ↓reduceIte, beq_iff_eq] at hValid
-          subst hValid
-          have hOrigSh : origA.shape = [hA, kA, m] := evalTranspose_021_orig_shape hTr' hsA
-          rw [hOrigSh, hsB, hsO]; dsimp only
-          cases trB <;> simp only [Bool.false_eq_true, ↓reduceIte] at hMm ⊢ <;>
-            (split at hMm
-             · rename_i hcond
-               simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
-               simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hcond
-               obtain ⟨⟨⟨⟨⟨⟨⟨⟨hhPos, hmPos⟩, hkPos⟩, hnPos⟩, hHEq⟩, hKEq⟩, hHOEq⟩, hMOEq⟩, hNOEq⟩ := hcond
-               subst hHEq hKEq hHOEq hMOEq hNOEq
-               simp only [hhPos, hmPos, hkPos, hnPos, decide_true, beq_self_eq_true, Bool.and_self,
-                 ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true]
-               exact (ratMatmul3D_trA_eq _ qSc _ _ _ _ hhPos hmPos hkPos hnPos origA aT' b hOrigSh hTr').symm
-             · cases hMm)
-        · -- 4D matmul: `[1, cA, hA, wA]`
-          rename_i cA hA wA cB hB wB cO hO wO hsA hsB hsO
-          have h4a : aTy.shape.size = 4 := by
-            have := congrArg List.length (haTSh.symm.trans hsA); simpa using this
-          have h4b : bTy.shape.size = 4 := by
-            have := congrArg List.length (hbSh.symm.trans hsB); simpa using this
-          have hA2 : aTy.shape[2]! = hA := by
-            have : aTy.shape = #[1, cA, hA, wA] := by
-              rw [← Array.toArray_toList (xs := aTy.shape), ← haTSh, hsA]
-            rw [this]; rfl
-          have hB2 : bTy.shape[2]! = hB := by
-            have : bTy.shape = #[1, cB, hB, wB] := by
-              rw [← Array.toArray_toList (xs := bTy.shape), ← hbSh, hsB]
-            rw [this]; rfl
-          simp only [h4a, h4b, show (4 == 3 && 4 == 3) = false from rfl, Bool.false_eq_true, ↓reduceIte,
-            beq_self_eq_true, Bool.true_and, hA2, hB2] at hValid
-          split at hMm
-          · -- True 4D
-            rename_i hGt
-            simp only [hGt, ↓reduceIte, beq_iff_eq] at hValid; subst hValid
-            have hOrigSh : origA.shape = [1, cA, wA, hA] := evalTranspose_0132_orig_shape hTr' hsA
-            rw [hOrigSh, hsB, hsO]
-            cases trB <;> simp only [Bool.false_eq_true, ↓reduceIte] at hMm ⊢ <;>
-              (split at hMm
-               · rename_i hcond
-                 simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
-                 simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hcond
-                 obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hcPos, hmPos⟩, hkGt1⟩, hnPos⟩, hNonAmb⟩, hCEq⟩, hKEq⟩, hCOEq⟩, hHOEq⟩, hWOEq⟩ := hcond
-                 subst hCEq hKEq hCOEq hHOEq hWOEq
-                 have hkPos : 0 < wA := by omega
-                 simp only [hkGt1, decide_true, Bool.true_or, ↓reduceIte, hcPos, hmPos, hnPos, hNonAmb,
-                   beq_self_eq_true, Bool.and_self, Option.some.injEq, List.cons.injEq, and_true]
-                 exact (ratMatmul4D_trA_eq _ qSc _ _ _ _ hcPos hmPos hkPos hnPos origA aT' b hOrigSh hTr').symm
-               · cases hMm)
-          · -- Stacked 4D
-            rename_i hNotGt
-            have hNotGtB : (decide (hA > 1) || decide (hB > 1)) = false := by
-              cases hb : (decide (hA > 1) || decide (hB > 1))
-              · rfl
-              · exact absurd hb hNotGt
-            simp only [hNotGtB, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at hValid
-            rcases hValid with ⟨hNotMhs, rfl⟩
-            split at hMm
-            · rename_i hAll1
-              simp only [Bool.and_eq_true, beq_iff_eq] at hAll1
-              obtain ⟨⟨rfl, rfl⟩, rfl⟩ := hAll1
-              have hOrigSh : origA.shape = [1, wA, 1, cA] := evalTranspose_0321_orig_shape hTr' hsA
-              cases trB with
-              | false =>
-                simp only [Bool.not_false, Bool.and_self, ↓reduceIte] at hMm
-                by_cases hDiv : wA > 0 ∧ cB > 0 ∧ cB % wA = 0
-                · obtain ⟨hwApos, hcBpos, hMod0⟩ := hDiv
-                  simp only [hwApos, hcBpos, hMod0, decide_true, beq_self_eq_true, Bool.and_self,
-                    ↓reduceIte] at hMm
-                  have hMhsOff : ¬(cB > wA) := by
-                    have hA3 : aTy.shape[3]! = wA := by
-                      have : aTy.shape = #[1, cA, 1, wA] := by
-                        rw [← Array.toArray_toList (xs := aTy.shape), ← haTSh, hsA]
-                      rw [this]; rfl
-                    have hB1 : bTy.shape[1]! = cB := by
-                      have : bTy.shape = #[1, cB, 1, wB] := by
-                        rw [← Array.toArray_toList (xs := bTy.shape), ← hbSh, hsB]
-                      rw [this]; rfl
-                    intro hgt
-                    simp [hA3, hB1, hwApos, hgt, hMod0] at hNotMhs
-                  have hEqCB : cB = wA := by
-                    have hGe : wA ≤ cB := Nat.le_of_dvd hcBpos (Nat.dvd_of_mod_eq_zero hMod0)
-                    omega
-                  have hH1 : cB / wA = 1 := by rw [hEqCB, Nat.div_self hwApos]
-                  simp only [hH1, show (1 : Nat) > 0 by omega, decide_true, Nat.div_one, Nat.mod_one,
-                    beq_self_eq_true, Bool.true_and, Bool.and_true] at hMm
-                  by_cases hcApos : cA > 0
-                  · simp only [hcApos, decide_true, ↓reduceIte] at hMm
-                    split at hMm
-                    · rename_i hcond
-                      simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
-                      simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hcond
-                      rw [hOrigSh, hsB, hsO]
-                      have h1Gt : (decide (1 > 1) || decide (1 > 1)) = false := rfl
-                      have h1Pos : (1 : Nat) > 0 := by omega
-                      simp only [h1Gt, Bool.false_eq_true, Bool.not_true, Bool.not_false, Bool.false_and,
-                        hEqCB, beq_self_eq_true, ↓reduceIte, Bool.and_self,
-                        h1Pos, hcApos, hwApos, hcond.1.1.2, hcond.1.2, hcond.2,
-                        decide_true, Nat.one_mul, Option.some.injEq, List.cons.injEq, and_true]
-                      exact (ratMatmulStacked_trA_eq false qSc cA wA wB hcApos hwApos hcond.1.1.2 origA aT' b hOrigSh hTr').symm
-                    · cases hMm
-                  · simp [hcApos] at hMm
-                · have hDivF : (decide (wA > 0) && decide (cB > 0) && cB % wA == 0) = false := by
-                    cases h1 : decide (wA > 0) <;> cases h2 : decide (cB > 0) <;> cases h3 : (cB % wA == 0) <;> simp_all
-                  simp [hDivF] at hMm
-              | true =>
-                simp only [Bool.not_false, Bool.not_true, Bool.and_false, Bool.false_eq_true,
-                  Bool.true_and, ↓reduceIte] at hMm
-                by_cases hWAEq : wA = wB
-                · simp only [hWAEq, beq_self_eq_true, ↓reduceIte] at hMm
-                  split at hMm
-                  · rename_i hcond
-                    simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
-                    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Nat.one_mul] at hcond
-                    rw [hOrigSh, hsB, hsO]
-                    have h1Gt : (decide (1 > 1) || decide (1 > 1)) = false := rfl
-                    have h1Pos : (1 : Nat) > 0 := by omega
-                    simp only [h1Gt, Bool.false_eq_true, Bool.not_true, Bool.false_and, Bool.and_false,
-                      hWAEq, beq_self_eq_true, ↓reduceIte, Bool.and_self,
-                      h1Pos, hcond.1.1.1.2, hcond.1.1.2, hcond.1.2, hcond.2, hcond.1.1.1.1.2,
-                      decide_true, Nat.one_mul, Option.some.injEq, List.cons.injEq, and_true]
-                    subst hWAEq
-                    exact (ratMatmulStacked_trA_eq true qSc cA wA cB hcond.1.1.1.1.2 hcond.1.1.1.2 hcond.1.1.2 origA aT' b hOrigSh hTr').symm
-                  · cases hMm
-                · simp [beq_eq_false_iff_ne.mpr hWAEq] at hMm
-            · cases hMm
-        · cases hMm
-    · -- RHS fold (`trB = false -> true`)
-      intro trA scaleBits perm aTy bTy outTy a origB bT y haSh hbTSh hValid hTr hMm
-      dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hTr hMm ⊢
-      simp only [Option.map_eq_some_iff, List.cons.injEq, and_true] at hTr
-      obtain ⟨bT', hTr', rfl⟩ := hTr
-      unfold ratEvalMatmul at hMm ⊢
-      cases hSc : f16ToRat? scaleBits with
-      | none => rw [hSc] at hMm; cases hMm
-      | some qSc =>
-        rw [hSc] at hMm; dsimp only at hMm ⊢
-        unfold isValidMatmulTrPerm at hValid
-        split at hMm
-        · -- 3D matmul
-          rename_i hA rA cA hB kB n hO mO nO hsA hsB hsO
-          have h3a : aTy.shape.size = 3 := by
-            have := congrArg List.length (haSh.symm.trans hsA); simpa using this
-          have h3b : bTy.shape.size = 3 := by
-            have := congrArg List.length (hbTSh.symm.trans hsB); simpa using this
-          simp only [h3a, h3b, beq_self_eq_true, Bool.and_self, ↓reduceIte, beq_iff_eq] at hValid
-          subst hValid
-          have hOrigSh : origB.shape = [hB, n, kB] := evalTranspose_021_orig_shape hTr' hsB
-          rw [hsA, hOrigSh, hsO]; dsimp only
-          cases trA <;> simp only [Bool.false_eq_true, ↓reduceIte] at hMm ⊢ <;>
-            (split at hMm
-             · rename_i hcond
-               simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
-               simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hcond
-               obtain ⟨⟨⟨⟨⟨⟨⟨⟨hhPos, hmPos⟩, hkPos⟩, hnPos⟩, hHEq⟩, hKEq⟩, hHOEq⟩, hMOEq⟩, hNOEq⟩ := hcond
-               subst hHEq hKEq hHOEq hMOEq hNOEq
-               simp only [hhPos, hmPos, hkPos, hnPos, decide_true, beq_self_eq_true, Bool.and_self,
-                 ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true]
-               exact (ratMatmul3D_trB_eq _ qSc _ _ _ _ hhPos hmPos hkPos hnPos a origB bT' hOrigSh hTr').symm
-             · cases hMm)
-        · -- 4D matmul
-          rename_i cA hA wA cB hB wB cO hO wO hsA hsB hsO
-          have h4a : aTy.shape.size = 4 := by
-            have := congrArg List.length (haSh.symm.trans hsA); simpa using this
-          have h4b : bTy.shape.size = 4 := by
-            have := congrArg List.length (hbTSh.symm.trans hsB); simpa using this
-          have hA2 : aTy.shape[2]! = hA := by
-            have : aTy.shape = #[1, cA, hA, wA] := by
-              rw [← Array.toArray_toList (xs := aTy.shape), ← haSh, hsA]
-            rw [this]; rfl
-          have hB2 : bTy.shape[2]! = hB := by
-            have : bTy.shape = #[1, cB, hB, wB] := by
-              rw [← Array.toArray_toList (xs := bTy.shape), ← hbTSh, hsB]
-            rw [this]; rfl
-          simp only [h4a, h4b, show (4 == 3 && 4 == 3) = false from rfl, Bool.false_eq_true, ↓reduceIte,
-            beq_self_eq_true, Bool.true_and, hA2, hB2] at hValid
-          split at hMm
-          · -- True 4D
-            rename_i hGt
-            simp only [hGt, ↓reduceIte, beq_iff_eq] at hValid; subst hValid
-            have hOrigSh : origB.shape = [1, cB, wB, hB] := evalTranspose_0132_orig_shape hTr' hsB
-            rw [hsA, hOrigSh, hsO]
-            cases trA with
-            | false =>
-              simp only [Bool.false_eq_true, ↓reduceIte] at hMm ⊢
-              split at hMm
-              · rename_i hcond
-                simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
-                simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hcond
-                obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hcPos, hmPos⟩, hkGt1⟩, hnPos⟩, hNonAmb⟩, hCEq⟩, hKEq⟩, hCOEq⟩, hHOEq⟩, hWOEq⟩ := hcond
-                subst hCEq hKEq hCOEq hHOEq hWOEq
-                have hkPos : 0 < wA := by omega
-                by_cases hGtAfter : (decide (hO > 1) || decide (wO > 1)) = true
-                · simp only [hGtAfter, ↓reduceIte, hcPos, hmPos, hkGt1, hnPos, Bool.true_or,
-                    decide_true, beq_self_eq_true, Bool.and_self, Option.some.injEq, List.cons.injEq, and_true]
-                  exact (ratMatmul4D_trB_eq false qSc _ _ _ _ hcPos hmPos hkPos hnPos a origB bT' hOrigSh hTr').symm
-                · simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hGtAfter
-                  have hA1 : hO = 1 := by omega
-                  have hn1 : wO = 1 := by omega
-                  have hcA1 : cO = 1 := by
-                    simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at hNonAmb
-                    rcases hNonAmb with (h1 | h2) | h3
-                    · omega
-                    · omega
-                    · exact h3
-                  subst hcA1 hn1 hA1
-                  have hNotGtAfter : (decide (1 > 1) || decide (1 > 1)) = false := rfl
-                  have h1Pos : (1 : Nat) > 0 := by omega
-                  simp only [hNotGtAfter, Bool.false_eq_true, Bool.not_false, Bool.not_true,
-                    Bool.and_false, ↓reduceIte, beq_self_eq_true,
-                    Bool.and_self, h1Pos, hkPos, decide_true, Nat.one_mul, Option.some.injEq, List.cons.injEq, and_true]
-                  rw [← ratMatmul4D_eq_stacked_11k1 qSc wA a origB]
-                  exact (ratMatmul4D_trB_eq false qSc 1 1 wA 1 (by omega) (by omega) hkPos (by omega) a origB bT' hOrigSh hTr').symm
-              · cases hMm
-            | true =>
-              simp only [Bool.false_eq_true, ↓reduceIte] at hMm ⊢
-              split at hMm
-              · rename_i hcond
-                simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
-                simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hcond
-                obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hcPos, hmPos⟩, hkGt1⟩, hnPos⟩, hNonAmb⟩, hCEq⟩, hKEq⟩, hCOEq⟩, hHOEq⟩, hWOEq⟩ := hcond
-                subst hCEq hKEq hCOEq hHOEq hWOEq
-                have hkPos : 0 < hA := by omega
-                simp only [hkGt1, decide_true, Bool.true_or, ↓reduceIte, hcPos, hmPos, hnPos, hNonAmb,
-                  beq_self_eq_true, Bool.and_self, Option.some.injEq, List.cons.injEq, and_true]
-                exact (ratMatmul4D_trB_eq true qSc _ _ _ _ hcPos hmPos hkPos hnPos a origB bT' hOrigSh hTr').symm
-              · cases hMm
-          · -- Stacked 4D
-            rename_i hNotGt
-            have hNotGtB : (decide (hA > 1) || decide (hB > 1)) = false := by
-              cases hb : (decide (hA > 1) || decide (hB > 1))
-              · rfl
-              · exact absurd hb hNotGt
-            simp only [hNotGtB, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at hValid
-            rcases hValid with ⟨hNotMhs, rfl⟩
-            split at hMm
-            · rename_i hAll1
-              simp only [Bool.and_eq_true, beq_iff_eq] at hAll1
-              obtain ⟨⟨rfl, rfl⟩, rfl⟩ := hAll1
-              have hOrigSh : origB.shape = [1, wB, 1, cB] := evalTranspose_0321_orig_shape hTr' hsB
-              cases trA with
-              | false =>
-                simp only [Bool.not_false, Bool.and_self, ↓reduceIte] at hMm
-                by_cases hDiv : wA > 0 ∧ cB > 0 ∧ cB % wA = 0
-                · obtain ⟨hwApos, hcBpos, hMod0⟩ := hDiv
-                  simp only [hwApos, hcBpos, hMod0, decide_true, beq_self_eq_true, Bool.and_self,
-                    ↓reduceIte] at hMm
-                  have hMhsOff : ¬(cB > wA) := by
-                    have hA3 : aTy.shape[3]! = wA := by
-                      have : aTy.shape = #[1, cA, 1, wA] := by
-                        rw [← Array.toArray_toList (xs := aTy.shape), ← haSh, hsA]
-                      rw [this]; rfl
-                    have hB1 : bTy.shape[1]! = cB := by
-                      have : bTy.shape = #[1, cB, 1, wB] := by
-                        rw [← Array.toArray_toList (xs := bTy.shape), ← hbTSh, hsB]
-                      rw [this]; rfl
-                    intro hgt
-                    simp [hA3, hB1, hwApos, hgt, hMod0] at hNotMhs
-                  have hEqCB : cB = wA := by
-                    have hGe : wA ≤ cB := Nat.le_of_dvd hcBpos (Nat.dvd_of_mod_eq_zero hMod0)
-                    omega
-                  have hH1 : cB / wA = 1 := by rw [hEqCB, Nat.div_self hwApos]
-                  simp only [hH1, show (1 : Nat) > 0 by omega, decide_true, Nat.div_one, Nat.mod_one,
-                    beq_self_eq_true, Bool.true_and, Bool.and_true] at hMm
-                  by_cases hcApos : cA > 0
-                  · simp only [hcApos, decide_true, ↓reduceIte] at hMm
-                    split at hMm
-                    · rename_i hcond
-                      simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
-                      simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hcond
-                      rw [hsA, hOrigSh, hsO]
-                      have h1Gt : (decide (1 > 1) || decide (1 > 1)) = false := rfl
-                      have h1Pos : (1 : Nat) > 0 := by omega
-                      simp only [h1Gt, Bool.false_eq_true, Bool.not_false, Bool.not_true, Bool.and_false,
-                        hEqCB, beq_self_eq_true, ↓reduceIte, Bool.and_self,
-                        h1Pos, hcApos, hwApos, hcond.1.1.2, hcond.1.2, hcond.2,
-                        decide_true, Nat.one_mul, Option.some.injEq, List.cons.injEq, and_true]
-                      subst hEqCB
-                      exact (ratMatmulStacked_trB_eq false qSc cA cB wB hcApos hwApos hcond.1.1.2 a origB bT' hOrigSh hTr').symm
-                    · cases hMm
-                  · simp [hcApos] at hMm
-                · have hDivF : (decide (wA > 0) && decide (cB > 0) && cB % wA == 0) = false := by
-                    cases h1 : decide (wA > 0) <;> cases h2 : decide (cB > 0) <;> cases h3 : (cB % wA == 0) <;> simp_all
-                  simp [hDivF] at hMm
-              | true =>
-                simp only [Bool.not_false, Bool.not_true, Bool.false_and, Bool.false_eq_true,
-                  Bool.true_and, ↓reduceIte] at hMm
-                by_cases hCEq : cA = cB
-                · simp only [hCEq, beq_self_eq_true, ↓reduceIte] at hMm
-                  split at hMm
-                  · rename_i hcond
-                    simp only [Option.some.injEq, List.cons.injEq, and_true] at hMm; subst hMm
-                    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Nat.one_mul] at hcond
-                    rw [hsA, hOrigSh, hsO]
-                    have h1Gt : (decide (1 > 1) || decide (1 > 1)) = false := rfl
-                    have h1Pos : (1 : Nat) > 0 := by omega
-                    simp only [h1Gt, Bool.false_eq_true, Bool.not_true, Bool.false_and, Bool.and_false,
-                      hCEq, beq_self_eq_true, ↓reduceIte, Bool.and_self,
-                      h1Pos, hcond.1.1.1.2, hcond.1.1.2, hcond.1.2, hcond.2, hcond.1.1.1.1.2,
-                      decide_true, Nat.one_mul, Option.some.injEq, List.cons.injEq, and_true]
-                    subst hCEq
-                    exact (ratMatmulStacked_trB_eq true qSc wA cA wB hcond.1.1.1.1.2 hcond.1.1.1.2 hcond.1.1.2 a origB bT' hOrigSh hTr').symm
-                  · cases hMm
-                · simp [beq_eq_false_iff_ne.mpr hCEq] at hMm
-            · cases hMm
-        · cases hMm
-  · -- 5. MatmulScaleFusionLaw
-    refine ⟨?_, ?_, ?_, ?_⟩
-    · -- scalarMul
-      intro trA trB oldBits scBits newBits qOld qSc qNew a b m y outTy hOld hSc hNew hEq hMm hUn
-      dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hMm hUn ⊢
-      split at hUn
-      · rw [hSc] at hUn
-        simp only [Option.some.injEq, List.cons.injEq, and_true] at hUn; subst hUn
-        exact ratEvalMatmul_scale_eq trA trB oldBits newBits qOld qNew a b m outTy hOld hNew hMm
-          (· * qSc) (fun d => by rw [hEq, Rat.mul_comm (qOld * d) qSc, ← Rat.mul_assoc, Rat.mul_comm qSc qOld])
-      · cases hUn
-    · -- scalarDiv
-      intro trA trB oldBits scBits newBits qOld qSc qNew a b m y outTy hOld hSc hNew hScNe hEq hMm hUn
-      dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hMm hUn ⊢
-      split at hUn
-      · rw [hSc] at hUn
-        have hScNeB : (qSc == 0) = false := beq_eq_false_iff_ne.mpr hScNe
-        simp only [hScNeB, Bool.false_eq_true, ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true] at hUn
-        subst hUn
-        exact ratEvalMatmul_scale_eq trA trB oldBits newBits qOld qNew a b m outTy hOld hNew hMm
-          (· / qSc) (fun d => by
-            rw [hEq, Rat.div_def, Rat.div_def, Rat.mul_comm (qOld * d) qSc⁻¹, ← Rat.mul_assoc, Rat.mul_comm qSc⁻¹ qOld])
-      · cases hUn
-    · -- elemBinary .div with 1-elem const
-      intro trA trB oldBits newBits qOld qSc qNew cPay vs cTy outTy a b m c y
-        _ hF64 hVs1 hOld hSc hNew hScNe hEq hConst hMm hDiv
-      dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hConst hMm hDiv ⊢
-      unfold ratEvalConst at hConst
-      split at hConst
-      · cases hConst
-      · rw [hF64] at hConst; dsimp only at hConst
-        cases hQ : f64ArrayToRat? vs with
-        | none => rw [hQ] at hConst; cases hConst
-        | some qs =>
-          rw [hQ] at hConst; dsimp only at hConst
-          split at hConst
-          · rename_i hQSz
-            simp only [Option.some.injEq, List.cons.injEq, and_true] at hConst; subst hConst
-            have hQSz1 : qs.size = 1 := (f64ArrayToRat?_size hQ).trans hVs1
-            have hCProd1 : shapeProd cTy.shape.toList = 1 := (beq_iff_eq.mp hQSz).symm.trans hQSz1
-            have hq0 : qs.getD 0 0 = qSc := by
-              have h0 := f64ArrayToRat?_getD hQ (by omega : 0 < vs.size)
-              have hvs0 : vs[0]'(by omega) = vs[0]! := by
-                simp [Array.getElem!_eq_getD, Array.getElem?_eq_getElem (by omega : 0 < vs.size)]
-              rw [hvs0, hSc] at h0; exact (Option.some.inj h0).symm
-            split at hDiv
-            · split at hDiv
-              · rename_i _ hcPos
-                dsimp only at hDiv
-                simp only [hq0] at hDiv
-                have hScNeB : (qSc == 0) = false := beq_eq_false_iff_ne.mpr hScNe
-                simp only [hScNeB, Bool.false_eq_true, ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true] at hDiv
-                subst hDiv
-                exact ratEvalMatmul_scale_eq trA trB oldBits newBits qOld qNew a b m outTy hOld hNew hMm
-                  (· / qSc) (fun d => by
-                    rw [hEq, Rat.div_def, Rat.div_def, Rat.mul_comm (qOld * d) qSc⁻¹, ← Rat.mul_assoc, Rat.mul_comm qSc⁻¹ qOld])
-              · cases hDiv
-            · cases hDiv
-          · cases hConst
-    · -- elemBinary .mul with 1-elem const (either side)
-      intro trA trB oldBits newBits qOld qSc qNew cPay vs cTy outTy a b m c y
-        _ hF64 hVs1 hOld hSc hNew hEq hConst hMm hMul
-      dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hConst hMm ⊢
-      unfold ratEvalConst at hConst
-      split at hConst
-      · cases hConst
-      · rw [hF64] at hConst; dsimp only at hConst
-        cases hQ : f64ArrayToRat? vs with
-        | none => rw [hQ] at hConst; cases hConst
-        | some qs =>
-          rw [hQ] at hConst; dsimp only at hConst
-          split at hConst
-          · rename_i hQSz
-            simp only [Option.some.injEq, List.cons.injEq, and_true] at hConst; subst hConst
-            have hQSz1 : qs.size = 1 := (f64ArrayToRat?_size hQ).trans hVs1
-            have hCProd1 : shapeProd cTy.shape.toList = 1 := (beq_iff_eq.mp hQSz).symm.trans hQSz1
-            have hq0 : qs.getD 0 0 = qSc := by
-              have h0 := f64ArrayToRat?_getD hQ (by omega : 0 < vs.size)
-              have hvs0 : vs[0]'(by omega) = vs[0]! := by
-                simp [Array.getElem!_eq_getD, Array.getElem?_eq_getElem (by omega : 0 < vs.size)]
-              rw [hvs0, hSc] at h0; exact (Option.some.inj h0).symm
-            have hYEq : y = ratMapTensorF (· * qSc) m := by
-              rcases hMul with hMul | hMul <;> dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp] at hMul
-              · split at hMul
-                · rename_i hEqSh
-                  split at hMul
-                  · simp only [Option.some.injEq, List.cons.injEq, and_true] at hMul; subst hMul
-                    refine tensorVal_eq_of_data rfl ?_; intro i
-                    cases i with | mk iv ilt =>
-                    have hi0 : iv = 0 := by
-                      have hi : iv < 1 := Nat.lt_of_lt_of_eq ilt (by rw [hEqSh, hCProd1])
-                      omega
-                    simp [ratMapTensorF, hi0, hq0]
-                  · cases hMul
-                · split at hMul
-                  · split at hMul
-                    · simp only [Option.some.injEq, List.cons.injEq, and_true] at hMul; subst hMul
-                      refine tensorVal_eq_of_data rfl ?_; intro i
-                      cases i with | mk iv ilt => simp [ratMapTensorF, hq0]
-                    · cases hMul
-                  · split at hMul
-                    · split at hMul
-                      · rename_i hne _ hcond _
-                        simp only [Bool.and_eq_true, beq_iff_eq] at hcond
-                        have hMmSh : m.shape = outTy.shape.toList :=
-                          ratEvalMatmul_shape trA trB oldBits a b m outTy hMm
-                        exact absurd (hMmSh.trans hcond.1.symm) hne
-                      · cases hMul
-                    · cases hMul
-              · split at hMul
-                · rename_i hEqSh
-                  split at hMul
-                  · simp only [Option.some.injEq, List.cons.injEq, and_true] at hMul; subst hMul
-                    apply tensorVal_eq_of_data hEqSh; intro i
-                    have hi0 : i.val = 0 := by
-                      have hi : i.val < 1 := Nat.lt_of_lt_of_eq i.isLt hCProd1
-                      omega
-                    simp only [ratMapTensorF, hi0, hq0]
-                    exact Rat.mul_comm qSc _
-                  · cases hMul
-                · split at hMul
-                  · rename_i hne hcond
-                    simp only [Bool.and_eq_true, beq_iff_eq] at hcond
-                    have hMmSh : m.shape = outTy.shape.toList :=
-                      ratEvalMatmul_shape trA trB oldBits a b m outTy hMm
-                    exact absurd (hcond.1.trans hMmSh.symm) hne
-                  · split at hMul
-                    · split at hMul
-                      · simp only [Option.some.injEq, List.cons.injEq, and_true] at hMul; subst hMul
-                        refine tensorVal_eq_of_data rfl ?_; intro i
-                        simp only [ratMapTensorF, hq0]
-                        exact Rat.mul_comm qSc _
-                      · cases hMul
-                    · cases hMul
-            subst hYEq
-            exact ratEvalMatmul_scale_eq trA trB oldBits newBits qOld qNew a b m outTy hOld hNew hMm
-              (· * qSc) (fun d => by rw [hEq, Rat.mul_comm (qOld * d) qSc, ← Rat.mul_assoc, Rat.mul_comm qSc qOld])
-          · cases hConst
   · -- Witness 1: SiluFusionLaw fires
     let s := ratMapTensorF (ratNeActFnF (.lut .sigmoid)) x1
     exact ⟨x1, s, { shape := [1, 1, 1, 1], data := fun i => x1.data i * s.data i }, ty1, rfl, rfl⟩
   · -- Witness 2: ConvActFusionLaw fires
     let c := ratConstTensorF [1, 1, 1, 1] 1
     refine ⟨1, 1, 1, 1, #[0, 0, 0, 0], 1, false, [x1, w1], c, ratMapTensorF (ratNeActFnF .relu) c, ty1, ?_, rfl⟩
-    dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalConv, ratBiasOk]
-    have h1 : (ty1.hasPositiveDims && (ty1.shape.size == 2 || ty1.shape.size == 4)) = true := by
-      simp [ty1, TensorType.hasPositiveDims]
-    have hx : 0 < 1 := by omega
-    have hC1 : (#[1, 1, 1, 1] : Array Nat)[1]! = 1 := rfl
-    simp only [h1, Bool.not_true, Bool.false_eq_true, ↓reduceIte, x1, w1, c, ty1, ratConstTensorF,
-      shapeProd, Nat.mul_one, hx, ↓reduceDIte, hC1, beq_self_eq_true, decide_true, Bool.and_self,
-      Option.some.injEq, List.cons.injEq, and_true]
-    refine tensorVal_eq_of_data rfl ?_; intro i
-    have hi0 : i.val = 0 := by have := i.isLt; simp [shapeProd] at this; omega
-    simp [ratChannelIdx, ratSum, List.finRange, ratActFnF, hi0, Rat.mul_one, Rat.add_zero, Rat.zero_add]
+    simpa [ratCoreAllSemantics, ratCoreAllEvalOp, x1, w1, c, ty1, Rat.mul_one, Rat.add_zero] using ratEvalConv_unit 1 1 none
   · -- Witness 3: ConvAddBiasFusionLaw fires
     let bPay : ConstPayload := .f32 #[1.0]
     let c := ratConstTensorF [1, 1, 1, 1] 1
     let bOrig := ratConstTensorF [1, 1, 1, 1] 1
     refine ⟨1, 1, 1, 1, #[0, 0, 0, 0], 1, bPay, ty1, ty1, x1, w1, bOrig, c, ratConstTensorF [1, 1, 1, 1] 2,
-      by decide, rfl, ?_, ?_, ?_⟩
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalConst, bPay, ConstPayload.toFloat64?,
-        f64ArrayToRat?, f64ListToRat?]
-      have h1 : f64ToRat? (1.0 : Float) = some 1 := rfl
-      rw [h1]
-      have hpos : ty1.hasPositiveDims = true := by simp [ty1, TensorType.hasPositiveDims]
-      have hsp : shapeProd ty1.shape.toList = 1 := by decide
-      simp only [hpos, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hsp, Option.map_some,
-        List.size_toArray, List.length_cons, List.length_nil, beq_self_eq_true,
-        Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [ty1, shapeProd] at this; omega
-      simp [bOrig, ratConstTensorF, hi0]
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalConv, ratBiasOk]
-      have h1 : (ty1.hasPositiveDims && (ty1.shape.size == 2 || ty1.shape.size == 4)) = true := by
-        simp [ty1, TensorType.hasPositiveDims]
-      have hx : 0 < 1 := by omega
-      have hC1 : (#[1, 1, 1, 1] : Array Nat)[1]! = 1 := rfl
-      simp only [h1, Bool.not_true, Bool.false_eq_true, ↓reduceIte, x1, w1, c, ty1, ratConstTensorF,
-        shapeProd, Nat.mul_one, hx, ↓reduceDIte, hC1, beq_self_eq_true, decide_true, Bool.and_self,
-        Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [shapeProd] at this; omega
-      simp [ratChannelIdx, ratSum, List.finRange, ratActFnF, hi0, Rat.mul_one, Rat.add_zero, Rat.zero_add]
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]
-      have hok : isChannelBiasShapeCore #[1, 1, 1, 1] #[1, 1, 1, 1] = true := by decide
-      simp only [c, bOrig, ty1, ratConstTensorF, beq_self_eq_true, hok, Bool.and_self, ↓reduceIte,
-        Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [shapeProd] at this; omega
-      simp [ratChannelIdx, hi0, shapeProd, Rat.add_def, Rat.normalize]
+      by decide, rfl,
+      ratEvalConst_singleton 1.0 1 ty1 rfl (by simp [ty1, TensorType.hasPositiveDims]) (by decide),
+      by simpa [ratCoreAllSemantics, ratCoreAllEvalOp, x1, w1, c, ty1, Rat.mul_one, Rat.add_zero] using ratEvalConv_unit 1 1 none, ?_⟩
+    dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]
+    simp only [c, bOrig, ty1, ratConstTensorF, beq_self_eq_true, show isChannelBiasShapeCore #[1, 1, 1, 1] #[1, 1, 1, 1] = true by decide,
+      Bool.and_self, ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true]
+    refine tensorVal_eq_of_data rfl fun i => ?_
+    have hi0 : i.val = 0 := by have := i.isLt; simp [shapeProd] at this; omega
+    simp [ratChannelIdx, hi0, shapeProd, Rat.add_def, Rat.normalize]
   · -- Witness 4: MatmulTransposeFusionLaw fires
     let a4 := ratConstTensorF [1, 1, 2, 2] 1
-    have hPerm0132 : isValidPerm #[0, 1, 3, 2] = true := by
-      unfold isValidPerm; rw [← Array.all_toList]; decide
+    have hPerm0132 : isValidPerm #[0, 1, 3, 2] = true := by unfold isValidPerm; rw [← Array.all_toList]; decide
     have ha4IsSome : (evalTranspose #[0, 1, 3, 2] a4).isSome = true := by
       unfold evalTranspose; simp [a4, ratConstTensorF, hPerm0132, shapeProd]
     let a4T := (evalTranspose #[0, 1, 3, 2] a4).get ha4IsSome
     have hTrA4 : evalTranspose #[0, 1, 3, 2] a4 = some a4T := (Option.some_get ha4IsSome).symm
-    have hShT : a4T.shape = [1, 1, 2, 2] :=
-      (evalTranspose_0132_data_poly (by omega) (by omega) (by omega) rfl hTrA4).1
+    have hShT : a4T.shape = [1, 1, 2, 2] := (evalTranspose_0132_data_poly (by omega) (by omega) (by omega) rfl hTrA4).1
     refine ⟨0x3c00, #[0, 1, 3, 2], ty4, ty4, ty4, a4, a4T, a4, ratMatmul4D false false 1 1 2 2 2 a4T a4,
-      hShT, rfl, by decide, ?_, ?_⟩
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]
-      rw [hTrA4]; rfl
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalMatmul]
-      have hSc : f16ToRat? 0x3c00 = some 1 := rfl
-      rw [hSc, hShT]; simp [a4, ratConstTensorF, ty4]
+      hShT, rfl, by decide, by dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]; rw [hTrA4]; rfl, ?_⟩
+    dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalMatmul]
+    rw [show f16ToRat? 0x3c00 = some 1 from rfl, hShT]; simp [a4, ratConstTensorF, ty4]
   · -- Witness 5: MatmulScaleFusionLaw fires
     let a4 := ratConstTensorF [1, 1, 2, 2] 1
     let m := ratMatmul4D false false 1 1 2 2 2 a4 a4
     have hSc1 : f16ToRat? 0x3c00 = some 1 := rfl
     have hScHalf : f16ToRat? 0x3800 = some (mkRat 1 2) := rfl
     refine ⟨0x3c00, 0x3800, 0x3800, 1, mkRat 1 2, mkRat 1 2, a4, a4, m, ratMapTensorF (· * mkRat 1 2) m, ty4,
-      hSc1, hScHalf, hScHalf, (Rat.one_mul _).symm, ?_, ?_⟩
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalMatmul]
-      rw [hSc1]; simp [a4, ratConstTensorF, ty4, m]
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]
-      rw [hScHalf]; simp [m, ratMatmul4D, ty4]
+      hSc1, hScHalf, hScHalf, (Rat.one_mul _).symm,
+      by dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalMatmul]; rw [hSc1]; simp [a4, ratConstTensorF, ty4, m],
+      by dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]; rw [hScHalf]; simp [m, ratMatmul4D, ty4]⟩
   · -- (a) `const` depends on payload
-    let t1 := ratConstTensorF [1] 1
-    let t2 := ratConstTensorF [1] 2
-    refine ⟨t1, t2, ty1f32, ?_, ?_, ?_⟩
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalConst, ConstPayload.toFloat64?,
-        f64ArrayToRat?, f64ListToRat?]
-      have h1 : f64ToRat? (1.0 : Float) = some 1 := rfl
-      rw [h1]
-      have hpos : ty1f32.hasPositiveDims = true := by simp [ty1f32, TensorType.hasPositiveDims]
-      have hsp : shapeProd ty1f32.shape.toList = 1 := by decide
-      simp only [hpos, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hsp, Option.map_some,
-        List.size_toArray, List.length_cons, List.length_nil, beq_self_eq_true,
-        Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [ty1f32, shapeProd] at this; omega
-      simp [t1, ratConstTensorF, hi0]
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalConst, ConstPayload.toFloat64?,
-        f64ArrayToRat?, f64ListToRat?]
-      have h2 : f64ToRat? (2.0 : Float) = some 2 := rfl
-      rw [h2]
-      have hpos : ty1f32.hasPositiveDims = true := by simp [ty1f32, TensorType.hasPositiveDims]
-      have hsp : shapeProd ty1f32.shape.toList = 1 := by decide
-      simp only [hpos, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hsp, Option.map_some,
-        List.size_toArray, List.length_cons, List.length_nil, beq_self_eq_true,
-        Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [ty1f32, shapeProd] at this; omega
-      simp [t2, ratConstTensorF, hi0]
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp [t1, t2, ratConstTensorF, shapeProd] at h0
+    exact ⟨ratConstTensorF [1] 1, ratConstTensorF [1] 2, ty1f32,
+      ratEvalConst_singleton 1.0 1 ty1f32 rfl (by simp [ty1f32, TensorType.hasPositiveDims]) (by decide),
+      ratEvalConst_singleton 2.0 2 ty1f32 rfl (by simp [ty1f32, TensorType.hasPositiveDims]) (by decide),
+      ratConstTensorF_ne (by decide) (by decide)⟩
   · -- (b) `scalarMul 0x4000` (x2) and `scalarDiv 0x4000` (/2) change a non-zero tensor
     let y1 := ratMapTensorF (· * (2 : Rat)) x1
     let y2 := ratMapTensorF (· / (2 : Rat)) x1
     have h2 : f16ToRat? 0x4000 = some 2 := rfl
-    refine ⟨x1, y1, y2, ty1, ?_, ?_, ?_, ?_⟩
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]; rw [h2]; rfl
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]; rw [h2]; rfl
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp [y1, x1, ratMapTensorF, ratConstTensorF, shapeProd] at h0
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp only [y2, x1, ratMapTensorF, ratConstTensorF, shapeProd, Nat.mul_one, Nat.lt_succ_self, ↓reduceDIte] at h0
-      have hmul := congrArg (· * (2 : Rat)) h0
-      rw [Rat.div_def, Rat.one_mul, Rat.mul_comm (2 : Rat)⁻¹, Rat.mul_inv_cancel _ (by decide), Rat.one_mul] at hmul
-      have hn := congrArg Rat.num hmul; cases hn
+    refine ⟨x1, y1, y2, ty1,
+      by dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]; rw [h2]; rfl,
+      by dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]; rw [h2]; rfl,
+      fun heq => by have h0 := ratTensor_data0_eq heq (by decide) (by decide); simp [y1, x1, ratMapTensorF, ratConstTensorF] at h0,
+      fun heq => by
+        have h0 := ratTensor_data0_eq heq (by decide) (by decide)
+        simp only [y2, x1, ratMapTensorF, ratConstTensorF] at h0
+        have hmul := congrArg (· * (2 : Rat)) h0
+        rw [Rat.div_def, Rat.one_mul, Rat.mul_comm (2 : Rat)⁻¹, Rat.mul_inv_cancel _ (by decide), Rat.one_mul] at hmul
+        cases congrArg Rat.num hmul⟩
   · -- (c) `transpose #[0, 1, 3, 2]` permutes a non-symmetric `[1, 1, 2, 2]` tensor
     let xNS : TensorVal Rat := { shape := [1, 1, 2, 2], data := fun i => (i.val : Rat) }
-    have hPerm0132 : isValidPerm #[0, 1, 3, 2] = true := by
-      unfold isValidPerm; rw [← Array.all_toList]; decide
-    have hxNSIsSome : (evalTranspose #[0, 1, 3, 2] xNS).isSome = true := by
-      unfold evalTranspose; simp [xNS, hPerm0132, shapeProd]
+    have hPerm0132 : isValidPerm #[0, 1, 3, 2] = true := by unfold isValidPerm; rw [← Array.all_toList]; decide
+    have hxNSIsSome : (evalTranspose #[0, 1, 3, 2] xNS).isSome = true := by unfold evalTranspose; simp [xNS, hPerm0132, shapeProd]
     let yNS := (evalTranspose #[0, 1, 3, 2] xNS).get hxNSIsSome
     have hTrNS : evalTranspose #[0, 1, 3, 2] xNS = some yNS := (Option.some_get hxNSIsSome).symm
     obtain ⟨hyNSSh, hyNSData⟩ := evalTranspose_0132_data_poly (by omega) (by omega) (by omega) rfl hTrNS
-    refine ⟨xNS, yNS, rfl, ?_, ?_⟩
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]
-      rw [hTrNS]; rfl
-    · intro heq
-      have h1 := congrArg (fun t : TensorVal Rat => if h : 1 < shapeProd t.shape then t.data ⟨1, h⟩ else 0) heq
-      have hltY : 1 < shapeProd yNS.shape := by rw [hyNSSh]; decide
-      have hltX : 1 < shapeProd xNS.shape := by decide
-      simp only [hltY, hltX, ↓reduceDIte] at h1
-      have hdat := hyNSData ⟨0, by omega⟩ ⟨0, by omega⟩ ⟨1, by omega⟩
-      dsimp only [flatIdx4D] at hdat
-      have hLHS : yNS.data ⟨1, hltY⟩ = (2 : Rat) := by simpa [xNS] using hdat
-      have hRHS : xNS.data ⟨1, hltX⟩ = (1 : Rat) := rfl
-      rw [hLHS, hRHS] at h1
-      have hnum : (2 : Rat).num = (1 : Rat).num := congrArg Rat.num h1
-      cases hnum
+    refine ⟨xNS, yNS, rfl, by dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp]; rw [hTrNS]; rfl, fun heq => ?_⟩
+    have h1 := congrArg (fun t : TensorVal Rat => if h : 1 < shapeProd t.shape then t.data ⟨1, h⟩ else 0) heq
+    have hltY : 1 < shapeProd yNS.shape := by rw [hyNSSh]; decide
+    simp only [hltY, show 1 < shapeProd xNS.shape by decide, ↓reduceDIte] at h1
+    have hLHS : yNS.data ⟨1, hltY⟩ = (2 : Rat) := by simpa [xNS, flatIdx4D] using hyNSData ⟨0, by omega⟩ ⟨0, by omega⟩ ⟨1, by omega⟩
+    rw [hLHS] at h1; cases congrArg Rat.num h1
   · -- (d) `matmul` depends on `trA`, `trB`, and `scaleBits`
-    let matA : TensorVal Rat := { shape := [1, 1, 2, 2], data := fun i =>
-      match i.val with | 0 => 1 | 1 => 2 | 2 => 3 | _ => 4 }
-    let matB : TensorVal Rat := { shape := [1, 1, 2, 2], data := fun i =>
-      match i.val with | 0 => 1 | 1 => 0 | 2 => 2 | _ => 1 }
+    let matA : TensorVal Rat := { shape := [1, 1, 2, 2], data := fun i => match i.val with | 0 => 1 | 1 => 2 | 2 => 3 | _ => 4 }
+    let matB : TensorVal Rat := { shape := [1, 1, 2, 2], data := fun i => match i.val with | 0 => 1 | 1 => 0 | 2 => 2 | _ => 1 }
     let yFF := ratMatmul4D false false 1 1 2 2 2 matA matB
     let yTF := ratMatmul4D true false 1 1 2 2 2 matA matB
     let yFT := ratMatmul4D false true 1 1 2 2 2 matA matB
     let ySc := ratMatmul4D false false 2 1 2 2 2 matA matB
     have h1 : f16ToRat? 0x3c00 = some 1 := rfl
     have h2 : f16ToRat? 0x4000 = some 2 := rfl
-    refine ⟨matA, matB, yFF, yTF, yFT, ySc, ty4, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalMatmul]; rw [h1]; rfl
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalMatmul]; rw [h1]; rfl
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalMatmul]; rw [h1]; rfl
-    · dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalMatmul]; rw [h2]; rfl
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp [yFF, yTF, ratMatmul4D, ratSum, List.finRange, matA, matB, shapeProd, Rat.add_def, Rat.mul_def, Rat.normalize] at h0
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp [yFF, yFT, ratMatmul4D, ratSum, List.finRange, matA, matB, shapeProd, Rat.add_def, Rat.mul_def, Rat.normalize] at h0
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp [yTF, yFT, ratMatmul4D, ratSum, List.finRange, matA, matB, shapeProd, Rat.add_def, Rat.mul_def, Rat.normalize] at h0
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp [yFF, ySc, ratMatmul4D, ratSum, List.finRange, matA, matB, shapeProd, Rat.add_def, Rat.mul_def, Rat.normalize] at h0
+    refine ⟨matA, matB, yFF, yTF, yFT, ySc, ty4,
+      by dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalMatmul]; rw [h1]; rfl,
+      by dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalMatmul]; rw [h1]; rfl,
+      by dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalMatmul]; rw [h1]; rfl,
+      by dsimp only [ratCoreAllSemantics, ratCoreAllEvalOp, ratEvalMatmul]; rw [h2]; rfl,
+      ?_, ?_, ?_, ?_⟩ <;>
+      (intro heq; have h0 := ratTensor_data0_eq heq (by decide) (by decide)
+       simp [yFF, yTF, yFT, ySc, ratMatmul4D, ratSum, List.finRange, matA, matB, shapeProd, Rat.add_def, Rat.mul_def, Rat.normalize] at h0)
   · -- (e) `conv` depends on `x`, `w`, AND `b`
-    have hConvEval : ∀ (qx qw qb : Rat),
-        ratEvalConv .none (ratConstTensorF [1, 1, 1, 1] qx) (ratConstTensorF [1, 1, 1, 1] qw)
-          (some (ratConstTensorF [1] qb)) ty1 = some [ratConstTensorF [1, 1, 1, 1] (qx * qw + qb)] := by
-      intro qx qw qb
-      unfold ratEvalConv ratBiasOk
-      have h1 : (ty1.hasPositiveDims && (ty1.shape.size == 2 || ty1.shape.size == 4)) = true := by
-        simp [ty1, TensorType.hasPositiveDims]
-      have hx : 0 < 1 := by omega
-      have hC1 : (#[1, 1, 1, 1] : Array Nat)[1]! = 1 := rfl
-      simp only [h1, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ratConstTensorF, shapeProd,
-        Nat.mul_one, hx, ↓reduceDIte, ty1, hC1, beq_self_eq_true, decide_true, Bool.and_self,
-        Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [shapeProd] at this; omega
-      simp [ratChannelIdx, ratSum, List.finRange, ratActFnF, hi0, Rat.zero_add]
     refine ⟨1, 1, 1, 1, #[0, 0, 0, 0], 1, x1, x2, w1, w3, b0, b5,
       ratConstTensorF [1, 1, 1, 1] (1 * 1 + 0), ratConstTensorF [1, 1, 1, 1] (2 * 1 + 0),
       ratConstTensorF [1, 1, 1, 1] (1 * 1 + 0), ratConstTensorF [1, 1, 1, 1] (1 * 3 + 0),
       ratConstTensorF [1, 1, 1, 1] (1 * 1 + 0), ratConstTensorF [1, 1, 1, 1] (1 * 1 + 5),
-      ty1, hConvEval 1 1 0, hConvEval 2 1 0, ?_, hConvEval 1 1 0, hConvEval 1 3 0, ?_,
-      hConvEval 1 1 0, hConvEval 1 1 5, ?_⟩
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp [ratConstTensorF, shapeProd, Rat.add_zero] at h0
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp [ratConstTensorF, shapeProd, Rat.add_zero] at h0
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp [ratConstTensorF, shapeProd, Rat.add_def, Rat.normalize] at h0
+      ty1, ratEvalConv_unit 1 1 (some 0), ratEvalConv_unit 2 1 (some 0),
+      ratConstTensorF_ne (by decide) (by simp [Rat.add_zero]),
+      ratEvalConv_unit 1 1 (some 0), ratEvalConv_unit 1 3 (some 0),
+      ratConstTensorF_ne (by decide) (by simp [Rat.add_zero]),
+      ratEvalConv_unit 1 1 (some 0), ratEvalConv_unit 1 1 (some 5),
+      ratConstTensorF_ne (by decide) (by simp [Rat.add_def, Rat.normalize])⟩
 
 private def ratBnValidVar (cout : Nat) (qEps : Rat) (var : TensorVal Rat) : Bool :=
   (List.range cout).all fun oc =>
@@ -2988,6 +2554,150 @@ private theorem rat_bn_algebra (lin qBOrig qMean qFac qBnB : Rat) :
   congr 1; congr 1
   exact Rat.add_comm _ _
 
+private theorem ratEvalBatchNorm_unit :
+    ratEvalBatchNorm 0.0 (ratConstTensorF [1, 1, 1, 1] 1) (ratConstTensorF [1] 2)
+      (ratConstTensorF [1] 3) (ratConstTensorF [1] 1) (ratConstTensorF [1] 4)
+      { shape := #[1, 1, 1, 1], dtype := .fp16 } =
+    some [ratConstTensorF [1, 1, 1, 1] 3] := by
+  let vVal := ratConstTensorF [1] 4
+  change ratEvalBatchNorm 0.0 (ratConstTensorF [1, 1, 1, 1] 1) (ratConstTensorF [1] 2)
+    (ratConstTensorF [1] 3) (ratConstTensorF [1] 1) vVal { shape := #[1, 1, 1, 1], dtype := .fp16 } = _
+  unfold ratEvalBatchNorm
+  have h0 : f64ToRat? (0.0 : Float) = some 0 := rfl
+  have hSq4 : ratSqrt? (4 : Rat) = some 2 := by
+    rw [show (4 : Rat) = 2 * 2 by simp [Rat.mul_def, Rat.normalize]]
+    exact ratSqrt?_sq_of_pos 2 (by simp [Rat.lt_iff])
+  have hval : ratBnValidVar 1 0 vVal = true := by
+    simp [ratBnValidVar, vVal, ratConstTensorF, shapeProd, Rat.add_zero, hSq4, Rat.lt_iff]
+  have hvSh : vVal.shape = [1] := rfl
+  simp only [h0, hvSh, hval, ratConstTensorF, shapeProd, Nat.mul_one, beq_self_eq_true, Bool.and_self,
+    Bool.or_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.length_cons, List.length_nil,
+    List.getElem!_cons_succ, List.getElem!_cons_zero, show decide ((1 : Nat) > 0) = true from rfl,
+    Option.some.injEq, List.cons.injEq, and_true]
+  refine tensorVal_eq_of_data rfl fun i => ?_
+  have hi0 : i.val = 0 := by have := i.isLt; simp [shapeProd] at this; omega
+  simp [vVal, ratConstTensorF, ratChannelIdx, hi0, Rat.sub_self, Rat.zero_mul, Rat.zero_add]
+
+private theorem ratHigh_convBatchNormLaw : ConvBatchNormFusionLaw ratHighSemantics := by
+  intro kh kw sh sw pads groups hasBias eps
+    wPay scalePay bnBPay meanPay varPay wTy scaleTy bnBTy meanTy varTy outTy
+    wF64Orig convBiasOrig scaleF64 bVecF64 meanF64 varF64 wF64New bF64New
+    qEps wOrig bOrig scale bnB mean var invStd factor bnShift wNew bNew
+    x wVal scaleVal bnBVal meanVal varVal c y convIns
+    hWShape4 cout perOut hEps hWF64 hWOrigR hBOrigR hWConst hIns
+    hScF64 hBF64 hMF64 hVF64 hScR hBR hMR hVR hWNewR hBNewR hAff
+    hScConst hBConst hMConst hVConst hConv hBn
+  obtain ⟨hCoutPos, hPerPos, hWOrigSz, hBOrigSz, hScSz, hBnBSz, hMeanSz, hVarSz,
+    hInvSz, hFacSz, hShSz, hWNewSz, hBNewSz, hChanEqs⟩ := hAff
+  obtain ⟨hWPos, hWProd, rfl⟩ := ratEvalConst_elim_known hWF64 hWOrigR hWConst
+  obtain ⟨_, hScProd, rfl⟩ := ratEvalConst_elim_known hScF64 hScR hScConst
+  obtain ⟨_, hBProd, rfl⟩ := ratEvalConst_elim_known hBF64 hBR hBConst
+  obtain ⟨_, hMProd, rfl⟩ := ratEvalConst_elim_known hMF64 hMR hMConst
+  obtain ⟨_, hVProd, rfl⟩ := ratEvalConst_elim_known hVF64 hVR hVConst
+  match hsW : wTy.shape.toList, (show wTy.shape.toList.length = 4 by simpa using hWShape4) with
+  | [cW, d1, d2, d3], _ =>
+    have hcWEq : cW = cout := by
+      dsimp only [cout]; rw [← Array.toArray_toList (xs := wTy.shape), hsW]; rfl
+    subst hcWEq
+    have hPerEq : d1 * (d2 * d3) = perOut := by
+      have hsp : shapeProd wTy.shape.toList = cout * (d1 * (d2 * d3)) := by rw [hsW]; simp [shapeProd, Nat.mul_one]
+      exact (Nat.mul_left_cancel hCoutPos (hWOrigSz.symm.trans (hWProd.trans hsp))).symm
+    have hConvUnf : ∃ (b? : Option (TensorVal Rat)),
+        ratEvalConv .none x { shape := wTy.shape.toList, data := fun i => wOrig.getD i.val 0 } b? outTy = some [c] ∧
+        (∀ oc, oc < cout → ratBiasVal b? oc = bOrig.getD oc 0) := by
+      rcases hIns with ⟨rfl, hZeroB⟩ | ⟨bPay, bTy, bVal, hBF, _, hBConst', rfl⟩
+      · cases hasBias with
+        | true => simp [ratHighSemantics, ratHighEvalOp] at hConv
+        | false => exact ⟨none, hConv, fun oc hoc => (hZeroB oc hoc).symm⟩
+      · cases hasBias with
+        | false => simp [ratHighSemantics, ratHighEvalOp] at hConv
+        | true =>
+          obtain ⟨_, hBiProd, rfl⟩ := ratEvalConst_elim_known hBF hBOrigR hBConst'
+          exact ⟨some { shape := bTy.shape.toList, data := fun i => bOrig.getD i.val 0 }, hConv,
+            fun oc hoc => by simp only [ratBiasVal, show oc < shapeProd bTy.shape.toList by omega, ↓reduceDIte]⟩
+    obtain ⟨b?, hConv', hBiasEq⟩ := hConvUnf
+    obtain ⟨hOutOk, hxPos, cW', d1', d2', d3', hWSh', hCOk, _, hcEq⟩ := ratEvalConv_elim hConv'
+    simp only [List.cons.injEq, and_true] at hcEq
+    have hWListEq : [cout, d1, d2, d3] = [cW', d1', d2', d3'] := hsW.symm.trans hWSh'
+    simp only [List.cons.injEq, and_true] at hWListEq; obtain ⟨rfl, rfl, rfl, rfl⟩ := hWListEq
+    rw [hcEq] at hBn
+    simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hOutOk hCOk
+    have hCoutOut : outTy.shape[1]! = cout := hCOk.1.1.symm
+    have hCShLen : outTy.shape.toList.length = 2 ∨ outTy.shape.toList.length = 4 := by simpa using hOutOk.2
+    have hC1Eq : outTy.shape.toList[1]! = cout := (array_toList_getElem!_one outTy.shape hOutOk.2).trans hCoutOut
+    have hBnCond1 : (outTy.shape.toList == outTy.shape.toList &&
+        (outTy.shape.toList.length == 2 || outTy.shape.toList.length == 4)) = true := by
+      rcases hCShLen with h | h <;> simp [h]
+    dsimp only [ratHighSemantics, ratHighEvalOp] at hBn; unfold ratEvalBatchNorm at hBn
+    simp only [hBnCond1, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hC1Eq] at hBn
+    split at hBn
+    · cases hBn
+    · rw [hEps] at hBn; dsimp only at hBn
+      split at hBn
+      · cases hBn
+      · simp only [Option.some.injEq, List.cons.injEq, and_true] at hBn; subst hBn
+        let wNewVal : TensorVal Rat := { shape := wTy.shape.toList, data := fun i => wNew.getD i.val 0 }
+        let bNewVal : TensorVal Rat := { shape := [cout], data := fun i => bNew.getD i.val 0 }
+        refine ⟨wNewVal, bNewVal, hsW, rfl, ?_, ?_, ?_⟩
+        · dsimp only [ratHighSemantics, ratHighEvalOp]; unfold ratEvalConst
+          simp only [show ({ shape := wTy.shape, dtype := .f32 } : TensorType).hasPositiveDims = true from hWPos,
+            Bool.not_true, Bool.false_eq_true, ↓reduceIte, ConstPayload.toFloat64?, hWNewR,
+            show wNew.size = shapeProd wTy.shape.toList by omega, beq_self_eq_true]; rfl
+        · dsimp only [ratHighSemantics, ratHighEvalOp]; unfold ratEvalConst
+          simp only [show ({ shape := #[cout], dtype := .f32 } : TensorType).hasPositiveDims = true by simp [TensorType.hasPositiveDims, hCoutPos],
+            Bool.not_true, Bool.false_eq_true, ↓reduceIte, ConstPayload.toFloat64?, hBNewR,
+            show bNew.size = shapeProd [cout] by simp [shapeProd, hBNewSz], beq_self_eq_true]; rfl
+        · dsimp only [ratHighSemantics, ratHighEvalOp]; unfold ratEvalConv ratBiasOk
+          have hOutCondT : (outTy.hasPositiveDims && (outTy.shape.size == 2 || outTy.shape.size == 4)) = true := by
+            rcases hOutOk.2 with h | h <;> simp [hOutOk.1, h]
+          simp only [hOutCondT, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hxPos, ↓reduceDIte,
+            wNewVal, bNewVal, hsW, hCoutOut, beq_self_eq_true, hCoutPos, hCOk.2, decide_true,
+            Bool.and_self, shapeProd, Nat.mul_one, Option.some.injEq, List.cons.injEq, and_true]
+          refine tensorVal_eq_of_data rfl fun i => ?_
+          let oc := ratChannelIdx outTy.shape.toList i.val
+          have hocLt : oc < cout := by have := ratChannelIdx_lt hCShLen (hC1Eq ▸ hCoutPos) i.val; rwa [hC1Eq] at this
+          obtain ⟨hInvPos, hInvSq, hFacEq, hShEq, hBNewEq, hWNewEq⟩ := hChanEqs oc hocLt
+          have hInvNe : invStd.getD oc 0 ≠ 0 := Rat.ne_of_gt hInvPos
+          let r := (invStd.getD oc 0)⁻¹
+          have hrSq : r * r = var.getD oc 0 + qEps := by
+            have h2 : r * r * (invStd.getD oc 0 * invStd.getD oc 0) = 1 := by
+              dsimp only [r]
+              calc (invStd.getD oc 0)⁻¹ * (invStd.getD oc 0)⁻¹ * (invStd.getD oc 0 * invStd.getD oc 0)
+                  = ((invStd.getD oc 0)⁻¹ * invStd.getD oc 0) * ((invStd.getD oc 0)⁻¹ * invStd.getD oc 0) := by
+                    rw [Rat.mul_assoc, ← Rat.mul_assoc (invStd.getD oc 0)⁻¹ (invStd.getD oc 0),
+                      Rat.mul_comm (invStd.getD oc 0)⁻¹ (invStd.getD oc 0),
+                      Rat.mul_assoc (invStd.getD oc 0), ← Rat.mul_assoc, Rat.mul_comm (invStd.getD oc 0)⁻¹ (invStd.getD oc 0)]
+                _ = 1 * 1 := by rw [Rat.mul_comm (invStd.getD oc 0)⁻¹, Rat.mul_inv_cancel _ hInvNe]
+                _ = 1 := Rat.mul_one 1
+            calc r * r = (r * r) * 1 := (Rat.mul_one _).symm
+              _ = (r * r) * ((invStd.getD oc 0 * invStd.getD oc 0) * (var.getD oc 0 + qEps)) := by rw [hInvSq]
+              _ = (r * r * (invStd.getD oc 0 * invStd.getD oc 0)) * (var.getD oc 0 + qEps) := (Rat.mul_assoc _ _ _).symm
+              _ = var.getD oc 0 + qEps := by rw [h2, Rat.one_mul]
+          have hSqrt : ratSqrt? (var.getD oc 0 + qEps) = some r := by
+            rw [← hrSq]; exact ratSqrt?_sq_of_pos r (Rat.inv_pos.mpr hInvPos)
+          have hOneDivR : 1 / r = invStd.getD oc 0 := by rw [Rat.div_def, Rat.one_mul]; exact Rat.inv_inv _
+          have hocEq : ratChannelIdx outTy.shape.toList i.val = oc := rfl
+          simp only [ratActFnF, id, hocEq,
+            show oc < shapeProd scaleTy.shape.toList from Nat.lt_of_lt_of_eq hocLt (hScSz.symm.trans hScProd),
+            show oc < shapeProd bnBTy.shape.toList from Nat.lt_of_lt_of_eq hocLt (hBnBSz.symm.trans hBProd),
+            show oc < shapeProd meanTy.shape.toList from Nat.lt_of_lt_of_eq hocLt (hMeanSz.symm.trans hMProd),
+            show oc < shapeProd varTy.shape.toList from Nat.lt_of_lt_of_eq hocLt (hVarSz.symm.trans hVProd),
+            hocLt, ↓reduceDIte, hSqrt, hOneDivR]
+          rw [hBiasEq oc hocLt, ← hFacEq, hBNewEq, hShEq]
+          have hSumEq :
+              (ratSum (d1 * (d2 * d3)) fun k =>
+                x.data ⟨(i.val + k.val) % shapeProd x.shape, Nat.mod_lt _ hxPos⟩ *
+                if hw : oc * (d1 * (d2 * d3)) + k.val < cout * (d1 * (d2 * d3)) then
+                  wNew.getD (oc * (d1 * (d2 * d3)) + k.val) 0 else 0) =
+              (ratSum (d1 * (d2 * d3)) fun k =>
+                x.data ⟨(i.val + k.val) % shapeProd x.shape, Nat.mod_lt _ hxPos⟩ *
+                if hw : oc * (d1 * (d2 * d3)) + k.val < cout * (d1 * (d2 * d3)) then
+                  wOrig.getD (oc * (d1 * (d2 * d3)) + k.val) 0 else 0) * factor.getD oc 0 := by
+            rw [← ratSum_mul_right]; apply ratSum_congr; intro k
+            simp only [flat2D_lt hocLt k.isLt, ↓reduceDIte]
+            have hwk := hWNewEq k.val (hPerEq ▸ k.isLt); rw [← hPerEq] at hwk; rw [hwk, ← Rat.mul_assoc]
+          rw [hSumEq]; exact (rat_bn_algebra _ _ _ _ _).symm
+
 theorem highFusionLawsInhabited : HighFusionLawsInhabited := by
   let ty1 : TensorType := { shape := #[1, 1, 1, 1], dtype := .fp16 }
   let ty1f32 : TensorType := { shape := #[1], dtype := .f32 }
@@ -2997,26 +2707,19 @@ theorem highFusionLawsInhabited : HighFusionLawsInhabited := by
   let w3 := ratConstTensorF [1, 1, 1, 1] 3
   let b0 := ratConstTensorF [1] 0
   let b5 := ratConstTensorF [1] 5
-  refine ⟨ratHighSemantics, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨ratHighSemantics, ?_, ratHigh_convBatchNormLaw, ?_, ?_, ?_, ?_, ?_⟩
   · -- ConvGeluFusionLaw
     intro kh kw sh sw pads groups hasBias convIns c y convTy outTy hTyEq hConv hGelu
     subst hTyEq
     have hStep : ∀ (x w : TensorVal Rat) (b? : Option (TensorVal Rat)),
-        ratEvalConv .none x w b? convTy = some [c] →
-        ratEvalConv (.lut .gelu) x w b? convTy = some [y] := by
+        ratEvalConv .none x w b? convTy = some [c] → ratEvalConv (.lut .gelu) x w b? convTy = some [y] := by
       intro x w b? hC
-      obtain ⟨hOutOk, hx, cW, d1, d2, d3, hW, hWOk, hBias, hcEq⟩ := ratEvalConv_elim hC
-      cases w with | mk wSh wData =>
-      dsimp only at hW; subst hW
+      obtain ⟨_, _, _, _, _, _, _, _, _, hcEq⟩ := ratEvalConv_elim hC
       simp only [List.cons.injEq, and_true] at hcEq
-      rw [hcEq] at hGelu
+      have hCSh : c.shape = convTy.shape.toList := by rw [hcEq]
       dsimp only [ratHighSemantics, ratHighEvalOp] at hGelu
-      simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true] at hGelu
-      rw [← hGelu]
-      unfold ratEvalConv
-      simp only [hOutOk, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hx, ↓reduceDIte, hWOk,
-        hBias, Option.some.injEq, List.cons.injEq, and_true]
-      rfl
+      simp only [hCSh, beq_self_eq_true, ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true] at hGelu
+      exact ratEvalConv_act_fuse hC hGelu.symm
     cases hasBias with
     | false =>
       match convIns, hConv with
@@ -3026,487 +2729,113 @@ theorem highFusionLawsInhabited : HighFusionLawsInhabited := by
       match convIns, hConv with
       | [x, w, b], hC => exact hStep x w (some b) hC
       | [], hC | [_], hC | [_, _], hC | _ :: _ :: _ :: _ :: _, hC => cases hC
-  · -- ConvBatchNormFusionLaw
-    intro kh kw sh sw pads groups hasBias eps
-      wPay scalePay bnBPay meanPay varPay wTy scaleTy bnBTy meanTy varTy outTy
-      wF64Orig convBiasOrig scaleF64 bVecF64 meanF64 varF64 wF64New bF64New
-      qEps wOrig bOrig scale bnB mean var invStd factor bnShift wNew bNew
-      x wVal scaleVal bnBVal meanVal varVal c y convIns
-      hWShape4 cout perOut hEps hWF64 hWOrigR hBOrigR hWConst hIns
-      hScF64 hBF64 hMF64 hVF64 hScR hBR hMR hVR hWNewR hBNewR hAff
-      hScConst hBConst hMConst hVConst hConv hBn
-    obtain ⟨hCoutPos, hPerPos, hWOrigSz, hBOrigSz, hScSz, hBnBSz, hMeanSz, hVarSz,
-      hInvSz, hFacSz, hShSz, hWNewSz, hBNewSz, hChanEqs⟩ := hAff
-    have hConstElim : ∀ (p : ConstPayload) (fs : Array Float) (qs : Array Rat) (ty : TensorType) (v : TensorVal Rat),
-        p.toFloat64? = some fs → f64ArrayToRat? fs = some qs →
-        ratHighSemantics.evalOp (.core (.const p)) [] [ty] = some [v] →
-        ty.hasPositiveDims = true ∧ qs.size = shapeProd ty.shape.toList ∧
-        v = { shape := ty.shape.toList, data := fun i => qs.getD i.val 0 } := by
-      intro p fs qs ty v hpf hq hc
-      dsimp only [ratHighSemantics, ratHighEvalOp] at hc
-      unfold ratEvalConst at hc
-      split at hc
-      · cases hc
-      · rename_i hpos; rw [hpf] at hc; dsimp only at hc; rw [hq] at hc; dsimp only at hc
-        split at hc
-        · rename_i hsz; simp only [Option.some.injEq, List.cons.injEq, and_true] at hc; subst hc
-          exact ⟨by cases hb : ty.hasPositiveDims <;> simp_all, beq_iff_eq.mp hsz, rfl⟩
-        · cases hc
-    obtain ⟨hWPos, hWProd, rfl⟩ := hConstElim wPay wF64Orig wOrig wTy wVal hWF64 hWOrigR hWConst
-    obtain ⟨_, hScProd, rfl⟩ := hConstElim scalePay scaleF64 scale scaleTy scaleVal hScF64 hScR hScConst
-    obtain ⟨_, hBProd, rfl⟩ := hConstElim bnBPay bVecF64 bnB bnBTy bnBVal hBF64 hBR hBConst
-    obtain ⟨_, hMProd, rfl⟩ := hConstElim meanPay meanF64 mean meanTy meanVal hMF64 hMR hMConst
-    obtain ⟨_, hVProd, rfl⟩ := hConstElim varPay varF64 var varTy varVal hVF64 hVR hVConst
-    have hWLen4 : wTy.shape.toList.length = 4 := by simpa using hWShape4
-    match hsW : wTy.shape.toList, hWLen4 with
-    | [cW, d1, d2, d3], _ =>
-      have hcWEq : cW = cout := by
-        have hArr : wTy.shape = #[cW, d1, d2, d3] := by rw [← Array.toArray_toList (xs := wTy.shape), hsW]
-        dsimp only [cout]; rw [hArr]; rfl
-      subst hcWEq
-      have hPerEq : d1 * (d2 * d3) = perOut := by
-        have hsp : shapeProd wTy.shape.toList = cout * (d1 * (d2 * d3)) := by
-          rw [hsW]; simp [shapeProd, Nat.mul_one]
-        have h1 : cout * perOut = cout * (d1 * (d2 * d3)) := hWOrigSz.symm.trans (hWProd.trans hsp)
-        exact (Nat.mul_left_cancel hCoutPos h1).symm
-      -- Extract conv structure (works uniformly for bias / no-bias)
-      have hConvUnf : ∃ (b? : Option (TensorVal Rat)),
-          ratEvalConv .none x { shape := wTy.shape.toList, data := fun i => wOrig.getD i.val 0 } b? outTy = some [c] ∧
-          (∀ oc, oc < cout → ratBiasVal b? oc = bOrig.getD oc 0) := by
-        rcases hIns with ⟨hInsEq, hZeroB⟩ | ⟨bPay, bTy, bVal, hBF, _, hBConst', hInsEq⟩
-        · subst hInsEq
-          cases hasBias with
-          | true => simp [ratHighSemantics, ratHighEvalOp] at hConv
-          | false =>
-            exact ⟨none, hConv, fun oc hoc => (hZeroB oc hoc).symm⟩
-        · subst hInsEq
-          cases hasBias with
-          | false => simp [ratHighSemantics, ratHighEvalOp] at hConv
-          | true =>
-            obtain ⟨_, hBiProd, rfl⟩ := hConstElim bPay convBiasOrig bOrig bTy bVal hBF hBOrigR hBConst'
-            refine ⟨some { shape := bTy.shape.toList, data := fun i => bOrig.getD i.val 0 }, hConv, ?_⟩
-            intro oc hoc
-            have hlt : oc < shapeProd bTy.shape.toList := by omega
-            simp only [ratBiasVal, hlt, ↓reduceDIte]
-      obtain ⟨b?, hConv', hBiasEq⟩ := hConvUnf
-      obtain ⟨hOutOk, hxPos, cW', d1', d2', d3', hWSh', hCOk, _, hcEq⟩ := ratEvalConv_elim hConv'
-      simp only [List.cons.injEq, and_true] at hcEq
-      have hWListEq : [cout, d1, d2, d3] = [cW', d1', d2', d3'] := hsW.symm.trans hWSh'
-      simp only [List.cons.injEq, and_true] at hWListEq
-      obtain ⟨rfl, rfl, rfl, rfl⟩ := hWListEq
-      rw [hcEq] at hBn
-      have hOutPos : outTy.hasPositiveDims = true ∧ (outTy.shape.size = 2 ∨ outTy.shape.size = 4) := by
-        simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hOutOk
-        exact hOutOk
-      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCOk
-      have hCoutOut : outTy.shape[1]! = cout := hCOk.1.1.symm
-      dsimp only [ratHighSemantics, ratHighEvalOp] at hBn
-      unfold ratEvalBatchNorm at hBn
-      have hCShLen : outTy.shape.toList.length = 2 ∨ outTy.shape.toList.length = 4 := by
-        simpa using hOutPos.2
-      have hC1Eq : outTy.shape.toList[1]! = cout := by
-        rw [← hCoutOut]
-        exact array_toList_getElem!_one outTy.shape hOutPos.2
-      have hBnCond1 : (outTy.shape.toList == outTy.shape.toList &&
-          (outTy.shape.toList.length == 2 || outTy.shape.toList.length == 4)) = true := by
-        rcases hCShLen with h2 | h4
-        · simp [h2]
-        · simp [h4]
-      simp only [hBnCond1, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hC1Eq] at hBn
-      split at hBn
-      · cases hBn
-      · rw [hEps] at hBn; dsimp only at hBn
-        split at hBn
-        · cases hBn
-        · simp only [Option.some.injEq, List.cons.injEq, and_true] at hBn; subst hBn
-          let wNewVal : TensorVal Rat := { shape := wTy.shape.toList, data := fun i => wNew.getD i.val 0 }
-          let bNewVal : TensorVal Rat := { shape := [cout], data := fun i => bNew.getD i.val 0 }
-          refine ⟨wNewVal, bNewVal, hsW, rfl, ?_, ?_, ?_⟩
-          · dsimp only [ratHighSemantics, ratHighEvalOp]
-            unfold ratEvalConst
-            have hWPosF : ({ shape := wTy.shape, dtype := .f32 } : TensorType).hasPositiveDims = true := hWPos
-            have hWNewProd : wNew.size = shapeProd wTy.shape.toList := by omega
-            simp only [hWPosF, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ConstPayload.toFloat64?,
-              hWNewR, hWNewProd, beq_self_eq_true]
-            rfl
-          · dsimp only [ratHighSemantics, ratHighEvalOp]
-            unfold ratEvalConst
-            have hBPosF : ({ shape := #[cout], dtype := .f32 } : TensorType).hasPositiveDims = true := by
-              simp [TensorType.hasPositiveDims, hCoutPos]
-            have hBNewProd : bNew.size = shapeProd [cout] := by simp [shapeProd, hBNewSz]
-            simp only [hBPosF, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ConstPayload.toFloat64?,
-              hBNewR, hBNewProd, beq_self_eq_true]
-            rfl
-          · dsimp only [ratHighSemantics, ratHighEvalOp]
-            unfold ratEvalConv ratBiasOk
-            have hOutCondT : (outTy.hasPositiveDims && (outTy.shape.size == 2 || outTy.shape.size == 4)) = true := by
-              rcases hOutPos.2 with h2 | h4
-              · simp [hOutPos.1, h2]
-              · simp [hOutPos.1, h4]
-            simp only [hOutCondT, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hxPos, ↓reduceDIte,
-              wNewVal, bNewVal, hsW, hCoutOut, beq_self_eq_true, hCoutPos, hCOk.2, decide_true,
-              Bool.and_self, shapeProd, Nat.mul_one, Option.some.injEq, List.cons.injEq, and_true]
-            refine tensorVal_eq_of_data rfl ?_
-            intro i
-            let oc := ratChannelIdx outTy.shape.toList i.val
-            have hocLt : oc < cout := by
-              have := ratChannelIdx_lt hCShLen (hC1Eq ▸ hCoutPos) i.val
-              rwa [hC1Eq] at this
-            obtain ⟨hInvPos, hInvSq, hFacEq, hShEq, hBNewEq, hWNewEq⟩ := hChanEqs oc hocLt
-            have hInvNe : invStd.getD oc 0 ≠ 0 := (Rat.ne_of_gt hInvPos)
-            let r := (invStd.getD oc 0)⁻¹
-            have hrPos : 0 < r := Rat.inv_pos.mpr hInvPos
-            have hrSq : r * r = var.getD oc 0 + qEps := by
-              have h1 : (invStd.getD oc 0 * invStd.getD oc 0) * (var.getD oc 0 + qEps) = 1 := hInvSq
-              have h2 : r * r * (invStd.getD oc 0 * invStd.getD oc 0) = 1 := by
-                dsimp only [r]
-                calc (invStd.getD oc 0)⁻¹ * (invStd.getD oc 0)⁻¹ * (invStd.getD oc 0 * invStd.getD oc 0)
-                    = ((invStd.getD oc 0)⁻¹ * invStd.getD oc 0) * ((invStd.getD oc 0)⁻¹ * invStd.getD oc 0) := by
-                      rw [Rat.mul_assoc, ← Rat.mul_assoc (invStd.getD oc 0)⁻¹ (invStd.getD oc 0),
-                        Rat.mul_comm (invStd.getD oc 0)⁻¹ (invStd.getD oc 0),
-                        Rat.mul_assoc (invStd.getD oc 0), ← Rat.mul_assoc]
-                      rw [Rat.mul_comm (invStd.getD oc 0)⁻¹ (invStd.getD oc 0)]
-                  _ = 1 * 1 := by rw [Rat.mul_comm (invStd.getD oc 0)⁻¹, Rat.mul_inv_cancel _ hInvNe]
-                  _ = 1 := Rat.mul_one 1
-              calc r * r = (r * r) * 1 := (Rat.mul_one _).symm
-                _ = (r * r) * ((invStd.getD oc 0 * invStd.getD oc 0) * (var.getD oc 0 + qEps)) := by rw [h1]
-                _ = (r * r * (invStd.getD oc 0 * invStd.getD oc 0)) * (var.getD oc 0 + qEps) := (Rat.mul_assoc _ _ _).symm
-                _ = 1 * (var.getD oc 0 + qEps) := by rw [h2]
-                _ = var.getD oc 0 + qEps := Rat.one_mul _
-            have hSqrt : ratSqrt? (var.getD oc 0 + qEps) = some r := by
-              rw [← hrSq]; exact ratSqrt?_sq_of_pos r hrPos
-            have hOneDivR : 1 / r = invStd.getD oc 0 := by
-              rw [Rat.div_def, Rat.one_mul]; exact Rat.inv_inv _
-            have hltSc : oc < shapeProd scaleTy.shape.toList :=
-              Nat.lt_of_lt_of_eq hocLt (hScSz.symm.trans hScProd)
-            have hltB : oc < shapeProd bnBTy.shape.toList :=
-              Nat.lt_of_lt_of_eq hocLt (hBnBSz.symm.trans hBProd)
-            have hltM : oc < shapeProd meanTy.shape.toList :=
-              Nat.lt_of_lt_of_eq hocLt (hMeanSz.symm.trans hMProd)
-            have hltV : oc < shapeProd varTy.shape.toList :=
-              Nat.lt_of_lt_of_eq hocLt (hVarSz.symm.trans hVProd)
-            have hltCout : oc < cout := hocLt
-            have hocEq : ratChannelIdx outTy.shape.toList i.val = oc := rfl
-            simp only [ratActFnF, id, hocEq, hltSc, hltB, hltM, hltV, hltCout, ↓reduceDIte, hSqrt, hOneDivR]
-            rw [hBiasEq oc hocLt, ← hFacEq, hBNewEq, hShEq]
-            have hSumEq :
-                (ratSum (d1 * (d2 * d3)) fun k =>
-                  x.data ⟨(i.val + k.val) % shapeProd x.shape, Nat.mod_lt _ hxPos⟩ *
-                  if hw : oc * (d1 * (d2 * d3)) + k.val < cout * (d1 * (d2 * d3)) then
-                    wNew.getD (oc * (d1 * (d2 * d3)) + k.val) 0
-                  else 0) =
-                (ratSum (d1 * (d2 * d3)) fun k =>
-                  x.data ⟨(i.val + k.val) % shapeProd x.shape, Nat.mod_lt _ hxPos⟩ *
-                  if hw : oc * (d1 * (d2 * d3)) + k.val < cout * (d1 * (d2 * d3)) then
-                    wOrig.getD (oc * (d1 * (d2 * d3)) + k.val) 0
-                  else 0) * factor.getD oc 0 := by
-              rw [← ratSum_mul_right]
-              apply ratSum_congr; intro k
-              have hkLt : k.val < perOut := hPerEq ▸ k.isLt
-              have hIdxLt : oc * (d1 * (d2 * d3)) + k.val < cout * (d1 * (d2 * d3)) := by
-                have h1 : (oc + 1) * (d1 * (d2 * d3)) ≤ cout * (d1 * (d2 * d3)) :=
-                  Nat.mul_le_mul_right _ hocLt
-                rw [Nat.add_mul, Nat.one_mul] at h1; omega
-              simp only [hIdxLt, ↓reduceDIte]
-              have hwk := hWNewEq k.val hkLt
-              rw [← hPerEq] at hwk
-              rw [hwk, ← Rat.mul_assoc]
-            rw [hSumEq]
-            exact (rat_bn_algebra _ _ _ _ _).symm
   · -- Witness 1: ConvGelu fires
     let c := ratConstTensorF [1, 1, 1, 1] 1
-    refine ⟨1, 1, 1, 1, #[0, 0, 0, 0], 1, false, [x1, w1], c, ratMapTensorF (ratActFnF (.lut .gelu)) c, ty1, ?_, rfl⟩
-    dsimp only [ratHighSemantics, ratHighEvalOp, ratEvalConv, ratBiasOk]
-    have h1 : (ty1.hasPositiveDims && (ty1.shape.size == 2 || ty1.shape.size == 4)) = true := by
-      simp [ty1, TensorType.hasPositiveDims]
-    have hx : 0 < 1 := by omega
-    have hC1 : (#[1, 1, 1, 1] : Array Nat)[1]! = 1 := rfl
-    simp only [h1, Bool.not_true, Bool.false_eq_true, ↓reduceIte, x1, w1, c, ty1, ratConstTensorF,
-      shapeProd, Nat.mul_one, hx, ↓reduceDIte, hC1, beq_self_eq_true, decide_true, Bool.and_self,
-      Option.some.injEq, List.cons.injEq, and_true]
-    refine tensorVal_eq_of_data rfl ?_; intro i
-    have hi0 : i.val = 0 := by have := i.isLt; simp [shapeProd] at this; omega
-    simp [ratChannelIdx, ratSum, List.finRange, ratActFnF, hi0, Rat.mul_one, Rat.add_zero, Rat.zero_add]
-  · -- Witness 2: ConvBatchNorm fires with ALL `ConvBatchNormFusionLaw` premises (`ExactBnAffineRat`, `f64ArrayToRat?`, consts, conv, bn)
+    exact ⟨1, 1, 1, 1, #[0, 0, 0, 0], 1, false, [x1, w1], c, ratMapTensorF (ratActFnF (.lut .gelu)) c, ty1,
+      by simpa [ratHighSemantics, ratHighEvalOp, x1, w1, c, ty1, Rat.mul_one, Rat.add_zero] using ratEvalConv_unit 1 1 none, rfl⟩
+  · -- Witness 2: ConvBatchNorm fires
     let wTy4 : TensorType := { shape := #[1, 1, 1, 1], dtype := .f32 }
-    let scVal := ratConstTensorF [1] 2
-    let bVal := ratConstTensorF [1] 3
-    let mVal := ratConstTensorF [1] 1
-    let vVal := ratConstTensorF [1] 4
-    let c := ratConstTensorF [1, 1, 1, 1] 1
-    let y := ratConstTensorF [1, 1, 1, 1] 3
-    have hConst1D : ∀ (f : Float) (q : Rat), f64ToRat? f = some q →
-        ratEvalConst (.f32 #[f]) ty1f32 = some [ratConstTensorF [1] q] := by
-      intro f q hq
-      unfold ratEvalConst
-      have hpos : ty1f32.hasPositiveDims = true := by simp [ty1f32, TensorType.hasPositiveDims]
-      have hsp : shapeProd ty1f32.shape.toList = 1 := by decide
-      simp only [hpos, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ConstPayload.toFloat64?,
-        f64ArrayToRat?, f64ListToRat?, hq, hsp, Option.map_some, List.size_toArray,
-        List.length_cons, List.length_nil, beq_self_eq_true, Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [ty1f32, shapeProd] at this; omega
-      simp [ratConstTensorF, hi0]
-    have hConst4D : ratEvalConst (.f32 #[1.0]) wTy4 = some [w1] := by
-      unfold ratEvalConst
-      have h1 : f64ToRat? (1.0 : Float) = some 1 := rfl
-      have hpos : wTy4.hasPositiveDims = true := by simp [wTy4, TensorType.hasPositiveDims]
-      have hsp : shapeProd wTy4.shape.toList = 1 := by decide
-      simp only [hpos, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ConstPayload.toFloat64?,
-        f64ArrayToRat?, f64ListToRat?, h1, hsp, Option.map_some, List.size_toArray,
-        List.length_cons, List.length_nil, beq_self_eq_true, Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [wTy4, shapeProd] at this; omega
-      simp [w1, ratConstTensorF, hi0]
+    have hPos1 : ty1f32.hasPositiveDims = true := by simp [ty1f32, TensorType.hasPositiveDims]
     refine ⟨1, 1, 1, 1, #[0, 0, 0, 0], 1,
       .f32 #[1.0], .f32 #[2.0], .f32 #[3.0], .f32 #[1.0], .f32 #[4.0],
       wTy4, ty1f32, ty1f32, ty1f32, ty1f32, ty1,
       #[1.0], #[0.0], #[2.0], #[3.0], #[1.0], #[4.0], #[1.0], #[2.0],
       0, #[1], #[0], #[2], #[3], #[1], #[4], #[mkRat 1 2], #[1], #[2], #[1], #[2],
-      x1, w1, scVal, bVal, mVal, vVal, c, y,
+      x1, w1, ratConstTensorF [1] 2, ratConstTensorF [1] 3, ratConstTensorF [1] 1, ratConstTensorF [1] 4,
+      ratConstTensorF [1, 1, 1, 1] 1, ratConstTensorF [1, 1, 1, 1] 3,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-      rfl, rfl, ?_, rfl, rfl, rfl, rfl, rfl, rfl, ?_,
-      hConst4D, hConst1D 2.0 2 rfl, hConst1D 3.0 3 rfl, hConst1D 1.0 1 rfl, hConst1D 4.0 4 rfl, ?_, ?_⟩
-    · intro oc hoc
-      have hoc0 : oc = 0 := by
-        have : wTy4.shape[0]! = 1 := rfl
-        omega
-      subst hoc0; rfl
-    · refine ⟨by decide, by decide, by decide, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by decide, rfl, ?_⟩
-      intro oc hoc
-      have hoc0 : oc = 0 := by
-        have : wTy4.shape[0]! = 1 := rfl
-        omega
-      subst hoc0
-      have hHalf : (mkRat 1 2) = { num := 1, den := 2, den_nz := by decide, reduced := by decide } := rfl
-      refine ⟨by decide, ?_, ?_, ?_, ?_, ?_⟩
-      · simp [hHalf, Rat.add_zero, Rat.mul_def, Rat.normalize]
-      · simp [hHalf, Rat.mul_def, Rat.normalize]
-      · simp [Rat.mul_one, Rat.sub_def, Rat.normalize]
-      · simp [Rat.zero_add]
-      · intro k hk
-        have hk0 : k = 0 := by
-          have : (#[1.0] : Array Float).size / wTy4.shape[0]! = 1 := by decide
-          omega
-        subst hk0; simp [Rat.mul_one]
-    · dsimp only [ratHighSemantics, ratHighEvalOp, ratEvalConv, ratBiasOk]
-      have h1 : (ty1.hasPositiveDims && (ty1.shape.size == 2 || ty1.shape.size == 4)) = true := by
-        simp [ty1, TensorType.hasPositiveDims]
-      have hx : 0 < 1 := by omega
-      have hC1 : (#[1, 1, 1, 1] : Array Nat)[1]! = 1 := rfl
-      simp only [h1, Bool.not_true, Bool.false_eq_true, ↓reduceIte, x1, w1, c, ty1, ratConstTensorF,
-        shapeProd, Nat.mul_one, hx, ↓reduceDIte, hC1, beq_self_eq_true, decide_true, Bool.and_self,
-        Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [shapeProd] at this; omega
-      simp [ratChannelIdx, ratSum, List.finRange, ratActFnF, hi0, Rat.mul_one, Rat.add_zero, Rat.zero_add]
-    · dsimp only [ratHighSemantics, ratHighEvalOp, ratEvalBatchNorm]
-      have h0 : f64ToRat? (0.0 : Float) = some 0 := rfl
-      have hSq4 : ratSqrt? (4 : Rat) = some 2 := by
-        have h22 : (2 : Rat) * 2 = 4 := by simp [Rat.mul_def, Rat.normalize]
-        rw [← h22]; exact ratSqrt?_sq_of_pos 2 (by simp [Rat.lt_iff])
-      have hval : ratBnValidVar 1 0 vVal = true := by
-        simp [ratBnValidVar, vVal, ratConstTensorF, shapeProd, Rat.add_zero, hSq4, Rat.lt_iff]
-      have h1gt0 : decide ((1 : Nat) > 0) = true := rfl
-      have hvSh : vVal.shape = [1] := rfl
-      simp only [h0, hvSh, hval, c, scVal, bVal, mVal, y, ty1, ratConstTensorF, shapeProd, Nat.mul_one,
-        beq_self_eq_true, Bool.and_self, Bool.or_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-        List.length_cons, List.length_nil, List.getElem!_cons_succ, List.getElem!_cons_zero, h1gt0,
-        Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [shapeProd] at this; omega
-      simp [vVal, ratConstTensorF, ratChannelIdx, hi0, Rat.sub_self, Rat.zero_mul, Rat.zero_add]
+      rfl, rfl, fun oc hoc => by have : oc = 0 := by have : wTy4.shape[0]! = 1 := rfl; omega
+                                 subst this; rfl,
+      rfl, rfl, rfl, rfl, rfl, rfl, ?_,
+      ratEvalConst_singleton 1.0 1 wTy4 rfl (by simp [wTy4, TensorType.hasPositiveDims]) (by decide),
+      ratEvalConst_singleton 2.0 2 ty1f32 rfl hPos1 (by decide),
+      ratEvalConst_singleton 3.0 3 ty1f32 rfl hPos1 (by decide),
+      ratEvalConst_singleton 1.0 1 ty1f32 rfl hPos1 (by decide),
+      ratEvalConst_singleton 4.0 4 ty1f32 rfl hPos1 (by decide),
+      by simpa [ratHighSemantics, ratHighEvalOp, x1, w1, ty1, Rat.mul_one, Rat.add_zero] using ratEvalConv_unit 1 1 none,
+      ratEvalBatchNorm_unit⟩
+    refine ⟨by decide, by decide, by decide, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, by decide, rfl, fun oc hoc => ?_⟩
+    have hoc0 : oc = 0 := by have : wTy4.shape[0]! = 1 := rfl; omega
+    subst hoc0
+    have hHalf : (mkRat 1 2) = { num := 1, den := 2, den_nz := by decide, reduced := by decide } := rfl
+    refine ⟨by decide, by simp [hHalf, Rat.add_zero, Rat.mul_def, Rat.normalize],
+      by simp [hHalf, Rat.mul_def, Rat.normalize], by simp [Rat.mul_one, Rat.sub_def, Rat.normalize],
+      by simp [Rat.zero_add], fun k hk => ?_⟩
+    have hk0 : k = 0 := by
+      have : (#[1.0] : Array Float).size / wTy4.shape[0]! = 1 := by decide
+      omega
+    subst hk0; simp [Rat.mul_one]
   · -- (a) `const` depends on payload
-    let t1 := ratConstTensorF [1] 1
-    let t2 := ratConstTensorF [1] 2
-    refine ⟨t1, t2, ty1f32, ?_, ?_, ?_⟩
-    · dsimp only [ratHighSemantics, ratHighEvalOp, ratEvalConst, ConstPayload.toFloat64?,
-        f64ArrayToRat?, f64ListToRat?]
-      have h1 : f64ToRat? (1.0 : Float) = some 1 := rfl
-      rw [h1]
-      have hpos : ty1f32.hasPositiveDims = true := by simp [ty1f32, TensorType.hasPositiveDims]
-      have hsp : shapeProd ty1f32.shape.toList = 1 := by decide
-      simp only [hpos, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hsp, Option.map_some,
-        List.size_toArray, List.length_cons, List.length_nil, beq_self_eq_true,
-        Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [ty1f32, shapeProd] at this; omega
-      simp [t1, ratConstTensorF, hi0]
-    · dsimp only [ratHighSemantics, ratHighEvalOp, ratEvalConst, ConstPayload.toFloat64?,
-        f64ArrayToRat?, f64ListToRat?]
-      have h2 : f64ToRat? (2.0 : Float) = some 2 := rfl
-      rw [h2]
-      have hpos : ty1f32.hasPositiveDims = true := by simp [ty1f32, TensorType.hasPositiveDims]
-      have hsp : shapeProd ty1f32.shape.toList = 1 := by decide
-      simp only [hpos, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hsp, Option.map_some,
-        List.size_toArray, List.length_cons, List.length_nil, beq_self_eq_true,
-        Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [ty1f32, shapeProd] at this; omega
-      simp [t2, ratConstTensorF, hi0]
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp [t1, t2, ratConstTensorF, shapeProd] at h0
+    have hPos1 : ty1f32.hasPositiveDims = true := by simp [ty1f32, TensorType.hasPositiveDims]
+    exact ⟨ratConstTensorF [1] 1, ratConstTensorF [1] 2, ty1f32,
+      ratEvalConst_singleton 1.0 1 ty1f32 rfl hPos1 (by decide),
+      ratEvalConst_singleton 2.0 2 ty1f32 rfl hPos1 (by decide),
+      ratConstTensorF_ne (by decide) (by decide)⟩
   · -- (b) `conv` depends on `x`, `w`, AND `b`
-    have hConvEval : ∀ (qx qw qb : Rat),
-        ratEvalConv .none (ratConstTensorF [1, 1, 1, 1] qx) (ratConstTensorF [1, 1, 1, 1] qw)
-          (some (ratConstTensorF [1] qb)) ty1 = some [ratConstTensorF [1, 1, 1, 1] (qx * qw + qb)] := by
-      intro qx qw qb
-      unfold ratEvalConv ratBiasOk
-      have h1 : (ty1.hasPositiveDims && (ty1.shape.size == 2 || ty1.shape.size == 4)) = true := by
-        simp [ty1, TensorType.hasPositiveDims]
-      have hx : 0 < 1 := by omega
-      have hC1 : (#[1, 1, 1, 1] : Array Nat)[1]! = 1 := rfl
-      simp only [h1, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ratConstTensorF, shapeProd,
-        Nat.mul_one, hx, ↓reduceDIte, ty1, hC1, beq_self_eq_true, decide_true, Bool.and_self,
-        Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [shapeProd] at this; omega
-      simp [ratChannelIdx, ratSum, List.finRange, ratActFnF, hi0, Rat.zero_add]
-    refine ⟨1, 1, 1, 1, #[0, 0, 0, 0], 1, x1, x2, w1, w3, b0, b5,
+    exact ⟨1, 1, 1, 1, #[0, 0, 0, 0], 1, x1, x2, w1, w3, b0, b5,
       ratConstTensorF [1, 1, 1, 1] (1 * 1 + 0), ratConstTensorF [1, 1, 1, 1] (2 * 1 + 0),
       ratConstTensorF [1, 1, 1, 1] (1 * 1 + 0), ratConstTensorF [1, 1, 1, 1] (1 * 3 + 0),
       ratConstTensorF [1, 1, 1, 1] (1 * 1 + 0), ratConstTensorF [1, 1, 1, 1] (1 * 1 + 5),
-      ty1, hConvEval 1 1 0, hConvEval 2 1 0, ?_, hConvEval 1 1 0, hConvEval 1 3 0, ?_,
-      hConvEval 1 1 0, hConvEval 1 1 5, ?_⟩
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp [ratConstTensorF, shapeProd, Rat.add_zero] at h0
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp [ratConstTensorF, shapeProd, Rat.add_zero] at h0
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp [ratConstTensorF, shapeProd, Rat.add_def, Rat.normalize] at h0
-  · -- (c) `batchNorm` is genuinely non-identity (`scale=2, bnB=3, mean=1, var=4, eps=0` on `c=[1]` -> `y=[3] != [1]`)
-    have hConst1 : ∀ (f : Float) (q : Rat), f64ToRat? f = some q →
-        ratEvalConst (.f32 #[f]) ty1f32 = some [ratConstTensorF [1] q] := by
-      intro f q hq
-      unfold ratEvalConst
-      have hpos : ty1f32.hasPositiveDims = true := by simp [ty1f32, TensorType.hasPositiveDims]
-      have hsp : shapeProd ty1f32.shape.toList = 1 := by decide
-      simp only [hpos, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ConstPayload.toFloat64?,
-        f64ArrayToRat?, f64ListToRat?, hq, hsp, Option.map_some, List.size_toArray,
-        List.length_cons, List.length_nil, beq_self_eq_true, Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [ty1f32, shapeProd] at this; omega
-      simp [ratConstTensorF, hi0]
-    let sc := ratConstTensorF [1] 2
-    let bnB := ratConstTensorF [1] 3
-    let mean := ratConstTensorF [1] 1
-    let var := ratConstTensorF [1] 4
-    let y := ratConstTensorF [1, 1, 1, 1] 3
-    refine ⟨x1, sc, bnB, mean, var, y, rfl,
-      hConst1 2.0 2 rfl, hConst1 3.0 3 rfl, hConst1 1.0 1 rfl, hConst1 4.0 4 rfl, ?_, ?_⟩
-    · dsimp only [ratHighSemantics, ratHighEvalOp, ratEvalBatchNorm]
-      have h0 : f64ToRat? (0.0 : Float) = some 0 := rfl
-      have hSq4 : ratSqrt? (4 : Rat) = some 2 := by
-        have h22 : (2 : Rat) * 2 = 4 := by simp [Rat.mul_def, Rat.normalize]
-        rw [← h22]; exact ratSqrt?_sq_of_pos 2 (by simp [Rat.lt_iff])
-      have hval : ratBnValidVar 1 0 var = true := by
-        simp [ratBnValidVar, var, ratConstTensorF, shapeProd, Rat.add_zero, hSq4, Rat.lt_iff]
-      have h1gt0 : decide ((1 : Nat) > 0) = true := rfl
-      have hvarSh : var.shape = [1] := rfl
-      simp only [h0, hvarSh, hval, x1, sc, bnB, mean, y, ratConstTensorF, shapeProd, Nat.mul_one,
-        beq_self_eq_true, Bool.and_self, Bool.or_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-        List.length_cons, List.length_nil, List.getElem!_cons_succ, List.getElem!_cons_zero, h1gt0,
-        Option.some.injEq, List.cons.injEq, and_true]
-      refine tensorVal_eq_of_data rfl ?_; intro i
-      have hi0 : i.val = 0 := by have := i.isLt; simp [shapeProd] at this; omega
-      simp [var, ratConstTensorF, ratChannelIdx, hi0, Rat.sub_self, Rat.zero_mul, Rat.zero_add]
-    · intro heq
-      have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-      simp [y, x1, ratConstTensorF, shapeProd] at h0
+      ty1, ratEvalConv_unit 1 1 (some 0), ratEvalConv_unit 2 1 (some 0),
+      ratConstTensorF_ne (by decide) (by simp [Rat.add_zero]),
+      ratEvalConv_unit 1 1 (some 0), ratEvalConv_unit 1 3 (some 0),
+      ratConstTensorF_ne (by decide) (by simp [Rat.add_zero]),
+      ratEvalConv_unit 1 1 (some 0), ratEvalConv_unit 1 1 (some 5),
+      ratConstTensorF_ne (by decide) (by simp [Rat.add_def, Rat.normalize])⟩
+  · -- (c) `batchNorm` is genuinely non-identity
+    have hPos1 : ty1f32.hasPositiveDims = true := by simp [ty1f32, TensorType.hasPositiveDims]
+    exact ⟨x1, ratConstTensorF [1] 2, ratConstTensorF [1] 3, ratConstTensorF [1] 1, ratConstTensorF [1] 4,
+      ratConstTensorF [1, 1, 1, 1] 3, rfl,
+      ratEvalConst_singleton 2.0 2 ty1f32 rfl hPos1 (by decide),
+      ratEvalConst_singleton 3.0 3 ty1f32 rfl hPos1 (by decide),
+      ratEvalConst_singleton 1.0 1 ty1f32 rfl hPos1 (by decide),
+      ratEvalConst_singleton 4.0 4 ty1f32 rfl hPos1 (by decide),
+      ratEvalBatchNorm_unit, ratConstTensorF_ne (by decide) (by decide)⟩
 
 -- ============================================================================
 -- 3. `fuseConvAddBiasCore` WF Preservation & Soundness
 -- ============================================================================
 
-private theorem convAddBiasCheckSide_wf {g : SSAGraph CoreOp} (hwf : WellFormed g)
-    {idx : Nat} (hidx : idx < g.nodes.size)
+private structure ConvAddBiasSideData (g : SSAGraph CoreOp) (idx : Nat)
+    (addOutTy : TensorType) (convOutId biasId : ValueId) (g' : SSAGraph CoreOp) where
+  j1 : Nat
+  j2 : Nat
+  hj1Lt : j1 < idx
+  hj2Lt : j2 < idx
+  hj1Sz : j1 < g.nodes.size
+  hj2Sz : j2 < g.nodes.size
+  kh : Nat
+  kw : Nat
+  sh : Nat
+  sw : Nat
+  pads : Array Nat
+  groups : Nat
+  xId : ValueId
+  wId : ValueId
+  bPay : ConstPayload
+  bTy : TensorType
+  hJ1Op : (g.nodes[j1]'hj1Sz).op = .conv kh kw sh sw pads groups false .none
+  hJ1In : (g.nodes[j1]'hj1Sz).inputs.toList = [xId, wId]
+  hJ1Out : (g.nodes[j1]'hj1Sz).outputs.toList = [(convOutId, addOutTy)]
+  hJ2Op : (g.nodes[j2]'hj2Sz).op = .const bPay
+  hJ2In : (g.nodes[j2]'hj2Sz).inputs.toList = []
+  hJ2Out : (g.nodes[j2]'hj2Sz).outputs.toList = [(biasId, bTy)]
+  hShOk : isChannelBiasShapeCore bTy.shape addOutTy.shape = true
+  hF64 : bPay.toFloat64?.isSome = true
+  hgEq : g' = (if bTy.shape == #[addOutTy.shape[1]!] then
+      rewriteNodeInPlace g idx (.conv kh kw sh sw pads groups true .none)
+        #[xId, wId, biasId] (some (g.nodes[j1]'hj1Sz).name)
+    else
+      insertBeforeAndRewriteNode g idx
+        [{ name := s!"{(g.nodes[j1]'hj1Sz).name}_bias_1d", op := .const bPay, inputs := #[],
+           outputs := #[(g.nextValueId, { shape := #[addOutTy.shape[1]!], dtype := bTy.dtype })] }]
+        (.conv kh kw sh sw pads groups true .none)
+        #[xId, wId, g.nextValueId] (some (g.nodes[j1]'hj1Sz).name))
+
+private theorem convAddBiasCheckSide_elim {g : SSAGraph CoreOp} {idx : Nat}
     {convOutId biasId : ValueId} {addOutTy : TensorType} {g' : SSAGraph CoreOp}
     (h : convAddBiasCheckSide g idx addOutTy convOutId biasId = some g') :
-    WellFormed g' := by
-  unfold convAddBiasCheckSide at h
-  split at h
-  · cases hfp1 : findSoleProducerBefore g.nodes.toList idx convOutId with
-    | none => simp [hfp1] at h
-    | some convNd =>
-      cases hfp2 : findSoleProducerBefore g.nodes.toList idx biasId with
-      | none => simp [hfp1, hfp2] at h
-      | some biasNd =>
-        simp only [hfp1, hfp2] at h
-        obtain ⟨j1, hj1Lt, hj1Len, _, hgetJ1, _⟩ := findSoleProducerBefore_some hfp1
-        obtain ⟨j2, hj2Lt, hj2Len, _, hgetJ2, hJ2Out0⟩ := findSoleProducerBefore_some hfp2
-        have hj1Sz : j1 < g.nodes.size := by simpa using hj1Len
-        have hj2Sz : j2 < g.nodes.size := by simpa using hj2Len
-        have hgetJ1' : g.nodes[j1]'hj1Sz = convNd := hgetJ1
-        have hgetJ2' : g.nodes[j2]'hj2Sz = biasNd := hgetJ2
-        split at h
-        · rename_i kh kw sh sw pads groups xId wId convOutIdJ convOutTy bPay bOutIdJ bTy _ hJ1In _ _ _ _
-          split at h
-          · rename_i hcond
-            simp only [Bool.and_eq_true] at hcond
-            have hxDef : xId ∈ g.allDefinedIdsBefore idx :=
-              allDefinedIdsBefore_mono_f (Nat.le_of_lt hj1Lt)
-                (hwf.defBeforeUse j1 hj1Sz xId (by rw [hgetJ1', hJ1In]; exact List.mem_cons_self ..))
-            have hwDef : wId ∈ g.allDefinedIdsBefore idx :=
-              allDefinedIdsBefore_mono_f (Nat.le_of_lt hj1Lt)
-                (hwf.defBeforeUse j1 hj1Sz wId (by rw [hgetJ1', hJ1In]; simp))
-            have hbDef : biasId ∈ g.allDefinedIdsBefore idx := by
-              unfold SSAGraph.allDefinedIdsBefore
-              refine List.mem_append_right _ (List.mem_flatMap.mpr ⟨biasNd, ?_, ?_⟩)
-              · have : (g.nodes.toList.take idx)[j2]'(by simp; omega) = biasNd := by
-                  simpa [List.getElem_take] using hgetJ2
-                rw [← this]; exact List.getElem_mem _
-              · unfold IRNode.outputIds; rw [hJ2Out0]; exact List.mem_cons_self ..
-            split at h
-            · simp only [Option.some.injEq] at h; subst h
-              apply rewriteNodeInPlace_preservesWF hwf hidx
-                (.conv kh kw sh sw pads groups true .none) #[xId, wId, biasId] (some convNd.name)
-              intro v hv
-              simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-              rcases hv with rfl | rfl | rfl <;> assumption
-            · simp only [Option.some.injEq] at h; subst h
-              unfold insertBeforeAndRewriteNode
-              rw [Array.getElem?_eq_getElem hidx]
-              have hCoutPos : convOutTy.shape[1]! > 0 := isChannelBiasShapeCore_cout_pos hcond.1.2
-              exact insertBeforeAndRewrite_preservesWF hwf hidx _ _ rfl
-                (by intro p hp; simp at hp; subst hp; rfl)
-                (by simp [IRNode.outputIds])
-                (by
-                  intro v hv
-                  simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, IRNode.outputIds,
-                    List.map_cons, List.map_nil, List.mem_singleton] at hv
-                  subst hv
-                  exact not_mem_allDefinedIds_of_ge_nextValueId g (Nat.le_refl _))
-                (by
-                  intro p hp o ho d hd
-                  simp only [List.mem_singleton] at hp; subst hp
-                  simp only [List.mem_singleton] at ho; subst ho
-                  simp only [List.mem_singleton] at hd; subst hd
-                  exact hCoutPos)
-                (by
-                  intro v hv
-                  simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-                  rcases hv with rfl | rfl | rfl
-                  · exact List.mem_append_left _ hxDef
-                  · exact List.mem_append_left _ hwDef
-                  · exact List.mem_append_right _ (by simp [IRNode.outputIds]))
-          · cases h
-        · cases h
-  · cases h
-
-private theorem convAddBiasCheckSide_sem {α : Type} (sem : OpSemantics CoreOp α)
-    (hlaw : ConvAddBiasFusionLaw sem)
-    {g : SSAGraph CoreOp} (hwf : WellFormed g)
-    {idx : Nat} (hidx : idx < g.nodes.size)
-    {convOutId biasId addOutId : ValueId} {addOutTy : TensorType} {g' : SSAGraph CoreOp}
-    (hOp : g.nodes[idx].op = .elemBinary .add)
-    (hIn : g.nodes[idx].inputs.toList = [convOutId, biasId] ∨ g.nodes[idx].inputs.toList = [biasId, convOutId])
-    (hOut : g.nodes[idx].outputs.toList = [(addOutId, addOutTy)])
-    (h : convAddBiasCheckSide g idx addOutTy convOutId biasId = some g') :
-    SemRefines sem g g' := by
+    Nonempty (ConvAddBiasSideData g idx addOutTy convOutId biasId g') := by
   unfold convAddBiasCheckSide at h
   split at h
   · cases hfp1 : findSoleProducerBefore g.nodes.toList idx convOutId with
@@ -3529,147 +2858,129 @@ private theorem convAddBiasCheckSide_sem {α : Type} (sem : OpSemantics CoreOp �
           · rename_i hcond
             simp only [Bool.and_eq_true] at hcond
             have hTyEq : convOutTy = addOutTy := tensorType_eq_of_beq_f hcond.1.1
-            have hMid1Eq : midTy1 = convOutTy := by
-              rw [hJ1Out0] at hJ1Out1; exact congrArg Prod.snd (List.cons.inj hJ1Out1).1
-            have hMid2Eq : midTy2 = bTy := by
+            have hMid1 : midTy1 = addOutTy := by
+              rw [hJ1Out0] at hJ1Out1; exact (congrArg Prod.snd (List.cons.inj hJ1Out1).1).trans hTyEq
+            have hMid2 : midTy2 = bTy := by
               rw [hJ2Out0] at hJ2Out1; exact congrArg Prod.snd (List.cons.inj hJ2Out1).1
             subst hTyEq
-            have hxDef : xId ∈ g.allDefinedIds :=
-              allDefinedIdsBefore_sub_all (hwf.defBeforeUse j1 hj1Sz xId (by rw [hgetJ1', hJ1In]; exact List.mem_cons_self ..))
-            have hwDef : wId ∈ g.allDefinedIds :=
-              allDefinedIdsBefore_sub_all (hwf.defBeforeUse j1 hj1Sz wId (by rw [hgetJ1', hJ1In]; simp))
-            split at h
-            · rename_i hShape1D
+            split at h <;> (
+              rename_i hShape
               simp only [Option.some.injEq] at h; subst h
-              apply rewriteNodeInPlace_preservesSem sem hidx
-                (.conv kh kw sh sw pads groups true .none) #[xId, wId, biasId] (some convNd.name)
-              intro env envIdx envAfter _ hevPre hevI
-              obtain ⟨cIns, tc, hlu1, hEnvC, hop1⟩ :=
-                evalNodes_take_node_at_j sem hwf hj1Lt hidx (hgetJ1'.symm ▸ hJ1Out0) hevPre
-              obtain ⟨bIns, tb, hlu2, hEnvB, hop2⟩ :=
-                evalNodes_take_node_at_j sem hwf hj2Lt hidx (hgetJ2'.symm ▸ hJ2Out0) hevPre
-              rw [hgetJ1', hJ1In] at hlu1
-              rw [hgetJ1', hJ1Op, hMid1Eq] at hop1
-              rw [hgetJ2', hJ2In] at hlu2
-              rw [hgetJ2', hJ2Op, hMid2Eq] at hop2
-              simp only [lookupAll, Option.some.injEq] at hlu2; subst hlu2
-              cases hEnvX : envIdx xId with
-              | none => simp [lookupAll, hEnvX] at hlu1
-              | some tx =>
-                cases hEnvW : envIdx wId with
-                | none => simp [lookupAll, hEnvX, hEnvW] at hlu1
-                | some tw =>
-                  simp only [lookupAll, hEnvX, hEnvW, Option.some.injEq] at hlu1; subst hlu1
-                  unfold evalNode at hevI ⊢
-                  rw [hOp, hOut] at hevI
-                  rw [hOut]
-                  simp only [List.map_cons, List.map_nil] at hevI ⊢
-                  have haddIn : ∃ addIns, lookupAll envIdx g.nodes[idx].inputs.toList = some addIns ∧
-                      (addIns = [tc, tb] ∨ addIns = [tb, tc]) := by
-                    rcases hIn with hIn1 | hIn2
-                    · exact ⟨[tc, tb], by simp [hIn1, lookupAll, hEnvC, hEnvB], Or.inl rfl⟩
-                    · exact ⟨[tb, tc], by simp [hIn2, lookupAll, hEnvC, hEnvB], Or.inr rfl⟩
-                  obtain ⟨addIns, hluI, haddIns⟩ := haddIn
-                  rw [hluI] at hevI
-                  cases hopI : sem.evalOp (.elemBinary .add) addIns [convOutTy] with
-                  | none => simp [hopI] at hevI
-                  | some outI =>
-                    simp only [hopI] at hevI
-                    match outI, hevI with
-                    | [ty], hevI =>
-                      split at hevI
-                      · rename_i hsmI; simp only [Option.some.injEq] at hevI; subst hevI
-                        have haddOp : sem.evalOp (.elemBinary .add) [tc, tb] [convOutTy] = some [ty] ∨
-                            sem.evalOp (.elemBinary .add) [tb, tc] [convOutTy] = some [ty] := by
-                          rcases haddIns with rfl | rfl <;> simp [hopI]
-                        have hlawApp := hlaw kh kw sh sw pads groups bPay bTy convOutTy tx tw tb tc ty
-                          hcond.1.2 hcond.2 hop2 hop1 haddOp
-                        simp only [hShape1D, ↓reduceIte] at hlawApp
-                        simp only [lookupAll, hEnvX, hEnvW, hEnvB, hlawApp, hsmI, ↓reduceIte]
-                      · cases hevI
-                    | [], hevI | _ :: _ :: _, hevI => simp [shapesMatch] at hevI
-            · rename_i hShapeNot1D
-              simp only [Option.some.injEq] at h; subst h
-              unfold insertBeforeAndRewriteNode
-              rw [Array.getElem?_eq_getElem hidx]
-              apply insertBeforeAndRewrite_preservesSem sem hwf hidx
-              intro env envIdx envAfter _ hevPre hevI
-              obtain ⟨cIns, tc, hlu1, hEnvC, hop1⟩ :=
-                evalNodes_take_node_at_j sem hwf hj1Lt hidx (hgetJ1'.symm ▸ hJ1Out0) hevPre
-              obtain ⟨bIns, tb, hlu2, hEnvB, hop2⟩ :=
-                evalNodes_take_node_at_j sem hwf hj2Lt hidx (hgetJ2'.symm ▸ hJ2Out0) hevPre
-              rw [hgetJ1', hJ1In] at hlu1
-              rw [hgetJ1', hJ1Op, hMid1Eq] at hop1
-              rw [hgetJ2', hJ2In] at hlu2
-              rw [hgetJ2', hJ2Op, hMid2Eq] at hop2
-              simp only [lookupAll, Option.some.injEq] at hlu2; subst hlu2
-              cases hEnvX : envIdx xId with
-              | none => simp [lookupAll, hEnvX] at hlu1
-              | some tx =>
-                cases hEnvW : envIdx wId with
-                | none => simp [lookupAll, hEnvX, hEnvW] at hlu1
-                | some tw =>
-                  simp only [lookupAll, hEnvX, hEnvW, Option.some.injEq] at hlu1; subst hlu1
-                  unfold evalNode at hevI
-                  rw [hOp, hOut] at hevI
-                  simp only [List.map_cons, List.map_nil] at hevI
-                  have haddIn : ∃ addIns, lookupAll envIdx g.nodes[idx].inputs.toList = some addIns ∧
-                      (addIns = [tc, tb] ∨ addIns = [tb, tc]) := by
-                    rcases hIn with hIn1 | hIn2
-                    · exact ⟨[tc, tb], by simp [hIn1, lookupAll, hEnvC, hEnvB], Or.inl rfl⟩
-                    · exact ⟨[tb, tc], by simp [hIn2, lookupAll, hEnvC, hEnvB], Or.inr rfl⟩
-                  obtain ⟨addIns, hluI, haddIns⟩ := haddIn
-                  rw [hluI] at hevI
-                  cases hopI : sem.evalOp (.elemBinary .add) addIns [convOutTy] with
-                  | none => simp [hopI] at hevI
-                  | some outI =>
-                    simp only [hopI] at hevI
-                    match outI, hevI with
-                    | [ty], hevI =>
-                      split at hevI
-                      · rename_i hsmI; simp only [Option.some.injEq] at hevI; subst hevI
-                        have haddOp : sem.evalOp (.elemBinary .add) [tc, tb] [convOutTy] = some [ty] ∨
-                            sem.evalOp (.elemBinary .add) [tb, tc] [convOutTy] = some [ty] := by
-                          rcases haddIns with rfl | rfl <;> simp [hopI]
-                        have hlawApp := hlaw kh kw sh sw pads groups bPay bTy convOutTy tx tw tb tc ty
-                          hcond.1.2 hcond.2 hop2 hop1 haddOp
-                        simp only [hShapeNot1D, Bool.false_eq_true, ↓reduceIte] at hlawApp
-                        obtain ⟨b1D, hb1DSh, hb1DConst, hFusedConv⟩ := hlawApp
-                        let envPre' := Env.set envIdx g.nextValueId b1D
-                        have hPreEv : evalNodes sem envIdx [{
-                            name := s!"{convNd.name}_bias_1d"
-                            op := .const bPay
-                            inputs := #[]
-                            outputs := #[(g.nextValueId, { shape := #[convOutTy.shape[1]!], dtype := bTy.dtype })]
-                          }] = some envPre' := by
-                          simp only [evalNodes, evalNode, lookupAll, List.map_cons, List.map_nil,
-                            hb1DConst, shapesMatch, hb1DSh, beq_self_eq_true, Bool.and_self, ↓reduceIte,
-                            bindOutputs, envPre']
-                        have hxNe : (xId == g.nextValueId) = false :=
-                          beq_eq_false_iff_ne.mpr (Nat.ne_of_lt (nextValueId_gt_allDefinedIds g hxDef))
-                        have hwNe : (wId == g.nextValueId) = false :=
-                          beq_eq_false_iff_ne.mpr (Nat.ne_of_lt (nextValueId_gt_allDefinedIds g hwDef))
-                        have hNewEv : evalNode sem envPre' { g.nodes[idx] with
-                            name := convNd.name
-                            op := .conv kh kw sh sw pads groups true .none
-                            inputs := #[xId, wId, g.nextValueId] } =
-                            some (bindOutputs envPre' [(addOutId, convOutTy)] [ty]) := by
-                          unfold evalNode
-                          dsimp only
-                          rw [hOut]
-                          simp only [lookupAll, envPre', Env.set, hxNe, hwNe, beq_self_eq_true,
-                            Bool.false_eq_true, ↓reduceIte, hEnvX, hEnvW, List.map_cons, List.map_nil, hFusedConv, hsmI]
-                        refine ⟨envPre', bindOutputs envPre' [(addOutId, convOutTy)] [ty], hPreEv, hNewEv, ?_⟩
-                        intro v hv
-                        have hvNe : (v == g.nextValueId) = false :=
-                          beq_eq_false_iff_ne.mpr (Nat.ne_of_lt (nextValueId_gt_allDefinedIds g hv))
-                        exact bindOutputs_agree envIdx envPre' [(addOutId, convOutTy)] [ty] v
-                          (by simp [envPre', Env.set, hvNe])
-                      · cases hevI
-                    | [], hevI | _ :: _ :: _, hevI => simp [shapesMatch] at hevI
+              exact ⟨⟨j1, j2, hj1Lt, hj2Lt, hj1Sz, hj2Sz, kh, kw, sh, sw, pads, groups, xId, wId, bPay, bTy,
+                hgetJ1'.symm ▸ hJ1Op, hgetJ1'.symm ▸ hJ1In, hgetJ1'.symm ▸ hMid1 ▸ hJ1Out0,
+                hgetJ2'.symm ▸ hJ2Op, hgetJ2'.symm ▸ hJ2In, hgetJ2'.symm ▸ hMid2 ▸ hJ2Out0,
+                hcond.1.2, hcond.2, by simp [hShape, hgetJ1']⟩⟩)
           · cases h
         · cases h
   · cases h
+
+private theorem convAddBiasCheckSide_wf {g : SSAGraph CoreOp} (hwf : WellFormed g)
+    {idx : Nat} (hidx : idx < g.nodes.size)
+    {convOutId biasId : ValueId} {addOutTy : TensorType} {g' : SSAGraph CoreOp}
+    (h : convAddBiasCheckSide g idx addOutTy convOutId biasId = some g') :
+    WellFormed g' := by
+  obtain ⟨⟨j1, j2, hj1Lt, hj2Lt, hj1Sz, hj2Sz, kh, kw, sh, sw, pads, groups, xId, wId, bPay, bTy,
+    _, hJ1In, _, _, _, hJ2Out, hShOk, _, rfl⟩⟩ := convAddBiasCheckSide_elim h
+  have hxDef : xId ∈ g.allDefinedIdsBefore idx := defBeforeUse_of_lt hwf hj1Lt hj1Sz (by rw [hJ1In]; simp)
+  have hwDef : wId ∈ g.allDefinedIdsBefore idx := defBeforeUse_of_lt hwf hj1Lt hj1Sz (by rw [hJ1In]; simp)
+  split
+  · have hbDef : biasId ∈ g.allDefinedIdsBefore idx :=
+      List.mem_append_right _ (List.mem_flatMap.mpr ⟨g.nodes[j2]'hj2Sz, by
+        have : (g.nodes.toList.take idx)[j2]'(by simp; omega) = g.nodes[j2]'hj2Sz := by simp [List.getElem_take]
+        rw [← this]; exact List.getElem_mem _, by unfold IRNode.outputIds; rw [hJ2Out]; exact List.mem_cons_self ..⟩)
+    apply rewriteNodeInPlace_preservesWF hwf hidx (.conv kh kw sh sw pads groups true .none) #[xId, wId, biasId]
+      (some (g.nodes[j1]'hj1Sz).name)
+    intro v hv; simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
+    rcases hv with rfl | rfl | rfl <;> assumption
+  · unfold insertBeforeAndRewriteNode; rw [Array.getElem?_eq_getElem hidx]
+    exact insertBeforeAndRewrite_preservesWF hwf hidx _ _ rfl
+      (by intro p hp; simp at hp; subst hp; rfl)
+      (by simp [IRNode.outputIds])
+      (by intro v hv; simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, IRNode.outputIds,
+            List.map_cons, List.map_nil, List.mem_singleton] at hv; subst hv
+          exact not_mem_allDefinedIds_of_ge_nextValueId g (Nat.le_refl _))
+      (by intro p hp o ho d hd
+          simp only [List.mem_singleton] at hp; subst hp
+          simp only [List.mem_singleton] at ho; subst ho
+          simp only [List.mem_singleton] at hd; subst hd
+          exact isChannelBiasShapeCore_cout_pos hShOk)
+      (by intro v hv; simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
+          rcases hv with rfl | rfl | rfl
+          · exact List.mem_append_left _ hxDef
+          · exact List.mem_append_left _ hwDef
+          · exact List.mem_append_right _ (by simp [IRNode.outputIds]))
+
+private theorem convAddBiasCheckSide_sem {α : Type} (sem : OpSemantics CoreOp α)
+    (hlaw : ConvAddBiasFusionLaw sem)
+    {g : SSAGraph CoreOp} (hwf : WellFormed g)
+    {idx : Nat} (hidx : idx < g.nodes.size)
+    {convOutId biasId addOutId : ValueId} {addOutTy : TensorType} {g' : SSAGraph CoreOp}
+    (hOp : g.nodes[idx].op = .elemBinary .add)
+    (hIn : g.nodes[idx].inputs.toList = [convOutId, biasId] ∨ g.nodes[idx].inputs.toList = [biasId, convOutId])
+    (hOut : g.nodes[idx].outputs.toList = [(addOutId, addOutTy)])
+    (h : convAddBiasCheckSide g idx addOutTy convOutId biasId = some g') :
+    SemRefines sem g g' := by
+  obtain ⟨⟨j1, j2, hj1Lt, hj2Lt, hj1Sz, hj2Sz, kh, kw, sh, sw, pads, groups, xId, wId, bPay, bTy,
+    hJ1Op, hJ1In, hJ1Out, hJ2Op, hJ2In, hJ2Out, hShOk, hF64, rfl⟩⟩ := convAddBiasCheckSide_elim h
+  have hStepData : ∀ {env envIdx envAfter : Env α},
+      evalNodes sem env (g.nodes.toList.take idx) = some envIdx →
+      evalNode sem envIdx g.nodes[idx] = some envAfter →
+      ∃ tx tw tb y,
+        envIdx xId = some tx ∧ envIdx wId = some tw ∧ envIdx biasId = some tb ∧
+        shapesMatch [(addOutId, addOutTy)] [y] = true ∧
+        envAfter = bindOutputs envIdx [(addOutId, addOutTy)] [y] ∧
+        (if bTy.shape == #[addOutTy.shape[1]!] then
+          sem.evalOp (.conv kh kw sh sw pads groups true .none) [tx, tw, tb] [addOutTy] = some [y]
+        else
+          ∃ b1D : TensorVal α,
+            b1D.shape = [addOutTy.shape[1]!] ∧
+            sem.evalOp (.const bPay) [] [{ shape := #[addOutTy.shape[1]!], dtype := bTy.dtype }] = some [b1D] ∧
+            sem.evalOp (.conv kh kw sh sw pads groups true .none) [tx, tw, b1D] [addOutTy] = some [y]) := by
+    intro env envIdx envAfter hevPre hevI
+    obtain ⟨cIns, tc, hlu1, hEnvC, hop1⟩ := evalNodes_take_node_at_j sem hwf hj1Lt hidx hJ1Out hevPre
+    obtain ⟨tb, hEnvB, hop2⟩ := evalNodes_take_const_at_j sem hwf hj2Lt hidx hJ2In hJ2Out hevPre
+    rw [hJ1In] at hlu1; rw [hJ1Op] at hop1; rw [hJ2Op] at hop2
+    obtain ⟨tx, tw, hEnvX, hEnvW, rfl⟩ := lookupAll_two_elim hlu1
+    obtain ⟨addIns, y, hluI, hopI, hsmI, hAfterEq⟩ := evalNode_singleOut_elim hOut hevI
+    rw [hOp] at hopI
+    have haddOp : sem.evalOp (.elemBinary .add) [tc, tb] [addOutTy] = some [y] ∨
+        sem.evalOp (.elemBinary .add) [tb, tc] [addOutTy] = some [y] := by
+      rcases hIn with hIn1 | hIn2
+      · rw [hIn1] at hluI; simp only [lookupAll, hEnvC, hEnvB, Option.some.injEq] at hluI; subst hluI; exact Or.inl hopI
+      · rw [hIn2] at hluI; simp only [lookupAll, hEnvC, hEnvB, Option.some.injEq] at hluI; subst hluI; exact Or.inr hopI
+    exact ⟨tx, tw, tb, y, hEnvX, hEnvW, hEnvB, hsmI, hAfterEq,
+      hlaw kh kw sh sw pads groups bPay bTy addOutTy tx tw tb tc y hShOk hF64 hop2 hop1 haddOp⟩
+  split
+  · rename_i hShape1D
+    apply rewriteNodeInPlace_preservesSem sem hidx
+      (.conv kh kw sh sw pads groups true .none) #[xId, wId, biasId] (some (g.nodes[j1]'hj1Sz).name)
+    intro env envIdx envAfter _ hevPre hevI
+    obtain ⟨tx, tw, tb, y, hEnvX, hEnvW, hEnvB, hsmI, hAfterEq, hlawApp⟩ := hStepData hevPre hevI
+    simp only [hShape1D, ↓reduceIte] at hlawApp
+    rw [hAfterEq]
+    exact evalNode_singleOut_intro (by simpa using hOut)
+      (by simp [lookupAll, hEnvX, hEnvW, hEnvB]) hlawApp hsmI
+  · rename_i hShapeNot1D
+    unfold insertBeforeAndRewriteNode; rw [Array.getElem?_eq_getElem hidx]
+    apply insertBeforeAndRewrite_preservesSem sem hwf hidx
+    intro env envIdx envAfter _ hevPre hevI
+    obtain ⟨tx, tw, tb, y, hEnvX, hEnvW, _, hsmI, hAfterEq, hlawApp⟩ := hStepData hevPre hevI
+    simp only [hShapeNot1D, Bool.false_eq_true, ↓reduceIte] at hlawApp
+    obtain ⟨b1D, hb1DSh, hb1DConst, hFusedConv⟩ := hlawApp
+    have hxNe : (xId == g.nextValueId) = false := beq_eq_false_iff_ne.mpr (Nat.ne_of_lt
+      (nextValueId_gt_allDefinedIds g (allDefinedIdsBefore_sub_all (hwf.defBeforeUse j1 hj1Sz xId (by rw [hJ1In]; simp)))))
+    have hwNe : (wId == g.nextValueId) = false := beq_eq_false_iff_ne.mpr (Nat.ne_of_lt
+      (nextValueId_gt_allDefinedIds g (allDefinedIdsBefore_sub_all (hwf.defBeforeUse j1 hj1Sz wId (by rw [hJ1In]; simp)))))
+    let envPre' := Env.set envIdx g.nextValueId b1D
+    refine ⟨envPre', bindOutputs envPre' [(addOutId, addOutTy)] [y], ?_, ?_, ?_⟩
+    · simp only [evalNodes, evalNode, lookupAll, List.map_cons, List.map_nil,
+        hb1DConst, shapesMatch, hb1DSh, beq_self_eq_true, Bool.and_self, ↓reduceIte, bindOutputs, envPre']
+    · exact evalNode_singleOut_intro (by simpa using hOut)
+        (by simp [lookupAll, envPre', Env.set, hxNe, hwNe, hEnvX, hEnvW]) hFusedConv hsmI
+    · intro v hv
+      rw [hAfterEq]
+      exact bindOutputs_agree envIdx envPre' [(addOutId, addOutTy)] [y] v
+        (by simp [envPre', Env.set, beq_eq_false_iff_ne.mpr (Nat.ne_of_lt (nextValueId_gt_allDefinedIds g hv))])
 
 theorem ruleFuseConvAddBias_preservesWF : ruleFuseConvAddBias.PreservesWF := by
   intro g g' hwf happ
@@ -3756,12 +3067,10 @@ private theorem matmulCheckTransposeSide_elim {g : SSAGraph CoreOp} {idx : Nat}
       | cons origId' restIn =>
         cases restIn with
         | nil =>
-          rw [hJOp, hJIn, hJOut0] at h
-          dsimp only at h
+          rw [hJOp, hJIn, hJOut0] at h; dsimp only at h
           split at h
           · rename_i hValid
-            simp only [Pure.pure, Except.pure, Except.ok.injEq, Option.some.injEq] at h
-            subst h
+            simp only [Pure.pure, Except.pure, Except.ok.injEq, Option.some.injEq] at h; subst h
             exact ⟨hAlreadyFalse, j, hjLt, hjSz, perm, midTy,
               hgetJ'.symm ▸ hJOp, hgetJ'.symm ▸ hJIn, hgetJ'.symm ▸ hJOut0, hValid⟩
           · cases h4 : (aTy.shape.size == 4 && bTy.shape.size == 4 &&
@@ -3778,8 +3087,26 @@ private theorem matmulCheckTransposeSide_elim {g : SSAGraph CoreOp} {idx : Nat}
       | nil => rw [hJOp, hJIn, hJOut0] at h; simp [Pure.pure, Except.pure] at h
     | _ => rw [hJOp] at h; simp [Pure.pure, Except.pure] at h
 
-private theorem fuseMatmulTransposeStep_wf {g g' : SSAGraph CoreOp} (hwf : WellFormed g)
-    (h : fuseMatmulTransposeStep g = .ok (some g')) : WellFormed g' := by
+private theorem fuseMatmulTransposeStep_elim {g g' : SSAGraph CoreOp} (hwf : WellFormed g)
+    (h : fuseMatmulTransposeStep g = .ok (some g')) :
+    ∃ (idx : Nat) (hidx : idx < g.nodes.size) (trA trB : Bool) (scaleBits : UInt16)
+      (aId bId outId : ValueId) (outTy aTy bTy : TensorType),
+      (g.nodes[idx]'hidx).op = .matmul trA trB scaleBits ∧
+      (g.nodes[idx]'hidx).inputs.toList = [aId, bId] ∧
+      (g.nodes[idx]'hidx).outputs.toList = [(outId, outTy)] ∧
+      g.valueType? aId = some aTy ∧ g.valueType? bId = some bTy ∧
+      ((trA = false ∧ ∃ (j : Nat) (_ : j < idx) (hjSz : j < g.nodes.size) (perm : Array Nat) (newA : ValueId),
+          (g.nodes[j]'hjSz).op = .transpose perm ∧
+          (g.nodes[j]'hjSz).inputs.toList = [newA] ∧
+          (g.nodes[j]'hjSz).outputs.toList = [(aId, aTy)] ∧
+          isValidMatmulTrPerm aTy.shape bTy.shape perm false trB = true ∧
+          g' = dce (rewriteNodeInPlace g idx (.matmul true trB scaleBits) #[newA, bId])) ∨
+       (trB = false ∧ ∃ (j : Nat) (_ : j < idx) (hjSz : j < g.nodes.size) (perm : Array Nat) (newB : ValueId),
+          (g.nodes[j]'hjSz).op = .transpose perm ∧
+          (g.nodes[j]'hjSz).inputs.toList = [newB] ∧
+          (g.nodes[j]'hjSz).outputs.toList = [(bId, bTy)] ∧
+          isValidMatmulTrPerm aTy.shape bTy.shape perm trA false = true ∧
+          g' = dce (rewriteNodeInPlace g idx (.matmul trA true scaleBits) #[aId, newB]))) := by
   unfold fuseMatmulTransposeStep at h
   obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatchExcept_some h
   have hidx' : idx < g.nodes.size := by simpa using hidx
@@ -3789,110 +3116,19 @@ private theorem fuseMatmulTransposeStep_wf {g g' : SSAGraph CoreOp} (hwf : WellF
   · rename_i trA trB scaleBits aId bId outId outTy hIOp hIIn hIOut
     split at hmatch
     · rename_i aTy bTy haTy hbTy
-      obtain ⟨optA, hchkA, hrestA⟩ := except_bind_ok_f hmatch
-      cases optA with
-      | some newA =>
-        cases hrestA
-        obtain ⟨_, j, hjLt, hjSz, _, _, _, hJIn, _, _⟩ := matmulCheckTransposeSide_elim hchkA
-        apply wellFormed_dce
-        apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul true trB scaleBits) #[newA, bId]
-        intro v hv
-        simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-        rcases hv with rfl | rfl
-        · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt)
-            (hwf.defBeforeUse j hjSz v (by rw [hJIn]; exact List.mem_cons_self ..))
-        · exact hwf.defBeforeUse idx hidx' v (by rw [hIIn]; simp)
-      | none =>
-        obtain ⟨optB, hchkB, hrestB⟩ := except_bind_ok_f hrestA
-        cases optB with
-        | none => cases hrestB
-        | some newB =>
-          cases hrestB
-          obtain ⟨_, j, hjLt, hjSz, _, _, _, hJIn, _, _⟩ := matmulCheckTransposeSide_elim hchkB
-          apply wellFormed_dce
-          apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul trA true scaleBits) #[aId, newB]
-          intro v hv
-          simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-          rcases hv with rfl | rfl
-          · exact hwf.defBeforeUse idx hidx' v (by rw [hIIn]; simp)
-          · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt)
-              (hwf.defBeforeUse j hjSz v (by rw [hJIn]; exact List.mem_cons_self ..))
-    · cases hmatch
-  · cases hmatch
-
-private theorem fuseMatmulTransposeStep_sem {α : Type} (sem : OpSemantics CoreOp α)
-    (hlaw : MatmulTransposeFusionLaw sem)
-    {g g' : SSAGraph CoreOp} (hwf : WellFormed g)
-    (h : fuseMatmulTransposeStep g = .ok (some g')) : SemRefines sem g g' := by
-  unfold fuseMatmulTransposeStep at h
-  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatchExcept_some h
-  have hidx' : idx < g.nodes.size := by simpa using hidx
-  simp only [Nat.zero_add] at hmatch
-  rw [show g.nodes.toList[idx] = g.nodes[idx] from rfl] at hmatch
-  split at hmatch
-  · rename_i trA trB scaleBits aId bId outId outTy hIOp hIIn hIOut
-    split at hmatch
-    · rename_i aTy bTy haTy hbTy
-      obtain ⟨optA, hchkA, hrestA⟩ := except_bind_ok_f hmatch
+      obtain ⟨optA, hchkA, hrestA⟩ := except_bind_ok hmatch
       cases optA with
       | some newA =>
         cases hrestA
         obtain ⟨hTrAF, j, hjLt, hjSz, perm, trOutTy, hJOp, hJIn, hJOut, hValid⟩ :=
           matmulCheckTransposeSide_elim hchkA
         subst hTrAF
-        have hTrTyEq : trOutTy = aTy := valueType_eq_of_soleProducer hwf hjSz hJOut haTy
-        subst hTrTyEq
-        have hwfR : WellFormed (rewriteNodeInPlace g idx (.matmul true trB scaleBits) #[newA, bId]) := by
-          apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul true trB scaleBits) #[newA, bId]
-          intro v hv
-          simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-          rcases hv with rfl | rfl
-          · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt)
-              (hwf.defBeforeUse j hjSz v (by rw [hJIn]; exact List.mem_cons_self ..))
-          · exact hwf.defBeforeUse idx hidx' v (by rw [hIIn]; simp)
-        have hsemR : SemRefines sem g (rewriteNodeInPlace g idx (.matmul true trB scaleBits) #[newA, bId]) := by
-          apply rewriteNodeInPlace_preservesSem sem hidx' (.matmul true trB scaleBits) #[newA, bId]
-          intro env envIdx envAfter hInMatch hevPre hevI
-          obtain ⟨trIns, aT, hluJ, hEnvA, hopJ⟩ :=
-            evalNodes_take_node_at_j sem hwf hjLt hidx' hJOut hevPre
-          rw [hJIn] at hluJ; rw [hJOp] at hopJ
-          cases hEnvOrig : envIdx newA with
-          | none => simp [lookupAll, hEnvOrig] at hluJ
-          | some origA =>
-            simp only [lookupAll, hEnvOrig, Option.some.injEq] at hluJ; subst hluJ
-            unfold evalNode at hevI ⊢
-            rw [hIOp, hIIn, hIOut] at hevI
-            rw [hIOut]
-            simp only [lookupAll, hEnvA, List.map_cons, List.map_nil] at hevI
-            cases hEnvB : envIdx bId with
-            | none => simp [hEnvB] at hevI
-            | some bVal =>
-              simp only [hEnvB] at hevI
-              cases hopI : sem.evalOp (.matmul false trB scaleBits) [aT, bVal] [outTy] with
-              | none => simp [hopI] at hevI
-              | some outI =>
-                simp only [hopI] at hevI
-                match outI, hevI with
-                | [y], hevI =>
-                  split at hevI
-                  · rename_i hsmI; simp only [Option.some.injEq] at hevI; subst hevI
-                    have haDef : aId ∈ g.allDefinedIdsBefore idx :=
-                      hwf.defBeforeUse idx hidx' aId (by rw [hIIn]; simp)
-                    have hbDef : bId ∈ g.allDefinedIdsBefore idx :=
-                      hwf.defBeforeUse idx hidx' bId (by rw [hIIn]; simp)
-                    have haTSh : aT.shape = trOutTy.shape.toList :=
-                      evalNodes_take_typed sem hwf (Nat.le_of_lt hidx') hInMatch hevPre haDef haTy hEnvA
-                    have hbValSh : bVal.shape = bTy.shape.toList :=
-                      evalNodes_take_typed sem hwf (Nat.le_of_lt hidx') hInMatch hevPre hbDef hbTy hEnvB
-                    have hfused := hlaw.1 trB scaleBits perm trOutTy bTy outTy origA aT bVal y
-                      haTSh hbValSh hValid hopJ hopI
-                    simp only [lookupAll, hEnvOrig, hEnvB, List.map_cons, List.map_nil, hfused, hsmI, ↓reduceIte]
-                  · cases hevI
-                | [], hevI | _ :: _ :: _, hevI => simp [shapesMatch] at hevI
-        intro env outs hout
-        exact evalGraph_dce sem _ hwfR env outs (hsemR env outs hout)
+        have hTyEq : trOutTy = aTy := valueType_eq_of_soleProducer hwf hjSz hJOut haTy
+        subst hTyEq
+        exact ⟨idx, hidx', false, trB, scaleBits, aId, bId, outId, outTy, trOutTy, bTy,
+          hIOp, hIIn, hIOut, haTy, hbTy, Or.inl ⟨rfl, j, hjLt, hjSz, perm, newA, hJOp, hJIn, hJOut, hValid, rfl⟩⟩
       | none =>
-        obtain ⟨optB, hchkB, hrestB⟩ := except_bind_ok_f hrestA
+        obtain ⟨optB, hchkB, hrestB⟩ := except_bind_ok hrestA
         cases optB with
         | none => cases hrestB
         | some newB =>
@@ -3900,59 +3136,84 @@ private theorem fuseMatmulTransposeStep_sem {α : Type} (sem : OpSemantics CoreO
           obtain ⟨hTrBF, j, hjLt, hjSz, perm, trOutTy, hJOp, hJIn, hJOut, hValid⟩ :=
             matmulCheckTransposeSide_elim hchkB
           subst hTrBF
-          have hTrTyEq : trOutTy = bTy := valueType_eq_of_soleProducer hwf hjSz hJOut hbTy
-          subst hTrTyEq
-          have hwfR : WellFormed (rewriteNodeInPlace g idx (.matmul trA true scaleBits) #[aId, newB]) := by
-            apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul trA true scaleBits) #[aId, newB]
-            intro v hv
-            simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-            rcases hv with rfl | rfl
-            · exact hwf.defBeforeUse idx hidx' v (by rw [hIIn]; simp)
-            · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt)
-                (hwf.defBeforeUse j hjSz v (by rw [hJIn]; exact List.mem_cons_self ..))
-          have hsemR : SemRefines sem g (rewriteNodeInPlace g idx (.matmul trA true scaleBits) #[aId, newB]) := by
-            apply rewriteNodeInPlace_preservesSem sem hidx' (.matmul trA true scaleBits) #[aId, newB]
-            intro env envIdx envAfter hInMatch hevPre hevI
-            obtain ⟨trIns, bT, hluJ, hEnvB, hopJ⟩ :=
-              evalNodes_take_node_at_j sem hwf hjLt hidx' hJOut hevPre
-            rw [hJIn] at hluJ; rw [hJOp] at hopJ
-            cases hEnvOrig : envIdx newB with
-            | none => simp [lookupAll, hEnvOrig] at hluJ
-            | some origB =>
-              simp only [lookupAll, hEnvOrig, Option.some.injEq] at hluJ; subst hluJ
-              unfold evalNode at hevI ⊢
-              rw [hIOp, hIIn, hIOut] at hevI
-              rw [hIOut]
-              simp only [lookupAll, hEnvB, List.map_cons, List.map_nil] at hevI
-              cases hEnvA : envIdx aId with
-              | none => simp [hEnvA] at hevI
-              | some aVal =>
-                simp only [hEnvA] at hevI
-                cases hopI : sem.evalOp (.matmul trA false scaleBits) [aVal, bT] [outTy] with
-                | none => simp [hopI] at hevI
-                | some outI =>
-                  simp only [hopI] at hevI
-                  match outI, hevI with
-                  | [y], hevI =>
-                    split at hevI
-                    · rename_i hsmI; simp only [Option.some.injEq] at hevI; subst hevI
-                      have haDef : aId ∈ g.allDefinedIdsBefore idx :=
-                        hwf.defBeforeUse idx hidx' aId (by rw [hIIn]; simp)
-                      have hbDef : bId ∈ g.allDefinedIdsBefore idx :=
-                        hwf.defBeforeUse idx hidx' bId (by rw [hIIn]; simp)
-                      have haValSh : aVal.shape = aTy.shape.toList :=
-                        evalNodes_take_typed sem hwf (Nat.le_of_lt hidx') hInMatch hevPre haDef haTy hEnvA
-                      have hbTSh : bT.shape = trOutTy.shape.toList :=
-                        evalNodes_take_typed sem hwf (Nat.le_of_lt hidx') hInMatch hevPre hbDef hbTy hEnvB
-                      have hfused := hlaw.2 trA scaleBits perm aTy trOutTy outTy aVal origB bT y
-                        haValSh hbTSh hValid hopJ hopI
-                      simp only [lookupAll, hEnvA, hEnvOrig, List.map_cons, List.map_nil, hfused, hsmI, ↓reduceIte]
-                    · cases hevI
-                  | [], hevI | _ :: _ :: _, hevI => simp [shapesMatch] at hevI
-          intro env outs hout
-          exact evalGraph_dce sem _ hwfR env outs (hsemR env outs hout)
+          have hTyEq : trOutTy = bTy := valueType_eq_of_soleProducer hwf hjSz hJOut hbTy
+          subst hTyEq
+          exact ⟨idx, hidx', trA, false, scaleBits, aId, bId, outId, outTy, aTy, trOutTy,
+            hIOp, hIIn, hIOut, haTy, hbTy, Or.inr ⟨rfl, j, hjLt, hjSz, perm, newB, hJOp, hJIn, hJOut, hValid, rfl⟩⟩
     · cases hmatch
   · cases hmatch
+
+private theorem matmulTranspose_rewrite_wf {g : SSAGraph CoreOp} (hwf : WellFormed g)
+    {idx j : Nat} (hidx : idx < g.nodes.size) (hjLt : j < idx) (hjSz : j < g.nodes.size)
+    (newOp : CoreOp) (in1 in2 : ValueId)
+    (h1 : in1 ∈ (g.nodes[idx]'hidx).inputs.toList ∨ in1 ∈ (g.nodes[j]'hjSz).inputs.toList)
+    (h2 : in2 ∈ (g.nodes[idx]'hidx).inputs.toList ∨ in2 ∈ (g.nodes[j]'hjSz).inputs.toList) :
+    WellFormed (rewriteNodeInPlace g idx newOp #[in1, in2]) := by
+  apply rewriteNodeInPlace_preservesWF hwf hidx newOp #[in1, in2]
+  intro v hv; simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
+  have hdef : ∀ u, u ∈ (g.nodes[idx]'hidx).inputs.toList ∨ u ∈ (g.nodes[j]'hjSz).inputs.toList →
+      u ∈ g.allDefinedIdsBefore idx := fun u hu => hu.elim (hwf.defBeforeUse idx hidx u) (defBeforeUse_of_lt hwf hjLt hjSz)
+  rcases hv with rfl | rfl
+  · exact hdef _ h1
+  · exact hdef _ h2
+
+private theorem fuseMatmulTransposeStep_wf {g g' : SSAGraph CoreOp} (hwf : WellFormed g)
+    (h : fuseMatmulTransposeStep g = .ok (some g')) : WellFormed g' := by
+  obtain ⟨idx, hidx, trA, trB, scaleBits, aId, bId, outId, outTy, aTy, bTy,
+    _, hIIn, _, _, _, hSide⟩ := fuseMatmulTransposeStep_elim hwf h
+  rcases hSide with ⟨rfl, j, hjLt, hjSz, _, newA, _, hJIn, _, _, rfl⟩ |
+                    ⟨rfl, j, hjLt, hjSz, _, newB, _, hJIn, _, _, rfl⟩
+  · exact wellFormed_dce _ (matmulTranspose_rewrite_wf hwf hidx hjLt hjSz (.matmul true trB scaleBits) newA bId
+      (Or.inr (by rw [hJIn]; simp)) (Or.inl (by rw [hIIn]; simp)))
+  · exact wellFormed_dce _ (matmulTranspose_rewrite_wf hwf hidx hjLt hjSz (.matmul trA true scaleBits) aId newB
+      (Or.inl (by rw [hIIn]; simp)) (Or.inr (by rw [hJIn]; simp)))
+
+private theorem fuseMatmulTransposeStep_sem {α : Type} (sem : OpSemantics CoreOp α)
+    (hlaw : MatmulTransposeFusionLaw sem)
+    {g g' : SSAGraph CoreOp} (hwf : WellFormed g)
+    (h : fuseMatmulTransposeStep g = .ok (some g')) : SemRefines sem g g' := by
+  obtain ⟨idx, hidx, trA, trB, scaleBits, aId, bId, outId, outTy, aTy, bTy,
+    hIOp, hIIn, hIOut, haTy, hbTy, hSide⟩ := fuseMatmulTransposeStep_elim hwf h
+  have haDef : aId ∈ g.allDefinedIdsBefore idx := hwf.defBeforeUse idx hidx aId (by rw [hIIn]; simp)
+  have hbDef : bId ∈ g.allDefinedIdsBefore idx := hwf.defBeforeUse idx hidx bId (by rw [hIIn]; simp)
+  rcases hSide with ⟨rfl, j, hjLt, hjSz, perm, newA, hJOp, hJIn, hJOut, hValid, rfl⟩ |
+                    ⟨rfl, j, hjLt, hjSz, perm, newB, hJOp, hJIn, hJOut, hValid, rfl⟩
+  · have hwfR := matmulTranspose_rewrite_wf hwf hidx hjLt hjSz (.matmul true trB scaleBits) newA bId
+      (Or.inr (by rw [hJIn]; simp)) (Or.inl (by rw [hIIn]; simp))
+    have hsemR : SemRefines sem g (rewriteNodeInPlace g idx (.matmul true trB scaleBits) #[newA, bId]) := by
+      apply rewriteNodeInPlace_preservesSem sem hidx (.matmul true trB scaleBits) #[newA, bId]
+      intro env envIdx envAfter hInMatch hevPre hevI
+      obtain ⟨trIns, aT, hluJ, hEnvA, hopJ⟩ := evalNodes_take_node_at_j sem hwf hjLt hidx hJOut hevPre
+      rw [hJIn] at hluJ; rw [hJOp] at hopJ
+      obtain ⟨origA, hEnvOrig, rfl⟩ := lookupAll_one_elim hluJ
+      obtain ⟨mmIns, y, hluI, hopI, hsmI, rfl⟩ := evalNode_singleOut_elim hIOut hevI
+      rw [hIIn] at hluI; rw [hIOp] at hopI
+      obtain ⟨aT', bVal, hEnvA', hEnvB, rfl⟩ := lookupAll_two_elim hluI
+      rcases Option.some.inj (hEnvA.symm.trans hEnvA') with rfl
+      have hfused := hlaw.1 trB scaleBits perm aTy bTy outTy origA aT bVal y
+        (evalNodes_take_typed sem hwf (Nat.le_of_lt hidx) hInMatch hevPre haDef haTy hEnvA)
+        (evalNodes_take_typed sem hwf (Nat.le_of_lt hidx) hInMatch hevPre hbDef hbTy hEnvB)
+        hValid hopJ hopI
+      exact evalNode_singleOut_intro (by simpa using hIOut) (by simp [lookupAll, hEnvOrig, hEnvB]) hfused hsmI
+    exact fun env outs hout => evalGraph_dce sem _ hwfR env outs (hsemR env outs hout)
+  · have hwfR := matmulTranspose_rewrite_wf hwf hidx hjLt hjSz (.matmul trA true scaleBits) aId newB
+      (Or.inl (by rw [hIIn]; simp)) (Or.inr (by rw [hJIn]; simp))
+    have hsemR : SemRefines sem g (rewriteNodeInPlace g idx (.matmul trA true scaleBits) #[aId, newB]) := by
+      apply rewriteNodeInPlace_preservesSem sem hidx (.matmul trA true scaleBits) #[aId, newB]
+      intro env envIdx envAfter hInMatch hevPre hevI
+      obtain ⟨trIns, bT, hluJ, hEnvB, hopJ⟩ := evalNodes_take_node_at_j sem hwf hjLt hidx hJOut hevPre
+      rw [hJIn] at hluJ; rw [hJOp] at hopJ
+      obtain ⟨origB, hEnvOrig, rfl⟩ := lookupAll_one_elim hluJ
+      obtain ⟨mmIns, y, hluI, hopI, hsmI, rfl⟩ := evalNode_singleOut_elim hIOut hevI
+      rw [hIIn] at hluI; rw [hIOp] at hopI
+      obtain ⟨aVal, bT', hEnvA, hEnvB', rfl⟩ := lookupAll_two_elim hluI
+      rcases Option.some.inj (hEnvB.symm.trans hEnvB') with rfl
+      have hfused := hlaw.2 trA scaleBits perm aTy bTy outTy aVal origB bT y
+        (evalNodes_take_typed sem hwf (Nat.le_of_lt hidx) hInMatch hevPre haDef haTy hEnvA)
+        (evalNodes_take_typed sem hwf (Nat.le_of_lt hidx) hInMatch hevPre hbDef hbTy hEnvB)
+        hValid hopJ hopI
+      exact evalNode_singleOut_intro (by simpa using hIOut) (by simp [lookupAll, hEnvA, hEnvOrig]) hfused hsmI
+    exact fun env outs hout => evalGraph_dce sem _ hwfR env outs (hsemR env outs hout)
 
 private theorem fuseMatmulTransposeLoop_wf (fuel : Nat) (g g' : SSAGraph CoreOp) (acc cnt : Nat)
     (hwf : WellFormed g) (h : fuseMatmulTransposeLoop fuel g acc = .ok (g', cnt)) :
@@ -3961,7 +3222,7 @@ private theorem fuseMatmulTransposeLoop_wf (fuel : Nat) (g g' : SSAGraph CoreOp)
   | zero => cases h; exact hwf
   | succ f ih =>
     unfold fuseMatmulTransposeLoop at h
-    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok_f h
+    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok h
     cases opt with
     | none => cases hrest; exact hwf
     | some g1 => exact ih g1 (acc + 1) (fuseMatmulTransposeStep_wf hwf hstep) hrest
@@ -3972,74 +3233,224 @@ private theorem fuseMatmulTransposeLoop_sem {α : Type} (sem : OpSemantics CoreO
     (hwf : WellFormed g) (h : fuseMatmulTransposeLoop fuel g acc = .ok (g', cnt)) :
     SemRefines sem g g' := by
   induction fuel generalizing g acc with
-  | zero => cases h; intro env outs hout; exact hout
+  | zero => cases h; exact fun _ _ h => h
   | succ f ih =>
     unfold fuseMatmulTransposeLoop at h
-    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok_f h
+    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok h
     cases opt with
-    | none => cases hrest; intro env outs hout; exact hout
+    | none => cases hrest; exact fun _ _ h => h
     | some g1 =>
-      have hwf1 := fuseMatmulTransposeStep_wf hwf hstep
       have hsem1 := fuseMatmulTransposeStep_sem sem hlaw hwf hstep
-      have hsem2 := ih g1 (acc + 1) hwf1 hrest
-      intro env outs hout; exact hsem2 env outs (hsem1 env outs hout)
+      have hsem2 := ih g1 (acc + 1) (fuseMatmulTransposeStep_wf hwf hstep) hrest
+      exact fun env outs hout => hsem2 env outs (hsem1 env outs hout)
 
 theorem fuseMatmulTransposeLoop_sound : S_fuseMatmulTransposeLoop :=
   fun sem hlaw fuel g g' acc cnt hwf h => fuseMatmulTransposeLoop_sem sem hlaw fuel g g' acc cnt hwf h
 
-private theorem matmulScaleMulCheckSide_wf {g : SSAGraph CoreOp} (hwf : WellFormed g)
-    {idx : Nat} (hidx : idx < g.nodes.size)
-    {scName : String} {scOutTy : TensorType} {mmId cId : ValueId} {g' : SSAGraph CoreOp}
-    (h : matmulScaleMulCheckSide g idx scName scOutTy mmId cId = .ok (some g')) :
-    WellFormed g' := by
-  unfold matmulScaleMulCheckSide at h
+private theorem matmulScale_rewrite_wf {g : SSAGraph CoreOp} (hwf : WellFormed g)
+    {idx j : Nat} (hidx : idx < g.nodes.size) (hjLt : j < idx) (hjSz : j < g.nodes.size)
+    {trA trB : Bool} {newBits : UInt16} {aId bId : ValueId} {nm : String}
+    (hJIn : (g.nodes[j]'hjSz).inputs.toList = [aId, bId]) :
+    WellFormed (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some nm)) := by
+  apply rewriteNodeInPlace_preservesWF hwf hidx (.matmul trA trB newBits) #[aId, bId] (some nm)
+  intro v hv; simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
+  rcases hv with rfl | rfl <;> exact defBeforeUse_of_lt hwf hjLt hjSz (by rw [hJIn]; simp)
+
+private theorem matmulScale_unary_sem {α : Type} (sem : OpSemantics CoreOp α)
+    {g : SSAGraph CoreOp} (hwf : WellFormed g)
+    {idx j : Nat} (hidx : idx < g.nodes.size) (hjLt : j < idx) (hjSz : j < g.nodes.size)
+    {trA trB : Bool} {oldBits newBits : UInt16} {aId bId mmId outId : ValueId} {mmOutTy : TensorType}
+    {unOp : CoreOp}
+    (hIOp : (g.nodes[idx]'hidx).op = unOp)
+    (hIIn : (g.nodes[idx]'hidx).inputs.toList = [mmId])
+    (hIOut : (g.nodes[idx]'hidx).outputs.toList = [(outId, mmOutTy)])
+    (hJOp : (g.nodes[j]'hjSz).op = .matmul trA trB oldBits)
+    (hJIn : (g.nodes[j]'hjSz).inputs.toList = [aId, bId])
+    (hJOut : (g.nodes[j]'hjSz).outputs.toList = [(mmId, mmOutTy)])
+    (hFuse : ∀ ta tb tm y,
+      sem.evalOp (.matmul trA trB oldBits) [ta, tb] [mmOutTy] = some [tm] →
+      sem.evalOp unOp [tm] [mmOutTy] = some [y] →
+      sem.evalOp (.matmul trA trB newBits) [ta, tb] [mmOutTy] = some [y]) :
+    SemRefines sem g (dce (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some (g.nodes[j]'hjSz).name))) := by
+  have hwfR := matmulScale_rewrite_wf hwf hidx hjLt hjSz (trA := trA) (trB := trB) (newBits := newBits)
+    (nm := (g.nodes[j]'hjSz).name) hJIn
+  have hsemR : SemRefines sem g (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some (g.nodes[j]'hjSz).name)) := by
+    apply rewriteNodeInPlace_preservesSem sem hidx (.matmul trA trB newBits) #[aId, bId] (some (g.nodes[j]'hjSz).name)
+    intro env envIdx envAfter _ hevPre hevI
+    obtain ⟨mmIns, tm, hluJ, hEnvM, hopJ⟩ := evalNodes_take_node_at_j sem hwf hjLt hidx hJOut hevPre
+    rw [hJIn] at hluJ; rw [hJOp] at hopJ
+    obtain ⟨ta, tb, hEnvA, hEnvB, rfl⟩ := lookupAll_two_elim hluJ
+    obtain ⟨unIns, y, hluI, hopI, hsmI, rfl⟩ := evalNode_singleOut_elim hIOut hevI
+    rw [hIIn] at hluI; rw [hIOp] at hopI
+    simp only [lookupAll, hEnvM, Option.some.injEq] at hluI; subst hluI
+    exact evalNode_singleOut_intro (by simpa using hIOut)
+      (by simp [lookupAll, hEnvA, hEnvB]) (hFuse ta tb tm y hopJ hopI) hsmI
+  exact fun env outs hout => evalGraph_dce sem _ hwfR env outs (hsemR env outs hout)
+
+private theorem matmulScale_constBin_sem {α : Type} (sem : OpSemantics CoreOp α)
+    {g : SSAGraph CoreOp} (hwf : WellFormed g)
+    {idx j1 j2 : Nat} (hidx : idx < g.nodes.size)
+    (hj1Lt : j1 < idx) (hj1Sz : j1 < g.nodes.size) (hj2Lt : j2 < idx) (hj2Sz : j2 < g.nodes.size)
+    {trA trB rev : Bool} {oldBits newBits : UInt16} {aId bId mmId cId outId : ValueId}
+    {mmOutTy cTy : TensorType} {binOp : CoreOp} {cPay : ConstPayload}
+    (hIOp : (g.nodes[idx]'hidx).op = binOp)
+    (hIIn : (g.nodes[idx]'hidx).inputs.toList = if rev then [cId, mmId] else [mmId, cId])
+    (hIOut : (g.nodes[idx]'hidx).outputs.toList = [(outId, mmOutTy)])
+    (hJ1Op : (g.nodes[j1]'hj1Sz).op = .matmul trA trB oldBits)
+    (hJ1In : (g.nodes[j1]'hj1Sz).inputs.toList = [aId, bId])
+    (hJ1Out : (g.nodes[j1]'hj1Sz).outputs.toList = [(mmId, mmOutTy)])
+    (hJ2Op : (g.nodes[j2]'hj2Sz).op = .const cPay)
+    (hJ2In : (g.nodes[j2]'hj2Sz).inputs.toList = [])
+    (hJ2Out : (g.nodes[j2]'hj2Sz).outputs.toList = [(cId, cTy)])
+    (hFuse : ∀ ta tb tm tc y,
+      sem.evalOp (.const cPay) [] [cTy] = some [tc] →
+      sem.evalOp (.matmul trA trB oldBits) [ta, tb] [mmOutTy] = some [tm] →
+      sem.evalOp binOp (if rev then [tc, tm] else [tm, tc]) [mmOutTy] = some [y] →
+      sem.evalOp (.matmul trA trB newBits) [ta, tb] [mmOutTy] = some [y]) :
+    SemRefines sem g (dce (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some (g.nodes[j1]'hj1Sz).name))) := by
+  have hwfR := matmulScale_rewrite_wf hwf hidx hj1Lt hj1Sz (trA := trA) (trB := trB) (newBits := newBits)
+    (nm := (g.nodes[j1]'hj1Sz).name) hJ1In
+  have hsemR : SemRefines sem g (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some (g.nodes[j1]'hj1Sz).name)) := by
+    apply rewriteNodeInPlace_preservesSem sem hidx (.matmul trA trB newBits) #[aId, bId] (some (g.nodes[j1]'hj1Sz).name)
+    intro env envIdx envAfter _ hevPre hevI
+    obtain ⟨mmIns, tm, hlu1, hEnvM, hop1⟩ := evalNodes_take_node_at_j sem hwf hj1Lt hidx hJ1Out hevPre
+    obtain ⟨tc, hEnvC, hop2⟩ := evalNodes_take_const_at_j sem hwf hj2Lt hidx hJ2In hJ2Out hevPre
+    rw [hJ1In] at hlu1; rw [hJ1Op] at hop1; rw [hJ2Op] at hop2
+    obtain ⟨ta, tb, hEnvA, hEnvB, rfl⟩ := lookupAll_two_elim hlu1
+    obtain ⟨binIns, y, hluI, hopI, hsmI, rfl⟩ := evalNode_singleOut_elim hIOut hevI
+    rw [hIOp] at hopI; rw [hIIn] at hluI
+    have hbinOp : sem.evalOp binOp (if rev then [tc, tm] else [tm, tc]) [mmOutTy] = some [y] := by
+      cases rev <;> (simp only [Bool.false_eq_true, ↓reduceIte, lookupAll, hEnvM, hEnvC, Option.some.injEq] at hluI; subst hluI; exact hopI)
+    exact evalNode_singleOut_intro (by simpa using hIOut)
+      (by simp [lookupAll, hEnvA, hEnvB]) (hFuse ta tb tm tc y hop2 hop1 hbinOp) hsmI
+  exact fun env outs hout => evalGraph_dce sem _ hwfR env outs (hsemR env outs hout)
+
+private structure MatmulScaleUnaryData (g : SSAGraph CoreOp) (idx : Nat) (scName : String)
+    (scBits : UInt16) (mmId : ValueId) (scOutTy : TensorType) (isDiv : Bool) (g' : SSAGraph CoreOp) where
+  j : Nat
+  hjLt : j < idx
+  hjSz : j < g.nodes.size
+  trA : Bool
+  trB : Bool
+  oldBits : UInt16
+  newBits : UInt16
+  aId : ValueId
+  bId : ValueId
+  mmOutIdJ : ValueId
+  hfp : findSoleProducerBefore g.nodes.toList idx mmId = some (g.nodes[j]'hjSz)
+  hJOp : (g.nodes[j]'hjSz).op = .matmul trA trB oldBits
+  hJIn : (g.nodes[j]'hjSz).inputs.toList = [aId, bId]
+  hJOut0 : (g.nodes[j]'hjSz).outputs.toList = [(mmId, scOutTy)]
+  hJOut1 : (g.nodes[j]'hjSz).outputs.toList = [(mmOutIdJ, scOutTy)]
+  hSc : computeFoldedScale scName oldBits (f16ToFloat scBits) isDiv = .ok (some newBits)
+  hgEq : g' = dce (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some (g.nodes[j]'hjSz).name))
+
+private theorem matmulScale_unary_elim {g g' : SSAGraph CoreOp} {idx : Nat} {scName : String}
+    {scBits : UInt16} {mmId : ValueId} {scOutTy : TensorType} {isDiv : Bool}
+    (h : (if g.consumerCount mmId == 1 then
+            match findSoleProducerBefore g.nodes.toList idx mmId with
+            | some mmNd =>
+              match mmNd.op, mmNd.inputs.toList, mmNd.outputs.toList with
+              | .matmul trA trB oldBits, [aId, bId], [(_, mmOutTy)] =>
+                if mmOutTy == scOutTy then do
+                  match ← computeFoldedScale scName oldBits (f16ToFloat scBits) isDiv with
+                  | some newBits =>
+                    pure (some (dce (rewriteNodeInPlace g idx
+                      (.matmul trA trB newBits) #[aId, bId] (some mmNd.name))))
+                  | none => pure none
+                else pure none
+              | _, _, _ => pure none
+            | none => pure none
+          else pure none) = .ok (some g')) :
+    Nonempty (MatmulScaleUnaryData g idx scName scBits mmId scOutTy isDiv g') := by
   split at h
-  · cases hfp1 : findSoleProducerBefore g.nodes.toList idx mmId with
-    | none => simp [hfp1] at h; cases h
+  · cases hfp : findSoleProducerBefore g.nodes.toList idx mmId with
+    | none => simp [hfp] at h; cases h
     | some mmNd =>
-      cases hfp2 : findSoleProducerBefore g.nodes.toList idx cId with
-      | none => simp [hfp1, hfp2] at h; cases h
-      | some cNd =>
-        simp only [hfp1, hfp2] at h
-        obtain ⟨j1, hj1Lt, hj1Len, _, hgetJ1, _⟩ := findSoleProducerBefore_some hfp1
-        have hj1Sz : j1 < g.nodes.size := by simpa using hj1Len
-        have hgetJ1' : g.nodes[j1]'hj1Sz = mmNd := hgetJ1
+      simp only [hfp] at h
+      obtain ⟨j, hjLt, hjLen, midTy, hgetJ, hJOut0⟩ := findSoleProducerBefore_some hfp
+      have hjSz : j < g.nodes.size := by simpa using hjLen
+      have hgetJ' : g.nodes[j]'hjSz = mmNd := hgetJ
+      split at h
+      · rename_i trA trB oldBits aId bId mmOutIdJ mmOutTy hJOp hJIn hJOut1
         split at h
-        · rename_i trA trB oldBits aId bId _ _ _ _ _ _ hJ1In _ _ _ _
-          split at h
-          · split at h
-            · split at h
-              · obtain ⟨opt, _, hrest⟩ := except_bind_ok_f h
-                cases opt with
-                | none => cases hrest
-                | some newBits =>
-                  cases hrest
-                  apply wellFormed_dce
-                  apply rewriteNodeInPlace_preservesWF hwf hidx (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)
-                  intro v hv
-                  simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-                  rcases hv with rfl | rfl
-                  · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hj1Lt)
-                      (hwf.defBeforeUse j1 hj1Sz v (by rw [hgetJ1', hJ1In]; simp))
-                  · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hj1Lt)
-                      (hwf.defBeforeUse j1 hj1Sz v (by rw [hgetJ1', hJ1In]; simp))
-              · cases h
-            · cases h
-          · cases h
+        · rename_i hTyBeq
+          have hTyEq : mmOutTy = scOutTy := tensorType_eq_of_beq_f hTyBeq
+          have hMidEq : midTy = mmOutTy := by rw [hJOut0] at hJOut1; exact congrArg Prod.snd (List.cons.inj hJOut1).1
+          subst hTyEq
+          obtain ⟨opt, hSc, hrest⟩ := except_bind_ok h
+          cases opt with
+          | none => cases hrest
+          | some newBits =>
+            cases hrest
+            exact ⟨⟨j, hjLt, hjSz, trA, trB, oldBits, newBits, aId, bId, mmOutIdJ,
+              hgetJ'.symm ▸ hfp, hgetJ'.symm ▸ hJOp, hgetJ'.symm ▸ hJIn,
+              hgetJ'.symm ▸ hMidEq ▸ hJOut0, hgetJ'.symm ▸ hJOut1, hSc, by simp [hgetJ']⟩⟩
         · cases h
+      · cases h
   · cases h
 
-private theorem matmulScaleMulCheckSide_sem {α : Type} (sem : OpSemantics CoreOp α)
-    (hlaw : MatmulScaleFusionLaw sem)
-    {g : SSAGraph CoreOp} (hwf : WellFormed g) (hExact : GraphStepExactMatmulScale g)
-    {idx : Nat} (hidx : idx < g.nodes.size)
-    {mmId cId outId : ValueId} {scOutTy : TensorType} {g' : SSAGraph CoreOp}
-    (hOp : g.nodes[idx].op = .elemBinary .mul)
-    (hIn : g.nodes[idx].inputs.toList = [mmId, cId] ∨ g.nodes[idx].inputs.toList = [cId, mmId])
-    (hOut : g.nodes[idx].outputs.toList = [(outId, scOutTy)])
-    (h : matmulScaleMulCheckSide g idx g.nodes[idx].name scOutTy mmId cId = .ok (some g')) :
-    SemRefines sem g g' := by
-  unfold matmulScaleMulCheckSide at h
+private structure MatmulScaleConstBinData (g : SSAGraph CoreOp) (idx : Nat) (scName : String)
+    (scOutTy : TensorType) (mmId cId : ValueId) (isDiv : Bool) (g' : SSAGraph CoreOp) where
+  j1 : Nat
+  j2 : Nat
+  hj1Lt : j1 < idx
+  hj1Sz : j1 < g.nodes.size
+  hj2Lt : j2 < idx
+  hj2Sz : j2 < g.nodes.size
+  trA : Bool
+  trB : Bool
+  oldBits : UInt16
+  newBits : UInt16
+  aId : ValueId
+  bId : ValueId
+  mmOutIdJ : ValueId
+  cOutIdJ : ValueId
+  cTy : TensorType
+  cPay : ConstPayload
+  vs : Array Float
+  hfp1 : findSoleProducerBefore g.nodes.toList idx mmId = some (g.nodes[j1]'hj1Sz)
+  hfp2 : findSoleProducerBefore g.nodes.toList idx cId = some (g.nodes[j2]'hj2Sz)
+  hJ1Op : (g.nodes[j1]'hj1Sz).op = .matmul trA trB oldBits
+  hJ1In : (g.nodes[j1]'hj1Sz).inputs.toList = [aId, bId]
+  hJ1Out0 : (g.nodes[j1]'hj1Sz).outputs.toList = [(mmId, scOutTy)]
+  hJ1Out1 : (g.nodes[j1]'hj1Sz).outputs.toList = [(mmOutIdJ, scOutTy)]
+  hJ2Op : (g.nodes[j2]'hj2Sz).op = .const cPay
+  hJ2In : (g.nodes[j2]'hj2Sz).inputs.toList = []
+  hJ2Out0 : (g.nodes[j2]'hj2Sz).outputs.toList = [(cId, cTy)]
+  hJ2Out1 : (g.nodes[j2]'hj2Sz).outputs.toList = [(cOutIdJ, cTy)]
+  hNum1 : cTy.numElems = 1
+  hF64 : cPay.toFloat64? = some vs
+  hVs1 : vs.size = 1
+  hSc : computeFoldedScale scName oldBits vs[0]! isDiv = .ok (some newBits)
+  hgEq : g' = dce (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some (g.nodes[j1]'hj1Sz).name))
+
+private theorem matmulScale_constBin_elim {g g' : SSAGraph CoreOp} {idx : Nat} {scName : String}
+    {scOutTy : TensorType} {mmId cId : ValueId} {isDiv : Bool}
+    (h : (if g.consumerCount mmId == 1 then
+            match findSoleProducerBefore g.nodes.toList idx mmId,
+                  findSoleProducerBefore g.nodes.toList idx cId with
+            | some mmNd, some cNd =>
+              match mmNd.op, mmNd.inputs.toList, mmNd.outputs.toList,
+                    cNd.op, cNd.inputs.toList, cNd.outputs.toList with
+              | .matmul trA trB oldBits, [aId, bId], [(_, mmOutTy)],
+                .const cPay, [], [(_, cTy)] =>
+                if cTy.numElems == 1 then
+                  match cPay.toFloat64? with
+                  | some vs =>
+                    if mmOutTy == scOutTy && vs.size == 1 then do
+                      match ← computeFoldedScale scName oldBits vs[0]! isDiv with
+                      | some newBits =>
+                        pure (some (dce (rewriteNodeInPlace g idx
+                          (.matmul trA trB newBits) #[aId, bId] (some mmNd.name))))
+                      | none => pure none
+                    else pure none
+                  | none => pure none
+                else pure none
+              | _, _, _, _, _, _ => pure none
+            | _, _ => pure none
+          else pure none) = .ok (some g')) :
+    Nonempty (MatmulScaleConstBinData g idx scName scOutTy mmId cId isDiv g') := by
   split at h
   · cases hfp1 : findSoleProducerBefore g.nodes.toList idx mmId with
     | none => simp [hfp1] at h; cases h
@@ -4066,80 +3477,62 @@ private theorem matmulScaleMulCheckSide_sem {α : Type} (sem : OpSemantics CoreO
               · rename_i hcond
                 simp only [Bool.and_eq_true] at hcond
                 have hTyEq : mmOutTy = scOutTy := tensorType_eq_of_beq_f hcond.1
-                have hVs1 : vs.size = 1 := beq_iff_eq.mp hcond.2
-                have hNum1' : cTy.numElems = 1 := beq_iff_eq.mp hNum1
-                have hMid1Eq : midTy1 = mmOutTy := by
-                  rw [hJ1Out0] at hJ1Out1; exact congrArg Prod.snd (List.cons.inj hJ1Out1).1
-                have hMid2Eq : midTy2 = cTy := by
-                  rw [hJ2Out0] at hJ2Out1; exact congrArg Prod.snd (List.cons.inj hJ2Out1).1
+                have hMid1 : midTy1 = mmOutTy := by rw [hJ1Out0] at hJ1Out1; exact congrArg Prod.snd (List.cons.inj hJ1Out1).1
+                have hMid2 : midTy2 = cTy := by rw [hJ2Out0] at hJ2Out1; exact congrArg Prod.snd (List.cons.inj hJ2Out1).1
                 subst hTyEq
-                obtain ⟨opt, hSc, hrest⟩ := except_bind_ok_f h
+                obtain ⟨opt, hSc, hrest⟩ := except_bind_ok h
                 cases opt with
                 | none => cases hrest
                 | some newBits =>
                   cases hrest
-                  obtain ⟨qSc, hqSc, qOld, qNew, hqOld, hqNew, hqEq⟩ :=
-                    (hExact idx hidx).2.2.2 mmId cId outId mmOutTy mmNd cNd trA trB oldBits newBits
-                      aId bId mmOutIdJ cOutIdJ mmOutTy cTy cPay vs hOp hIn hOut hfp1 hfp2
-                      hJ1Op hJ1In hJ1Out1 hJ2Op hJ2In hJ2Out1 hF64 hVs1 hSc
-                  have hwfR : WellFormed (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)) := by
-                    apply rewriteNodeInPlace_preservesWF hwf hidx (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)
-                    intro v hv
-                    simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-                    rcases hv with rfl | rfl
-                    · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hj1Lt)
-                        (hwf.defBeforeUse j1 hj1Sz v (by rw [hgetJ1', hJ1In]; simp))
-                    · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hj1Lt)
-                        (hwf.defBeforeUse j1 hj1Sz v (by rw [hgetJ1', hJ1In]; simp))
-                  have hsemR : SemRefines sem g (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)) := by
-                    apply rewriteNodeInPlace_preservesSem sem hidx (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)
-                    intro env envIdx envAfter _ hevPre hevI
-                    obtain ⟨mmIns, tm, hlu1, hEnvM, hop1⟩ :=
-                      evalNodes_take_node_at_j sem hwf hj1Lt hidx (hgetJ1'.symm ▸ hJ1Out0) hevPre
-                    obtain ⟨cIns, tc, hlu2, hEnvC, hop2⟩ :=
-                      evalNodes_take_node_at_j sem hwf hj2Lt hidx (hgetJ2'.symm ▸ hJ2Out0) hevPre
-                    rw [hgetJ1', hJ1In] at hlu1; rw [hgetJ1', hJ1Op, hMid1Eq] at hop1
-                    rw [hgetJ2', hJ2In] at hlu2; rw [hgetJ2', hJ2Op, hMid2Eq] at hop2
-                    simp only [lookupAll, Option.some.injEq] at hlu2; subst hlu2
-                    cases hEnvA : envIdx aId with
-                    | none => simp [lookupAll, hEnvA] at hlu1
-                    | some ta =>
-                      cases hEnvB : envIdx bId with
-                      | none => simp [lookupAll, hEnvA, hEnvB] at hlu1
-                      | some tb =>
-                        simp only [lookupAll, hEnvA, hEnvB, Option.some.injEq] at hlu1; subst hlu1
-                        unfold evalNode at hevI ⊢
-                        rw [hOp, hOut] at hevI; rw [hOut]
-                        simp only [List.map_cons, List.map_nil] at hevI ⊢
-                        have hmulIn : ∃ mulIns, lookupAll envIdx g.nodes[idx].inputs.toList = some mulIns ∧
-                            (mulIns = [tm, tc] ∨ mulIns = [tc, tm]) := by
-                          rcases hIn with hIn1 | hIn2
-                          · exact ⟨[tm, tc], by simp [hIn1, lookupAll, hEnvM, hEnvC], Or.inl rfl⟩
-                          · exact ⟨[tc, tm], by simp [hIn2, lookupAll, hEnvM, hEnvC], Or.inr rfl⟩
-                        obtain ⟨mulIns, hluI, hmulIns⟩ := hmulIn
-                        rw [hluI] at hevI
-                        cases hopI : sem.evalOp (.elemBinary .mul) mulIns [mmOutTy] with
-                        | none => simp [hopI] at hevI
-                        | some outI =>
-                          simp only [hopI] at hevI
-                          match outI, hevI with
-                          | [ty], hevI =>
-                            split at hevI
-                            · rename_i hsmI; simp only [Option.some.injEq] at hevI; subst hevI
-                              have hmulOp : sem.evalOp (.elemBinary .mul) [tm, tc] [mmOutTy] = some [ty] ∨
-                                  sem.evalOp (.elemBinary .mul) [tc, tm] [mmOutTy] = some [ty] := by
-                                rcases hmulIns with rfl | rfl <;> simp [hopI]
-                              have hfused := hlaw.2.2.2 trA trB oldBits newBits qOld qSc qNew
-                                cPay vs cTy mmOutTy ta tb tm tc ty hNum1' hF64 hVs1 hqOld hqSc hqNew hqEq hop2 hop1 hmulOp
-                              simp only [lookupAll, hEnvA, hEnvB, hfused, hsmI, ↓reduceIte]
-                            · cases hevI
-                          | [], hevI | _ :: _ :: _, hevI => simp [shapesMatch] at hevI
-                  intro env outs hout
-                  exact evalGraph_dce sem _ hwfR env outs (hsemR env outs hout)
+                  exact ⟨⟨j1, j2, hj1Lt, hj1Sz, hj2Lt, hj2Sz, trA, trB, oldBits, newBits, aId, bId,
+                    mmOutIdJ, cOutIdJ, cTy, cPay, vs,
+                    hgetJ1'.symm ▸ hfp1, hgetJ2'.symm ▸ hfp2, hgetJ1'.symm ▸ hJ1Op, hgetJ1'.symm ▸ hJ1In,
+                    hgetJ1'.symm ▸ hMid1 ▸ hJ1Out0, hgetJ1'.symm ▸ hJ1Out1,
+                    hgetJ2'.symm ▸ hJ2Op, hgetJ2'.symm ▸ hJ2In, hgetJ2'.symm ▸ hMid2 ▸ hJ2Out0, hgetJ2'.symm ▸ hJ2Out1,
+                    beq_iff_eq.mp hNum1, hF64, beq_iff_eq.mp hcond.2, hSc, by simp [hgetJ1']⟩⟩
               · cases h
           · cases h
         · cases h
   · cases h
+
+private theorem matmulScaleMulCheckSide_wf {g : SSAGraph CoreOp} (hwf : WellFormed g)
+    {idx : Nat} (hidx : idx < g.nodes.size)
+    {scName : String} {scOutTy : TensorType} {mmId cId : ValueId} {g' : SSAGraph CoreOp}
+    (h : matmulScaleMulCheckSide g idx scName scOutTy mmId cId = .ok (some g')) :
+    WellFormed g' := by
+  obtain ⟨w⟩ := matmulScale_constBin_elim h
+  rw [w.hgEq]
+  exact wellFormed_dce _ (matmulScale_rewrite_wf hwf hidx w.hj1Lt w.hj1Sz
+    (trA := w.trA) (trB := w.trB) (newBits := w.newBits) (nm := (g.nodes[w.j1]'w.hj1Sz).name) w.hJ1In)
+
+private theorem matmulScaleMulCheckSide_sem {α : Type} (sem : OpSemantics CoreOp α)
+    (hlaw : MatmulScaleFusionLaw sem)
+    {g : SSAGraph CoreOp} (hwf : WellFormed g) (hExact : GraphStepExactMatmulScale g)
+    {idx : Nat} (hidx : idx < g.nodes.size)
+    {mmId cId outId : ValueId} {scOutTy : TensorType} {g' : SSAGraph CoreOp}
+    (hOp : g.nodes[idx].op = .elemBinary .mul)
+    (hIn : g.nodes[idx].inputs.toList = [mmId, cId] ∨ g.nodes[idx].inputs.toList = [cId, mmId])
+    (hOut : g.nodes[idx].outputs.toList = [(outId, scOutTy)])
+    (h : matmulScaleMulCheckSide g idx g.nodes[idx].name scOutTy mmId cId = .ok (some g')) :
+    SemRefines sem g g' := by
+  obtain ⟨w⟩ := matmulScale_constBin_elim h
+  obtain ⟨qSc, hqSc, qOld, qNew, hqOld, hqNew, hqEq⟩ :=
+    (hExact idx hidx).2.2.2 mmId cId outId scOutTy (g.nodes[w.j1]'w.hj1Sz) (g.nodes[w.j2]'w.hj2Sz)
+      w.trA w.trB w.oldBits w.newBits w.aId w.bId w.mmOutIdJ w.cOutIdJ scOutTy w.cTy w.cPay w.vs
+      hOp hIn hOut w.hfp1 w.hfp2 w.hJ1Op w.hJ1In w.hJ1Out1 w.hJ2Op w.hJ2In w.hJ2Out1 w.hF64 w.hVs1 w.hSc
+  rw [w.hgEq]
+  rcases hIn with hInL | hInR
+  · exact matmulScale_constBin_sem sem hwf hidx w.hj1Lt w.hj1Sz w.hj2Lt w.hj2Sz (rev := false)
+      hOp hInL hOut w.hJ1Op w.hJ1In w.hJ1Out0 w.hJ2Op w.hJ2In w.hJ2Out0
+      (fun ta tb tm tc y hop2 hop1 hmulOp =>
+        hlaw.2.2.2 w.trA w.trB w.oldBits w.newBits qOld qSc qNew w.cPay w.vs w.cTy scOutTy ta tb tm tc y
+          w.hNum1 w.hF64 w.hVs1 hqOld hqSc hqNew hqEq hop2 hop1 (Or.inl hmulOp))
+  · exact matmulScale_constBin_sem sem hwf hidx w.hj1Lt w.hj1Sz w.hj2Lt w.hj2Sz (rev := true)
+      hOp hInR hOut w.hJ1Op w.hJ1In w.hJ1Out0 w.hJ2Op w.hJ2In w.hJ2Out0
+      (fun ta tb tm tc y hop2 hop1 hmulOp =>
+        hlaw.2.2.2 w.trA w.trB w.oldBits w.newBits qOld qSc qNew w.cPay w.vs w.cTy scOutTy ta tb tm tc y
+          w.hNum1 w.hF64 w.hVs1 hqOld hqSc hqNew hqEq hop2 hop1 (Or.inr hmulOp))
 
 private theorem fuseMatmulScaleStep_wf {g g' : SSAGraph CoreOp} (hwf : WellFormed g)
     (h : fuseMatmulScaleStep g = .ok (some g')) : WellFormed g' := by
@@ -4149,108 +3542,18 @@ private theorem fuseMatmulScaleStep_wf {g g' : SSAGraph CoreOp} (hwf : WellForme
   simp only [Nat.zero_add] at hmatch
   rw [show g.nodes.toList[idx] = g.nodes[idx] from rfl] at hmatch
   split at hmatch
-  · -- scalarMul
-    rename_i scBits mmId _ scOutTy _ _ _
-    split at hmatch
-    · cases hfp : findSoleProducerBefore g.nodes.toList idx mmId with
-      | none => simp [hfp] at hmatch; cases hmatch
-      | some mmNd =>
-        simp only [hfp] at hmatch
-        obtain ⟨j, hjLt, hjLen, _, hgetJ, _⟩ := findSoleProducerBefore_some hfp
-        have hjSz : j < g.nodes.size := by simpa using hjLen
-        have hgetJ' : g.nodes[j]'hjSz = mmNd := hgetJ
-        split at hmatch
-        · rename_i trA trB oldBits aId bId _ _ _ hJIn _
-          split at hmatch
-          · obtain ⟨opt, _, hrest⟩ := except_bind_ok_f hmatch
-            cases opt with
-            | none => cases hrest
-            | some newBits =>
-              cases hrest
-              apply wellFormed_dce
-              apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)
-              intro v hv
-              simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-              rcases hv with rfl | rfl
-              · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt)
-                  (hwf.defBeforeUse j hjSz v (by rw [hgetJ', hJIn]; simp))
-              · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt)
-                  (hwf.defBeforeUse j hjSz v (by rw [hgetJ', hJIn]; simp))
-          · cases hmatch
-        · cases hmatch
-    · cases hmatch
-  · -- scalarDiv
-    rename_i scBits mmId _ scOutTy _ _ _
-    split at hmatch
-    · cases hfp : findSoleProducerBefore g.nodes.toList idx mmId with
-      | none => simp [hfp] at hmatch; cases hmatch
-      | some mmNd =>
-        simp only [hfp] at hmatch
-        obtain ⟨j, hjLt, hjLen, _, hgetJ, _⟩ := findSoleProducerBefore_some hfp
-        have hjSz : j < g.nodes.size := by simpa using hjLen
-        have hgetJ' : g.nodes[j]'hjSz = mmNd := hgetJ
-        split at hmatch
-        · rename_i trA trB oldBits aId bId _ _ _ hJIn _
-          split at hmatch
-          · obtain ⟨opt, _, hrest⟩ := except_bind_ok_f hmatch
-            cases opt with
-            | none => cases hrest
-            | some newBits =>
-              cases hrest
-              apply wellFormed_dce
-              apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)
-              intro v hv
-              simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-              rcases hv with rfl | rfl
-              · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt)
-                  (hwf.defBeforeUse j hjSz v (by rw [hgetJ', hJIn]; simp))
-              · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt)
-                  (hwf.defBeforeUse j hjSz v (by rw [hgetJ', hJIn]; simp))
-          · cases hmatch
-        · cases hmatch
-    · cases hmatch
-  · -- elemBinary .div
-    rename_i mmId cId _ scOutTy _ _ _
-    split at hmatch
-    · cases hfp1 : findSoleProducerBefore g.nodes.toList idx mmId with
-      | none => simp [hfp1] at hmatch; cases hmatch
-      | some mmNd =>
-        cases hfp2 : findSoleProducerBefore g.nodes.toList idx cId with
-        | none => simp [hfp1, hfp2] at hmatch; cases hmatch
-        | some cNd =>
-          simp only [hfp1, hfp2] at hmatch
-          obtain ⟨j1, hj1Lt, hj1Len, _, hgetJ1, _⟩ := findSoleProducerBefore_some hfp1
-          have hj1Sz : j1 < g.nodes.size := by simpa using hj1Len
-          have hgetJ1' : g.nodes[j1]'hj1Sz = mmNd := hgetJ1
-          split at hmatch
-          · rename_i trA trB oldBits aId bId _ _ _ _ _ _ hJ1In _ _ _ _
-            split at hmatch
-            · split at hmatch
-              · split at hmatch
-                · obtain ⟨opt, _, hrest⟩ := except_bind_ok_f hmatch
-                  cases opt with
-                  | none => cases hrest
-                  | some newBits =>
-                    cases hrest
-                    apply wellFormed_dce
-                    apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)
-                    intro v hv
-                    simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-                    rcases hv with rfl | rfl
-                    · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hj1Lt)
-                        (hwf.defBeforeUse j1 hj1Sz v (by rw [hgetJ1', hJ1In]; simp))
-                    · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hj1Lt)
-                        (hwf.defBeforeUse j1 hj1Sz v (by rw [hgetJ1', hJ1In]; simp))
-                · cases hmatch
-              · cases hmatch
-            · cases hmatch
-          · cases hmatch
-    · cases hmatch
-  · -- elemBinary .mul
-    rename_i aId bId _ scOutTy _ _ _
-    obtain ⟨opt, hchk1, hrest⟩ := except_bind_ok_f hmatch
+  · obtain ⟨w⟩ := matmulScale_unary_elim hmatch; rw [w.hgEq]
+    exact wellFormed_dce _ (matmulScale_rewrite_wf hwf hidx' w.hjLt w.hjSz
+      (trA := w.trA) (trB := w.trB) (newBits := w.newBits) (nm := (g.nodes[w.j]'w.hjSz).name) w.hJIn)
+  · obtain ⟨w⟩ := matmulScale_unary_elim hmatch; rw [w.hgEq]
+    exact wellFormed_dce _ (matmulScale_rewrite_wf hwf hidx' w.hjLt w.hjSz
+      (trA := w.trA) (trB := w.trB) (newBits := w.newBits) (nm := (g.nodes[w.j]'w.hjSz).name) w.hJIn)
+  · obtain ⟨w⟩ := matmulScale_constBin_elim hmatch; rw [w.hgEq]
+    exact wellFormed_dce _ (matmulScale_rewrite_wf hwf hidx' w.hj1Lt w.hj1Sz
+      (trA := w.trA) (trB := w.trB) (newBits := w.newBits) (nm := (g.nodes[w.j1]'w.hj1Sz).name) w.hJ1In)
+  · obtain ⟨opt, hchk1, hrest⟩ := except_bind_ok hmatch
     cases opt with
-    | some g1 => cases hrest; exact matmulScaleMulCheckSide_wf hwf hidx' hchk1
+    | some _ => cases hrest; exact matmulScaleMulCheckSide_wf hwf hidx' hchk1
     | none => exact matmulScaleMulCheckSide_wf hwf hidx' hrest
   · cases hmatch
 
@@ -4264,245 +3567,39 @@ private theorem fuseMatmulScaleStep_sem {α : Type} (sem : OpSemantics CoreOp α
   simp only [Nat.zero_add] at hmatch
   rw [show g.nodes.toList[idx] = g.nodes[idx] from rfl] at hmatch
   split at hmatch
-  · -- scalarMul
-    rename_i scBits mmId outId scOutTy hIOp hIIn hIOut
-    split at hmatch
-    · cases hfp : findSoleProducerBefore g.nodes.toList idx mmId with
-      | none => simp [hfp] at hmatch; cases hmatch
-      | some mmNd =>
-        simp only [hfp] at hmatch
-        obtain ⟨j, hjLt, hjLen, midTy, hgetJ, hJOut0⟩ := findSoleProducerBefore_some hfp
-        have hjSz : j < g.nodes.size := by simpa using hjLen
-        have hgetJ' : g.nodes[j]'hjSz = mmNd := hgetJ
-        split at hmatch
-        · rename_i trA trB oldBits aId bId mmOutIdJ mmOutTy hJOp hJIn hJOut1
-          split at hmatch
-          · rename_i hTyBeq
-            have hTyEq : mmOutTy = scOutTy := tensorType_eq_of_beq_f hTyBeq
-            have hMidEq : midTy = mmOutTy := by
-              rw [hJOut0] at hJOut1; exact congrArg Prod.snd (List.cons.inj hJOut1).1
-            subst hTyEq
-            obtain ⟨opt, hSc, hrest⟩ := except_bind_ok_f hmatch
-            cases opt with
-            | none => cases hrest
-            | some newBits =>
-              cases hrest
-              obtain ⟨qSc, hqSc, qOld, qNew, hqOld, hqNew, hqEq⟩ :=
-                (hExact idx hidx').1 scBits mmId outId mmOutTy mmNd trA trB oldBits newBits
-                  aId bId mmOutIdJ mmOutTy hIOp hIIn hIOut hfp hJOp hJIn hJOut1 hSc
-              have hwfR : WellFormed (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)) := by
-                apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)
-                intro v hv
-                simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-                rcases hv with rfl | rfl
-                · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt)
-                    (hwf.defBeforeUse j hjSz v (by rw [hgetJ', hJIn]; simp))
-                · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt)
-                    (hwf.defBeforeUse j hjSz v (by rw [hgetJ', hJIn]; simp))
-              have hsemR : SemRefines sem g (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)) := by
-                apply rewriteNodeInPlace_preservesSem sem hidx' (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)
-                intro env envIdx envAfter _ hevPre hevI
-                obtain ⟨mmIns, tm, hluJ, hEnvM, hopJ⟩ :=
-                  evalNodes_take_node_at_j sem hwf hjLt hidx' (hgetJ'.symm ▸ hJOut0) hevPre
-                rw [hgetJ', hJIn] at hluJ; rw [hgetJ', hJOp, hMidEq] at hopJ
-                cases hEnvA : envIdx aId with
-                | none => simp [lookupAll, hEnvA] at hluJ
-                | some ta =>
-                  cases hEnvB : envIdx bId with
-                  | none => simp [lookupAll, hEnvA, hEnvB] at hluJ
-                  | some tb =>
-                    simp only [lookupAll, hEnvA, hEnvB, Option.some.injEq] at hluJ; subst hluJ
-                    unfold evalNode at hevI ⊢
-                    rw [hIOp, hIIn, hIOut] at hevI; rw [hIOut]
-                    simp only [lookupAll, hEnvM, List.map_cons, List.map_nil] at hevI ⊢
-                    cases hopI : sem.evalOp (.elemUnary (.scalarMul scBits)) [tm] [mmOutTy] with
-                    | none => simp [hopI] at hevI
-                    | some outI =>
-                      simp only [hopI] at hevI
-                      match outI, hevI with
-                      | [ty], hevI =>
-                        split at hevI
-                        · rename_i hsmI; simp only [Option.some.injEq] at hevI; subst hevI
-                          have hfused := hlaw.1 trA trB oldBits scBits newBits qOld qSc qNew
-                            ta tb tm ty mmOutTy hqOld hqSc hqNew hqEq hopJ hopI
-                          simp only [hEnvA, hEnvB, hfused, hsmI, ↓reduceIte]
-                        · cases hevI
-                      | [], hevI | _ :: _ :: _, hevI => simp [shapesMatch] at hevI
-              intro env outs hout
-              exact evalGraph_dce sem _ hwfR env outs (hsemR env outs hout)
-          · cases hmatch
-        · cases hmatch
-    · cases hmatch
-  · -- scalarDiv
-    rename_i scBits mmId outId scOutTy hIOp hIIn hIOut
-    split at hmatch
-    · cases hfp : findSoleProducerBefore g.nodes.toList idx mmId with
-      | none => simp [hfp] at hmatch; cases hmatch
-      | some mmNd =>
-        simp only [hfp] at hmatch
-        obtain ⟨j, hjLt, hjLen, midTy, hgetJ, hJOut0⟩ := findSoleProducerBefore_some hfp
-        have hjSz : j < g.nodes.size := by simpa using hjLen
-        have hgetJ' : g.nodes[j]'hjSz = mmNd := hgetJ
-        split at hmatch
-        · rename_i trA trB oldBits aId bId mmOutIdJ mmOutTy hJOp hJIn hJOut1
-          split at hmatch
-          · rename_i hTyBeq
-            have hTyEq : mmOutTy = scOutTy := tensorType_eq_of_beq_f hTyBeq
-            have hMidEq : midTy = mmOutTy := by
-              rw [hJOut0] at hJOut1; exact congrArg Prod.snd (List.cons.inj hJOut1).1
-            subst hTyEq
-            obtain ⟨opt, hSc, hrest⟩ := except_bind_ok_f hmatch
-            cases opt with
-            | none => cases hrest
-            | some newBits =>
-              cases hrest
-              obtain ⟨qSc, hqSc, qOld, qNew, hqOld, hqNew, hqNe, hqEq⟩ :=
-                (hExact idx hidx').2.1 scBits mmId outId mmOutTy mmNd trA trB oldBits newBits
-                  aId bId mmOutIdJ mmOutTy hIOp hIIn hIOut hfp hJOp hJIn hJOut1 hSc
-              have hwfR : WellFormed (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)) := by
-                apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)
-                intro v hv
-                simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-                rcases hv with rfl | rfl
-                · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt)
-                    (hwf.defBeforeUse j hjSz v (by rw [hgetJ', hJIn]; simp))
-                · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt)
-                    (hwf.defBeforeUse j hjSz v (by rw [hgetJ', hJIn]; simp))
-              have hsemR : SemRefines sem g (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)) := by
-                apply rewriteNodeInPlace_preservesSem sem hidx' (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)
-                intro env envIdx envAfter _ hevPre hevI
-                obtain ⟨mmIns, tm, hluJ, hEnvM, hopJ⟩ :=
-                  evalNodes_take_node_at_j sem hwf hjLt hidx' (hgetJ'.symm ▸ hJOut0) hevPre
-                rw [hgetJ', hJIn] at hluJ; rw [hgetJ', hJOp, hMidEq] at hopJ
-                cases hEnvA : envIdx aId with
-                | none => simp [lookupAll, hEnvA] at hluJ
-                | some ta =>
-                  cases hEnvB : envIdx bId with
-                  | none => simp [lookupAll, hEnvA, hEnvB] at hluJ
-                  | some tb =>
-                    simp only [lookupAll, hEnvA, hEnvB, Option.some.injEq] at hluJ; subst hluJ
-                    unfold evalNode at hevI ⊢
-                    rw [hIOp, hIIn, hIOut] at hevI; rw [hIOut]
-                    simp only [lookupAll, hEnvM, List.map_cons, List.map_nil] at hevI ⊢
-                    cases hopI : sem.evalOp (.elemUnary (.scalarDiv scBits)) [tm] [mmOutTy] with
-                    | none => simp [hopI] at hevI
-                    | some outI =>
-                      simp only [hopI] at hevI
-                      match outI, hevI with
-                      | [ty], hevI =>
-                        split at hevI
-                        · rename_i hsmI; simp only [Option.some.injEq] at hevI; subst hevI
-                          have hfused := hlaw.2.1 trA trB oldBits scBits newBits qOld qSc qNew
-                            ta tb tm ty mmOutTy hqOld hqSc hqNew hqNe hqEq hopJ hopI
-                          simp only [hEnvA, hEnvB, hfused, hsmI, ↓reduceIte]
-                        · cases hevI
-                      | [], hevI | _ :: _ :: _, hevI => simp [shapesMatch] at hevI
-              intro env outs hout
-              exact evalGraph_dce sem _ hwfR env outs (hsemR env outs hout)
-          · cases hmatch
-        · cases hmatch
-    · cases hmatch
-  · -- elemBinary .div
-    rename_i mmId cId outId scOutTy hIOp hIIn hIOut
-    split at hmatch
-    · cases hfp1 : findSoleProducerBefore g.nodes.toList idx mmId with
-      | none => simp [hfp1] at hmatch; cases hmatch
-      | some mmNd =>
-        cases hfp2 : findSoleProducerBefore g.nodes.toList idx cId with
-        | none => simp [hfp1, hfp2] at hmatch; cases hmatch
-        | some cNd =>
-          simp only [hfp1, hfp2] at hmatch
-          obtain ⟨j1, hj1Lt, hj1Len, midTy1, hgetJ1, hJ1Out0⟩ := findSoleProducerBefore_some hfp1
-          obtain ⟨j2, hj2Lt, hj2Len, midTy2, hgetJ2, hJ2Out0⟩ := findSoleProducerBefore_some hfp2
-          have hj1Sz : j1 < g.nodes.size := by simpa using hj1Len
-          have hj2Sz : j2 < g.nodes.size := by simpa using hj2Len
-          have hgetJ1' : g.nodes[j1]'hj1Sz = mmNd := hgetJ1
-          have hgetJ2' : g.nodes[j2]'hj2Sz = cNd := hgetJ2
-          split at hmatch
-          · rename_i trA trB oldBits aId bId mmOutIdJ mmOutTy cPay cOutIdJ cTy hJ1Op hJ1In hJ1Out1 hJ2Op hJ2In hJ2Out1
-            split at hmatch
-            · rename_i hNum1
-              cases hF64 : cPay.toFloat64? with
-              | none => simp [hF64] at hmatch; cases hmatch
-              | some vs =>
-                simp only [hF64] at hmatch
-                split at hmatch
-                · rename_i hcond
-                  simp only [Bool.and_eq_true] at hcond
-                  have hTyEq : mmOutTy = scOutTy := tensorType_eq_of_beq_f hcond.1
-                  have hVs1 : vs.size = 1 := beq_iff_eq.mp hcond.2
-                  have hNum1' : cTy.numElems = 1 := beq_iff_eq.mp hNum1
-                  have hMid1Eq : midTy1 = mmOutTy := by
-                    rw [hJ1Out0] at hJ1Out1; exact congrArg Prod.snd (List.cons.inj hJ1Out1).1
-                  have hMid2Eq : midTy2 = cTy := by
-                    rw [hJ2Out0] at hJ2Out1; exact congrArg Prod.snd (List.cons.inj hJ2Out1).1
-                  subst hTyEq
-                  obtain ⟨opt, hSc, hrest⟩ := except_bind_ok_f hmatch
-                  cases opt with
-                  | none => cases hrest
-                  | some newBits =>
-                    cases hrest
-                    obtain ⟨qSc, hqSc, qOld, qNew, hqOld, hqNew, hqNe, hqEq⟩ :=
-                      (hExact idx hidx').2.2.1 mmId cId outId mmOutTy mmNd cNd trA trB oldBits newBits
-                        aId bId mmOutIdJ cOutIdJ mmOutTy cTy cPay vs hIOp hIIn hIOut hfp1 hfp2
-                        hJ1Op hJ1In hJ1Out1 hJ2Op hJ2In hJ2Out1 hF64 hVs1 hSc
-                    have hwfR : WellFormed (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)) := by
-                      apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)
-                      intro v hv
-                      simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-                      rcases hv with rfl | rfl
-                      · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hj1Lt)
-                          (hwf.defBeforeUse j1 hj1Sz v (by rw [hgetJ1', hJ1In]; simp))
-                      · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hj1Lt)
-                          (hwf.defBeforeUse j1 hj1Sz v (by rw [hgetJ1', hJ1In]; simp))
-                    have hsemR : SemRefines sem g (rewriteNodeInPlace g idx (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)) := by
-                      apply rewriteNodeInPlace_preservesSem sem hidx' (.matmul trA trB newBits) #[aId, bId] (some mmNd.name)
-                      intro env envIdx envAfter _ hevPre hevI
-                      obtain ⟨mmIns, tm, hlu1, hEnvM, hop1⟩ :=
-                        evalNodes_take_node_at_j sem hwf hj1Lt hidx' (hgetJ1'.symm ▸ hJ1Out0) hevPre
-                      obtain ⟨cIns, tc, hlu2, hEnvC, hop2⟩ :=
-                        evalNodes_take_node_at_j sem hwf hj2Lt hidx' (hgetJ2'.symm ▸ hJ2Out0) hevPre
-                      rw [hgetJ1', hJ1In] at hlu1; rw [hgetJ1', hJ1Op, hMid1Eq] at hop1
-                      rw [hgetJ2', hJ2In] at hlu2; rw [hgetJ2', hJ2Op, hMid2Eq] at hop2
-                      simp only [lookupAll, Option.some.injEq] at hlu2; subst hlu2
-                      cases hEnvA : envIdx aId with
-                      | none => simp [lookupAll, hEnvA] at hlu1
-                      | some ta =>
-                        cases hEnvB : envIdx bId with
-                        | none => simp [lookupAll, hEnvA, hEnvB] at hlu1
-                        | some tb =>
-                          simp only [lookupAll, hEnvA, hEnvB, Option.some.injEq] at hlu1; subst hlu1
-                          unfold evalNode at hevI ⊢
-                          rw [hIOp, hIIn, hIOut] at hevI; rw [hIOut]
-                          simp only [lookupAll, hEnvM, hEnvC, List.map_cons, List.map_nil] at hevI ⊢
-                          cases hopI : sem.evalOp (.elemBinary .div) [tm, tc] [mmOutTy] with
-                          | none => simp [hopI] at hevI
-                          | some outI =>
-                            simp only [hopI] at hevI
-                            match outI, hevI with
-                            | [ty], hevI =>
-                              split at hevI
-                              · rename_i hsmI; simp only [Option.some.injEq] at hevI; subst hevI
-                                have hfused := hlaw.2.2.1 trA trB oldBits newBits qOld qSc qNew
-                                  cPay vs cTy mmOutTy ta tb tm tc ty hNum1' hF64 hVs1 hqOld hqSc hqNew hqNe hqEq hop2 hop1 hopI
-                                simp only [hEnvA, hEnvB, hfused, hsmI, ↓reduceIte]
-                              · cases hevI
-                            | [], hevI | _ :: _ :: _, hevI => simp [shapesMatch] at hevI
-                    intro env outs hout
-                    exact evalGraph_dce sem _ hwfR env outs (hsemR env outs hout)
-                · cases hmatch
-            · cases hmatch
-          · cases hmatch
-    · cases hmatch
-  · -- elemBinary .mul
-    rename_i aId bId outId scOutTy hIOp hIIn hIOut
-    obtain ⟨opt, hchk1, hrest⟩ := except_bind_ok_f hmatch
+  · rename_i scBits mmId outId scOutTy hIOp hIIn hIOut
+    obtain ⟨w⟩ := matmulScale_unary_elim hmatch
+    obtain ⟨qSc, hqSc, qOld, qNew, hqOld, hqNew, hqEq⟩ :=
+      (hExact idx hidx').1 scBits mmId outId scOutTy (g.nodes[w.j]'w.hjSz) w.trA w.trB w.oldBits w.newBits
+        w.aId w.bId w.mmOutIdJ scOutTy hIOp hIIn hIOut w.hfp w.hJOp w.hJIn w.hJOut1 w.hSc
+    rw [w.hgEq]
+    exact matmulScale_unary_sem sem hwf hidx' w.hjLt w.hjSz hIOp hIIn hIOut w.hJOp w.hJIn w.hJOut0
+      (fun ta tb tm y hopJ hopI => hlaw.1 w.trA w.trB w.oldBits scBits w.newBits qOld qSc qNew ta tb tm y scOutTy hqOld hqSc hqNew hqEq hopJ hopI)
+  · rename_i scBits mmId outId scOutTy hIOp hIIn hIOut
+    obtain ⟨w⟩ := matmulScale_unary_elim hmatch
+    obtain ⟨qSc, hqSc, qOld, qNew, hqOld, hqNew, hqNe, hqEq⟩ :=
+      (hExact idx hidx').2.1 scBits mmId outId scOutTy (g.nodes[w.j]'w.hjSz) w.trA w.trB w.oldBits w.newBits
+        w.aId w.bId w.mmOutIdJ scOutTy hIOp hIIn hIOut w.hfp w.hJOp w.hJIn w.hJOut1 w.hSc
+    rw [w.hgEq]
+    exact matmulScale_unary_sem sem hwf hidx' w.hjLt w.hjSz hIOp hIIn hIOut w.hJOp w.hJIn w.hJOut0
+      (fun ta tb tm y hopJ hopI => hlaw.2.1 w.trA w.trB w.oldBits scBits w.newBits qOld qSc qNew ta tb tm y scOutTy hqOld hqSc hqNew hqNe hqEq hopJ hopI)
+  · rename_i mmId cId outId scOutTy hIOp hIIn hIOut
+    obtain ⟨w⟩ := matmulScale_constBin_elim hmatch
+    obtain ⟨qSc, hqSc, qOld, qNew, hqOld, hqNew, hqNe, hqEq⟩ :=
+      (hExact idx hidx').2.2.1 mmId cId outId scOutTy (g.nodes[w.j1]'w.hj1Sz) (g.nodes[w.j2]'w.hj2Sz)
+        w.trA w.trB w.oldBits w.newBits w.aId w.bId w.mmOutIdJ w.cOutIdJ scOutTy w.cTy w.cPay w.vs
+        hIOp hIIn hIOut w.hfp1 w.hfp2 w.hJ1Op w.hJ1In w.hJ1Out1 w.hJ2Op w.hJ2In w.hJ2Out1 w.hF64 w.hVs1 w.hSc
+    rw [w.hgEq]
+    exact matmulScale_constBin_sem sem hwf hidx' w.hj1Lt w.hj1Sz w.hj2Lt w.hj2Sz (rev := false)
+      hIOp hIIn hIOut w.hJ1Op w.hJ1In w.hJ1Out0 w.hJ2Op w.hJ2In w.hJ2Out0
+      (fun ta tb tm tc y hop2 hop1 hopI =>
+        hlaw.2.2.1 w.trA w.trB w.oldBits w.newBits qOld qSc qNew w.cPay w.vs w.cTy scOutTy ta tb tm tc y
+          w.hNum1 w.hF64 w.hVs1 hqOld hqSc hqNew hqNe hqEq hop2 hop1 hopI)
+  · rename_i aId bId outId scOutTy hIOp hIIn hIOut
+    obtain ⟨opt, hchk1, hrest⟩ := except_bind_ok hmatch
     cases opt with
-    | some g1 =>
-      cases hrest
-      exact matmulScaleMulCheckSide_sem sem hlaw hwf hExact hidx' hIOp (Or.inl hIIn) hIOut hchk1
-    | none =>
-      exact matmulScaleMulCheckSide_sem sem hlaw hwf hExact hidx' hIOp (Or.inr hIIn) hIOut hrest
+    | some _ => cases hrest; exact matmulScaleMulCheckSide_sem sem hlaw hwf hExact hidx' hIOp (Or.inl hIIn) hIOut hchk1
+    | none => exact matmulScaleMulCheckSide_sem sem hlaw hwf hExact hidx' hIOp (Or.inr hIIn) hIOut hrest
   · cases hmatch
 
 private theorem fuseMatmulScaleLoop_wf (fuel : Nat) (g g' : SSAGraph CoreOp) (acc cnt : Nat)
@@ -4512,7 +3609,7 @@ private theorem fuseMatmulScaleLoop_wf (fuel : Nat) (g g' : SSAGraph CoreOp) (ac
   | zero => cases h; exact hwf
   | succ f ih =>
     unfold fuseMatmulScaleLoop at h
-    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok_f h
+    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok h
     cases opt with
     | none => cases hrest; exact hwf
     | some g1 => exact ih g1 (acc + 1) (fuseMatmulScaleStep_wf hwf hstep) hrest
@@ -4524,48 +3621,42 @@ private theorem fuseMatmulScaleLoop_sem {α : Type} (sem : OpSemantics CoreOp α
     (h : fuseMatmulScaleLoop fuel g acc = .ok (g', cnt)) :
     SemRefines sem g g' := by
   induction fuel generalizing g acc with
-  | zero => cases h; intro env outs hout; exact hout
+  | zero => cases h; exact fun _ _ h => h
   | succ f ih =>
     unfold fuseMatmulScaleLoop at h
-    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok_f h
+    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok h
     cases opt with
-    | none => cases hrest; intro env outs hout; exact hout
+    | none => cases hrest; exact fun _ _ h => h
     | some g1 =>
-      have hwf1 := fuseMatmulScaleStep_wf hwf hstep
       have hsem1 := fuseMatmulScaleStep_sem sem hlaw hwf hExact.1 hstep
-      have hsem2 := ih g1 (acc + 1) hwf1 (hExact.2 g1 hstep) hrest
-      intro env outs hout; exact hsem2 env outs (hsem1 env outs hout)
+      have hsem2 := ih g1 (acc + 1) (fuseMatmulScaleStep_wf hwf hstep) (hExact.2 g1 hstep) hrest
+      exact fun env outs hout => hsem2 env outs (hsem1 env outs hout)
 
 theorem fuseMatmulCore_wf : WF_fuseMatmulCore := by
   intro g g' cnt hwf h
   unfold fuseMatmulCore at h
-  obtain ⟨⟨g1, cnt1⟩, h1, h2⟩ := except_bind_ok_f h
+  obtain ⟨⟨g1, cnt1⟩, h1, h2⟩ := except_bind_ok h
   exact fuseMatmulScaleLoop_wf _ g1 g' cnt1 cnt (fuseMatmulTransposeLoop_wf _ g g1 0 cnt1 hwf h1) h2
 
 theorem fuseMatmulCore_sound : S_fuseMatmulCore := by
   intro α sem hTr hSc g g' cnt hwf hExact h
   unfold fuseMatmulCore at h
-  obtain ⟨⟨g1, cnt1⟩, h1, h2⟩ := except_bind_ok_f h
+  obtain ⟨⟨g1, cnt1⟩, h1, h2⟩ := except_bind_ok h
   have hwf1 := fuseMatmulTransposeLoop_wf _ g g1 0 cnt1 hwf h1
   have hsem1 := fuseMatmulTransposeLoop_sem sem hTr _ g g1 0 cnt1 hwf h1
   have hsem2 := fuseMatmulScaleLoop_sem sem hSc _ g1 g' cnt1 cnt hwf1 (hExact g1 cnt1 h1) h2
-  intro env outs hout; exact hsem2 env outs (hsem1 env outs hout)
+  exact fun env outs hout => hsem2 env outs (hsem1 env outs hout)
 
 theorem coreFuse_wf : WF_coreFuse := by
   intro g g' actCnt mmCnt hwf h
   unfold coreFuse at h
-  obtain ⟨⟨g4, mm4⟩, h4, hret⟩ := except_bind_ok_f h
-  cases hret
-  have hwf1 := wellFormed_fuseSiluCore g hwf
-  have hwf2 := fuseConvAddBiasCore_wf _ hwf1
-  have hwf3 := wellFormed_fuseConvActCore _ hwf2
-  exact fuseMatmulCore_wf _ g' mmCnt hwf3 h4
+  obtain ⟨⟨g4, mm4⟩, h4, hret⟩ := except_bind_ok h; cases hret
+  exact fuseMatmulCore_wf _ g' mmCnt (wellFormed_fuseConvActCore _ (fuseConvAddBiasCore_wf _ (wellFormed_fuseSiluCore g hwf))) h4
 
 theorem coreFuse_sound : S_coreFuse := by
   intro α sem hSilu hBias hAct hTr hSc g g' actCnt mmCnt hwf hExact h
   unfold coreFuse at h
-  obtain ⟨⟨g4, mm4⟩, h4, hret⟩ := except_bind_ok_f h
-  cases hret
+  obtain ⟨⟨g4, mm4⟩, h4, hret⟩ := except_bind_ok h; cases hret
   have hwf1 := wellFormed_fuseSiluCore g hwf
   have hwf2 := fuseConvAddBiasCore_wf _ hwf1
   have hwf3 := wellFormed_fuseConvActCore _ hwf2
@@ -4573,8 +3664,7 @@ theorem coreFuse_sound : S_coreFuse := by
   have h2 := fuseConvAddBiasCore_sound sem hBias _ hwf1
   have h3 := s_fuseConvActCore_unfolded sem hAct _ hwf2
   have h4s := fuseMatmulCore_sound sem hTr hSc _ g' mmCnt hwf3 hExact h4
-  intro env outs hout
-  exact h4s env outs (h3 env outs (h2 env outs (h1 env outs hout)))
+  exact fun env outs hout => h4s env outs (h3 env outs (h2 env outs (h1 env outs hout)))
 
 -- ============================================================================
 -- 5. `highFuse` (`Conv + BatchNorm` & `Conv + Gelu`) WF Preservation & Soundness
@@ -4601,126 +3691,175 @@ private theorem readBnConstBefore_elim {g : SSAGraph HighOp} {idx : Nat} {vid : 
       cases hF64 : p'.toFloat64? with
       | none => simp [hF64] at h
       | some vs' =>
-        simp only [hF64] at h
-        cases h
+        simp only [hF64] at h; cases h
         exact ⟨j, hjLt, hjSz, midTy, hgetJ'.symm ▸ hJOp, hgetJ'.symm ▸ hJIn, hgetJ'.symm ▸ hJOut0, hF64⟩
     · cases h
 
-private theorem fuseConvBatchNormStep_wf {g g' : SSAGraph HighOp} (hwf : WellFormed g)
-    (h : fuseConvBatchNormStep g = .ok (some g')) : WellFormed g' := by
-  unfold fuseConvBatchNormStep at h
-  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatchExceptHigh_some h
-  have hidx' : idx < g.nodes.size := by simpa using hidx
-  simp only [Nat.zero_add] at hmatch
-  rw [show g.nodes.toList[idx] = g.nodes[idx] from rfl] at hmatch
-  split at hmatch
-  · rename_i eps xId scaleId bId meanId varId _ bnOutTy _ _ _
-    cases hcc : (g.consumerCount xId == 1) with
-    | false => simp only [hcc, Bool.false_eq_true, ↓reduceIte] at hmatch; cases hmatch
-    | true =>
-      simp only [hcc, ↓reduceIte] at hmatch
-      cases hfpC : findSoleProducerBefore g.nodes.toList idx xId with
-      | none => rw [hfpC] at hmatch; cases hmatch
-      | some convNd =>
-        rw [hfpC] at hmatch; dsimp only at hmatch
-        obtain ⟨jC, hjCLt, hjCLen, _, hgetJC, _⟩ := findSoleProducerBefore_some hfpC
-        have hjCSz : jC < g.nodes.size := by simpa using hjCLen
-        have hgetJC' : g.nodes[jC]'hjCSz = convNd := hgetJC
-        split at hmatch
-        · rename_i kh kw sh sw pads groups _ _ convOutTy _ _
-          cases hTyEqB : (convOutTy == bnOutTy) with
-          | false => simp only [hTyEqB, Bool.false_eq_true, ↓reduceIte] at hmatch; cases hmatch
-          | true =>
-            simp only [hTyEqB, ↓reduceIte] at hmatch
-            split at hmatch
-            · cases hmatch
-            · rename_i inXId wId biasId? hParsed
-              have hinXMem : inXId ∈ convNd.inputs.toList := by
-                cases hCI : convNd.inputs.toList with
-                | nil => simp [hCI] at hParsed
-                | cons a r1 =>
-                  cases r1 with
-                  | nil => simp [hCI] at hParsed
-                  | cons b r2 =>
-                    cases r2 with
-                    | nil => simp [hCI] at hParsed; rcases hParsed with ⟨rfl, _, _⟩; exact List.mem_cons_self ..
-                    | cons c r3 =>
-                      cases r3 with
-                      | nil => simp [hCI] at hParsed; rcases hParsed with ⟨rfl, _, _⟩; exact List.mem_cons_self ..
-                      | cons _ _ => simp [hCI] at hParsed
-              have hinXDef : inXId ∈ g.allDefinedIdsBefore idx :=
-                allDefinedIdsBefore_mono_f (Nat.le_of_lt hjCLt)
-                  (hwf.defBeforeUse jC hjCSz inXId (by rw [hgetJC']; exact hinXMem))
-              cases hfpW : findSoleProducerBefore g.nodes.toList idx wId with
-              | none => rw [hfpW] at hmatch; cases hmatch
-              | some wNd =>
-                rw [hfpW] at hmatch; dsimp only at hmatch
-                obtain ⟨jW, _, hjWLen, _, hgetJW, _⟩ := findSoleProducerBefore_some hfpW
-                have hjWSz : jW < g.nodes.size := by simpa using hjWLen
-                have hgetJW' : g.nodes[jW]'hjWSz = wNd := hgetJW
-                split at hmatch
-                · rename_i wPay wOutId wTy _ _ hWOut1
-                  have hWPos : ∀ d ∈ wTy.shape.toList, d > 0 :=
-                    hwf.nodeOutputsPositive jW hjWSz (wOutId, wTy) (by rw [hgetJW', hWOut1]; exact List.mem_cons_self ..)
-                  cases wPay with
-                  | quant _ => cases hmatch
-                  | f32 _ | fp16 _ =>
-                    dsimp only at hmatch
-                    split at hmatch
-                    · cases hmatch
-                    · split at hmatch
-                      · rename_i wF64Orig _
-                        split at hmatch
-                        · cases hmatch
-                        · rename_i hNotBad
-                          have hCoutPos : wTy.shape[0]! > 0 := by
-                            simp only [Bool.or_eq_true, beq_iff_eq, not_or] at hNotBad
-                            omega
-                          obtain ⟨_, _, hmatch⟩ := except_bind_ok_f hmatch
-                          obtain ⟨_, _, hmatch⟩ := except_bind_ok_f hmatch
-                          obtain ⟨_, _, hmatch⟩ := except_bind_ok_f hmatch
-                          obtain ⟨_, _, hmatch⟩ := except_bind_ok_f hmatch
-                          obtain ⟨_, _, hmatch⟩ := except_bind_ok_f hmatch
-                          obtain ⟨_, _, hmatch⟩ := except_bind_ok_f hmatch
-                          cases hmatch
-                          apply wellFormed_dce
-                          unfold insertBeforeAndRewriteHigh
-                          rw [Array.getElem?_eq_getElem hidx']
-                          exact insertBeforeAndRewrite_preservesWF hwf hidx' _ _ rfl
-                            (by intro p hp; simp only [List.mem_cons, List.not_mem_nil, or_false] at hp; rcases hp with rfl | rfl <;> rfl)
-                            (by simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, IRNode.outputIds,
-                                  List.map_cons, List.map_nil, List.cons_append, List.nil_append,
-                                  List.nodup_cons, List.mem_singleton, List.nodup_nil, and_true]
-                                exact ⟨Nat.ne_of_lt (Nat.lt_succ_self g.nextValueId), List.not_mem_nil⟩)
-                            (by intro v hv
-                                simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, IRNode.outputIds,
-                                  List.map_cons, List.map_nil, List.cons_append, List.nil_append,
-                                  List.mem_cons, List.not_mem_nil, or_false] at hv
-                                rcases hv with rfl | rfl
-                                · exact not_mem_allDefinedIds_of_ge_nextValueId g (Nat.le_refl _)
-                                · exact not_mem_allDefinedIds_of_ge_nextValueId g (Nat.le_succ _))
-                            (by intro p hp o ho d hd
-                                simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
-                                rcases hp with rfl | rfl
-                                · simp only [List.mem_singleton] at ho; subst ho; exact hWPos d hd
-                                · simp only [List.mem_singleton] at ho; subst ho
-                                  simp only [List.mem_singleton] at hd; subst hd; exact hCoutPos)
-                            (by intro v hv
-                                simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-                                rcases hv with rfl | rfl | rfl
-                                · exact List.mem_append_left _ hinXDef
-                                · exact List.mem_append_right _ (by simp [IRNode.outputIds])
-                                · exact List.mem_append_right _ (by simp [IRNode.outputIds]))
-                      · cases hmatch
-                · cases hmatch
-        · cases hmatch
-  · cases hmatch
+private theorem readConvBiasBefore_elim {g : SSAGraph HighOp} {idx : Nat}
+    {biasId? : Option ValueId} {cout : Nat} {ctx : String} {convBiasOrig : Array Float}
+    (h : readConvBiasBefore g idx biasId? cout ctx = .ok convBiasOrig) :
+    (biasId? = none ∧ convBiasOrig = Array.replicate cout 0.0) ∨
+    ∃ (bid : ValueId) (jBi : Nat) (_ : jBi < idx) (hjBiSz : jBi < g.nodes.size)
+      (bPay : ConstPayload) (bOutId : ValueId) (bTy : TensorType),
+      biasId? = some bid ∧
+      findSoleProducerBefore g.nodes.toList idx bid = some (g.nodes[jBi]'hjBiSz) ∧
+      (g.nodes[jBi]'hjBiSz).op = .core (.const bPay) ∧
+      (g.nodes[jBi]'hjBiSz).inputs.toList = [] ∧
+      (g.nodes[jBi]'hjBiSz).outputs.toList = [(bid, bTy)] ∧
+      (g.nodes[jBi]'hjBiSz).outputs.toList = [(bOutId, bTy)] ∧
+      bPay.toFloat64? = some convBiasOrig ∧
+      convBiasOrig.size = cout := by
+  cases hbi : biasId? with
+  | none =>
+    rw [hbi] at h; unfold readConvBiasBefore at h
+    simp only [Pure.pure, Except.pure, Except.ok.injEq] at h
+    exact Or.inl ⟨rfl, h.symm⟩
+  | some bid =>
+    rw [hbi] at h; unfold readConvBiasBefore at h; dsimp only at h
+    cases hfpBi : findSoleProducerBefore g.nodes.toList idx bid with
+    | none => simp [hfpBi] at h
+    | some biasNd =>
+      simp only [hfpBi] at h
+      obtain ⟨jBi, hjBiLt, hjBiLen, midTyBi, hgetJBi, hJBiOut0⟩ := findSoleProducerBefore_some hfpBi
+      have hjBiSz : jBi < g.nodes.size := by simpa using hjBiLen
+      have hgetJBi' : g.nodes[jBi]'hjBiSz = biasNd := hgetJBi
+      split at h
+      · rename_i bPay bOutId bTy hBiOp hBiIn hBiOut1
+        have hMid : midTyBi = bTy := by rw [hJBiOut0] at hBiOut1; exact congrArg Prod.snd (List.cons.inj hBiOut1).1
+        cases hBiF : bPay.toFloat64? with
+        | none => simp [hBiF] at h
+        | some bv =>
+          simp only [hBiF] at h
+          split at h
+          · cases h
+          · rename_i hBvEq
+            simp only [Pure.pure, Except.pure, Except.ok.injEq] at h; subst h
+            exact Or.inr ⟨bid, jBi, hjBiLt, hjBiSz, bPay, bOutId, bTy, rfl, hgetJBi'.symm ▸ hfpBi,
+              hgetJBi'.symm ▸ hBiOp, hgetJBi'.symm ▸ hBiIn, hgetJBi'.symm ▸ hMid ▸ hJBiOut0,
+              hgetJBi'.symm ▸ hBiOut1, hBiF, by simpa [bne_iff_ne] using hBvEq⟩
+      · cases h
 
-private theorem fuseConvBatchNormStep_sem {α : Type} (sem : OpSemantics HighOp α)
-    (hlaw : ConvBatchNormFusionLaw sem)
-    {g g' : SSAGraph HighOp} (hwf : WellFormed g) (hExact : GraphStepExactBnFold g)
-    (h : fuseConvBatchNormStep g = .ok (some g')) : SemRefines sem g g' := by
-  have hwfOut := fuseConvBatchNormStep_wf hwf h
+private theorem convBn_insert_wf {g : SSAGraph HighOp} (hwf : WellFormed g)
+    {idx : Nat} (hidx : idx < g.nodes.size)
+    {kh kw sh sw : Nat} {pads : Array Nat} {groups : Nat} {inXId : ValueId}
+    {wTy : TensorType} {wF64 bF64 : Array Float} {convName : String}
+    (hinXDef : inXId ∈ g.allDefinedIdsBefore idx)
+    (hWPos : ∀ d ∈ wTy.shape.toList, d > 0)
+    (hCoutPos : wTy.shape[0]! > 0) :
+    WellFormed (insertBeforeAndRewriteHigh g idx
+      [{ name := s!"{convName}_bn_w", op := .core (.const (.f32 wF64)), inputs := #[],
+         outputs := #[(g.nextValueId, { shape := wTy.shape, dtype := .f32 })] },
+       { name := s!"{convName}_bn_b", op := .core (.const (.f32 bF64)), inputs := #[],
+         outputs := #[(g.nextValueId + 1, { shape := #[wTy.shape[0]!], dtype := .f32 })] }]
+      (.core (.conv kh kw sh sw pads groups true .none))
+      #[inXId, g.nextValueId, g.nextValueId + 1] (some convName)) := by
+  unfold insertBeforeAndRewriteHigh; rw [Array.getElem?_eq_getElem hidx]
+  exact insertBeforeAndRewrite_preservesWF hwf hidx _ _ rfl
+    (by intro p hp; simp only [List.mem_cons, List.not_mem_nil, or_false] at hp; rcases hp with rfl | rfl <;> rfl)
+    (by simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, IRNode.outputIds,
+          List.map_cons, List.map_nil, List.cons_append, List.nil_append,
+          List.nodup_cons, List.mem_singleton, List.nodup_nil, and_true]
+        exact ⟨Nat.ne_of_lt (Nat.lt_succ_self g.nextValueId), List.not_mem_nil⟩)
+    (by intro v hv; simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, IRNode.outputIds,
+          List.map_cons, List.map_nil, List.cons_append, List.nil_append,
+          List.mem_cons, List.not_mem_nil, or_false] at hv
+        rcases hv with rfl | rfl
+        · exact not_mem_allDefinedIds_of_ge_nextValueId g (Nat.le_refl _)
+        · exact not_mem_allDefinedIds_of_ge_nextValueId g (Nat.le_succ _))
+    (by intro p hp o ho d hd; simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
+        rcases hp with rfl | rfl
+        · simp only [List.mem_singleton] at ho; subst ho; exact hWPos d hd
+        · simp only [List.mem_singleton] at ho; subst ho
+          simp only [List.mem_singleton] at hd; subst hd; exact hCoutPos)
+    (by intro v hv; simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
+        rcases hv with rfl | rfl | rfl
+        · exact List.mem_append_left _ hinXDef
+        · exact List.mem_append_right _ (by simp [IRNode.outputIds])
+        · exact List.mem_append_right _ (by simp [IRNode.outputIds]))
+
+private structure FuseConvBnStepData (g g' : SSAGraph HighOp) where
+  idx : Nat
+  hidx : idx < g.nodes.size
+  eps : Float
+  xId : ValueId
+  scaleId : ValueId
+  bId : ValueId
+  meanId : ValueId
+  varId : ValueId
+  bnOutId : ValueId
+  outTy : TensorType
+  jC : Nat
+  hjCLt : jC < idx
+  hjCSz : jC < g.nodes.size
+  kh : Nat
+  kw : Nat
+  sh : Nat
+  sw : Nat
+  pads : Array Nat
+  groups : Nat
+  hasBias : Bool
+  convOutIdJ : ValueId
+  inXId : ValueId
+  wId : ValueId
+  biasId? : Option ValueId
+  jW : Nat
+  hjWLt : jW < idx
+  hjWSz : jW < g.nodes.size
+  wPay : ConstPayload
+  wOutId : ValueId
+  wTy : TensorType
+  wF64Orig : Array Float
+  convBiasOrig : Array Float
+  scalePay : ConstPayload
+  bnBPay : ConstPayload
+  meanPay : ConstPayload
+  varPay : ConstPayload
+  scale : Array Float
+  bVec : Array Float
+  mean : Array Float
+  variance : Array Float
+  factor : Array Float
+  bnBiasShift : Array Float
+  hIOp : (g.nodes[idx]'hidx).op = .batchNorm eps
+  hIIn : (g.nodes[idx]'hidx).inputs.toList = [xId, scaleId, bId, meanId, varId]
+  hIOut : (g.nodes[idx]'hidx).outputs.toList = [(bnOutId, outTy)]
+  hccEq : g.consumerCount xId = 1
+  hfpC : findSoleProducerBefore g.nodes.toList idx xId = some (g.nodes[jC]'hjCSz)
+  hJCOp : (g.nodes[jC]'hjCSz).op = .core (.conv kh kw sh sw pads groups hasBias .none)
+  hJCOut0 : (g.nodes[jC]'hjCSz).outputs.toList = [(xId, outTy)]
+  hJCOut1 : (g.nodes[jC]'hjCSz).outputs.toList = [(convOutIdJ, outTy)]
+  hConvInsForm :
+    (biasId? = none ∧ (g.nodes[jC]'hjCSz).inputs.toList = [inXId, wId]) ∨
+    (∃ bid, biasId? = some bid ∧ (g.nodes[jC]'hjCSz).inputs.toList = [inXId, wId, bid])
+  hfpW : findSoleProducerBefore g.nodes.toList idx wId = some (g.nodes[jW]'hjWSz)
+  hJWOp : (g.nodes[jW]'hjWSz).op = .core (.const wPay)
+  hJWIn : (g.nodes[jW]'hjWSz).inputs.toList = []
+  hJWOut0 : (g.nodes[jW]'hjWSz).outputs.toList = [(wId, wTy)]
+  hJWOut1 : (g.nodes[jW]'hjWSz).outputs.toList = [(wOutId, wTy)]
+  hWShape4 : wTy.shape.size = 4
+  hCoutPos : wTy.shape[0]! > 0
+  hWF64 : wPay.toFloat64? = some wF64Orig
+  hWSizePos : wF64Orig.size > 0
+  hMod0 : wF64Orig.size % wTy.shape[0]! = 0
+  hBiasRead : readConvBiasBefore g idx biasId? wTy.shape[0]! s!"node '{(g.nodes[idx]'hidx).name}' (Conv+BatchNormalization)" = .ok convBiasOrig
+  hScR : readBnConstBefore g idx scaleId s!"node '{(g.nodes[idx]'hidx).name}' (Conv+BatchNormalization)" "scale" = .ok (scalePay, scale)
+  hBR : readBnConstBefore g idx bId s!"node '{(g.nodes[idx]'hidx).name}' (Conv+BatchNormalization)" "B" = .ok (bnBPay, bVec)
+  hMR : readBnConstBefore g idx meanId s!"node '{(g.nodes[idx]'hidx).name}' (Conv+BatchNormalization)" "mean" = .ok (meanPay, mean)
+  hVR : readBnConstBefore g idx varId s!"node '{(g.nodes[idx]'hidx).name}' (Conv+BatchNormalization)" "var" = .ok (varPay, variance)
+  hAff : computeBNAffineF64 scale bVec mean variance eps wTy.shape[0]! s!"node '{(g.nodes[idx]'hidx).name}' (Conv+BatchNormalization)" = .ok (factor, bnBiasShift)
+  hgEq :
+    let folded := foldBNAffineWeights wF64Orig convBiasOrig factor bnBiasShift wTy.shape[0]!
+    g' = dce (insertBeforeAndRewriteHigh g idx
+      [{ name := s!"{(g.nodes[jC]'hjCSz).name}_bn_w", op := .core (.const (.f32 folded.1)), inputs := #[],
+         outputs := #[(g.nextValueId, { shape := wTy.shape, dtype := .f32 })] },
+       { name := s!"{(g.nodes[jC]'hjCSz).name}_bn_b", op := .core (.const (.f32 folded.2)), inputs := #[],
+         outputs := #[(g.nextValueId + 1, { shape := #[wTy.shape[0]!], dtype := .f32 })] }]
+      (.core (.conv kh kw sh sw pads groups true .none))
+      #[inXId, g.nextValueId, g.nextValueId + 1] (some (g.nodes[jC]'hjCSz).name))
+
+private theorem fuseConvBatchNormStep_elim {g g' : SSAGraph HighOp}
+    (h : fuseConvBatchNormStep g = .ok (some g')) :
+    Nonempty (FuseConvBnStepData g g') := by
   unfold fuseConvBatchNormStep at h
   obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatchExceptHigh_some h
   have hidx' : idx < g.nodes.size := by simpa using hidx
@@ -4732,7 +3871,6 @@ private theorem fuseConvBatchNormStep_sem {α : Type} (sem : OpSemantics HighOp 
     | false => simp only [hcc, Bool.false_eq_true, ↓reduceIte] at hmatch; cases hmatch
     | true =>
       simp only [hcc, ↓reduceIte] at hmatch
-      have hccEq : g.consumerCount xId = 1 := beq_iff_eq.mp hcc
       cases hfpC : findSoleProducerBefore g.nodes.toList idx xId with
       | none => rw [hfpC] at hmatch; cases hmatch
       | some convNd =>
@@ -4747,8 +3885,7 @@ private theorem fuseConvBatchNormStep_sem {α : Type} (sem : OpSemantics HighOp 
           | true =>
             simp only [hTyBeq, ↓reduceIte] at hmatch
             have hTyEq : convOutTy = bnOutTy := tensorType_eq_of_beq_f hTyBeq
-            have hMidCEq : midTyC = convOutTy := by
-              rw [hJCOut0] at hJCOut1; exact congrArg Prod.snd (List.cons.inj hJCOut1).1
+            have hMidC : midTyC = convOutTy := by rw [hJCOut0] at hJCOut1; exact congrArg Prod.snd (List.cons.inj hJCOut1).1
             subst hTyEq
             split at hmatch
             · cases hmatch
@@ -4756,32 +3893,10 @@ private theorem fuseConvBatchNormStep_sem {α : Type} (sem : OpSemantics HighOp 
               have hConvInsForm :
                   (biasId? = none ∧ convNd.inputs.toList = [inXId, wId]) ∨
                   (∃ bid, biasId? = some bid ∧ convNd.inputs.toList = [inXId, wId, bid]) := by
-                cases hCI : convNd.inputs.toList with
-                | nil => simp [hCI] at hParsed
-                | cons a r1 =>
-                  cases r1 with
-                  | nil => simp [hCI] at hParsed
-                  | cons b r2 =>
-                    cases r2 with
-                    | nil =>
-                      simp [hCI] at hParsed; rcases hParsed with ⟨rfl, rfl, rfl⟩
-                      exact Or.inl ⟨rfl, rfl⟩
-                    | cons c r3 =>
-                      cases r3 with
-                      | nil =>
-                        simp [hCI] at hParsed; rcases hParsed with ⟨rfl, rfl, rfl⟩
-                        exact Or.inr ⟨c, rfl, rfl⟩
-                      | cons _ _ => simp [hCI] at hParsed
-              have hConvMatch : (match convNd.inputs.toList with
-                  | [a, b] => (a, b, none) = (inXId, wId, biasId?)
-                  | [a, b, c] => (a, b, some c) = (inXId, wId, biasId?)
-                  | _ => False) := by
-                rcases hConvInsForm with ⟨rfl, hCI⟩ | ⟨bid, rfl, hCI⟩ <;> simp [hCI]
-              have hinXDef : inXId ∈ g.allDefinedIds := by
-                apply allDefinedIdsBefore_sub_all
-                apply hwf.defBeforeUse jC hjCSz inXId
-                rw [hgetJC']
-                rcases hConvInsForm with ⟨_, hCI⟩ | ⟨_, _, hCI⟩ <;> rw [hCI] <;> exact List.mem_cons_self ..
+                match hCI : convNd.inputs.toList with
+                | [a, b] => simp [hCI] at hParsed; rcases hParsed with ⟨rfl, rfl, rfl⟩; exact Or.inl ⟨rfl, rfl⟩
+                | [a, b, c] => simp [hCI] at hParsed; rcases hParsed with ⟨rfl, rfl, rfl⟩; exact Or.inr ⟨c, rfl, rfl⟩
+                | [] | [_] | _ :: _ :: _ :: _ :: _ => simp [hCI] at hParsed
               cases hfpW : findSoleProducerBefore g.nodes.toList idx wId with
               | none => rw [hfpW] at hmatch; cases hmatch
               | some wNd =>
@@ -4791,287 +3906,7 @@ private theorem fuseConvBatchNormStep_sem {α : Type} (sem : OpSemantics HighOp 
                 have hgetJW' : g.nodes[jW]'hjWSz = wNd := hgetJW
                 split at hmatch
                 · rename_i wPay wOutId wTy hJWOp hJWIn hJWOut1
-                  have hMidWEq : midTyW = wTy := by
-                    rw [hJWOut0] at hJWOut1; exact congrArg Prod.snd (List.cons.inj hJWOut1).1
-                  have hWPos : ∀ d ∈ wTy.shape.toList, d > 0 :=
-                    hwf.nodeOutputsPositive jW hjWSz (wOutId, wTy) (by rw [hgetJW', hJWOut1]; exact List.mem_cons_self ..)
-                  have hStep : ∀ (wF64Orig : Array Float) (hWShape4 : wTy.shape.size = 4)
-                      (hWF64 : wPay.toFloat64? = some wF64Orig)
-                      (hNotBad : (wTy.shape[0]! == 0 || wF64Orig.isEmpty || wF64Orig.size % wTy.shape[0]! != 0) = false)
-                      (convBiasOrig : Array Float)
-                      (hBiasRead : readConvBiasBefore g idx biasId? wTy.shape[0]! s!"node '{g.nodes[idx].name}' (Conv+BatchNormalization)" = .ok convBiasOrig)
-                      (scalePay bnBPay meanPay varPay : ConstPayload)
-                      (scale bVec mean variance factor bnBiasShift : Array Float)
-                      (hScR : readBnConstBefore g idx scaleId s!"node '{g.nodes[idx].name}' (Conv+BatchNormalization)" "scale" = .ok (scalePay, scale))
-                      (hBR : readBnConstBefore g idx bId s!"node '{g.nodes[idx].name}' (Conv+BatchNormalization)" "B" = .ok (bnBPay, bVec))
-                      (hMR : readBnConstBefore g idx meanId s!"node '{g.nodes[idx].name}' (Conv+BatchNormalization)" "mean" = .ok (meanPay, mean))
-                      (hVR : readBnConstBefore g idx varId s!"node '{g.nodes[idx].name}' (Conv+BatchNormalization)" "var" = .ok (varPay, variance))
-                      (hAff : computeBNAffineF64 scale bVec mean variance eps wTy.shape[0]! s!"node '{g.nodes[idx].name}' (Conv+BatchNormalization)" = .ok (factor, bnBiasShift)),
-                      let folded := foldBNAffineWeights wF64Orig convBiasOrig factor bnBiasShift wTy.shape[0]!
-                      let newWNode : IRNode HighOp := {
-                        name := s!"{convNd.name}_bn_w", op := .core (.const (.f32 folded.1)), inputs := #[],
-                        outputs := #[(g.nextValueId, { shape := wTy.shape, dtype := .f32 })] }
-                      let newBNode : IRNode HighOp := {
-                        name := s!"{convNd.name}_bn_b", op := .core (.const (.f32 folded.2)), inputs := #[],
-                        outputs := #[(g.nextValueId + 1, { shape := #[wTy.shape[0]!], dtype := .f32 })] }
-                      SemRefines sem g (dce (insertBeforeAndRewriteHigh g idx [newWNode, newBNode]
-                        (.core (.conv kh kw sh sw pads groups true .none)) #[inXId, g.nextValueId, g.nextValueId + 1] (some convNd.name))) := by
-                    intro wF64Orig hWShape4 hWF64 hNotBad convBiasOrig hBiasRead
-                      scalePay bnBPay meanPay varPay scale bVec mean variance factor bnBiasShift
-                      hScR hBR hMR hVR hAff folded newWNode newBNode
-                    simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, bne_eq_false_iff_eq] at hNotBad
-                    have hCoutPos : wTy.shape[0]! > 0 := by omega
-                    have hWSizePos : wF64Orig.size > 0 := by
-                      have hne := hNotBad.1.2
-                      cases hsz : wF64Orig.size with
-                      | zero =>
-                        have hemp : wF64Orig.isEmpty = true := Array.isEmpty_iff_size_eq_zero.mpr hsz
-                        rw [hemp] at hne; cases hne
-                      | succ _ => omega
-                    have hMod0 : wF64Orig.size % wTy.shape[0]! = 0 := hNotBad.2
-                    obtain ⟨jS, hjSLt, hjSSz, scTy, hJSOp, hJSIn, hJSOut, hScF64⟩ := readBnConstBefore_elim hScR
-                    obtain ⟨jB, hjBLt, hjBSz, bnBTy, hJBOp, hJBIn, hJBOut, hBF64⟩ := readBnConstBefore_elim hBR
-                    obtain ⟨jM, hjMLt, hjMSz, mTy, hJMOp, hJMIn, hJMOut, hMF64⟩ := readBnConstBefore_elim hMR
-                    obtain ⟨jV, hjVLt, hjVSz, vTy, hJVOp, hJVIn, hJVOut, hVF64⟩ := readBnConstBefore_elim hVR
-                    have hBiasFormForExact :
-                        biasId? = none ∧ convBiasOrig = Array.replicate wTy.shape[0]! 0.0 ∨
-                        ∃ (bid : ValueId) (biasNd : IRNode HighOp) (bPay : ConstPayload) (bOutId : ValueId) (bTy : TensorType),
-                          biasId? = some bid ∧
-                          findSoleProducerBefore g.nodes.toList idx bid = some biasNd ∧
-                          biasNd.op = .core (.const bPay) ∧
-                          biasNd.inputs.toList = [] ∧
-                          biasNd.outputs.toList = [(bOutId, bTy)] ∧
-                          bPay.toFloat64? = some convBiasOrig ∧
-                          convBiasOrig.size = wTy.shape[0]! := by
-                      cases hbi : biasId? with
-                      | none =>
-                        rw [hbi] at hBiasRead; unfold readConvBiasBefore at hBiasRead
-                        simp only [Pure.pure, Except.pure, Except.ok.injEq] at hBiasRead
-                        exact Or.inl ⟨rfl, hBiasRead.symm⟩
-                      | some bid =>
-                        rw [hbi] at hBiasRead; unfold readConvBiasBefore at hBiasRead; dsimp only at hBiasRead
-                        cases hfpBi : findSoleProducerBefore g.nodes.toList idx bid with
-                        | none => simp [hfpBi] at hBiasRead
-                        | some biasNd =>
-                          simp only [hfpBi] at hBiasRead
-                          split at hBiasRead
-                          · rename_i bPay bOutId bTy hBiOp hBiIn hBiOut
-                            cases hBiF : bPay.toFloat64? with
-                            | none => simp [hBiF] at hBiasRead
-                            | some bv =>
-                              simp only [hBiF] at hBiasRead
-                              split at hBiasRead
-                              · cases hBiasRead
-                              · rename_i hBvEq
-                                have hBvEq' : bv.size = wTy.shape[0]! := by simpa [bne_iff_ne] using hBvEq
-                                simp only [Pure.pure, Except.pure, Except.ok.injEq] at hBiasRead; subst hBiasRead
-                                exact Or.inr ⟨bid, biasNd, bPay, bOutId, bTy, rfl, hfpBi, hBiOp, hBiIn, hBiOut, hBiF, hBvEq'⟩
-                          · cases hBiasRead
-                    have hFindS : ∃ (sNd : IRNode HighOp) (oId : ValueId) (oTy : TensorType),
-                        findSoleProducerBefore g.nodes.toList idx scaleId = some sNd ∧
-                        sNd.op = .core (.const scalePay) ∧ sNd.inputs.toList = [] ∧
-                        sNd.outputs.toList = [(oId, oTy)] ∧ scalePay.toFloat64? = some scale :=
-                      ⟨g.nodes[jS], scaleId, scTy, findSoleProducerBefore_of_unique hwf hjSLt hjSSz hJSOut,
-                        hJSOp, hJSIn, hJSOut, hScF64⟩
-                    have hFindB : ∃ (bNd : IRNode HighOp) (oId : ValueId) (oTy : TensorType),
-                        findSoleProducerBefore g.nodes.toList idx bId = some bNd ∧
-                        bNd.op = .core (.const bnBPay) ∧ bNd.inputs.toList = [] ∧
-                        bNd.outputs.toList = [(oId, oTy)] ∧ bnBPay.toFloat64? = some bVec :=
-                      ⟨g.nodes[jB], bId, bnBTy, findSoleProducerBefore_of_unique hwf hjBLt hjBSz hJBOut,
-                        hJBOp, hJBIn, hJBOut, hBF64⟩
-                    have hFindM : ∃ (mNd : IRNode HighOp) (oId : ValueId) (oTy : TensorType),
-                        findSoleProducerBefore g.nodes.toList idx meanId = some mNd ∧
-                        mNd.op = .core (.const meanPay) ∧ mNd.inputs.toList = [] ∧
-                        mNd.outputs.toList = [(oId, oTy)] ∧ meanPay.toFloat64? = some mean :=
-                      ⟨g.nodes[jM], meanId, mTy, findSoleProducerBefore_of_unique hwf hjMLt hjMSz hJMOut,
-                        hJMOp, hJMIn, hJMOut, hMF64⟩
-                    have hFindV : ∃ (vNd : IRNode HighOp) (oId : ValueId) (oTy : TensorType),
-                        findSoleProducerBefore g.nodes.toList idx varId = some vNd ∧
-                        vNd.op = .core (.const varPay) ∧ vNd.inputs.toList = [] ∧
-                        vNd.outputs.toList = [(oId, oTy)] ∧ varPay.toFloat64? = some variance :=
-                      ⟨g.nodes[jV], varId, vTy, findSoleProducerBefore_of_unique hwf hjVLt hjVSz hJVOut,
-                        hJVOp, hJVIn, hJVOut, hVF64⟩
-                    obtain ⟨qEps, wOrig, bOrig, scaleR, bnBR, meanR, varR, invStdR, factorR, bnShiftR, wNewR, bNewR,
-                      hEpsR, hWOrigR, hBOrigR, hScR', hBR', hMR', hVR', hWNewR, hBNewR, hAffRat⟩ :=
-                      hExact idx hidx' eps xId scaleId bId meanId varId bnOutId convOutTy convNd wNd
-                        kh kw sh sw pads groups hasBias convOutIdJ convOutTy inXId wId biasId?
-                        wPay wOutId wTy wF64Orig convBiasOrig scale bVec mean variance factor bnBiasShift
-                        scalePay bnBPay meanPay varPay
-                        hIOp hIIn hIOut hccEq hfpC hJCOp hJCOut1 rfl hConvMatch hfpW hJWOp hJWIn hJWOut1
-                        hWShape4 hCoutPos hWF64 hWSizePos hMod0 hBiasFormForExact hFindS hFindB hFindM hFindV hAff
-                    have hwfPre : WellFormed (insertBeforeAndRewriteHigh g idx [newWNode, newBNode]
-                        (.core (.conv kh kw sh sw pads groups true .none)) #[inXId, g.nextValueId, g.nextValueId + 1] (some convNd.name)) := by
-                      unfold insertBeforeAndRewriteHigh; rw [Array.getElem?_eq_getElem hidx']
-                      dsimp only
-                      refine insertBeforeAndRewrite_preservesWF hwf hidx' [newWNode, newBNode] _ rfl ?_ ?_ ?_ ?_ ?_
-                      · intro p hp; simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
-                        rcases hp with rfl | rfl <;> rfl
-                      · simp only [newWNode, newBNode, List.flatMap_cons, List.flatMap_nil, List.append_nil,
-                          IRNode.outputIds, List.map_cons, List.map_nil, List.cons_append, List.nil_append,
-                          List.nodup_cons, List.mem_singleton, List.nodup_nil, and_true]
-                        exact ⟨Nat.ne_of_lt (Nat.lt_succ_self g.nextValueId), List.not_mem_nil⟩
-                      · intro v hv
-                        simp only [newWNode, newBNode, List.flatMap_cons, List.flatMap_nil, List.append_nil,
-                          IRNode.outputIds, List.map_cons, List.map_nil, List.cons_append, List.nil_append,
-                          List.mem_cons, List.not_mem_nil, or_false] at hv
-                        rcases hv with rfl | rfl
-                        · exact not_mem_allDefinedIds_of_ge_nextValueId g (Nat.le_refl _)
-                        · exact not_mem_allDefinedIds_of_ge_nextValueId g (Nat.le_succ _)
-                      · intro p hp o ho d hd
-                        simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
-                        rcases hp with rfl | rfl
-                        · simp only [newWNode, List.mem_singleton] at ho; subst ho; exact hWPos d hd
-                        · simp only [newBNode, List.mem_singleton] at ho; subst ho
-                          simp only [List.mem_singleton] at hd; subst hd; exact hCoutPos
-                      · intro v hv
-                        simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-                        rcases hv with rfl | rfl | rfl
-                        · apply List.mem_append_left
-                          apply allDefinedIdsBefore_mono_f (Nat.le_of_lt hjCLt)
-                          apply hwf.defBeforeUse jC hjCSz v
-                          rw [hgetJC']
-                          rcases hConvInsForm with ⟨_, hCI⟩ | ⟨_, _, hCI⟩ <;> rw [hCI] <;> exact List.mem_cons_self ..
-                        · exact List.mem_append_right _ (by simp [IRNode.outputIds, newWNode])
-                        · exact List.mem_append_right _ (by simp [IRNode.outputIds, newBNode])
-                    have hsemPre : SemRefines sem g (insertBeforeAndRewriteHigh g idx [newWNode, newBNode]
-                        (.core (.conv kh kw sh sw pads groups true .none)) #[inXId, g.nextValueId, g.nextValueId + 1] (some convNd.name)) := by
-                      unfold insertBeforeAndRewriteHigh; rw [Array.getElem?_eq_getElem hidx']
-                      apply insertBeforeAndRewrite_preservesSem sem hwf hidx'
-                      intro env envIdx envAfter _ hevPre hevI
-                      obtain ⟨cIns, tc, hluC, hEnvC, hopC⟩ :=
-                        evalNodes_take_node_at_j sem hwf hjCLt hidx' (hgetJC'.symm ▸ hJCOut0) hevPre
-                      obtain ⟨wIns, tw, hluW, hEnvW, hopW⟩ :=
-                        evalNodes_take_node_at_j sem hwf hjWLt hidx' (hgetJW'.symm ▸ hJWOut0) hevPre
-                      obtain ⟨sIns, tS, hluS, hEnvS, hopS⟩ :=
-                        evalNodes_take_node_at_j sem hwf hjSLt hidx' hJSOut hevPre
-                      obtain ⟨bIns, tB, hluB, hEnvB, hopB⟩ :=
-                        evalNodes_take_node_at_j sem hwf hjBLt hidx' hJBOut hevPre
-                      obtain ⟨mIns, tM, hluM, hEnvM, hopM⟩ :=
-                        evalNodes_take_node_at_j sem hwf hjMLt hidx' hJMOut hevPre
-                      obtain ⟨vIns, tV, hluV, hEnvV, hopV⟩ :=
-                        evalNodes_take_node_at_j sem hwf hjVLt hidx' hJVOut hevPre
-                      rw [hgetJC', hJCOp, hMidCEq] at hopC
-                      rw [hgetJW', hJWOp, hMidWEq] at hopW; rw [hgetJW', hJWIn] at hluW
-                      simp only [lookupAll, Option.some.injEq] at hluW; subst hluW
-                      rw [hJSOp] at hopS; rw [hJSIn] at hluS; simp only [lookupAll, Option.some.injEq] at hluS; subst hluS
-                      rw [hJBOp] at hopB; rw [hJBIn] at hluB; simp only [lookupAll, Option.some.injEq] at hluB; subst hluB
-                      rw [hJMOp] at hopM; rw [hJMIn] at hluM; simp only [lookupAll, Option.some.injEq] at hluM; subst hluM
-                      rw [hJVOp] at hopV; rw [hJVIn] at hluV; simp only [lookupAll, Option.some.injEq] at hluV; subst hluV
-                      have hxAndIns : ∃ tx, envIdx inXId = some tx ∧
-                          (cIns = [tx, tw] ∧ (∀ oc, oc < wTy.shape[0]! → bOrig.getD oc 0 = 0) ∨
-                            ∃ (bPay : ConstPayload) (bTy : TensorType) (bVal : TensorVal α),
-                              bPay.toFloat64? = some convBiasOrig ∧
-                              convBiasOrig.size = wTy.shape[0]! ∧
-                              sem.evalOp (.core (.const bPay)) [] [bTy] = some [bVal] ∧
-                              cIns = [tx, tw, bVal]) := by
-                        rcases hConvInsForm with ⟨rfl, hCI⟩ | ⟨bid, rfl, hCI⟩
-                        · unfold readConvBiasBefore at hBiasRead
-                          simp only [Pure.pure, Except.pure, Except.ok.injEq] at hBiasRead; subst hBiasRead
-                          rw [hgetJC', hCI] at hluC
-                          cases hEnvX : envIdx inXId with
-                          | none => simp [lookupAll, hEnvX] at hluC
-                          | some tx =>
-                            simp only [lookupAll, hEnvX, hEnvW, Option.some.injEq] at hluC; subst hluC
-                            have hB0 : bOrig = Array.replicate wTy.shape[0]! (0 : Rat) := by
-                              rw [f64ArrayToRat?_replicate_zero] at hBOrigR
-                              exact (Option.some.inj hBOrigR).symm
-                            refine ⟨tx, rfl, Or.inl ⟨rfl, fun oc hoc => ?_⟩⟩
-                            rw [hB0]; simp [Array.getD, hoc]
-                        · unfold readConvBiasBefore at hBiasRead
-                          dsimp only at hBiasRead
-                          cases hfpBi : findSoleProducerBefore g.nodes.toList idx bid with
-                          | none => simp [hfpBi] at hBiasRead
-                          | some biasNd =>
-                            simp only [hfpBi] at hBiasRead
-                            obtain ⟨jBi, hjBiLt, hjBiLen, midTyBi, hgetJBi, hJBiOut0⟩ := findSoleProducerBefore_some hfpBi
-                            have hjBiSz : jBi < g.nodes.size := by simpa using hjBiLen
-                            have hgetJBi' : g.nodes[jBi]'hjBiSz = biasNd := hgetJBi
-                            split at hBiasRead
-                            · rename_i bPay _ _ hJBiOp hJBiIn _
-                              cases hBiF64 : bPay.toFloat64? with
-                              | none => simp [hBiF64] at hBiasRead
-                              | some bv =>
-                                simp only [hBiF64] at hBiasRead
-                                split at hBiasRead
-                                · cases hBiasRead
-                                · rename_i hBvEq
-                                  have hBvEq' : bv.size = wTy.shape[0]! := by simpa [bne_iff_ne] using hBvEq
-                                  simp only [Pure.pure, Except.pure, Except.ok.injEq] at hBiasRead; subst hBiasRead
-                                  obtain ⟨biIns, tBi, hluBi, hEnvBi, hopBi⟩ :=
-                                    evalNodes_take_node_at_j sem hwf hjBiLt hidx' (hgetJBi'.symm ▸ hJBiOut0) hevPre
-                                  rw [hgetJBi', hJBiIn] at hluBi; rw [hgetJBi', hJBiOp] at hopBi
-                                  simp only [lookupAll, Option.some.injEq] at hluBi; subst hluBi
-                                  rw [hgetJC', hCI] at hluC
-                                  cases hEnvX : envIdx inXId with
-                                  | none => simp [lookupAll, hEnvX] at hluC
-                                  | some tx =>
-                                    simp only [lookupAll, hEnvX, hEnvW, hEnvBi, Option.some.injEq] at hluC; subst hluC
-                                    exact ⟨tx, rfl, Or.inr ⟨bPay, midTyBi, tBi, hBiF64, hBvEq', hopBi, rfl⟩⟩
-                            · cases hBiasRead
-                      obtain ⟨tx, hEnvX, hInsSpec⟩ := hxAndIns
-                      unfold evalNode at hevI
-                      rw [hIOp, hIIn, hIOut] at hevI
-                      simp only [lookupAll, hEnvC, hEnvS, hEnvB, hEnvM, hEnvV, List.map_cons, List.map_nil] at hevI
-                      cases hopI : sem.evalOp (.batchNorm eps) [tc, tS, tB, tM, tV] [convOutTy] with
-                      | none => simp [hopI] at hevI
-                      | some outI =>
-                        simp only [hopI] at hevI
-                        match outI, hevI with
-                        | [ty], hevI =>
-                          split at hevI
-                          · rename_i hsmI; simp only [Option.some.injEq] at hevI; subst hevI
-                            obtain ⟨wNew, bNew, hwNewSh, hbNewSh, hwNewEv, hbNewEv, hFusedConv⟩ :=
-                              hlaw kh kw sh sw pads groups hasBias eps
-                                wPay scalePay bnBPay meanPay varPay wTy scTy bnBTy mTy vTy convOutTy
-                                wF64Orig convBiasOrig scale bVec mean variance folded.1 folded.2
-                                qEps wOrig bOrig scaleR bnBR meanR varR invStdR factorR bnShiftR wNewR bNewR
-                                tx tw tS tB tM tV tc ty cIns
-                                hWShape4 hEpsR hWF64 hWOrigR hBOrigR hopW hInsSpec
-                                hScF64 hBF64 hMF64 hVF64 hScR' hBR' hMR' hVR' hWNewR hBNewR hAffRat
-                                hopS hopB hopM hopV hopC hopI
-                            let envPre1 := Env.set envIdx g.nextValueId wNew
-                            let envPre2 := Env.set envPre1 (g.nextValueId + 1) bNew
-                            have hwNewEv' : sem.evalOp (.core (.const (.f32 folded.1))) [] [{ shape := wTy.shape, dtype := .f32 }] = some [wNew] := hwNewEv
-                            have hbNewEv' : sem.evalOp (.core (.const (.f32 folded.2))) [] [{ shape := #[wTy.shape[0]!], dtype := .f32 }] = some [bNew] := hbNewEv
-                            have hWNodeEv : evalNode sem envIdx newWNode = some envPre1 := by
-                              unfold evalNode
-                              dsimp only [newWNode]
-                              simp only [lookupAll, List.map_cons, List.map_nil, hwNewEv', shapesMatch,
-                                hwNewSh, beq_self_eq_true, Bool.and_self, ↓reduceIte, bindOutputs, envPre1]
-                            have hBNodeEv : evalNode sem envPre1 newBNode = some envPre2 := by
-                              unfold evalNode
-                              dsimp only [newBNode]
-                              simp only [lookupAll, List.map_cons, List.map_nil, hbNewEv', shapesMatch,
-                                hbNewSh, beq_self_eq_true, Bool.and_self, ↓reduceIte, bindOutputs, envPre2]
-                            have hPreEv : evalNodes sem envIdx [newWNode, newBNode] = some envPre2 := by
-                              simp only [evalNodes, hWNodeEv, hBNodeEv]
-                            have hxNe1 : (inXId == g.nextValueId) = false :=
-                              beq_eq_false_iff_ne.mpr (Nat.ne_of_lt (nextValueId_gt_allDefinedIds g hinXDef))
-                            have hxNe2 : (inXId == g.nextValueId + 1) = false :=
-                              beq_eq_false_iff_ne.mpr (Nat.ne_of_lt (Nat.lt_succ_of_lt (nextValueId_gt_allDefinedIds g hinXDef)))
-                            have hwNe : (g.nextValueId == g.nextValueId + 1) = false :=
-                              beq_eq_false_iff_ne.mpr (Nat.ne_of_lt (Nat.lt_succ_self g.nextValueId))
-                            have hNewEv : evalNode sem envPre2 { g.nodes[idx] with
-                                name := convNd.name
-                                op := .core (.conv kh kw sh sw pads groups true .none)
-                                inputs := #[inXId, g.nextValueId, g.nextValueId + 1] } =
-                                some (bindOutputs envPre2 [(bnOutId, convOutTy)] [ty]) := by
-                              unfold evalNode; dsimp only; rw [hIOut]
-                              simp only [lookupAll, envPre2, envPre1, Env.set, hxNe2, hxNe1, hwNe,
-                                beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, hEnvX,
-                                List.map_cons, List.map_nil, hFusedConv, hsmI]
-                            refine ⟨envPre2, bindOutputs envPre2 [(bnOutId, convOutTy)] [ty], hPreEv, hNewEv, ?_⟩
-                            intro v hv
-                            have hvNe1 : (v == g.nextValueId) = false :=
-                              beq_eq_false_iff_ne.mpr (Nat.ne_of_lt (nextValueId_gt_allDefinedIds g hv))
-                            have hvNe2 : (v == g.nextValueId + 1) = false :=
-                              beq_eq_false_iff_ne.mpr (Nat.ne_of_lt (Nat.lt_succ_of_lt (nextValueId_gt_allDefinedIds g hv)))
-                            exact bindOutputs_agree envIdx envPre2 [(bnOutId, convOutTy)] [ty] v
-                              (by simp [envPre2, envPre1, Env.set, hvNe2, hvNe1])
-                          · cases hevI
-                        | [], hevI | _ :: _ :: _, hevI => simp [shapesMatch] at hevI
-                    intro env outs hout
-                    exact evalGraph_dce sem _ hwfPre env outs (hsemPre env outs hout)
+                  have hMidW : midTyW = wTy := by rw [hJWOut0] at hJWOut1; exact congrArg Prod.snd (List.cons.inj hJWOut1).1
                   cases hPayEq : wPay with
                   | quant _ => rw [hPayEq] at hmatch; cases hmatch
                   | f32 _ | fp16 _ =>
@@ -5084,27 +3919,185 @@ private theorem fuseConvBatchNormStep_sem {α : Type} (sem : OpSemantics HighOp 
                       cases hWF64 : wPay.toFloat64? with
                       | none => rw [hPayEq] at hWF64; simp [hWF64] at hmatch
                       | some wF64Orig =>
-                        have hWF64' : (match hPayEq with | _ => wPay).toFloat64? = some wF64Orig := hWF64
-                        rw [← hPayEq] at hmatch
-                        simp only [hWF64] at hmatch
+                        rw [← hPayEq] at hmatch; simp only [hWF64] at hmatch
                         split at hmatch
                         · cases hmatch
                         · rename_i hNotBad
-                          have hNotBad' : (wTy.shape[0]! == 0 || wF64Orig.isEmpty || wF64Orig.size % wTy.shape[0]! != 0) = false :=
+                          have hNB : (wTy.shape[0]! == 0 || wF64Orig.isEmpty || wF64Orig.size % wTy.shape[0]! != 0) = false :=
                             Bool.eq_false_iff.mpr hNotBad
-                          obtain ⟨convBiasOrig, hBiasRead, hmatch⟩ := except_bind_ok_f hmatch
-                          obtain ⟨⟨scalePay, scale⟩, hScR, hmatch⟩ := except_bind_ok_f hmatch
-                          obtain ⟨⟨bnBPay, bVec⟩, hBR, hmatch⟩ := except_bind_ok_f hmatch
-                          obtain ⟨⟨meanPay, mean⟩, hMR, hmatch⟩ := except_bind_ok_f hmatch
-                          obtain ⟨⟨varPay, variance⟩, hVR, hmatch⟩ := except_bind_ok_f hmatch
-                          obtain ⟨⟨factor, bnBiasShift⟩, hAff, hmatch⟩ := except_bind_ok_f hmatch
-                          cases hmatch
-                          exact hStep wF64Orig hWShape4 hWF64 hNotBad' convBiasOrig hBiasRead
-                            scalePay bnBPay meanPay varPay scale bVec mean variance factor bnBiasShift
-                            hScR hBR hMR hVR hAff
+                          simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, bne_eq_false_iff_eq] at hNB
+                          have hWSizePos : wF64Orig.size > 0 := by
+                            cases hsz : wF64Orig.size with
+                            | zero => have := Array.isEmpty_iff_size_eq_zero.mpr hsz; rw [this] at hNB; cases hNB.1.2
+                            | succ _ => omega
+                          obtain ⟨convBiasOrig, ⟨scalePay, scale⟩, ⟨bnBPay, bVec⟩, ⟨meanPay, mean⟩,
+                            ⟨varPay, variance⟩, ⟨factor, bnBiasShift⟩,
+                            hBiasR, hScR, hBR, hMR, hVR, hAff, hEnd⟩ := except_bind_6 hmatch
+                          cases hEnd
+                          exact ⟨⟨idx, hidx', eps, xId, scaleId, bId, meanId, varId, bnOutId, convOutTy,
+                            jC, hjCLt, hjCSz, kh, kw, sh, sw, pads, groups, hasBias, convOutIdJ, inXId, wId, biasId?,
+                            jW, hjWLt, hjWSz, wPay, wOutId, wTy, wF64Orig, convBiasOrig,
+                            scalePay, bnBPay, meanPay, varPay, scale, bVec, mean, variance, factor, bnBiasShift,
+                            hIOp, hIIn, hIOut, beq_iff_eq.mp hcc, hgetJC'.symm ▸ hfpC, hgetJC'.symm ▸ hJCOp,
+                            hgetJC'.symm ▸ hMidC ▸ hJCOut0, hgetJC'.symm ▸ hJCOut1, hgetJC'.symm ▸ hConvInsForm,
+                            hgetJW'.symm ▸ hfpW, hgetJW'.symm ▸ hJWOp, hgetJW'.symm ▸ hJWIn,
+                            hgetJW'.symm ▸ hMidW ▸ hJWOut0, hgetJW'.symm ▸ hJWOut1,
+                            hWShape4, by omega, hWF64, hWSizePos, hNB.2, hBiasR, hScR, hBR, hMR, hVR, hAff,
+                            by simp [hgetJC']⟩⟩
                 · cases hmatch
         · cases hmatch
   · cases hmatch
+
+private theorem fuseConvBatchNormStep_wf {g g' : SSAGraph HighOp} (hwf : WellFormed g)
+    (h : fuseConvBatchNormStep g = .ok (some g')) : WellFormed g' := by
+  obtain ⟨w⟩ := fuseConvBatchNormStep_elim h
+  rw [w.hgEq]
+  have hinXDef : w.inXId ∈ g.allDefinedIdsBefore w.idx :=
+    defBeforeUse_of_lt hwf w.hjCLt w.hjCSz (by rcases w.hConvInsForm with ⟨_, hCI⟩ | ⟨_, _, hCI⟩ <;> rw [hCI] <;> simp)
+  have hWPos : ∀ d ∈ w.wTy.shape.toList, d > 0 :=
+    hwf.nodeOutputsPositive w.jW w.hjWSz (w.wOutId, w.wTy) (by rw [w.hJWOut1]; exact List.mem_cons_self ..)
+  exact wellFormed_dce _ (convBn_insert_wf hwf w.hidx hinXDef hWPos w.hCoutPos)
+
+private theorem fuseConvBatchNormStep_sem {α : Type} (sem : OpSemantics HighOp α)
+    (hlaw : ConvBatchNormFusionLaw sem)
+    {g g' : SSAGraph HighOp} (hwf : WellFormed g) (hExact : GraphStepExactBnFold g)
+    (h : fuseConvBatchNormStep g = .ok (some g')) : SemRefines sem g g' := by
+  obtain ⟨⟨idx, hidx, eps, xId, scaleId, bId, meanId, varId, bnOutId, outTy,
+    jC, hjCLt, hjCSz, kh, kw, sh, sw, pads, groups, hasBias, convOutIdJ, inXId, wId, biasId?,
+    jW, hjWLt, hjWSz, wPay, wOutId, wTy, wF64Orig, convBiasOrig,
+    scalePay, bnBPay, meanPay, varPay, scale, bVec, mean, variance, factor, bnBiasShift,
+    hIOp, hIIn, hIOut, hccEq, hfpC, hJCOp, hJCOut0, hJCOut1, hConvInsForm,
+    hfpW, hJWOp, hJWIn, hJWOut0, hJWOut1, hWShape4, hCoutPos, hWF64, hWSizePos, hMod0,
+    hBiasRead, hScR, hBR, hMR, hVR, hAff, rfl⟩⟩ := fuseConvBatchNormStep_elim h
+  have hinXDefIdx : inXId ∈ g.allDefinedIdsBefore idx :=
+    defBeforeUse_of_lt hwf hjCLt hjCSz (by rcases hConvInsForm with ⟨_, hCI⟩ | ⟨_, _, hCI⟩ <;> rw [hCI] <;> simp)
+  have hinXDef : inXId ∈ g.allDefinedIds := allDefinedIdsBefore_sub_all hinXDefIdx
+  have hWPos : ∀ d ∈ wTy.shape.toList, d > 0 :=
+    hwf.nodeOutputsPositive jW hjWSz (wOutId, wTy) (by rw [hJWOut1]; exact List.mem_cons_self ..)
+  obtain ⟨jS, hjSLt, hjSSz, scTy, hJSOp, hJSIn, hJSOut, hScF64⟩ := readBnConstBefore_elim hScR
+  obtain ⟨jB, hjBLt, hjBSz, bnBTy, hJBOp, hJBIn, hJBOut, hBF64⟩ := readBnConstBefore_elim hBR
+  obtain ⟨jM, hjMLt, hjMSz, mTy, hJMOp, hJMIn, hJMOut, hMF64⟩ := readBnConstBefore_elim hMR
+  obtain ⟨jV, hjVLt, hjVSz, vTy, hJVOp, hJVIn, hJVOut, hVF64⟩ := readBnConstBefore_elim hVR
+  have hBiasE := readConvBiasBefore_elim hBiasRead
+  have hConvMatch : (match (g.nodes[jC]'hjCSz).inputs.toList with
+      | [a, b] => (a, b, none) = (inXId, wId, biasId?)
+      | [a, b, c] => (a, b, some c) = (inXId, wId, biasId?)
+      | _ => False) := by
+    rcases hConvInsForm with ⟨rfl, hCI⟩ | ⟨bid, rfl, hCI⟩ <;> simp [hCI]
+  have hBiasFormForExact :
+      biasId? = none ∧ convBiasOrig = Array.replicate wTy.shape[0]! 0.0 ∨
+      ∃ (bid : ValueId) (biasNd : IRNode HighOp) (bPay : ConstPayload) (bOutId : ValueId) (bTy : TensorType),
+        biasId? = some bid ∧ findSoleProducerBefore g.nodes.toList idx bid = some biasNd ∧
+        biasNd.op = .core (.const bPay) ∧ biasNd.inputs.toList = [] ∧
+        biasNd.outputs.toList = [(bOutId, bTy)] ∧ bPay.toFloat64? = some convBiasOrig ∧
+        convBiasOrig.size = wTy.shape[0]! := by
+    rcases hBiasE with hN | ⟨bid, jBi, _, hjBiSz, bPay, bOutId, bTy, hbi, hfpBi, hBiOp, hBiIn, _, hBiOut1, hBiF, hBvEq⟩
+    · exact Or.inl hN
+    · exact Or.inr ⟨bid, g.nodes[jBi]'hjBiSz, bPay, bOutId, bTy, hbi, hfpBi, hBiOp, hBiIn, hBiOut1, hBiF, hBvEq⟩
+  have hFindConst : ∀ {j : Nat} (hjLt : j < idx) (hjSz : j < g.nodes.size)
+      {vid : ValueId} {p : ConstPayload} {vs : Array Float} {ty : TensorType},
+      (g.nodes[j]'hjSz).op = .core (.const p) → (g.nodes[j]'hjSz).inputs.toList = [] →
+      (g.nodes[j]'hjSz).outputs.toList = [(vid, ty)] → p.toFloat64? = some vs →
+      ∃ (nd : IRNode HighOp) (oId : ValueId) (oTy : TensorType),
+        findSoleProducerBefore g.nodes.toList idx vid = some nd ∧
+        nd.op = .core (.const p) ∧ nd.inputs.toList = [] ∧
+        nd.outputs.toList = [(oId, oTy)] ∧ p.toFloat64? = some vs := by
+    intro j hjLt hjSz vid p vs ty hOp hIn hOut hF
+    exact ⟨g.nodes[j]'hjSz, vid, ty, findSoleProducerBefore_of_unique hwf hjLt hjSz hOut, hOp, hIn, hOut, hF⟩
+  obtain ⟨qEps, wOrig, bOrig, scaleR, bnBR, meanR, varR, invStdR, factorR, bnShiftR, wNewR, bNewR,
+    hEpsR, hWOrigR, hBOrigR, hScR', hBR', hMR', hVR', hWNewR, hBNewR, hAffRat⟩ :=
+    hExact idx hidx eps xId scaleId bId meanId varId bnOutId outTy (g.nodes[jC]'hjCSz) (g.nodes[jW]'hjWSz)
+      kh kw sh sw pads groups hasBias convOutIdJ outTy inXId wId biasId?
+      wPay wOutId wTy wF64Orig convBiasOrig scale bVec mean variance factor bnBiasShift
+      scalePay bnBPay meanPay varPay
+      hIOp hIIn hIOut hccEq hfpC hJCOp hJCOut1 rfl hConvMatch hfpW hJWOp hJWIn hJWOut1
+      hWShape4 hCoutPos hWF64 hWSizePos hMod0 hBiasFormForExact
+      (hFindConst hjSLt hjSSz hJSOp hJSIn hJSOut hScF64)
+      (hFindConst hjBLt hjBSz hJBOp hJBIn hJBOut hBF64)
+      (hFindConst hjMLt hjMSz hJMOp hJMIn hJMOut hMF64)
+      (hFindConst hjVLt hjVSz hJVOp hJVIn hJVOut hVF64) hAff
+  let folded := foldBNAffineWeights wF64Orig convBiasOrig factor bnBiasShift wTy.shape[0]!
+  let cName := (g.nodes[jC]'hjCSz).name
+  let ndW : IRNode HighOp :=
+    { name := s!"{cName}_bn_w", op := .core (.const (.f32 folded.1)), inputs := #[],
+      outputs := #[(g.nextValueId, { shape := wTy.shape, dtype := .f32 })] }
+  let ndB : IRNode HighOp :=
+    { name := s!"{cName}_bn_b", op := .core (.const (.f32 folded.2)), inputs := #[],
+      outputs := #[(g.nextValueId + 1, { shape := #[wTy.shape[0]!], dtype := .f32 })] }
+  let preNds : List (IRNode HighOp) := [ndW, ndB]
+  have hwfPre : WellFormed (insertBeforeAndRewriteHigh g idx preNds
+      (.core (.conv kh kw sh sw pads groups true .none))
+      #[inXId, g.nextValueId, g.nextValueId + 1] (some cName)) :=
+    convBn_insert_wf hwf hidx (kh := kh) (kw := kw) (sh := sh) (sw := sw) (pads := pads)
+      (groups := groups) (wF64 := folded.1) (bF64 := folded.2) (convName := cName)
+      hinXDefIdx hWPos hCoutPos
+  have hsemPre : SemRefines sem g (insertBeforeAndRewriteHigh g idx preNds
+      (.core (.conv kh kw sh sw pads groups true .none))
+      #[inXId, g.nextValueId, g.nextValueId + 1] (some cName)) := by
+    unfold insertBeforeAndRewriteHigh; rw [Array.getElem?_eq_getElem hidx]
+    apply insertBeforeAndRewrite_preservesSem sem hwf hidx
+    intro env envIdx envAfter _ hevPre hevI
+    obtain ⟨cIns, tc, hluC, hEnvC, hopC⟩ := evalNodes_take_node_at_j sem hwf hjCLt hidx hJCOut0 hevPre
+    obtain ⟨tw, hEnvW, hopW⟩ := evalNodes_take_const_at_j sem hwf hjWLt hidx hJWIn hJWOut0 hevPre
+    obtain ⟨tS, hEnvS, hopS⟩ := evalNodes_take_const_at_j sem hwf hjSLt hidx hJSIn hJSOut hevPre
+    obtain ⟨tB, hEnvB, hopB⟩ := evalNodes_take_const_at_j sem hwf hjBLt hidx hJBIn hJBOut hevPre
+    obtain ⟨tM, hEnvM, hopM⟩ := evalNodes_take_const_at_j sem hwf hjMLt hidx hJMIn hJMOut hevPre
+    obtain ⟨tV, hEnvV, hopV⟩ := evalNodes_take_const_at_j sem hwf hjVLt hidx hJVIn hJVOut hevPre
+    rw [hJCOp] at hopC; rw [hJWOp] at hopW; rw [hJSOp] at hopS; rw [hJBOp] at hopB; rw [hJMOp] at hopM; rw [hJVOp] at hopV
+    have hxAndIns : ∃ tx, envIdx inXId = some tx ∧
+        (cIns = [tx, tw] ∧ (∀ oc, oc < wTy.shape[0]! → bOrig.getD oc 0 = 0) ∨
+          ∃ (bPay : ConstPayload) (bTy : TensorType) (bVal : TensorVal α),
+            bPay.toFloat64? = some convBiasOrig ∧ convBiasOrig.size = wTy.shape[0]! ∧
+            sem.evalOp (.core (.const bPay)) [] [bTy] = some [bVal] ∧ cIns = [tx, tw, bVal]) := by
+      rcases hConvInsForm with ⟨hbiN, hCI⟩ | ⟨bid, hbiS, hCI⟩
+      · rcases hBiasE with ⟨_, rfl⟩ | ⟨_, _, _, _, _, _, _, hEq, _⟩
+        · rw [hCI] at hluC
+          obtain ⟨tx, tw', hEnvX, hEnvW', rfl⟩ := lookupAll_two_elim hluC
+          rcases Option.some.inj (hEnvW.symm.trans hEnvW') with rfl
+          have hB0 : bOrig = Array.replicate wTy.shape[0]! (0 : Rat) := by
+            rw [f64ArrayToRat?_replicate_zero] at hBOrigR; exact (Option.some.inj hBOrigR).symm
+          exact ⟨tx, hEnvX, Or.inl ⟨rfl, fun oc hoc => by rw [hB0]; simp [Array.getD, hoc]⟩⟩
+        · rw [hbiN] at hEq; cases hEq
+      · rcases hBiasE with ⟨hEq, _⟩ | ⟨bid', jBi, hjBiLt, hjBiSz, bPay, _, bTy, hEq, _, hBiOp, hBiIn, hBiOut0, _, hBiF, hBvEq⟩
+        · rw [hbiS] at hEq; cases hEq
+        · rw [hbiS] at hEq; cases hEq
+          obtain ⟨tBi, hEnvBi, hopBi⟩ := evalNodes_take_const_at_j sem hwf hjBiLt hidx hBiIn hBiOut0 hevPre
+          rw [hBiOp] at hopBi; rw [hCI] at hluC
+          obtain ⟨tx, rest, hEnvX, hluR, rfl⟩ := lookupAll_cons_elim hluC
+          simp only [lookupAll, hEnvW, hEnvBi, Option.some.injEq] at hluR; subst hluR
+          exact ⟨tx, hEnvX, Or.inr ⟨bPay, bTy, tBi, hBiF, hBvEq, hopBi, rfl⟩⟩
+    obtain ⟨tx, hEnvX, hInsSpec⟩ := hxAndIns
+    obtain ⟨bnIns, y, hluI, hopI, hsmI, rfl⟩ := evalNode_singleOut_elim hIOut hevI
+    rw [hIIn] at hluI; rw [hIOp] at hopI
+    simp only [lookupAll, hEnvC, hEnvS, hEnvB, hEnvM, hEnvV, Option.some.injEq] at hluI; subst hluI
+    obtain ⟨wNew, bNew, hwNewSh, hbNewSh, hwNewEv, hbNewEv, hFusedConv⟩ :=
+      hlaw kh kw sh sw pads groups hasBias eps wPay scalePay bnBPay meanPay varPay wTy scTy bnBTy mTy vTy outTy
+        wF64Orig convBiasOrig scale bVec mean variance folded.1 folded.2
+        qEps wOrig bOrig scaleR bnBR meanR varR invStdR factorR bnShiftR wNewR bNewR
+        tx tw tS tB tM tV tc y cIns
+        hWShape4 hEpsR hWF64 hWOrigR hBOrigR hopW hInsSpec
+        hScF64 hBF64 hMF64 hVF64 hScR' hBR' hMR' hVR' hWNewR hBNewR hAffRat hopS hopB hopM hopV hopC hopI
+    let envPre1 := Env.set envIdx g.nextValueId wNew
+    let envPre2 := Env.set envPre1 (g.nextValueId + 1) bNew
+    have hPreEv : evalNodes sem envIdx preNds = some envPre2 := by
+      have hwEv : evalNode sem envIdx ndW = some envPre1 := by
+        simp only [ndW, evalNode, lookupAll, List.map_cons, List.map_nil, hwNewEv, shapesMatch,
+          hwNewSh, beq_self_eq_true, Bool.and_self, ↓reduceIte, bindOutputs, envPre1]
+      have hbEv : evalNode sem envPre1 ndB = some envPre2 := by
+        simp only [ndB, evalNode, lookupAll, List.map_cons, List.map_nil, hbNewEv, shapesMatch,
+          hbNewSh, beq_self_eq_true, Bool.and_self, ↓reduceIte, bindOutputs, envPre2]
+      simp only [preNds, evalNodes, hwEv, hbEv]
+    have hxNe1 : (inXId == g.nextValueId) = false := beq_eq_false_iff_ne.mpr (Nat.ne_of_lt (nextValueId_gt_allDefinedIds g hinXDef))
+    have hxNe2 : (inXId == g.nextValueId + 1) = false := beq_eq_false_iff_ne.mpr (Nat.ne_of_lt (Nat.lt_succ_of_lt (nextValueId_gt_allDefinedIds g hinXDef)))
+    have hwNe : (g.nextValueId == g.nextValueId + 1) = false := beq_eq_false_iff_ne.mpr (Nat.ne_of_lt (Nat.lt_succ_self g.nextValueId))
+    refine ⟨envPre2, bindOutputs envPre2 [(bnOutId, outTy)] [y], hPreEv, ?_, ?_⟩
+    · exact evalNode_singleOut_intro (by simpa using hIOut)
+        (by simp [lookupAll, envPre2, envPre1, Env.set, hxNe2, hxNe1, hwNe, hEnvX]) hFusedConv hsmI
+    · intro v hv
+      have hvNe1 : (v == g.nextValueId) = false := beq_eq_false_iff_ne.mpr (Nat.ne_of_lt (nextValueId_gt_allDefinedIds g hv))
+      have hvNe2 : (v == g.nextValueId + 1) = false := beq_eq_false_iff_ne.mpr (Nat.ne_of_lt (Nat.lt_succ_of_lt (nextValueId_gt_allDefinedIds g hv)))
+      exact bindOutputs_agree envIdx envPre2 [(bnOutId, outTy)] [y] v (by simp [envPre2, envPre1, Env.set, hvNe2, hvNe1])
+  exact fun env outs hout => evalGraph_dce sem _ hwfPre env outs (hsemPre env outs hout)
 
 private theorem fuseConvBatchNormLoop_wf (fuel : Nat) (g g' : SSAGraph HighOp) (acc cnt : Nat)
     (hwf : WellFormed g) (h : fuseConvBatchNormLoop fuel g acc = .ok (g', cnt)) :
@@ -5113,7 +4106,7 @@ private theorem fuseConvBatchNormLoop_wf (fuel : Nat) (g g' : SSAGraph HighOp) (
   | zero => cases h; exact hwf
   | succ f ih =>
     unfold fuseConvBatchNormLoop at h
-    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok_f h
+    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok h
     cases opt with
     | none => cases hrest; exact hwf
     | some g1 => exact ih g1 (acc + 1) (fuseConvBatchNormStep_wf hwf hstep) hrest
@@ -5125,52 +4118,28 @@ private theorem fuseConvBatchNormLoop_sem {α : Type} (sem : OpSemantics HighOp 
     (h : fuseConvBatchNormLoop fuel g acc = .ok (g', cnt)) :
     SemRefines sem g g' := by
   induction fuel generalizing g acc with
-  | zero => cases h; intro env outs hout; exact hout
+  | zero => cases h; exact fun _ _ h => h
   | succ f ih =>
     unfold fuseConvBatchNormLoop at h
-    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok_f h
+    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok h
     cases opt with
-    | none => cases hrest; intro env outs hout; exact hout
+    | none => cases hrest; exact fun _ _ h => h
     | some g1 =>
-      have hwf1 := fuseConvBatchNormStep_wf hwf hstep
       have hsem1 := fuseConvBatchNormStep_sem sem hlaw hwf hExact.1 hstep
-      have hsem2 := ih g1 (acc + 1) hwf1 (hExact.2 g1 hstep) hrest
-      intro env outs hout; exact hsem2 env outs (hsem1 env outs hout)
+      have hsem2 := ih g1 (acc + 1) (fuseConvBatchNormStep_wf hwf hstep) (hExact.2 g1 hstep) hrest
+      exact fun env outs hout => hsem2 env outs (hsem1 env outs hout)
 
-private theorem ruleFuseConvGelu_preservesWF : ruleFuseConvGelu.PreservesWF := by
-  intro g g' hwf happ
-  unfold ruleFuseConvGelu at happ
-  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
-  have hidx' : idx < g.nodes.size := by simpa using hidx
-  simp only [Nat.zero_add] at hmatch
-  rw [show g.nodes.toList[idx] = g.nodes[idx] from rfl] at hmatch
-  split at hmatch
-  · rename_i inId _ geluOutTy _ _ _
-    split at hmatch
-    · cases hfp : findSoleProducerBefore g.nodes.toList idx inId with
-      | none => simp [hfp] at hmatch
-      | some convNd =>
-        simp only [hfp] at hmatch
-        obtain ⟨j, hjLt, hjLen, _, hgetJ, _⟩ := findSoleProducerBefore_some hfp
-        have hjSz : j < g.nodes.size := by simpa using hjLen
-        have hgetJ' : g.nodes[j]'hjSz = convNd := hgetJ
-        split at hmatch
-        · rename_i kh kw sh sw pads groups hasBias _ _ _ _
-          split at hmatch
-          · simp only [Option.some.injEq] at hmatch; subst hmatch
-            apply rewriteNodeInPlace_preservesWF hwf hidx'
-              (.core (.conv kh kw sh sw pads groups hasBias (.lut .gelu))) convNd.inputs (some convNd.name)
-            intro v hv
-            exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt)
-              (hwf.defBeforeUse j hjSz v (by rw [hgetJ']; exact hv))
-          · cases hmatch
-        · cases hmatch
-    · cases hmatch
-  · cases hmatch
-
-private theorem ruleFuseConvGelu_preservesSem {α : Type} (sem : OpSemantics HighOp α)
-    (hlaw : ConvGeluFusionLaw sem) : ruleFuseConvGelu.PreservesSem sem := by
-  intro g g' hwf happ
+private theorem ruleFuseConvGelu_elim {g g' : SSAGraph HighOp} (happ : ruleFuseConvGelu.apply g = some g') :
+    ∃ (idx : Nat) (hidx : idx < g.nodes.size) (inId outId : ValueId) (outTy : TensorType)
+      (j : Nat) (_ : j < idx) (hjSz : j < g.nodes.size)
+      (kh kw sh sw : Nat) (pads : Array Nat) (groups : Nat) (hasBias : Bool),
+      (g.nodes[idx]'hidx).op = .gelu .exact ∧
+      (g.nodes[idx]'hidx).inputs.toList = [inId] ∧
+      (g.nodes[idx]'hidx).outputs.toList = [(outId, outTy)] ∧
+      (g.nodes[j]'hjSz).op = .core (.conv kh kw sh sw pads groups hasBias .none) ∧
+      (g.nodes[j]'hjSz).outputs.toList = [(inId, outTy)] ∧
+      g' = rewriteNodeInPlace g idx (.core (.conv kh kw sh sw pads groups hasBias (.lut .gelu)))
+        (g.nodes[j]'hjSz).inputs (some (g.nodes[j]'hjSz).name) := by
   unfold ruleFuseConvGelu at happ
   obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
   have hidx' : idx < g.nodes.size := by simpa using hidx
@@ -5192,34 +4161,36 @@ private theorem ruleFuseConvGelu_preservesSem {α : Type} (sem : OpSemantics Hig
           · rename_i hcond
             simp only [Bool.and_eq_true] at hcond
             have hTyEq : convOutTy = geluOutTy := tensorType_eq_of_beq_f hcond.1
-            have hMidEq : midTy = convOutTy := by
-              rw [hJOut0] at hJOut1; exact congrArg Prod.snd (List.cons.inj hJOut1).1
+            have hMid : midTy = geluOutTy := by
+              rw [hJOut0] at hJOut1; exact (congrArg Prod.snd (List.cons.inj hJOut1).1).trans hTyEq
             simp only [Option.some.injEq] at hmatch; subst hmatch
-            apply rewriteNodeInPlace_preservesSem sem hidx'
-              (.core (.conv kh kw sh sw pads groups hasBias (.lut .gelu))) convNd.inputs (some convNd.name)
-            intro env envIdx envAfter _ hevPre hevI
-            obtain ⟨convIns, c, hluJ, hEnvIn, hopJ⟩ :=
-              evalNodes_take_node_at_j sem hwf hjLt hidx' (hgetJ'.symm ▸ hJOut0) hevPre
-            rw [hgetJ'] at hluJ hopJ; rw [hJOp, hMidEq] at hopJ
-            unfold evalNode at hevI ⊢
-            rw [hIOp, hIIn, hIOut] at hevI; rw [hIOut]
-            simp only [lookupAll, hEnvIn, List.map_cons, List.map_nil] at hevI
-            cases hopI : sem.evalOp (.gelu .exact) [c] [geluOutTy] with
-            | none => simp [hopI] at hevI
-            | some outI =>
-              simp only [hopI] at hevI
-              match outI, hevI with
-              | [y], hevI =>
-                split at hevI
-                · rename_i hsmI; simp only [Option.some.injEq] at hevI; subst hevI
-                  have hfused := hlaw kh kw sh sw pads groups hasBias convIns c y convOutTy geluOutTy hTyEq hopJ hopI
-                  simp only [hluJ, List.map_cons, List.map_nil, hfused, hsmI, ↓reduceIte]
-                · cases hevI
-              | [], hevI | _ :: _ :: _, hevI => simp [shapesMatch] at hevI
+            exact ⟨idx, hidx', inId, outId, geluOutTy, j, hjLt, hjSz, kh, kw, sh, sw, pads, groups, hasBias,
+              hIOp, hIIn, hIOut, hgetJ'.symm ▸ hJOp, hgetJ'.symm ▸ hMid ▸ hJOut0, by rw [hgetJ']⟩
           · cases hmatch
         · cases hmatch
     · cases hmatch
   · cases hmatch
+
+private theorem ruleFuseConvGelu_preservesWF : ruleFuseConvGelu.PreservesWF := by
+  intro g g' hwf happ
+  obtain ⟨idx, hidx, _, _, _, j, hjLt, hjSz, kh, kw, sh, sw, pads, groups, hasBias,
+    _, _, _, _, _, rfl⟩ := ruleFuseConvGelu_elim happ
+  exact rewriteNodeInPlace_preservesWF hwf hidx _ _ _ (fun v hv => defBeforeUse_of_lt hwf hjLt hjSz hv)
+
+private theorem ruleFuseConvGelu_preservesSem {α : Type} (sem : OpSemantics HighOp α)
+    (hlaw : ConvGeluFusionLaw sem) : ruleFuseConvGelu.PreservesSem sem := by
+  intro g g' hwf happ
+  obtain ⟨idx, hidx, inId, outId, outTy, j, hjLt, hjSz, kh, kw, sh, sw, pads, groups, hasBias,
+    hIOp, hIIn, hIOut, hJOp, hJOut, rfl⟩ := ruleFuseConvGelu_elim happ
+  apply rewriteNodeInPlace_preservesSem sem hidx _ _ (some (g.nodes[j]'hjSz).name)
+  intro env envIdx envAfter _ hevPre hevI
+  obtain ⟨convIns, c, hluJ, hEnvIn, hopJ⟩ := evalNodes_take_node_at_j sem hwf hjLt hidx hJOut hevPre
+  rw [hJOp] at hopJ
+  obtain ⟨gIns, y, hluI, hopI, hsmI, rfl⟩ := evalNode_singleOut_elim hIOut hevI
+  rw [hIIn] at hluI; rw [hIOp] at hopI
+  simp only [lookupAll, hEnvIn, Option.some.injEq] at hluI; subst hluI
+  exact evalNode_singleOut_intro (by simpa using hIOut) hluJ
+    (hlaw kh kw sh sw pads groups hasBias convIns c y outTy outTy rfl hopJ hopI) hsmI
 
 theorem fuseConvGeluPass_sound : S_fuseConvGeluPass := by
   intro α sem hGelu g hwf
@@ -5229,22 +4200,18 @@ theorem fuseConvGeluPass_sound : S_fuseConvGeluPass := by
     rintro r hr; simp only [List.mem_singleton] at hr; subst hr
     exact ⟨ruleFuseConvGelu_preservesWF, ruleFuseConvGelu_preservesSem sem hGelu⟩
   have hrew := evalGraph_applyRewrites sem (g.nodes.size + 1) [ruleFuseConvGelu] hrules
-  intro env outs hout
-  exact evalGraph_dce sem _ (hrew.1 g hwf) env outs (hrew.2 g hwf env outs hout)
+  exact fun env outs hout => evalGraph_dce sem _ (hrew.1 g hwf) env outs (hrew.2 g hwf env outs hout)
 
 theorem highFuse_wf : WF_highFuse := by
   intro g g' bnCnt geluCnt hwf h
   unfold highFuse at h
-  obtain ⟨⟨g1, bn1⟩, h1, hret⟩ := except_bind_ok_f h
-  dsimp only at hret
+  obtain ⟨⟨g1, bn1⟩, h1, hret⟩ := except_bind_ok h; dsimp only at hret
   cases h2 : fuseConvGeluPass g1 with
   | mk g2 gelu2 =>
-    rw [h2] at hret
-    cases hret
-    have hwf1 : WellFormed g1 := fuseConvBatchNormLoop_wf _ g g1 0 bnCnt hwf h1
+    rw [h2] at hret; cases hret
+    have hwf1 := fuseConvBatchNormLoop_wf _ g g1 0 bnCnt hwf h1
     have hg2 : g2 = dce (applyRewrites (g1.nodes.size + 1) [ruleFuseConvGelu] g1) := by
-      have hfst := congrArg Prod.fst h2.symm
-      simpa [fuseConvGeluPass, applyRewritesCounted_fst] using hfst
+      simpa [fuseConvGeluPass, applyRewritesCounted_fst] using congrArg Prod.fst h2.symm
     rw [hg2]
     obtain ⟨sem, hGelu, _⟩ := highFusionLawsInhabited
     have hrules : ∀ r ∈ [ruleFuseConvGelu], r.PreservesWF ∧ r.PreservesSem sem := by
@@ -5255,19 +4222,16 @@ theorem highFuse_wf : WF_highFuse := by
 theorem highFuse_sound : S_highFuse := by
   intro α sem hBn hGelu g g' bnCnt geluCnt hwf hExact h
   unfold highFuse at h
-  obtain ⟨⟨g1, bn1⟩, h1, hret⟩ := except_bind_ok_f h
-  dsimp only at hret
+  obtain ⟨⟨g1, bn1⟩, h1, hret⟩ := except_bind_ok h; dsimp only at hret
   cases h2 : fuseConvGeluPass g1 with
   | mk g2 gelu2 =>
-    rw [h2] at hret
-    cases hret
-    have hwf1 : WellFormed g1 := fuseConvBatchNormLoop_wf _ g g1 0 bnCnt hwf h1
-    have hsem1 : SemRefines sem g g1 := fuseConvBatchNormLoop_sem sem hBn _ g g1 0 bnCnt hwf hExact h1
+    rw [h2] at hret; cases hret
+    have hwf1 := fuseConvBatchNormLoop_wf _ g g1 0 bnCnt hwf h1
+    have hsem1 := fuseConvBatchNormLoop_sem sem hBn _ g g1 0 bnCnt hwf hExact h1
     have hsem2 : SemRefines sem g1 g2 := by
-      have hfst : g2 = (fuseConvGeluPass g1).1 := congrArg Prod.fst h2.symm
-      rw [hfst]; exact fuseConvGeluPass_sound sem hGelu g1 hwf1
-    intro env outs hout
-    exact hsem2 env outs (hsem1 env outs hout)
+      rw [show g2 = (fuseConvGeluPass g1).1 from congrArg Prod.fst h2.symm]
+      exact fuseConvGeluPass_sound sem hGelu g1 hwf1
+    exact fun env outs hout => hsem2 env outs (hsem1 env outs hout)
 
 -- ============================================================================
 -- 6. Bit-Exact `coreFp16Sem` Proofs (Group 1) & E2E Concurrent HWX Composition
@@ -5340,6 +4304,29 @@ private theorem uint16_exp_shift_and_0x7c00 {e : Nat} (he1 : 1 ≤ e) (he2 : e <
     decide
   exact hdecide e he2 he1
 
+private theorem uint16_normal_fp16_valid (sign : Bool) {e f : Nat}
+    (he1 : 1 ≤ e) (he2 : e < 31) (hf : f < 1024) :
+    let u := (if sign then (0x8000 : UInt16) else 0x0000) ||| (e.toUInt16 <<< 10) ||| f.toUInt16
+    (u &&& 0x7c00) ≠ 0x7c00 ∧ u ≠ 0x8000 := by
+  have hSignAnd : ((if sign then (0x8000 : UInt16) else 0x0000) &&& (0x7c00 : UInt16)) = 0 := by
+    cases sign <;> decide
+  have hfAnd : (f.toUInt16 &&& (0x7c00 : UInt16)) = 0 := uint16_and_0x7c00_of_lt_1024 hf
+  have hMask : (((if sign then (0x8000 : UInt16) else 0x0000) |||
+      (e.toUInt16 <<< 10) ||| f.toUInt16) &&& (0x7c00 : UInt16)) =
+      ((e.toUInt16 <<< 10) &&& (0x7c00 : UInt16)) := by
+    apply uint16_eq_of_toNat_eq; apply Nat.eq_of_testBit_eq; intro i
+    simp only [UInt16.toNat_and, UInt16.toNat_or, Nat.testBit_and, Nat.testBit_or]
+    have hs0 : (Nat.testBit (if sign then (0x8000 : UInt16) else 0x0000).toNat i &&
+        Nat.testBit (0x7c00 : UInt16).toNat i) = false := by
+      simpa [UInt16.toNat_and, Nat.testBit_and] using congrArg (fun x : UInt16 => Nat.testBit x.toNat i) hSignAnd
+    have hf0 : (Nat.testBit f.toUInt16.toNat i && Nat.testBit (0x7c00 : UInt16).toNat i) = false := by
+      simpa [UInt16.toNat_and, Nat.testBit_and] using congrArg (fun x : UInt16 => Nat.testBit x.toNat i) hfAnd
+    cases hbit : Nat.testBit (0x7c00 : UInt16).toNat i <;> simp_all
+  have ⟨hNeInf, hNeZero⟩ := uint16_exp_shift_and_0x7c00 he1 he2
+  refine ⟨by rw [hMask]; exact hNeInf, fun hEqNeg0 => ?_⟩
+  have hAnd := congrArg (fun x : UInt16 => x &&& 0x7c00) hEqNeg0
+  rw [hMask] at hAnd; exact hNeZero (hAnd.trans (by decide))
+
 private theorem q15ToFp16_valid (a : MacAcc) :
     let u := q15ToFp16 a
     u = 0x0000 ∨ u = 0x7c00 ∨ u = 0xfc00 ∨ ((u &&& 0x7c00) ≠ 0x7c00 ∧ u ≠ 0x8000) := by
@@ -5354,24 +4341,12 @@ private theorem q15ToFp16_valid (a : MacAcc) :
       · split
         · exact Or.inl rfl
         · rename_i _ _ _ hValNe
-          have hmPos : 0 < a.val.natAbs := by
-            simp only [beq_iff_eq] at hValNe
-            exact Int.natAbs_pos.mpr hValNe
+          have hmPos : 0 < a.val.natAbs := Int.natAbs_pos.mpr (by simpa [beq_iff_eq] using hValNe)
           split
           · rename_i hmLt4
             apply Or.inr ∘ Or.inr ∘ Or.inr
             have hmCases : a.val.natAbs = 1 ∨ a.val.natAbs = 2 ∨ a.val.natAbs = 3 := by omega
-            by_cases hneg : a.val < 0
-            · simp only [hneg, ↓reduceIte]
-              rcases hmCases with h1 | h2 | h3
-              · rw [h1]; decide
-              · rw [h2]; decide
-              · rw [h3]; decide
-            · simp only [hneg, ↓reduceIte]
-              rcases hmCases with h1 | h2 | h3
-              · rw [h1]; decide
-              · rw [h2]; decide
-              · rw [h3]; decide
+            by_cases hneg : a.val < 0 <;> (simp only [hneg, ↓reduceIte]; rcases hmCases with h | h | h <;> (rw [h]; decide))
           · rename_i hmGe4
             have hm4 : 4 ≤ a.val.natAbs := by omega
             let m := a.val.natAbs
@@ -5394,29 +4369,20 @@ private theorem q15ToFp16_valid (a : MacAcc) :
               · rename_i hkLe10
                 refine ⟨by omega, ?_, ?_⟩
                 · rw [Nat.shiftLeft_eq]
-                  have hpow : 2 ^ k * 2 ^ (10 - k) = 1024 := by
-                    rw [← Nat.pow_add, Nat.add_sub_cancel' hkLe10]
-                  have := Nat.mul_le_mul_right (2 ^ (10 - k)) hmLo
-                  omega
+                  have hpow : 2 ^ k * 2 ^ (10 - k) = 1024 := by rw [← Nat.pow_add, Nat.add_sub_cancel' hkLe10]
+                  have := Nat.mul_le_mul_right (2 ^ (10 - k)) hmLo; omega
                 · rw [Nat.shiftLeft_eq]
-                  have hpow : 2 ^ (k + 1) * 2 ^ (10 - k) = 2048 := by
-                    rw [← Nat.pow_add, show k + 1 + (10 - k) = 11 by omega]
-                  have hpos : 0 < 2 ^ (10 - k) := Nat.pow_pos (by omega)
-                  have := Nat.mul_lt_mul_of_pos_right hmHi hpos
-                  omega
+                  have hpow : 2 ^ (k + 1) * 2 ^ (10 - k) = 2048 := by rw [← Nat.pow_add, show k + 1 + (10 - k) = 11 by omega]
+                  have := Nat.mul_lt_mul_of_pos_right hmHi (Nat.pow_pos (a := 2) (n := 10 - k) (by omega)); omega
               · rename_i hkGt10
-                have hsGe1 : 1 ≤ k - 10 := by omega
                 let s := k - 10
                 have h2sPos : 0 < 2 ^ s := Nat.pow_pos (by omega)
                 have hpowLo : 1024 * 2 ^ s = 2 ^ k := by
-                  have : 1024 = 2 ^ 10 := by decide
-                  rw [this, ← Nat.pow_add, Nat.add_sub_cancel' (by omega)]
+                  rw [show (1024 : Nat) = 2 ^ 10 by decide, ← Nat.pow_add, Nat.add_sub_cancel' (by omega)]
                 have hpowHi : 2048 * 2 ^ s = 2 ^ (k + 1) := by
-                  have : 2048 = 2 ^ 11 := by decide
-                  rw [this, ← Nat.pow_add, show 11 + s = k + 1 by omega]
+                  rw [show (2048 : Nat) = 2 ^ 11 by decide, ← Nat.pow_add, show 11 + s = k + 1 by omega]
                 have hhalfLt : 1 <<< (s - 1) < 2 ^ s := by
-                  rw [Nat.shiftLeft_eq, Nat.one_mul]
-                  exact Nat.pow_lt_pow_right (by omega) (by omega)
+                  rw [Nat.shiftLeft_eq, Nat.one_mul]; exact Nat.pow_lt_pow_right (by omega) (by omega)
                 have hRGe : 1024 ≤ (m + (1 <<< (s - 1))) >>> s := by
                   rw [Nat.shiftRight_eq_div_pow]
                   exact (Nat.le_div_iff_mul_le h2sPos).mpr (by
@@ -5427,51 +4393,25 @@ private theorem q15ToFp16_valid (a : MacAcc) :
                   rw [Nat.shiftRight_eq_div_pow]
                   have hlt : (m + (1 <<< (s - 1))) / 2 ^ s < 2049 :=
                     (Nat.div_lt_iff_lt_mul h2sPos).mpr (by
-                      have h2049 : 2049 * 2 ^ s = 2048 * 2 ^ s + 2 ^ s := by
-                        show (2048 + 1) * 2 ^ s = _; rw [Nat.add_mul, Nat.one_mul]
+                      have h2049 : 2049 * 2 ^ s = 2048 * 2 ^ s + 2 ^ s := by show (2048 + 1) * 2 ^ s = _; rw [Nat.add_mul, Nat.one_mul]
                       omega)
                   omega
                 split
                 · exact ⟨by omega, by omega, by omega⟩
                 · rename_i hne2048
-                  have hne : (m + (1 <<< (s - 1))) >>> s ≠ 2048 := by simpa [s] using hne2048
-                  exact ⟨by omega, hRGe, Nat.lt_of_le_of_ne hRLe hne⟩
+                  exact ⟨by omega, hRGe, Nat.lt_of_le_of_ne hRLe (by simpa [s] using hne2048)⟩
             change let sign : UInt16 := if a.val < 0 then 0x8000 else 0x0000
               let u := if pair.1 ≥ 31 then sign ||| 0x7c00 else sign ||| (pair.1.toUInt16 <<< 10) ||| (pair.2 - 1024).toUInt16
               u = 0x0000 ∨ u = 0x7c00 ∨ u = 0xfc00 ∨ ((u &&& 0x7c00) ≠ 0x7c00 ∧ u ≠ 0x8000)
             dsimp only
             split
-            · by_cases hneg : a.val < 0
-              · simp only [hneg, ↓reduceIte]; exact Or.inr (Or.inr (Or.inl (by decide)))
-              · simp only [hneg, ↓reduceIte]; exact Or.inr (Or.inl (by decide))
+            · by_cases hneg : a.val < 0 <;> simp only [hneg, ↓reduceIte]
+              · exact Or.inr (Or.inr (Or.inl (by decide)))
+              · exact Or.inr (Or.inl (by decide))
             · rename_i hexpLt31
               apply Or.inr ∘ Or.inr ∘ Or.inr
-              have hfLt : pair.2 - 1024 < 1024 := by omega
-              have hSignAnd : ((if a.val < 0 then (0x8000 : UInt16) else 0x0000) &&& (0x7c00 : UInt16)) = 0 := by
-                by_cases hneg : a.val < 0 <;> simp [hneg] <;> decide
-              have hfAnd : ((pair.2 - 1024).toUInt16 &&& (0x7c00 : UInt16)) = 0 := uint16_and_0x7c00_of_lt_1024 hfLt
-              have hMask : (((if a.val < 0 then (0x8000 : UInt16) else 0x0000) |||
-                  (pair.1.toUInt16 <<< 10) ||| (pair.2 - 1024).toUInt16) &&& (0x7c00 : UInt16)) =
-                  ((pair.1.toUInt16 <<< 10) &&& (0x7c00 : UInt16)) := by
-                apply uint16_eq_of_toNat_eq
-                apply Nat.eq_of_testBit_eq
-                intro i
-                simp only [UInt16.toNat_and, UInt16.toNat_or, Nat.testBit_and, Nat.testBit_or]
-                have hs0 : (Nat.testBit (if a.val < 0 then (0x8000 : UInt16) else 0x0000).toNat i &&
-                    Nat.testBit (0x7c00 : UInt16).toNat i) = false := by
-                  have h := congrArg (fun x : UInt16 => Nat.testBit x.toNat i) hSignAnd
-                  simpa [UInt16.toNat_and, Nat.testBit_and] using h
-                have hf0 : (Nat.testBit (pair.2 - 1024).toUInt16.toNat i &&
-                    Nat.testBit (0x7c00 : UInt16).toNat i) = false := by
-                  have h := congrArg (fun x : UInt16 => Nat.testBit x.toNat i) hfAnd
-                  simpa [UInt16.toNat_and, Nat.testBit_and] using h
-                cases hbit : Nat.testBit (0x7c00 : UInt16).toNat i <;> simp_all
-              have ⟨hNeInf, hNeZero⟩ := uint16_exp_shift_and_0x7c00 hPairBounds.1 (by omega)
-              refine ⟨by rw [hMask]; exact hNeInf, ?_⟩
-              intro hEqNeg0
-              have hAnd := congrArg (fun x : UInt16 => x &&& 0x7c00) hEqNeg0
-              rw [hMask] at hAnd
-              exact hNeZero (hAnd.trans (by decide))
+              simpa [decide_eq_true_eq] using
+                uint16_normal_fp16_valid (decide (a.val < 0)) hPairBounds.1 (by omega) (by omega : pair.2 - 1024 < 1024)
 
 private theorem neNorm_eq_of_valid {u : UInt16}
     (hu : u = 0x0000 ∨ u = 0x7c00 ∨ u = 0xfc00 ∨ ((u &&& 0x7c00) ≠ 0x7c00 ∧ u ≠ 0x8000)) :
@@ -5820,78 +4760,22 @@ theorem convAct_bitExact_coreFp16Sem : S_convAct_bitExact_coreFp16Sem := by
 
 -- 6c. `fuseConvActCore_bitExact_coreFp16Sem` (narrowed `GraphBitExactConvActs`)
 
-private theorem ruleFuseConvAct_preserves_bitExact {g g' : SSAGraph CoreOp}
-    (hwf : WellFormed g) (hBit : GraphBitExactConvActs g)
+private theorem ruleFuseConvAct_elim {g g' : SSAGraph CoreOp}
     (happ : ruleFuseConvAct.apply g = some g') :
-    GraphBitExactConvActs g' := by
-  unfold ruleFuseConvAct at happ
-  obtain ⟨fIdx, hfIdx, hmatch⟩ := findFirstNodeMatch_some happ
-  have hfIdx' : fIdx < g.nodes.size := by simpa using hfIdx
-  simp only [Nat.zero_add] at hmatch
-  rw [show g.nodes.toList[fIdx] = g.nodes[fIdx] from rfl] at hmatch
-  split at hmatch
-  · rename_i neAct0 inId0 _ _ _ _ _
-    cases hna : neActToConvAct neAct0 with
-    | none => simp [hna] at hmatch
-    | some convAct0 =>
-      simp only [hna] at hmatch
-      have hConvActNeNone : convAct0 ≠ .none := by
-        cases neAct0 <;> simp [neActToConvAct] at hna <;> subst hna <;> intro h <;> cases h
-      split at hmatch
-      · cases hfp : findSoleProducerBefore g.nodes.toList fIdx inId0 with
-        | none => simp [hfp] at hmatch
-        | some convNd0 =>
-          simp only [hfp] at hmatch
-          split at hmatch
-          · rename_i kh0 kw0 sh0 sw0 pads0 groups0 hasBias0 _ _ _ _
-            split at hmatch
-            · simp only [Option.some.injEq] at hmatch; subst hmatch
-              intro k hk neAct inId convNd kh kw sh sw pads groups hasBias hOp hIn hFus hProd hConvOp
-              have hkSz : k < g.nodes.size := by simpa [rewriteNodeInPlace] using hk
-              have hgetK : (rewriteNodeInPlace g fIdx
-                  (.conv kh0 kw0 sh0 sw0 pads0 groups0 hasBias0 convAct0) convNd0.inputs (some convNd0.name)).nodes[k]'hk =
-                  if fIdx = k then
-                    { g.nodes[k]'hkSz with
-                      name := convNd0.name
-                      op := .conv kh0 kw0 sh0 sw0 pads0 groups0 hasBias0 convAct0
-                      inputs := convNd0.inputs }
-                  else g.nodes[k]'hkSz := by
-                change (g.nodes.modify fIdx _)[k]'(by simp [hkSz]) = _; rw [Array.getElem_modify]; split <;> rfl
-              by_cases hke : fIdx = k
-              · subst hke; simp only [↓reduceIte] at hgetK; rw [hgetK] at hOp; cases hOp
-              · simp only [hke, ↓reduceIte] at hgetK
-                obtain ⟨j, hjLt, hjLen, midTy, hgetJ', hJOut'⟩ := findSoleProducerBefore_some hProd
-                have hjSz : j < g.nodes.size := by simpa [rewriteNodeInPlace] using hjLen
-                have hgetJ : (rewriteNodeInPlace g fIdx
-                    (.conv kh0 kw0 sh0 sw0 pads0 groups0 hasBias0 convAct0) convNd0.inputs (some convNd0.name)).nodes[j]'(by simpa [rewriteNodeInPlace] using hjSz) =
-                    if fIdx = j then
-                      { g.nodes[j]'hjSz with
-                        name := convNd0.name
-                        op := .conv kh0 kw0 sh0 sw0 pads0 groups0 hasBias0 convAct0
-                        inputs := convNd0.inputs }
-                    else g.nodes[j]'hjSz := by
-                  change (g.nodes.modify fIdx _)[j]'(by simp [hjSz]) = _; rw [Array.getElem_modify]; split <;> rfl
-                have hconvEq : _ = convNd := hgetJ.symm.trans hgetJ'
-                by_cases hje : fIdx = j
-                · simp only [hje, ↓reduceIte] at hconvEq
-                  rw [← hconvEq] at hConvOp
-                  exact absurd (by injection hConvOp) hConvActNeNone
-                · simp only [hje, ↓reduceIte] at hconvEq
-                  have hJOutG : (g.nodes[j]'hjSz).outputs.toList = [(inId, midTy)] := by
-                    rw [hconvEq]; exact hJOut'
-                  have hProdG : findSoleProducerBefore g.nodes.toList k inId = some convNd := by
-                    rw [← hconvEq]; exact findSoleProducerBefore_of_unique hwf hjLt hjSz hJOutG
-                  exact hBit k hkSz neAct inId convNd kh kw sh sw pads groups hasBias
-                    (hgetK ▸ hOp) (hgetK ▸ hIn) hFus hProdG hConvOp
-            · cases hmatch
-          · cases hmatch
-      · cases hmatch
-  · cases hmatch
-
-private theorem ruleFuseConvAct_bitExact_sem {g g' : SSAGraph CoreOp}
-    (hwf : WellFormed g) (hBit : GraphBitExactConvActs g)
-    (happ : ruleFuseConvAct.apply g = some g') :
-    SemRefines coreFp16Sem g g' := by
+    ∃ (idx : Nat) (hidx : idx < g.nodes.size) (j : Nat) (_ : j < idx) (hjSz : j < g.nodes.size)
+      (neAct : NeActSpec) (convAct : ConvActivation) (inId actOutId : ValueId) (actOutTy : TensorType)
+      (kh kw sh sw : Nat) (pads : Array Nat) (groups : Nat) (hasBias : Bool),
+      (g.nodes[idx]'hidx).op = .lut neAct ∧
+      (g.nodes[idx]'hidx).inputs.toList = [inId] ∧
+      (g.nodes[idx]'hidx).outputs.toList = [(actOutId, actOutTy)] ∧
+      neActToConvAct neAct = some convAct ∧
+      convAct ≠ .none ∧
+      findSoleProducerBefore g.nodes.toList idx inId = some (g.nodes[j]'hjSz) ∧
+      (g.nodes[j]'hjSz).op = .conv kh kw sh sw pads groups hasBias .none ∧
+      (g.nodes[j]'hjSz).outputs.toList = [(inId, actOutTy)] ∧
+      isConvActQuantLegalCore g (g.nodes[j]'hjSz) convAct = true ∧
+      g' = rewriteNodeInPlace g idx (.conv kh kw sh sw pads groups hasBias convAct)
+        (g.nodes[j]'hjSz).inputs (some (g.nodes[j]'hjSz).name) := by
   unfold ruleFuseConvAct at happ
   obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
   have hidx' : idx < g.nodes.size := by simpa using hidx
@@ -5903,6 +4787,8 @@ private theorem ruleFuseConvAct_bitExact_sem {g g' : SSAGraph CoreOp}
     | none => simp [hna] at hmatch
     | some convAct =>
       simp only [hna] at hmatch
+      have hNeNone : convAct ≠ .none := by
+        cases neAct <;> simp [neActToConvAct] at hna <;> subst hna <;> intro h <;> cases h
       split at hmatch
       · cases hfp : findSoleProducerBefore g.nodes.toList idx inId with
         | none => simp [hfp] at hmatch
@@ -5917,38 +4803,58 @@ private theorem ruleFuseConvAct_bitExact_sem {g g' : SSAGraph CoreOp}
             · rename_i hcond
               simp only [Bool.and_eq_true] at hcond
               have hTyEq : convOutTy = actOutTy := tensorType_eq_of_beq_f hcond.1
-              have hMidEq : midTy = convOutTy := by
-                rw [hJOut0] at hJOut1; exact congrArg Prod.snd (List.cons.inj hJOut1).1
-              have hBitAct : isBitExactConvAct neAct = true :=
-                hBit idx hidx' neAct inId convNd kh kw sh sw pads groups hasBias
-                  hIOp hIIn (by rw [hna]; simp) hfp hJOp
+              have hMidEq : midTy = actOutTy := by
+                rw [hJOut0] at hJOut1; exact (congrArg Prod.snd (List.cons.inj hJOut1).1).trans hTyEq
               simp only [Option.some.injEq] at hmatch; subst hmatch
-              apply rewriteNodeInPlace_preservesSem coreFp16Sem hidx'
-                (.conv kh kw sh sw pads groups hasBias convAct) convNd.inputs (some convNd.name)
-              intro env envIdx envAfter _ hevPre hevI
-              obtain ⟨convIns, c, hluJ, hEnvIn, hopJ⟩ :=
-                evalNodes_take_node_at_j coreFp16Sem hwf hjLt hidx' (hgetJ'.symm ▸ hJOut0) hevPre
-              rw [hgetJ'] at hluJ hopJ; rw [hJOp, hMidEq] at hopJ
-              unfold evalNode at hevI ⊢
-              rw [hIOp, hIIn, hIOut] at hevI; rw [hIOut]
-              simp only [lookupAll, hEnvIn, List.map_cons, List.map_nil] at hevI
-              cases hopI : coreFp16Sem.evalOp (.lut neAct) [c] [actOutTy] with
-              | none => simp [hopI] at hevI
-              | some outI =>
-                simp only [hopI] at hevI
-                match outI, hevI with
-                | [y], hevI =>
-                  split at hevI
-                  · rename_i hsmI; simp only [Option.some.injEq] at hevI; subst hevI
-                    have hfused := convAct_bitExact_coreFp16Sem kh kw sh sw pads groups hasBias
-                      neAct convAct convIns c y convOutTy actOutTy hna hBitAct hTyEq hopJ hopI
-                    simp only [hluJ, List.map_cons, List.map_nil, hfused, hsmI, ↓reduceIte]
-                  · cases hevI
-                | [], hevI | _ :: _ :: _, hevI => simp [shapesMatch] at hevI
+              exact ⟨idx, hidx', j, hjLt, hjSz, neAct, convAct, inId, actOutId, actOutTy,
+                kh, kw, sh, sw, pads, groups, hasBias, hIOp, hIIn, hIOut, hna, hNeNone,
+                hgetJ'.symm ▸ hfp, hgetJ'.symm ▸ hJOp, hgetJ'.symm ▸ hMidEq ▸ hJOut0,
+                hgetJ'.symm ▸ hcond.2, by rw [hgetJ']⟩
             · cases hmatch
           · cases hmatch
       · cases hmatch
   · cases hmatch
+
+private theorem ruleFuseConvAct_preserves_bitExact {g g' : SSAGraph CoreOp}
+    (hwf : WellFormed g) (hBit : GraphBitExactConvActs g)
+    (happ : ruleFuseConvAct.apply g = some g') :
+    GraphBitExactConvActs g' := by
+  obtain ⟨fIdx, hfIdx, j0, _, hj0Sz, _, convAct0, _, _, _, kh0, kw0, sh0, sw0, pads0, groups0, hasBias0,
+    _, _, _, _, hConvActNeNone, _, _, _, _, rfl⟩ := ruleFuseConvAct_elim happ
+  intro k hk neAct inId convNd kh kw sh sw pads groups hasBias hOp hIn hFus hProd hConvOp
+  have hkSz : k < g.nodes.size := by simpa [rewriteNodeInPlace] using hk
+  have hgetK := rewriteNodeInPlace_getElem g fIdx (.conv kh0 kw0 sh0 sw0 pads0 groups0 hasBias0 convAct0)
+    (g.nodes[j0]'hj0Sz).inputs (some (g.nodes[j0]'hj0Sz).name) hk
+  by_cases hke : fIdx = k
+  · subst hke; simp only [↓reduceIte] at hgetK; rw [hgetK] at hOp; cases hOp
+  · simp only [hke, ↓reduceIte] at hgetK
+    have hProdG := findSoleProducerBefore_rewriteNodeInPlace_of_ne hwf hProd fun _ hEq => by
+      rw [hEq] at hConvOp; exact hConvActNeNone (by injection hConvOp)
+    exact hBit k hkSz neAct inId convNd kh kw sh sw pads groups hasBias
+      (hgetK ▸ hOp) (hgetK ▸ hIn) hFus hProdG hConvOp
+
+private theorem ruleFuseConvAct_bitExact_sem {g g' : SSAGraph CoreOp}
+    (hwf : WellFormed g) (hBit : GraphBitExactConvActs g)
+    (happ : ruleFuseConvAct.apply g = some g') :
+    SemRefines coreFp16Sem g g' := by
+  obtain ⟨idx, hidx, j, hjLt, hjSz, neAct, convAct, inId, actOutId, actOutTy,
+    kh, kw, sh, sw, pads, groups, hasBias, hIOp, hIIn, hIOut, hna, _, hfp, hJOp, hJOut, _, rfl⟩ :=
+    ruleFuseConvAct_elim happ
+  have hBitAct : isBitExactConvAct neAct = true :=
+    hBit idx hidx neAct inId (g.nodes[j]'hjSz) kh kw sh sw pads groups hasBias
+      hIOp hIIn (by rw [hna]; simp) hfp hJOp
+  apply rewriteNodeInPlace_preservesSem coreFp16Sem hidx
+    (.conv kh kw sh sw pads groups hasBias convAct) (g.nodes[j]'hjSz).inputs (some (g.nodes[j]'hjSz).name)
+  intro env envIdx envAfter _ hevPre hevI
+  obtain ⟨convIns, c, hluJ, hEnvIn, hopJ⟩ :=
+    evalNodes_take_node_at_j coreFp16Sem hwf hjLt hidx hJOut hevPre
+  rw [hJOp] at hopJ
+  obtain ⟨lutIns, y, hluI, hopI, hsmI, rfl⟩ := evalNode_singleOut_elim hIOut hevI
+  rw [hIIn] at hluI; rw [hIOp] at hopI
+  simp only [lookupAll, hEnvIn, Option.some.injEq] at hluI; subst hluI
+  exact evalNode_singleOut_intro (by simpa using hIOut) hluJ
+    (convAct_bitExact_coreFp16Sem kh kw sh sw pads groups hasBias
+      neAct convAct convIns c y actOutTy actOutTy hna hBitAct rfl hopJ hopI) hsmI
 
 private theorem applyRewrites_convAct_bitExact (fuel : Nat) (g : SSAGraph CoreOp)
     (hwf : WellFormed g) (hBit : GraphBitExactConvActs g) :
@@ -5961,98 +4867,33 @@ private theorem applyRewrites_convAct_bitExact (fuel : Nat) (g : SSAGraph CoreOp
     cases happ : ruleFuseConvAct.apply g with
     | none => exact ⟨hwf, fun _ _ h => h⟩
     | some g1 =>
-      have hwf1 := ruleFuseConvAct_preservesWF g g1 hwf happ
-      have hBit1 := ruleFuseConvAct_preserves_bitExact hwf hBit happ
-      have hsem1 := ruleFuseConvAct_bitExact_sem hwf hBit happ
-      have ⟨hwf2, hsem2⟩ := ih g1 hwf1 hBit1
-      exact ⟨hwf2, fun env outs hout => hsem2 env outs (hsem1 env outs hout)⟩
+      have ⟨hwf2, hsem2⟩ := ih g1 (ruleFuseConvAct_preservesWF g g1 hwf happ)
+        (ruleFuseConvAct_preserves_bitExact hwf hBit happ)
+      exact ⟨hwf2, fun env outs hout => hsem2 env outs (ruleFuseConvAct_bitExact_sem hwf hBit happ env outs hout)⟩
 
 theorem fuseConvActCore_bitExact_coreFp16Sem : S_fuseConvActCore_bitExact_coreFp16Sem := by
   intro g hwf hBit
   rw [show (fuseConvActCore g).1 = dce (applyRewrites (g.nodes.size + 1) [ruleFuseConvAct] g) by
     unfold fuseConvActCore; dsimp only; rw [applyRewritesCounted_fst]]
   have ⟨hwf1, hsem1⟩ := applyRewrites_convAct_bitExact (g.nodes.size + 1) g hwf hBit
-  intro env outs hout
-  exact evalGraph_dce coreFp16Sem _ hwf1 env outs (hsem1 env outs hout)
+  exact fun env outs hout => evalGraph_dce coreFp16Sem _ hwf1 env outs (hsem1 env outs hout)
 
 -- 6d. `matmulTranspose4D_bitExact_coreFp16Sem`
 
-private theorem evalTranspose_0132_data {α : Type} {h r c : Nat} (hh : 0 < h) (hr : 0 < r) (hc : 0 < c)
-    {orig tT : TensorVal α} (hSh : orig.shape = [1, h, r, c])
-    (hTr : evalTranspose #[0, 1, 3, 2] orig = some tT) :
-    ∃ hTSh : tT.shape = [1, h, c, r],
-      ∀ (bi : Fin h) (ci : Fin c) (ri : Fin r),
-        tT.data ⟨flatIdx4D { c := h, h := c, w := r } bi.val ci.val ri.val,
-          hTSh ▸ flatIdx4D_lt { c := h, h := c, w := r } bi ci ri⟩ =
-        orig.data ⟨flatIdx4D { c := h, h := r, w := c } bi.val ri.val ci.val,
-          hSh ▸ flatIdx4D_lt { c := h, h := r, w := c } bi ri ci⟩ := by
-  cases orig with | mk oSh oData =>
-  dsimp only at hSh; subst hSh
-  unfold evalTranspose at hTr
-  have hPermValid : isValidPerm #[0, 1, 3, 2] = true := by
-    unfold isValidPerm; rw [← Array.all_toList]; decide
-  have hInv : invPerm #[0, 1, 3, 2] = #[0, 1, 3, 2] := by decide
-  have hAllPos : ([1, h, r, c].all (· > 0)) = true := by simp [hh, hr, hc]
-  have hLen4 : (#[0, 1, 3, 2].size == [1, h, r, c].length) = true := rfl
-  have hnPos : 0 < shapeProd [1, h, r, c] := by
-    rw [shapeProd_dimsToShape4D { c := h, h := r, w := c }]
-    exact Nat.mul_pos hh (Nat.mul_pos hr hc)
-  simp only [hPermValid, hLen4, hAllPos, Bool.and_self, ↓reduceIte, hnPos, ↓reduceDIte,
-    Option.some.injEq] at hTr
-  subst hTr
-  refine ⟨rfl, ?_⟩
-  intro bi ci ri
-  dsimp only
-  rw [hInv]
-  have hcrPos : 0 < c * r := Nat.mul_pos hc hr
-  have hcrLt : ci.val * r + ri.val < c * r := by
-    have h1 : (ci.val + 1) * r ≤ c * r := Nat.mul_le_mul_right r ci.isLt
-    rw [Nat.add_mul, Nat.one_mul] at h1; omega
-  have hidxLt : flatIdx4D { c := h, h := c, w := r } bi.val ci.val ri.val < h * (c * r) := by
-    have := flatIdx4D_lt { c := h, h := c, w := r } bi ci ri
-    rwa [shapeProd_dimsToShape4D] at this
-  have hUnf : unflatten (transposeShape [1, h, r, c] #[0, 1, 3, 2])
-      (flatIdx4D { c := h, h := c, w := r } bi.val ci.val ri.val) = [0, bi.val, ci.val, ri.val] := by
-    change unflatten [1, h, c, r] (bi.val * (c * r) + ci.val * r + ri.val) = [0, bi.val, ci.val, ri.val]
-    have hsp1 : shapeProd [h, c, r] = h * (c * r) := by simp [shapeProd, Nat.mul_one]
-    have hsp2 : shapeProd [c, r] = c * r := by simp [shapeProd, Nat.mul_one]
-    have hsp3 : shapeProd [r] = r := by simp [shapeProd, Nat.mul_one]
-    have hAssoc : bi.val * (c * r) + ci.val * r + ri.val = bi.val * (c * r) + (ci.val * r + ri.val) :=
-      Nat.add_assoc ..
-    have hDiv0 : (bi.val * (c * r) + ci.val * r + ri.val) / (h * (c * r)) = 0 :=
-      Nat.div_eq_of_lt hidxLt
-    have hMod0 : (bi.val * (c * r) + ci.val * r + ri.val) % (h * (c * r)) =
-        bi.val * (c * r) + ci.val * r + ri.val := Nat.mod_eq_of_lt hidxLt
-    have hDiv1 : (bi.val * (c * r) + ci.val * r + ri.val) / (c * r) = bi.val := by
-      rw [hAssoc, Nat.mul_comm bi.val (c * r), Nat.mul_add_div hcrPos, Nat.div_eq_of_lt hcrLt, Nat.add_zero]
-    have hMod1 : (bi.val * (c * r) + ci.val * r + ri.val) % (c * r) = ci.val * r + ri.val := by
-      rw [hAssoc, Nat.mul_comm bi.val (c * r), Nat.mul_add_mod, Nat.mod_eq_of_lt hcrLt]
-    have hDiv2 : (ci.val * r + ri.val) / r = ci.val := by
-      rw [Nat.mul_comm ci.val r, Nat.mul_add_div hr, Nat.div_eq_of_lt ri.isLt, Nat.add_zero]
-    have hMod2 : (ci.val * r + ri.val) % r = ri.val := by
-      rw [Nat.mul_comm ci.val r, Nat.mul_add_mod, Nat.mod_eq_of_lt ri.isLt]
-    simp only [unflatten, shapeProd, Nat.mul_one, hDiv0, hMod0, hDiv1, hMod1, hDiv2, hMod2, Nat.div_one]
-  rw [hUnf]
-  have hFlat : flatIndex [1, h, r, c] [0, bi.val, ri.val, ci.val] =
-      flatIdx4D { c := h, h := r, w := c } bi.val ri.val ci.val := by
-    simp [flatIndex, flatIdx4D, shapeProd, Nat.mul_one, Nat.zero_add, Nat.add_assoc]
-  have hLen4' : [1, h, r, c].length = 4 := rfl
-  have hInCoords : (List.range 4).map (fun a => [0, bi.val, ci.val, ri.val].getD (#[0, 1, 3, 2].getD a 0) 0) =
-      [0, bi.val, ri.val, ci.val] := rfl
-  rw [hLen4', hInCoords, hFlat]
-  have hlt : flatIdx4D { c := h, h := r, w := c } bi.val ri.val ci.val < shapeProd [1, h, r, c] :=
-    flatIdx4D_lt { c := h, h := r, w := c } bi ri ci
-  simp only [hlt, ↓reduceDIte]
+private theorem evalTranspose_0132_pos_4D {α : Type} {h r c : Nat} {orig tT : TensorVal α}
+    (hSh : orig.shape = [1, h, r, c]) (hTr : evalTranspose #[0, 1, 3, 2] orig = some tT) :
+    0 < h ∧ 0 < r ∧ 0 < c := by
+  have ⟨_, _, hAll⟩ := evalTranspose_shape_eq hTr
+  simp only [hSh, List.all_cons, List.all_nil, Bool.and_eq_true, Bool.and_true, decide_eq_true_eq] at hAll
+  exact ⟨hAll.2.1, hAll.2.2.1, hAll.2.2.2⟩
 
-private theorem parseDims4D_of_shape {c h w : Nat} (hc : 0 < c) (hh : 0 < h) (hw : 0 < w) :
-    parseDims4D? #[1, c, h, w] = some { c := c, h := h, w := w } := by
-  unfold parseDims4D?
-  simp [hc, hh, hw]
-
-private theorem parseDims4DList_of_shape {c h w : Nat} (hc : 0 < c) (hh : 0 < h) (hw : 0 < w) :
-    parseDims4DList? [1, c, h, w] = some { c := c, h := h, w := w } := by
-  unfold parseDims4DList?
-  simp [hc, hh, hw]
+private theorem parseCoreMatmulModeLogical_4D (trA trB : Bool) (scaleBits : UInt16)
+    (aD bD outD : Vane.Pe.TensorDims) :
+    parseCoreMatmulModeLogical? trA trB scaleBits
+      [1, aD.c, aD.h, aD.w] [1, bD.c, bD.h, bD.w] [1, outD.c, outD.h, outD.w] aD bD outD =
+    parseCoreMatmulMode? trA trB scaleBits aD bD outD := by
+  unfold parseCoreMatmulModeLogical? parseCoreMatmulMode?
+  cases (!f16IsFinite scaleBits || (scaleBits &&& 0x7fff) == 0) <;> simp
 
 theorem matmulTranspose4D_bitExact_coreFp16Sem : S_matmulTranspose4D_bitExact_coreFp16Sem := by
   constructor
@@ -6062,24 +4903,16 @@ theorem matmulTranspose4D_bitExact_coreFp16Sem : S_matmulTranspose4D_bitExact_co
     simp only [Option.map_eq_some_iff, List.cons.injEq, and_true] at hTr
     obtain ⟨bT', hTr', rfl⟩ := hTr
     change evalCoreMatmulVal trA false scaleBits a bT' outTy = evalCoreMatmulVal trA true scaleBits a origB outTy
-    have hOrigPos : 0 < h ∧ 0 < n ∧ 0 < k := by
-      unfold evalTranspose at hTr'
-      split at hTr'
-      · rename_i hcond
-        rw [hbSh] at hcond
-        simp only [Bool.and_eq_true, List.all_cons, List.all_nil, decide_eq_true_eq] at hcond
-        exact ⟨hcond.2.2.1, hcond.2.2.2.1, hcond.2.2.2.2.1⟩
-      · cases hTr'
-    obtain ⟨hhPos, hnPos, hkPos⟩ := hOrigPos
-    obtain ⟨hbTSh, hbTData⟩ := evalTranspose_0132_data hhPos hnPos hkPos hbSh hTr'
+    obtain ⟨hhPos, hnPos, hkPos⟩ := evalTranspose_0132_pos_4D hbSh hTr'
+    obtain ⟨hbTSh, hbTData⟩ := evalTranspose_0132_data_poly hhPos hnPos hkPos hbSh hTr'
     unfold evalCoreMatmulVal
     cases hdt : outTy.dtype != .fp16 with
     | true => simp
     | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte]
-      rw [houtSh]
+      simp only [Bool.false_eq_true, ↓reduceIte]; rw [houtSh]
       by_cases hmPos : 0 < m
       · let aDims := if trA then ({ c := h, h := k, w := m } : Vane.Pe.TensorDims) else { c := h, h := m, w := k }
+        have haEq : a.shape = [1, aDims.c, aDims.h, aDims.w] := by rw [haSh]; cases trA <;> rfl
         have haD : logicalToDims? a.shape = some aDims := by
           rw [haSh]
           cases trA with
@@ -6089,40 +4922,22 @@ theorem matmulTranspose4D_bitExact_coreFp16Sem : S_matmulTranspose4D_bitExact_co
           rw [hbTSh]; exact logicalToDims_of_4D (d := { c := h, h := k, w := n }) ⟨hhPos, hkPos, hnPos⟩
         have hbD : logicalToDims? origB.shape = some { c := h, h := n, w := k } := by
           rw [hbSh]; exact logicalToDims_of_4D (d := { c := h, h := n, w := k }) ⟨hhPos, hnPos, hkPos⟩
-        have hoD : logicalToDims? #[1, h, m, n].toList = some { c := h, h := m, w := n } := by
-          change logicalToDims? [1, h, m, n] = _
-          exact logicalToDims_of_4D (d := { c := h, h := m, w := n }) ⟨hhPos, hmPos, hnPos⟩
-        have haEq : a.shape = [1, aDims.c, aDims.h, aDims.w] := by
-          rw [haSh]; cases trA <;> rfl
-        have hModeL : parseCoreMatmulModeLogical? trA false scaleBits a.shape bT'.shape #[1, h, m, n].toList
-            aDims { c := h, h := k, w := n } { c := h, h := m, w := n } =
-          parseCoreMatmulMode? trA false scaleBits aDims { c := h, h := k, w := n } { c := h, h := m, w := n } := by
-          rw [haEq, hbTSh]
-          unfold parseCoreMatmulModeLogical? parseCoreMatmulMode?
-          cases (!f16IsFinite scaleBits || (scaleBits &&& 0x7fff) == 0) <;> simp
-        have hModeR : parseCoreMatmulModeLogical? trA true scaleBits a.shape origB.shape #[1, h, m, n].toList
-            aDims { c := h, h := n, w := k } { c := h, h := m, w := n } =
-          parseCoreMatmulMode? trA true scaleBits aDims { c := h, h := n, w := k } { c := h, h := m, w := n } := by
-          rw [haEq, hbSh]
-          unfold parseCoreMatmulModeLogical? parseCoreMatmulMode?
-          cases (!f16IsFinite scaleBits || (scaleBits &&& 0x7fff) == 0) <;> simp
-        have hModeEq : parseCoreMatmulMode? trA false scaleBits
-              aDims { c := h, h := k, w := n } { c := h, h := m, w := n } =
-            parseCoreMatmulMode? trA true scaleBits
-              aDims { c := h, h := n, w := k } { c := h, h := m, w := n } := by
-          unfold parseCoreMatmulMode?
-          cases trA <;> simp [aDims, hnLe128]
+        have hoD : logicalToDims? #[1, h, m, n].toList = some { c := h, h := m, w := n } :=
+          logicalToDims_of_4D (d := { c := h, h := m, w := n }) ⟨hhPos, hmPos, hnPos⟩
+        have hModeL := haEq ▸ hbTSh ▸ parseCoreMatmulModeLogical_4D trA false scaleBits aDims { c := h, h := k, w := n } { c := h, h := m, w := n }
+        have hModeR := haEq ▸ hbSh ▸ parseCoreMatmulModeLogical_4D trA true scaleBits aDims { c := h, h := n, w := k } { c := h, h := m, w := n }
+        have hModeEq : parseCoreMatmulMode? trA false scaleBits aDims { c := h, h := k, w := n } { c := h, h := m, w := n } =
+            parseCoreMatmulMode? trA true scaleBits aDims { c := h, h := n, w := k } { c := h, h := m, w := n } := by
+          unfold parseCoreMatmulMode?; cases trA <;> simp [aDims, hnLe128]
         split
         · rename_i aD1 bD1 outD1 hA1 hB1 hOut1
           rcases Option.some.inj (haD.symm.trans hA1) with rfl
           rcases Option.some.inj (hbTD.symm.trans hB1) with rfl
           rcases Option.some.inj (hoD.symm.trans hOut1) with rfl
           rw [hModeL, hModeEq]
-          cases hMode : parseCoreMatmulMode? trA true scaleBits
-              aDims { c := h, h := n, w := k } { c := h, h := m, w := n } with
+          cases hMode : parseCoreMatmulMode? trA true scaleBits aDims { c := h, h := n, w := k } { c := h, h := m, w := n } with
           | none =>
-            dsimp only
-            split
+            dsimp only; split
             · rename_i aD2 bD2 outD2 hA2 hB2 hOut2
               rcases Option.some.inj (haD.symm.trans hA2) with rfl
               rcases Option.some.inj (hbD.symm.trans hB2) with rfl
@@ -6131,40 +4946,26 @@ theorem matmulTranspose4D_bitExact_coreFp16Sem : S_matmulTranspose4D_bitExact_co
             · rfl
           | some res =>
             rcases res with ⟨is4D, heads, m', k', n'⟩
-            have his4D : is4D = true := by
-              unfold parseCoreMatmulMode? at hMode
-              cases trA <;> simp [aDims, hnLe128] at hMode <;> exact hMode.2.2.1
-            subst his4D
-            dsimp only
-            symm
+            have his4D : is4D = true := by unfold parseCoreMatmulMode? at hMode; cases trA <;> simp [aDims, hnLe128] at hMode <;> exact hMode.2.2.1
+            subst his4D; dsimp only; symm
             split
             · rename_i aD2 bD2 outD2 hA2 hB2 hOut2
               rcases Option.some.inj (haD.symm.trans hA2) with rfl
               rcases Option.some.inj (hbD.symm.trans hB2) with rfl
               rcases Option.some.inj (hoD.symm.trans hOut2) with rfl
-              rw [hModeR, hMode]
-              symm
+              rw [hModeR, hMode]; symm
               have hnormB : ((true && k != 1) || false) = ((true && n != 1) || true) := by
-                have hkNe1 : (k != 1) = true := by simp; omega
-                simp [hkNe1]
-              dsimp only
-              congr 3
-              funext ch r col
-              congr 1
-              funext ki
-              rw [hnormB]
-              simp only [↓reduceIte]
+                simp [show (k != 1) = true by simp; omega]
+              dsimp only; congr 3; funext ch r col; congr 1; funext ki
+              rw [hnormB]; simp only [↓reduceIte]
               by_cases hc : ch.val < h ∧ ki < k ∧ col.val < n
               · simp only [hc, and_self, ↓reduceDIte, tensorValToTensorLogical]
                 rw [hbTData ⟨ch.val, hc.1⟩ ⟨ki, hc.2.1⟩ ⟨col.val, hc.2.2⟩]
               · have hc2 : ¬(ch.val < h ∧ col.val < n ∧ ki < k) := fun h2 => hc ⟨h2.1, h2.2.2, h2.2.1⟩
                 simp only [hc, hc2, ↓reduceDIte]
-            · rename_i hN
-              exact False.elim (hN aDims { c := h, h := n, w := k } { c := h, h := m, w := n } haD hbD hoD)
-        · rename_i hN
-          exact False.elim (hN aDims { c := h, h := k, w := n } { c := h, h := m, w := n } haD hbTD hoD)
-      · have hoNone : logicalToDims? #[1, h, m, n].toList = none := by
-          unfold logicalToDims?; simp [show ¬(0 < m) from hmPos]
+            · rename_i hN; exact False.elim (hN _ _ _ haD hbD hoD)
+        · rename_i hN; exact False.elim (hN _ _ _ haD hbTD hoD)
+      · have hoNone : logicalToDims? #[1, h, m, n].toList = none := by unfold logicalToDims?; simp [show ¬(0 < m) from hmPos]
         split
         · rename_i _ _ _ _ _ hOut1; rw [hoNone] at hOut1; cases hOut1
         · split
@@ -6176,24 +4977,16 @@ theorem matmulTranspose4D_bitExact_coreFp16Sem : S_matmulTranspose4D_bitExact_co
     simp only [Option.map_eq_some_iff, List.cons.injEq, and_true] at hTr
     obtain ⟨aT', hTr', rfl⟩ := hTr
     change evalCoreMatmulVal false trB scaleBits aT' b outTy = evalCoreMatmulVal true trB scaleBits origA b outTy
-    have hOrigPos : 0 < h ∧ 0 < k ∧ 0 < m := by
-      unfold evalTranspose at hTr'
-      split at hTr'
-      · rename_i hcond
-        rw [haSh] at hcond
-        simp only [Bool.and_eq_true, List.all_cons, List.all_nil, decide_eq_true_eq] at hcond
-        exact ⟨hcond.2.2.1, hcond.2.2.2.1, hcond.2.2.2.2.1⟩
-      · cases hTr'
-    obtain ⟨hhPos, hkPos, hmPos⟩ := hOrigPos
-    obtain ⟨haTSh, haTData⟩ := evalTranspose_0132_data hhPos hkPos hmPos haSh hTr'
+    obtain ⟨hhPos, hkPos, hmPos⟩ := evalTranspose_0132_pos_4D haSh hTr'
+    obtain ⟨haTSh, haTData⟩ := evalTranspose_0132_data_poly hhPos hkPos hmPos haSh hTr'
     unfold evalCoreMatmulVal
     cases hdt : outTy.dtype != .fp16 with
     | true => simp
     | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte]
-      rw [houtSh]
+      simp only [Bool.false_eq_true, ↓reduceIte]; rw [houtSh]
       by_cases hnPos : 0 < n
       · let bDims := if trB then ({ c := h, h := n, w := k } : Vane.Pe.TensorDims) else { c := h, h := k, w := n }
+        have hbEq : b.shape = [1, bDims.c, bDims.h, bDims.w] := by rw [hbSh]; cases trB <;> rfl
         have haTD : logicalToDims? aT'.shape = some { c := h, h := m, w := k } := by
           rw [haTSh]; exact logicalToDims_of_4D (d := { c := h, h := m, w := k }) ⟨hhPos, hmPos, hkPos⟩
         have haD : logicalToDims? origA.shape = some { c := h, h := k, w := m } := by
@@ -6203,40 +4996,22 @@ theorem matmulTranspose4D_bitExact_coreFp16Sem : S_matmulTranspose4D_bitExact_co
           cases trB with
           | false => exact logicalToDims_of_4D (d := { c := h, h := k, w := n }) ⟨hhPos, hkPos, hnPos⟩
           | true => exact logicalToDims_of_4D (d := { c := h, h := n, w := k }) ⟨hhPos, hnPos, hkPos⟩
-        have hoD : logicalToDims? #[1, h, m, n].toList = some { c := h, h := m, w := n } := by
-          change logicalToDims? [1, h, m, n] = _
-          exact logicalToDims_of_4D (d := { c := h, h := m, w := n }) ⟨hhPos, hmPos, hnPos⟩
-        have hbEq : b.shape = [1, bDims.c, bDims.h, bDims.w] := by
-          rw [hbSh]; cases trB <;> rfl
-        have hModeL : parseCoreMatmulModeLogical? false trB scaleBits aT'.shape b.shape #[1, h, m, n].toList
-            { c := h, h := m, w := k } bDims { c := h, h := m, w := n } =
-          parseCoreMatmulMode? false trB scaleBits { c := h, h := m, w := k } bDims { c := h, h := m, w := n } := by
-          rw [haTSh, hbEq]
-          unfold parseCoreMatmulModeLogical? parseCoreMatmulMode?
-          cases (!f16IsFinite scaleBits || (scaleBits &&& 0x7fff) == 0) <;> simp
-        have hModeR : parseCoreMatmulModeLogical? true trB scaleBits origA.shape b.shape #[1, h, m, n].toList
-            { c := h, h := k, w := m } bDims { c := h, h := m, w := n } =
-          parseCoreMatmulMode? true trB scaleBits { c := h, h := k, w := m } bDims { c := h, h := m, w := n } := by
-          rw [haSh, hbEq]
-          unfold parseCoreMatmulModeLogical? parseCoreMatmulMode?
-          cases (!f16IsFinite scaleBits || (scaleBits &&& 0x7fff) == 0) <;> simp
-        have hModeEq : parseCoreMatmulMode? false trB scaleBits
-              { c := h, h := m, w := k } bDims { c := h, h := m, w := n } =
-            parseCoreMatmulMode? true trB scaleBits
-              { c := h, h := k, w := m } bDims { c := h, h := m, w := n } := by
-          unfold parseCoreMatmulMode?
-          cases trB <;> simp [bDims, hkLe128]
+        have hoD : logicalToDims? #[1, h, m, n].toList = some { c := h, h := m, w := n } :=
+          logicalToDims_of_4D (d := { c := h, h := m, w := n }) ⟨hhPos, hmPos, hnPos⟩
+        have hModeL := haTSh ▸ hbEq ▸ parseCoreMatmulModeLogical_4D false trB scaleBits { c := h, h := m, w := k } bDims { c := h, h := m, w := n }
+        have hModeR := haSh ▸ hbEq ▸ parseCoreMatmulModeLogical_4D true trB scaleBits { c := h, h := k, w := m } bDims { c := h, h := m, w := n }
+        have hModeEq : parseCoreMatmulMode? false trB scaleBits { c := h, h := m, w := k } bDims { c := h, h := m, w := n } =
+            parseCoreMatmulMode? true trB scaleBits { c := h, h := k, w := m } bDims { c := h, h := m, w := n } := by
+          unfold parseCoreMatmulMode?; cases trB <;> simp [bDims, hkLe128]
         split
         · rename_i aD1 bD1 outD1 hA1 hB1 hOut1
           rcases Option.some.inj (haTD.symm.trans hA1) with rfl
           rcases Option.some.inj (hbD.symm.trans hB1) with rfl
           rcases Option.some.inj (hoD.symm.trans hOut1) with rfl
           rw [hModeL, hModeEq]
-          cases hMode : parseCoreMatmulMode? true trB scaleBits
-              { c := h, h := k, w := m } bDims { c := h, h := m, w := n } with
+          cases hMode : parseCoreMatmulMode? true trB scaleBits { c := h, h := k, w := m } bDims { c := h, h := m, w := n } with
           | none =>
-            dsimp only
-            split
+            dsimp only; split
             · rename_i aD2 bD2 outD2 hA2 hB2 hOut2
               rcases Option.some.inj (haD.symm.trans hA2) with rfl
               rcases Option.some.inj (hbD.symm.trans hB2) with rfl
@@ -6245,40 +5020,26 @@ theorem matmulTranspose4D_bitExact_coreFp16Sem : S_matmulTranspose4D_bitExact_co
             · rfl
           | some res =>
             rcases res with ⟨is4D, heads, m', k', n'⟩
-            have his4D : is4D = true := by
-              unfold parseCoreMatmulMode? at hMode
-              cases trB <;> simp [bDims, hkLe128] at hMode <;> exact hMode.2.2.1
-            subst his4D
-            dsimp only
-            symm
+            have his4D : is4D = true := by unfold parseCoreMatmulMode? at hMode; cases trB <;> simp [bDims, hkLe128] at hMode <;> exact hMode.2.2.1
+            subst his4D; dsimp only; symm
             split
             · rename_i aD2 bD2 outD2 hA2 hB2 hOut2
               rcases Option.some.inj (haD.symm.trans hA2) with rfl
               rcases Option.some.inj (hbD.symm.trans hB2) with rfl
               rcases Option.some.inj (hoD.symm.trans hOut2) with rfl
-              rw [hModeR, hMode]
-              symm
+              rw [hModeR, hMode]; symm
               have hnormA : ((true && m != 1) || false) = ((true && k != 1) || true) := by
-                have hmNe1 : (m != 1) = true := by simp; omega
-                simp [hmNe1]
-              dsimp only
-              congr 3
-              funext ch r col
-              congr 2
-              funext ki
-              rw [hnormA]
-              simp only [↓reduceIte]
+                simp [show (m != 1) = true by simp; omega]
+              dsimp only; congr 3; funext ch r col; congr 2; funext ki
+              rw [hnormA]; simp only [↓reduceIte]
               by_cases hc : ch.val < h ∧ r.val < m ∧ ki < k
               · simp only [hc, and_self, ↓reduceDIte, tensorValToTensorLogical]
                 rw [haTData ⟨ch.val, hc.1⟩ ⟨r.val, hc.2.1⟩ ⟨ki, hc.2.2⟩]
               · have hc2 : ¬(ch.val < h ∧ ki < k ∧ r.val < m) := fun h2 => hc ⟨h2.1, h2.2.2, h2.2.1⟩
                 simp only [hc, hc2, ↓reduceDIte]
-            · rename_i hN
-              exact False.elim (hN { c := h, h := k, w := m } bDims { c := h, h := m, w := n } haD hbD hoD)
-        · rename_i hN
-          exact False.elim (hN { c := h, h := m, w := k } bDims { c := h, h := m, w := n } haTD hbD hoD)
-      · have hoNone : logicalToDims? #[1, h, m, n].toList = none := by
-          unfold logicalToDims?; simp [show ¬(0 < n) from hnPos]
+            · rename_i hN; exact False.elim (hN _ _ _ haD hbD hoD)
+        · rename_i hN; exact False.elim (hN _ _ _ haTD hbD hoD)
+      · have hoNone : logicalToDims? #[1, h, m, n].toList = none := by unfold logicalToDims?; simp [show ¬(0 < n) from hnPos]
         split
         · rename_i _ _ _ _ _ hOut1; rw [hoNone] at hOut1; cases hOut1
         · split
@@ -6290,33 +5051,28 @@ theorem matmulTranspose4D_bitExact_coreFp16Sem : S_matmulTranspose4D_bitExact_co
 private theorem valueType?_rewriteNodeInPlace {Op : Type} (g : SSAGraph Op) (fIdx : Nat)
     (newOp : Op) (newInputs : Array ValueId) (newName? : Option String) (v : ValueId) :
     (rewriteNodeInPlace g fIdx newOp newInputs newName?).valueType? v = g.valueType? v := by
-  unfold SSAGraph.valueType? rewriteNodeInPlace
-  dsimp only
-  cases hIn : g.inputs.find? (fun e => e.1 == v) with
-  | some e => rfl
+  unfold SSAGraph.valueType? rewriteNodeInPlace; dsimp only
+  cases g.inputs.find? (fun e => e.1 == v) with
+  | some _ => rfl
   | none =>
     rw [← Array.findSome?_toList, ← Array.findSome?_toList]
-    have haux : ∀ (l1 l2 : List (IRNode Op)),
-        l1.length = l2.length →
+    have haux : ∀ (l1 l2 : List (IRNode Op)), l1.length = l2.length →
         (∀ i (h1 : i < l1.length) (h2 : i < l2.length), l1[i].outputs = l2[i].outputs) →
         l1.findSome? (fun nd => (nd.outputs.find? fun o => o.1 == v).map Prod.snd) =
         l2.findSome? (fun nd => (nd.outputs.find? fun o => o.1 == v).map Prod.snd) := by
-      intro l1
-      induction l1 with
+      intro l1; induction l1 with
       | nil => intro l2 hlen _; cases l2 with | nil => rfl | cons _ _ => simp at hlen
       | cons a1 r1 ih =>
-        intro l2 hlen hall
-        cases l2 with
+        intro l2 hlen hall; cases l2 with
         | nil => simp at hlen
         | cons a2 r2 =>
-          simp only [List.findSome?_cons]
           have h0 : a1.outputs = a2.outputs := hall 0 (by simp) (by simp)
-          rw [h0]
+          simp only [List.findSome?_cons]; rw [h0]
           cases (a2.outputs.find? fun o => o.1 == v).map Prod.snd with
-          | some x => rfl
+          | some _ => rfl
           | none => exact ih r2 (by simpa using hlen) (fun i h1 h2 => hall (i + 1) (by simp; omega) (by simp; omega))
     apply haux _ _ (by simp)
-    intro i h1 h2
+    intro i _ h2
     have hiSz : i < g.nodes.size := by simpa using h2
     change ((g.nodes.modify fIdx _)[i]'(by simp [hiSz])).outputs = g.nodes[i].outputs
     rw [Array.getElem_modify]; split <;> rfl
@@ -6327,28 +5083,25 @@ private theorem dce_preserves_bitExactMatmul4D {g : SSAGraph CoreOp} (hwf : Well
   have hsub : (dce g).nodes.toList.Sublist g.nodes.toList := dceNodes_sublist_f _ _
   have haTyG := valueType?_dce_eq hwf haTy
   have hbTyG := valueType?_dce_eq hwf hbTy
-  constructor
-  · intro trNd perm origAId origATy hTrAF hfp hTrOp hTrIn hOrigTy
-    obtain ⟨j, hjLt, hjLen, midTy, hgetJ, hJOut⟩ := findSoleProducerBefore_some hfp
+  have hLift : ∀ {vId : ValueId} {trNd : IRNode CoreOp},
+      findSoleProducerBefore (dce g).nodes.toList k vId = some trNd →
+      ∃ (k' : Nat) (hk'Sz : k' < g.nodes.size), g.nodes[k']'hk'Sz = (dce g).nodes[k]'hk ∧
+        findSoleProducerBefore g.nodes.toList k' vId = some trNd := by
+    intro vId trNd hfp
+    obtain ⟨j, hjLt, _, _, hgetJ, hJOut⟩ := findSoleProducerBefore_some hfp
     obtain ⟨j', k', hjk', hk'Len, heqJ, heqK⟩ := sublist_lift_pair hsub hjLt (by simpa using hk)
     have hk'Sz : k' < g.nodes.size := by simpa using hk'Len
     have hj'Sz : j' < g.nodes.size := by omega
-    have hndK : g.nodes[k']'hk'Sz = (dce g).nodes[k]'hk := heqK
     have hndJ : g.nodes[j']'hj'Sz = trNd := heqJ.trans hgetJ
-    have hfpG : findSoleProducerBefore g.nodes.toList k' aId = some trNd := by
-      rw [← hndJ]; exact findSoleProducerBefore_of_unique hwf hjk' hj'Sz (hndJ.symm ▸ hJOut)
+    exact ⟨k', hk'Sz, heqK, by rw [← hndJ]; exact findSoleProducerBefore_of_unique hwf hjk' hj'Sz (hndJ.symm ▸ hJOut)⟩
+  constructor
+  · intro trNd perm origAId origATy hTrAF hfp hTrOp hTrIn hOrigTy
+    obtain ⟨k', hk'Sz, hndK, hfpG⟩ := hLift hfp
     exact (hBit k' hk'Sz trA trB scaleBits aId bId outId outTy aTy bTy
       (hndK.symm ▸ hOp) (hndK.symm ▸ hIn) (hndK.symm ▸ hOut) haTyG hbTyG).1
       trNd perm origAId origATy hTrAF hfpG hTrOp hTrIn (valueType?_dce_eq hwf hOrigTy)
   · intro trNd perm origBId origBTy hTrBF hfp hTrOp hTrIn hOrigTy
-    obtain ⟨j, hjLt, hjLen, midTy, hgetJ, hJOut⟩ := findSoleProducerBefore_some hfp
-    obtain ⟨j', k', hjk', hk'Len, heqJ, heqK⟩ := sublist_lift_pair hsub hjLt (by simpa using hk)
-    have hk'Sz : k' < g.nodes.size := by simpa using hk'Len
-    have hj'Sz : j' < g.nodes.size := by omega
-    have hndK : g.nodes[k']'hk'Sz = (dce g).nodes[k]'hk := heqK
-    have hndJ : g.nodes[j']'hj'Sz = trNd := heqJ.trans hgetJ
-    have hfpG : findSoleProducerBefore g.nodes.toList k' bId = some trNd := by
-      rw [← hndJ]; exact findSoleProducerBefore_of_unique hwf hjk' hj'Sz (hndJ.symm ▸ hJOut)
+    obtain ⟨k', hk'Sz, hndK, hfpG⟩ := hLift hfp
     exact (hBit k' hk'Sz trA trB scaleBits aId bId outId outTy aTy bTy
       (hndK.symm ▸ hOp) (hndK.symm ▸ hIn) (hndK.symm ▸ hOut) haTyG hbTyG).2
       trNd perm origBId origBTy hTrBF hfpG hTrOp hTrIn (valueType?_dce_eq hwf hOrigTy)
@@ -6356,90 +5109,26 @@ private theorem dce_preserves_bitExactMatmul4D {g : SSAGraph CoreOp} (hwf : Well
 private theorem ruleFuseConvAct_preserves_bitExactMatmul4D {g g' : SSAGraph CoreOp}
     (hwf : WellFormed g) (hBit : GraphBitExactMatmul4D g)
     (happ : ruleFuseConvAct.apply g = some g') : GraphBitExactMatmul4D g' := by
-  unfold ruleFuseConvAct at happ
-  obtain ⟨fIdx, hfIdx, hmatch⟩ := findFirstNodeMatch_some happ
-  have hfIdx' : fIdx < g.nodes.size := by simpa using hfIdx
-  simp only [Nat.zero_add] at hmatch
-  rw [show g.nodes.toList[fIdx] = g.nodes[fIdx] from rfl] at hmatch
-  split at hmatch
-  · rename_i neAct0 inId0 _ _ _ _ _
-    cases hna : neActToConvAct neAct0 with
-    | none => simp [hna] at hmatch
-    | some convAct0 =>
-      simp only [hna] at hmatch
-      split at hmatch
-      · cases hfp0 : findSoleProducerBefore g.nodes.toList fIdx inId0 with
-        | none => simp [hfp0] at hmatch
-        | some convNd0 =>
-          simp only [hfp0] at hmatch
-          split at hmatch
-          · rename_i kh0 kw0 sh0 sw0 pads0 groups0 hasBias0 _ _ _ _
-            split at hmatch
-            · simp only [Option.some.injEq] at hmatch; subst hmatch
-              intro k hk trA trB scaleBits aId bId outId outTy aTy bTy hOp hIn hOut haTy hbTy
-              have hkSz : k < g.nodes.size := by simpa [rewriteNodeInPlace] using hk
-              rw [valueType?_rewriteNodeInPlace] at haTy hbTy
-              have hgetK : (rewriteNodeInPlace g fIdx
-                  (.conv kh0 kw0 sh0 sw0 pads0 groups0 hasBias0 convAct0) convNd0.inputs (some convNd0.name)).nodes[k]'hk =
-                  if fIdx = k then
-                    { g.nodes[k]'hkSz with
-                      name := convNd0.name
-                      op := .conv kh0 kw0 sh0 sw0 pads0 groups0 hasBias0 convAct0
-                      inputs := convNd0.inputs }
-                  else g.nodes[k]'hkSz := by
-                change (g.nodes.modify fIdx _)[k]'(by simp [hkSz]) = _; rw [Array.getElem_modify]; split <;> rfl
-              by_cases hke : fIdx = k
-              · subst hke; simp only [↓reduceIte] at hgetK; rw [hgetK] at hOp; cases hOp
-              · simp only [hke, ↓reduceIte] at hgetK
-                constructor
-                · intro trNd perm origAId origATy hTrAF hfp hTrOp hTrIn hOrigTy
-                  rw [valueType?_rewriteNodeInPlace] at hOrigTy
-                  obtain ⟨j, hjLt, hjLen, midTy, hgetJ', hJOut'⟩ := findSoleProducerBefore_some hfp
-                  have hjSz : j < g.nodes.size := by simpa [rewriteNodeInPlace] using hjLen
-                  have hgetJ : (rewriteNodeInPlace g fIdx
-                      (.conv kh0 kw0 sh0 sw0 pads0 groups0 hasBias0 convAct0) convNd0.inputs (some convNd0.name)).nodes[j]'(by simpa [rewriteNodeInPlace] using hjSz) =
-                      if fIdx = j then
-                        { g.nodes[j]'hjSz with
-                          name := convNd0.name
-                          op := .conv kh0 kw0 sh0 sw0 pads0 groups0 hasBias0 convAct0
-                          inputs := convNd0.inputs }
-                      else g.nodes[j]'hjSz := by
-                    change (g.nodes.modify fIdx _)[j]'(by simp [hjSz]) = _; rw [Array.getElem_modify]; split <;> rfl
-                  have htrEq : _ = trNd := hgetJ.symm.trans hgetJ'
-                  by_cases hje : fIdx = j
-                  · simp only [hje, ↓reduceIte] at htrEq; rw [← htrEq] at hTrOp; cases hTrOp
-                  · simp only [hje, ↓reduceIte] at htrEq
-                    have hfpG : findSoleProducerBefore g.nodes.toList k aId = some trNd := by
-                      rw [← htrEq]; exact findSoleProducerBefore_of_unique hwf hjLt hjSz (htrEq.symm ▸ hJOut')
-                    exact (hBit k hkSz trA trB scaleBits aId bId outId outTy aTy bTy
-                      (hgetK ▸ hOp) (hgetK ▸ hIn) (hgetK ▸ hOut) haTy hbTy).1
-                      trNd perm origAId origATy hTrAF hfpG hTrOp hTrIn hOrigTy
-                · intro trNd perm origBId origBTy hTrBF hfp hTrOp hTrIn hOrigTy
-                  rw [valueType?_rewriteNodeInPlace] at hOrigTy
-                  obtain ⟨j, hjLt, hjLen, midTy, hgetJ', hJOut'⟩ := findSoleProducerBefore_some hfp
-                  have hjSz : j < g.nodes.size := by simpa [rewriteNodeInPlace] using hjLen
-                  have hgetJ : (rewriteNodeInPlace g fIdx
-                      (.conv kh0 kw0 sh0 sw0 pads0 groups0 hasBias0 convAct0) convNd0.inputs (some convNd0.name)).nodes[j]'(by simpa [rewriteNodeInPlace] using hjSz) =
-                      if fIdx = j then
-                        { g.nodes[j]'hjSz with
-                          name := convNd0.name
-                          op := .conv kh0 kw0 sh0 sw0 pads0 groups0 hasBias0 convAct0
-                          inputs := convNd0.inputs }
-                      else g.nodes[j]'hjSz := by
-                    change (g.nodes.modify fIdx _)[j]'(by simp [hjSz]) = _; rw [Array.getElem_modify]; split <;> rfl
-                  have htrEq : _ = trNd := hgetJ.symm.trans hgetJ'
-                  by_cases hje : fIdx = j
-                  · simp only [hje, ↓reduceIte] at htrEq; rw [← htrEq] at hTrOp; cases hTrOp
-                  · simp only [hje, ↓reduceIte] at htrEq
-                    have hfpG : findSoleProducerBefore g.nodes.toList k bId = some trNd := by
-                      rw [← htrEq]; exact findSoleProducerBefore_of_unique hwf hjLt hjSz (htrEq.symm ▸ hJOut')
-                    exact (hBit k hkSz trA trB scaleBits aId bId outId outTy aTy bTy
-                      (hgetK ▸ hOp) (hgetK ▸ hIn) (hgetK ▸ hOut) haTy hbTy).2
-                      trNd perm origBId origBTy hTrBF hfpG hTrOp hTrIn hOrigTy
-            · cases hmatch
-          · cases hmatch
-      · cases hmatch
-  · cases hmatch
+  obtain ⟨fIdx, _, j0, _, hj0Sz, _, convAct0, _, _, _, kh0, kw0, sh0, sw0, pads0, groups0, hasBias0,
+    _, _, _, _, _, _, _, _, _, rfl⟩ := ruleFuseConvAct_elim happ
+  intro k hk trA trB scaleBits aId bId outId outTy aTy bTy hOp hIn hOut haTy hbTy
+  have hkSz : k < g.nodes.size := by simpa [rewriteNodeInPlace] using hk
+  rw [valueType?_rewriteNodeInPlace] at haTy hbTy
+  have hgetK := rewriteNodeInPlace_getElem g fIdx (.conv kh0 kw0 sh0 sw0 pads0 groups0 hasBias0 convAct0)
+    (g.nodes[j0]'hj0Sz).inputs (some (g.nodes[j0]'hj0Sz).name) hk
+  by_cases hke : fIdx = k
+  · subst hke; simp only [↓reduceIte] at hgetK; rw [hgetK] at hOp; cases hOp
+  · simp only [hke, ↓reduceIte] at hgetK
+    have hK := hBit k hkSz trA trB scaleBits aId bId outId outTy aTy bTy
+      (hgetK ▸ hOp) (hgetK ▸ hIn) (hgetK ▸ hOut) haTy hbTy
+    refine ⟨fun trNd perm origAId origATy hTrAF hfp hTrOp hTrIn hOrigTy =>
+        hK.1 trNd perm origAId origATy hTrAF
+          (findSoleProducerBefore_rewriteNodeInPlace_of_ne hwf hfp fun _ hEq => by rw [hEq] at hTrOp; cases hTrOp)
+          hTrOp hTrIn (valueType?_rewriteNodeInPlace .. ▸ hOrigTy),
+      fun trNd perm origBId origBTy hTrBF hfp hTrOp hTrIn hOrigTy =>
+        hK.2 trNd perm origBId origBTy hTrBF
+          (findSoleProducerBefore_rewriteNodeInPlace_of_ne hwf hfp fun _ hEq => by rw [hEq] at hTrOp; cases hTrOp)
+          hTrOp hTrIn (valueType?_rewriteNodeInPlace .. ▸ hOrigTy)⟩
 
 private theorem fuseConvActCore_preserves_bitExactMatmul4D (g : SSAGraph CoreOp)
     (hwf : WellFormed g) (hBit : GraphBitExactMatmul4D g) :
@@ -6449,387 +5138,176 @@ private theorem fuseConvActCore_preserves_bitExactMatmul4D (g : SSAGraph CoreOp)
   have haux : ∀ (fuel : Nat) (g0 : SSAGraph CoreOp), WellFormed g0 → GraphBitExactMatmul4D g0 →
       WellFormed (applyRewrites fuel [ruleFuseConvAct] g0) ∧
       GraphBitExactMatmul4D (applyRewrites fuel [ruleFuseConvAct] g0) := by
-    intro fuel
-    induction fuel with
+    intro fuel; induction fuel with
     | zero => intro g0 hw hb; exact ⟨hw, hb⟩
     | succ f ih =>
-      intro g0 hw hb
-      unfold applyRewrites applyFirstRule
+      intro g0 hw hb; unfold applyRewrites applyFirstRule
       cases happ : ruleFuseConvAct.apply g0 with
       | none => exact ⟨hw, hb⟩
-      | some g1 =>
-        exact ih g1 (ruleFuseConvAct_preservesWF g0 g1 hw happ)
-          (ruleFuseConvAct_preserves_bitExactMatmul4D hw hb happ)
+      | some g1 => exact ih g1 (ruleFuseConvAct_preservesWF g0 g1 hw happ) (ruleFuseConvAct_preserves_bitExactMatmul4D hw hb happ)
   have ⟨hwf1, hBit1⟩ := haux (g.nodes.size + 1) g hwf hBit
   exact dce_preserves_bitExactMatmul4D hwf1 hBit1
 
 private theorem fuseMatmulTransposeStep_preserves_bitExactMatmul4D {g g' : SSAGraph CoreOp}
     (hwf : WellFormed g) (hBit : GraphBitExactMatmul4D g)
     (h : fuseMatmulTransposeStep g = .ok (some g')) : GraphBitExactMatmul4D g' := by
-  unfold fuseMatmulTransposeStep at h
-  obtain ⟨fIdx, hfIdx, hmatch⟩ := findFirstNodeMatchExcept_some h
-  have hfIdx' : fIdx < g.nodes.size := by simpa using hfIdx
-  simp only [Nat.zero_add] at hmatch
-  rw [show g.nodes.toList[fIdx] = g.nodes[fIdx] from rfl] at hmatch
-  split at hmatch
-  · rename_i trA0 trB0 scaleBits0 aId0 bId0 outId0 outTy0 hIOp hIIn hIOut
-    split at hmatch
-    · rename_i aTy0 bTy0 haTy0 hbTy0
-      obtain ⟨optA, hchkA, hrestA⟩ := except_bind_ok_f hmatch
-      cases optA with
-      | some newA =>
-        cases hrestA
-        obtain ⟨hTrAF0, j0, hj0Lt, hj0Sz, perm0, trOutTy0, hJ0Op, hJ0In, hJ0Out, _⟩ :=
-          matmulCheckTransposeSide_elim hchkA
-        subst hTrAF0
-        have hwfR : WellFormed (rewriteNodeInPlace g fIdx (.matmul true trB0 scaleBits0) #[newA, bId0]) := by
-          apply rewriteNodeInPlace_preservesWF hwf hfIdx' (.matmul true trB0 scaleBits0) #[newA, bId0]
-          intro v hv
-          simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-          rcases hv with rfl | rfl
-          · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hj0Lt)
-              (hwf.defBeforeUse j0 hj0Sz v (by rw [hJ0In]; exact List.mem_cons_self ..))
-          · exact hwf.defBeforeUse fIdx hfIdx' v (by rw [hIIn]; simp)
-        apply dce_preserves_bitExactMatmul4D hwfR
-        intro k hk trA trB scaleBits aId bId outId outTy aTy bTy hOp hIn hOut haTy hbTy
-        have hkSz : k < g.nodes.size := by simpa [rewriteNodeInPlace] using hk
-        rw [valueType?_rewriteNodeInPlace] at haTy hbTy
-        have hgetK : (rewriteNodeInPlace g fIdx (.matmul true trB0 scaleBits0) #[newA, bId0]).nodes[k]'hk =
-            if fIdx = k then
-              { g.nodes[k]'hkSz with op := .matmul true trB0 scaleBits0, inputs := #[newA, bId0] }
-            else g.nodes[k]'hkSz := by
-          change (g.nodes.modify fIdx _)[k]'(by simp [hkSz]) = _; rw [Array.getElem_modify]; split <;> rfl
-        by_cases hke : fIdx = k
-        · subst hke
-          simp only [↓reduceIte] at hgetK
-          rw [hgetK] at hOp hIn hOut
-          injection hOp with hTrAEq hTrBEq hScEq; subst hTrAEq hTrBEq hScEq
-          simp only [List.cons.injEq, and_true] at hIn
-          rcases hIn with ⟨rfl, rfl⟩
-          rw [hIOut] at hOut; simp only [List.cons.injEq, Prod.mk.injEq, and_true] at hOut
-          rcases hOut with ⟨rfl, rfl⟩
-          rw [hbTy0] at hbTy; cases hbTy
-          constructor
-          · intro _ _ _ _ hF; cases hF
-          · intro trNd perm origBId origBTy hTrBF hfp hTrOp hTrIn hOrigTy
-            rw [valueType?_rewriteNodeInPlace] at hOrigTy
-            obtain ⟨j, hjLt, hjLen, midTy, hgetJ', hJOut'⟩ := findSoleProducerBefore_some hfp
-            have hjSz : j < g.nodes.size := by simpa [rewriteNodeInPlace] using hjLen
-            have hgetJ : (rewriteNodeInPlace g fIdx (.matmul true trB0 scaleBits0) #[newA, bId0]).nodes[j]'(by simpa [rewriteNodeInPlace] using hjSz) =
-                g.nodes[j]'hjSz := by
-              change (g.nodes.modify fIdx _)[j]'(by simp [hjSz]) = _; rw [Array.getElem_modify]
-              have hne : fIdx ≠ j := by omega
-              simp [hne]
-            have htrEq : g.nodes[j]'hjSz = trNd := hgetJ.symm.trans hgetJ'
-            have hfpBG : findSoleProducerBefore g.nodes.toList fIdx bId0 = some trNd := by
-              rw [← htrEq]; exact findSoleProducerBefore_of_unique hwf hjLt hjSz (htrEq.symm ▸ hJOut')
-            have hfpAG : findSoleProducerBefore g.nodes.toList fIdx aId0 = some (g.nodes[j0]'hj0Sz) :=
-              findSoleProducerBefore_of_unique hwf hj0Lt hj0Sz hJ0Out
-            have hLhs := (hBit fIdx hfIdx' false trB0 scaleBits0 aId0 bId0 outId0 outTy0 aTy0 bTy0
-              hIOp hIIn hIOut haTy0 hbTy0).1 (g.nodes[j0]'hj0Sz) perm0 newA aTy rfl hfpAG hJ0Op hJ0In haTy
-            have hRhs := (hBit fIdx hfIdx' false trB0 scaleBits0 aId0 bId0 outId0 outTy0 aTy0 bTy0
-              hIOp hIIn hIOut haTy0 hbTy0).2 trNd perm origBId origBTy hTrBF hfpBG hTrOp hTrIn hOrigTy
-            rcases hLhs with ⟨_, h1, m1, k1, n1, _, _, hOrigASh, hATy1, hBTy1, hOut1⟩
-            rcases hRhs with ⟨hPermB, h2, m2, k2, n2, hk2Gt, hn2Le, hATy2, hOrigBSh, hBTy2, hOut2⟩
-            have hEqA : #[1, h1, m1, k1] = #[1, h2, m2, k2] := hATy1.symm.trans hATy2
-            have hListA := congrArg Array.toList hEqA; simp at hListA
-            obtain ⟨rfl, rfl, rfl⟩ := hListA
-            exact ⟨hPermB, h1, m1, k1, n2, hk2Gt, hn2Le, hOrigASh, hOrigBSh, hBTy2, hOut2⟩
-        · simp only [hke, ↓reduceIte] at hgetK
-          constructor
-          · intro trNd perm origAId origATy hTrAF hfp hTrOp hTrIn hOrigTy
-            rw [valueType?_rewriteNodeInPlace] at hOrigTy
-            obtain ⟨j, hjLt, hjLen, midTy, hgetJ', hJOut'⟩ := findSoleProducerBefore_some hfp
-            have hjSz : j < g.nodes.size := by simpa [rewriteNodeInPlace] using hjLen
-            have hgetJ : (rewriteNodeInPlace g fIdx (.matmul true trB0 scaleBits0) #[newA, bId0]).nodes[j]'(by simpa [rewriteNodeInPlace] using hjSz) =
-                if fIdx = j then
-                  { g.nodes[j]'hjSz with op := .matmul true trB0 scaleBits0, inputs := #[newA, bId0] }
-                else g.nodes[j]'hjSz := by
-              change (g.nodes.modify fIdx _)[j]'(by simp [hjSz]) = _; rw [Array.getElem_modify]; split <;> rfl
-            have htrEq : _ = trNd := hgetJ.symm.trans hgetJ'
-            by_cases hje : fIdx = j
-            · simp only [hje, ↓reduceIte] at htrEq; rw [← htrEq] at hTrOp; cases hTrOp
-            · simp only [hje, ↓reduceIte] at htrEq
-              have hfpG : findSoleProducerBefore g.nodes.toList k aId = some trNd := by
-                rw [← htrEq]; exact findSoleProducerBefore_of_unique hwf hjLt hjSz (htrEq.symm ▸ hJOut')
-              exact (hBit k hkSz trA trB scaleBits aId bId outId outTy aTy bTy
-                (hgetK ▸ hOp) (hgetK ▸ hIn) (hgetK ▸ hOut) haTy hbTy).1
-                trNd perm origAId origATy hTrAF hfpG hTrOp hTrIn hOrigTy
-          · intro trNd perm origBId origBTy hTrBF hfp hTrOp hTrIn hOrigTy
-            rw [valueType?_rewriteNodeInPlace] at hOrigTy
-            obtain ⟨j, hjLt, hjLen, midTy, hgetJ', hJOut'⟩ := findSoleProducerBefore_some hfp
-            have hjSz : j < g.nodes.size := by simpa [rewriteNodeInPlace] using hjLen
-            have hgetJ : (rewriteNodeInPlace g fIdx (.matmul true trB0 scaleBits0) #[newA, bId0]).nodes[j]'(by simpa [rewriteNodeInPlace] using hjSz) =
-                if fIdx = j then
-                  { g.nodes[j]'hjSz with op := .matmul true trB0 scaleBits0, inputs := #[newA, bId0] }
-                else g.nodes[j]'hjSz := by
-              change (g.nodes.modify fIdx _)[j]'(by simp [hjSz]) = _; rw [Array.getElem_modify]; split <;> rfl
-            have htrEq : _ = trNd := hgetJ.symm.trans hgetJ'
-            by_cases hje : fIdx = j
-            · simp only [hje, ↓reduceIte] at htrEq; rw [← htrEq] at hTrOp; cases hTrOp
-            · simp only [hje, ↓reduceIte] at htrEq
-              have hfpG : findSoleProducerBefore g.nodes.toList k bId = some trNd := by
-                rw [← htrEq]; exact findSoleProducerBefore_of_unique hwf hjLt hjSz (htrEq.symm ▸ hJOut')
-              exact (hBit k hkSz trA trB scaleBits aId bId outId outTy aTy bTy
-                (hgetK ▸ hOp) (hgetK ▸ hIn) (hgetK ▸ hOut) haTy hbTy).2
-                trNd perm origBId origBTy hTrBF hfpG hTrOp hTrIn hOrigTy
-      | none =>
-        obtain ⟨optB, hchkB, hrestB⟩ := except_bind_ok_f hrestA
-        cases optB with
-        | none => cases hrestB
-        | some newB =>
-          cases hrestB
-          obtain ⟨hTrBF0, j0, hj0Lt, hj0Sz, perm0, trOutTy0, hJ0Op, hJ0In, hJ0Out, _⟩ :=
-            matmulCheckTransposeSide_elim hchkB
-          subst hTrBF0
-          have hwfR : WellFormed (rewriteNodeInPlace g fIdx (.matmul trA0 true scaleBits0) #[aId0, newB]) := by
-            apply rewriteNodeInPlace_preservesWF hwf hfIdx' (.matmul trA0 true scaleBits0) #[aId0, newB]
-            intro v hv
-            simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-            rcases hv with rfl | rfl
-            · exact hwf.defBeforeUse fIdx hfIdx' v (by rw [hIIn]; simp)
-            · exact allDefinedIdsBefore_mono_f (Nat.le_of_lt hj0Lt)
-                (hwf.defBeforeUse j0 hj0Sz v (by rw [hJ0In]; exact List.mem_cons_self ..))
-          apply dce_preserves_bitExactMatmul4D hwfR
-          intro k hk trA trB scaleBits aId bId outId outTy aTy bTy hOp hIn hOut haTy hbTy
-          have hkSz : k < g.nodes.size := by simpa [rewriteNodeInPlace] using hk
-          rw [valueType?_rewriteNodeInPlace] at haTy hbTy
-          have hgetK : (rewriteNodeInPlace g fIdx (.matmul trA0 true scaleBits0) #[aId0, newB]).nodes[k]'hk =
-              if fIdx = k then
-                { g.nodes[k]'hkSz with op := .matmul trA0 true scaleBits0, inputs := #[aId0, newB] }
-              else g.nodes[k]'hkSz := by
-            change (g.nodes.modify fIdx _)[k]'(by simp [hkSz]) = _; rw [Array.getElem_modify]; split <;> rfl
-          by_cases hke : fIdx = k
-          · subst hke
-            simp only [↓reduceIte] at hgetK
-            rw [hgetK] at hOp hIn hOut
-            injection hOp with hTrAEq hTrBEq hScEq; subst hTrAEq hTrBEq hScEq
-            simp only [List.cons.injEq, and_true] at hIn
-            rcases hIn with ⟨rfl, rfl⟩
-            rw [hIOut] at hOut; simp only [List.cons.injEq, Prod.mk.injEq, and_true] at hOut
-            rcases hOut with ⟨rfl, rfl⟩
-            rw [haTy0] at haTy; cases haTy
-            constructor
-            · intro trNd perm origAId origATy hTrAF hfp hTrOp hTrIn hOrigTy
-              rw [valueType?_rewriteNodeInPlace] at hOrigTy
-              obtain ⟨j, hjLt, hjLen, midTy, hgetJ', hJOut'⟩ := findSoleProducerBefore_some hfp
-              have hjSz : j < g.nodes.size := by simpa [rewriteNodeInPlace] using hjLen
-              have hgetJ : (rewriteNodeInPlace g fIdx (.matmul trA0 true scaleBits0) #[aId0, newB]).nodes[j]'(by simpa [rewriteNodeInPlace] using hjSz) =
-                  g.nodes[j]'hjSz := by
-                change (g.nodes.modify fIdx _)[j]'(by simp [hjSz]) = _; rw [Array.getElem_modify]
-                have hne : fIdx ≠ j := by omega
-                simp [hne]
-              have htrEq : g.nodes[j]'hjSz = trNd := hgetJ.symm.trans hgetJ'
-              have hfpAG : findSoleProducerBefore g.nodes.toList fIdx aId0 = some trNd := by
-                rw [← htrEq]; exact findSoleProducerBefore_of_unique hwf hjLt hjSz (htrEq.symm ▸ hJOut')
-              have hfpBG : findSoleProducerBefore g.nodes.toList fIdx bId0 = some (g.nodes[j0]'hj0Sz) :=
-                findSoleProducerBefore_of_unique hwf hj0Lt hj0Sz hJ0Out
-              have hLhs := (hBit fIdx hfIdx' trA0 false scaleBits0 aId0 bId0 outId0 outTy0 aTy0 bTy0
-                hIOp hIIn hIOut haTy0 hbTy0).1 trNd perm origAId origATy hTrAF hfpAG hTrOp hTrIn hOrigTy
-              have hRhs := (hBit fIdx hfIdx' trA0 false scaleBits0 aId0 bId0 outId0 outTy0 aTy0 bTy0
-                hIOp hIIn hIOut haTy0 hbTy0).2 (g.nodes[j0]'hj0Sz) perm0 newB bTy rfl hfpBG hJ0Op hJ0In hbTy
-              rcases hLhs with ⟨hPermA, h1, m1, k1, n1, hm1Gt, hk1Le, hOrigASh, hATy1, hBTy1, hOut1⟩
-              rcases hRhs with ⟨_, h2, m2, k2, n2, _, _, hATy2, hOrigBSh, hBTy2, hOut2⟩
-              have hEqB : #[1, h1, k1, n1] = #[1, h2, k2, n2] := hBTy1.symm.trans hBTy2
-              have hListB := congrArg Array.toList hEqB; simp at hListB
-              obtain ⟨rfl, rfl, rfl⟩ := hListB
-              exact ⟨hPermA, h1, m1, k1, n1, hm1Gt, hk1Le, hOrigASh, hATy1, hOrigBSh, hOut1⟩
-            · intro _ _ _ _ hF; cases hF
-          · simp only [hke, ↓reduceIte] at hgetK
-            constructor
-            · intro trNd perm origAId origATy hTrAF hfp hTrOp hTrIn hOrigTy
-              rw [valueType?_rewriteNodeInPlace] at hOrigTy
-              obtain ⟨j, hjLt, hjLen, midTy, hgetJ', hJOut'⟩ := findSoleProducerBefore_some hfp
-              have hjSz : j < g.nodes.size := by simpa [rewriteNodeInPlace] using hjLen
-              have hgetJ : (rewriteNodeInPlace g fIdx (.matmul trA0 true scaleBits0) #[aId0, newB]).nodes[j]'(by simpa [rewriteNodeInPlace] using hjSz) =
-                  if fIdx = j then
-                    { g.nodes[j]'hjSz with op := .matmul trA0 true scaleBits0, inputs := #[aId0, newB] }
-                  else g.nodes[j]'hjSz := by
-                change (g.nodes.modify fIdx _)[j]'(by simp [hjSz]) = _; rw [Array.getElem_modify]; split <;> rfl
-              have htrEq : _ = trNd := hgetJ.symm.trans hgetJ'
-              by_cases hje : fIdx = j
-              · simp only [hje, ↓reduceIte] at htrEq; rw [← htrEq] at hTrOp; cases hTrOp
-              · simp only [hje, ↓reduceIte] at htrEq
-                have hfpG : findSoleProducerBefore g.nodes.toList k aId = some trNd := by
-                  rw [← htrEq]; exact findSoleProducerBefore_of_unique hwf hjLt hjSz (htrEq.symm ▸ hJOut')
-                exact (hBit k hkSz trA trB scaleBits aId bId outId outTy aTy bTy
-                  (hgetK ▸ hOp) (hgetK ▸ hIn) (hgetK ▸ hOut) haTy hbTy).1
-                  trNd perm origAId origATy hTrAF hfpG hTrOp hTrIn hOrigTy
-            · intro trNd perm origBId origBTy hTrBF hfp hTrOp hTrIn hOrigTy
-              rw [valueType?_rewriteNodeInPlace] at hOrigTy
-              obtain ⟨j, hjLt, hjLen, midTy, hgetJ', hJOut'⟩ := findSoleProducerBefore_some hfp
-              have hjSz : j < g.nodes.size := by simpa [rewriteNodeInPlace] using hjLen
-              have hgetJ : (rewriteNodeInPlace g fIdx (.matmul trA0 true scaleBits0) #[aId0, newB]).nodes[j]'(by simpa [rewriteNodeInPlace] using hjSz) =
-                  if fIdx = j then
-                    { g.nodes[j]'hjSz with op := .matmul trA0 true scaleBits0, inputs := #[aId0, newB] }
-                  else g.nodes[j]'hjSz := by
-                change (g.nodes.modify fIdx _)[j]'(by simp [hjSz]) = _; rw [Array.getElem_modify]; split <;> rfl
-              have htrEq : _ = trNd := hgetJ.symm.trans hgetJ'
-              by_cases hje : fIdx = j
-              · simp only [hje, ↓reduceIte] at htrEq; rw [← htrEq] at hTrOp; cases hTrOp
-              · simp only [hje, ↓reduceIte] at htrEq
-                have hfpG : findSoleProducerBefore g.nodes.toList k bId = some trNd := by
-                  rw [← htrEq]; exact findSoleProducerBefore_of_unique hwf hjLt hjSz (htrEq.symm ▸ hJOut')
-                exact (hBit k hkSz trA trB scaleBits aId bId outId outTy aTy bTy
-                  (hgetK ▸ hOp) (hgetK ▸ hIn) (hgetK ▸ hOut) haTy hbTy).2
-                  trNd perm origBId origBTy hTrBF hfpG hTrOp hTrIn hOrigTy
-    · cases hmatch
-  · cases hmatch
+  obtain ⟨fIdx, hfIdx, trA0, trB0, scaleBits0, aId0, bId0, outId0, outTy0, aTy0, bTy0,
+    hIOp, hIIn, hIOut, haTy0, hbTy0, hSides⟩ := fuseMatmulTransposeStep_elim hwf h
+  rcases hSides with ⟨rfl, j0, hj0Lt, hj0Sz, perm0, newA, hJ0Op, hJ0In, hJ0Out, _, rfl⟩ |
+                     ⟨rfl, j0, hj0Lt, hj0Sz, perm0, newB, hJ0Op, hJ0In, hJ0Out, _, rfl⟩
+  · have hwfR := matmulTranspose_rewrite_wf hwf hfIdx hj0Lt hj0Sz (.matmul true trB0 scaleBits0) newA bId0
+      (Or.inr (by rw [hJ0In]; simp)) (Or.inl (by rw [hIIn]; simp))
+    apply dce_preserves_bitExactMatmul4D hwfR
+    intro k hk trA trB scaleBits aId bId outId outTy aTy bTy hOp hIn hOut haTy hbTy
+    have hkSz : k < g.nodes.size := by simpa [rewriteNodeInPlace] using hk
+    rw [valueType?_rewriteNodeInPlace] at haTy hbTy
+    have hgetK := rewriteNodeInPlace_getElem g fIdx (.matmul true trB0 scaleBits0) #[newA, bId0] none hk
+    by_cases hke : fIdx = k
+    · subst hke
+      simp only [↓reduceIte] at hgetK; rw [hgetK] at hOp hIn hOut
+      injection hOp with hTrAEq hTrBEq hScEq; subst hTrAEq hTrBEq hScEq
+      simp only [List.cons.injEq, and_true] at hIn; rcases hIn with ⟨rfl, rfl⟩
+      rw [hIOut] at hOut; simp only [List.cons.injEq, Prod.mk.injEq, and_true] at hOut; rcases hOut with ⟨rfl, rfl⟩
+      rw [hbTy0] at hbTy; cases hbTy
+      refine ⟨(fun _ _ _ _ hF => nomatch hF), fun trNd perm origBId origBTy hTrBF hfp hTrOp hTrIn hOrigTy => ?_⟩
+      rw [valueType?_rewriteNodeInPlace] at hOrigTy
+      have hfpBG := findSoleProducerBefore_rewriteNodeInPlace_of_ne hwf hfp fun _ hEq => by rw [hEq] at hTrOp; cases hTrOp
+      have hfpAG := findSoleProducerBefore_of_unique hwf hj0Lt hj0Sz hJ0Out
+      have hB0 := hBit fIdx hfIdx false trB0 scaleBits0 aId0 bId0 outId0 outTy0 aTy0 bTy0 hIOp hIIn hIOut haTy0 hbTy0
+      rcases hB0.1 (g.nodes[j0]'hj0Sz) perm0 newA aTy rfl hfpAG hJ0Op hJ0In haTy with ⟨_, h1, m1, k1, n1, _, _, hOrigASh, hATy1, _, _⟩
+      rcases hB0.2 trNd perm origBId origBTy hTrBF hfpBG hTrOp hTrIn hOrigTy with ⟨hPermB, h2, m2, k2, n2, hk2Gt, hn2Le, hATy2, hOrigBSh, hBTy2, hOut2⟩
+      have hListA := congrArg Array.toList (hATy1.symm.trans hATy2); simp at hListA
+      obtain ⟨rfl, rfl, rfl⟩ := hListA
+      exact ⟨hPermB, h1, m1, k1, n2, hk2Gt, hn2Le, hOrigASh, hOrigBSh, hBTy2, hOut2⟩
+    · simp only [hke, ↓reduceIte] at hgetK
+      have hK := hBit k hkSz trA trB scaleBits aId bId outId outTy aTy bTy (hgetK ▸ hOp) (hgetK ▸ hIn) (hgetK ▸ hOut) haTy hbTy
+      exact ⟨fun trNd perm origAId origATy hTrAF hfp hTrOp hTrIn hOrigTy =>
+          hK.1 trNd perm origAId origATy hTrAF
+            (findSoleProducerBefore_rewriteNodeInPlace_of_ne hwf hfp fun _ hEq => by rw [hEq] at hTrOp; cases hTrOp)
+            hTrOp hTrIn (valueType?_rewriteNodeInPlace .. ▸ hOrigTy),
+        fun trNd perm origBId origBTy hTrBF hfp hTrOp hTrIn hOrigTy =>
+          hK.2 trNd perm origBId origBTy hTrBF
+            (findSoleProducerBefore_rewriteNodeInPlace_of_ne hwf hfp fun _ hEq => by rw [hEq] at hTrOp; cases hTrOp)
+            hTrOp hTrIn (valueType?_rewriteNodeInPlace .. ▸ hOrigTy)⟩
+  · have hwfR := matmulTranspose_rewrite_wf hwf hfIdx hj0Lt hj0Sz (.matmul trA0 true scaleBits0) aId0 newB
+      (Or.inl (by rw [hIIn]; simp)) (Or.inr (by rw [hJ0In]; simp))
+    apply dce_preserves_bitExactMatmul4D hwfR
+    intro k hk trA trB scaleBits aId bId outId outTy aTy bTy hOp hIn hOut haTy hbTy
+    have hkSz : k < g.nodes.size := by simpa [rewriteNodeInPlace] using hk
+    rw [valueType?_rewriteNodeInPlace] at haTy hbTy
+    have hgetK := rewriteNodeInPlace_getElem g fIdx (.matmul trA0 true scaleBits0) #[aId0, newB] none hk
+    by_cases hke : fIdx = k
+    · subst hke
+      simp only [↓reduceIte] at hgetK; rw [hgetK] at hOp hIn hOut
+      injection hOp with hTrAEq hTrBEq hScEq; subst hTrAEq hTrBEq hScEq
+      simp only [List.cons.injEq, and_true] at hIn; rcases hIn with ⟨rfl, rfl⟩
+      rw [hIOut] at hOut; simp only [List.cons.injEq, Prod.mk.injEq, and_true] at hOut; rcases hOut with ⟨rfl, rfl⟩
+      rw [haTy0] at haTy; cases haTy
+      refine ⟨fun trNd perm origAId origATy hTrAF hfp hTrOp hTrIn hOrigTy => ?_, fun _ _ _ _ hF => by cases hF⟩
+      rw [valueType?_rewriteNodeInPlace] at hOrigTy
+      have hfpAG := findSoleProducerBefore_rewriteNodeInPlace_of_ne hwf hfp fun _ hEq => by rw [hEq] at hTrOp; cases hTrOp
+      have hfpBG := findSoleProducerBefore_of_unique hwf hj0Lt hj0Sz hJ0Out
+      have hB0 := hBit fIdx hfIdx trA0 false scaleBits0 aId0 bId0 outId0 outTy0 aTy0 bTy0 hIOp hIIn hIOut haTy0 hbTy0
+      rcases hB0.1 trNd perm origAId origATy hTrAF hfpAG hTrOp hTrIn hOrigTy with ⟨hPermA, h1, m1, k1, n1, hm1Gt, hk1Le, hOrigASh, hATy1, hBTy1, hOut1⟩
+      rcases hB0.2 (g.nodes[j0]'hj0Sz) perm0 newB bTy rfl hfpBG hJ0Op hJ0In hbTy with ⟨_, h2, m2, k2, n2, _, _, _, hOrigBSh, hBTy2, _⟩
+      have hListB := congrArg Array.toList (hBTy1.symm.trans hBTy2); simp at hListB
+      obtain ⟨rfl, rfl, rfl⟩ := hListB
+      exact ⟨hPermA, h1, m1, k1, n1, hm1Gt, hk1Le, hOrigASh, hATy1, hOrigBSh, hOut1⟩
+    · simp only [hke, ↓reduceIte] at hgetK
+      have hK := hBit k hkSz trA trB scaleBits aId bId outId outTy aTy bTy (hgetK ▸ hOp) (hgetK ▸ hIn) (hgetK ▸ hOut) haTy hbTy
+      exact ⟨fun trNd perm origAId origATy hTrAF hfp hTrOp hTrIn hOrigTy =>
+          hK.1 trNd perm origAId origATy hTrAF
+            (findSoleProducerBefore_rewriteNodeInPlace_of_ne hwf hfp fun _ hEq => by rw [hEq] at hTrOp; cases hTrOp)
+            hTrOp hTrIn (valueType?_rewriteNodeInPlace .. ▸ hOrigTy),
+        fun trNd perm origBId origBTy hTrBF hfp hTrOp hTrIn hOrigTy =>
+          hK.2 trNd perm origBId origBTy hTrBF
+            (findSoleProducerBefore_rewriteNodeInPlace_of_ne hwf hfp fun _ hEq => by rw [hEq] at hTrOp; cases hTrOp)
+            hTrOp hTrIn (valueType?_rewriteNodeInPlace .. ▸ hOrigTy)⟩
 
 private theorem fuseMatmulTransposeStep_bitExact_coreFp16Sem {g g' : SSAGraph CoreOp}
     (hwf : WellFormed g) (hBit : GraphBitExactMatmul4D g)
     (h : fuseMatmulTransposeStep g = .ok (some g')) : SemRefines coreFp16Sem g g' := by
-  unfold fuseMatmulTransposeStep at h
-  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatchExcept_some h
-  have hidx' : idx < g.nodes.size := by simpa using hidx
-  simp only [Nat.zero_add] at hmatch
-  rw [show g.nodes.toList[idx] = g.nodes[idx] from rfl] at hmatch
-  split at hmatch
-  · rename_i trA trB scaleBits aId bId outId outTy hIOp hIIn hIOut
-    split at hmatch
-    · rename_i aTy bTy haTy hbTy
-      obtain ⟨optA, hchkA, hrestA⟩ := except_bind_ok_f hmatch
-      cases optA with
-      | some newA =>
-        cases hrestA
-        obtain ⟨hTrAF, j, hjLt, hjSz, perm, trOutTy, hJOp, hJIn, hJOut, _⟩ :=
-          matmulCheckTransposeSide_elim hchkA
-        subst hTrAF
-        have hTrTyEq : trOutTy = aTy := valueType_eq_of_soleProducer hwf hjSz hJOut haTy
-        subst hTrTyEq
-        have hNewADefJ : newA ∈ g.allDefinedIdsBefore j :=
-          hwf.defBeforeUse j hjSz newA (by rw [hJIn]; exact List.mem_cons_self ..)
-        have hNewADefIdx : newA ∈ g.allDefinedIdsBefore idx :=
-          allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt) hNewADefJ
-        have hNewASome := valueType?_isSome_of_mem_allDefinedIds (allDefinedIdsBefore_sub_all hNewADefIdx)
-        cases hOrigATy : g.valueType? newA with
-        | none => simp [hOrigATy] at hNewASome
-        | some origATy =>
-          have hfpJ : findSoleProducerBefore g.nodes.toList idx aId = some (g.nodes[j]'hjSz) :=
-            findSoleProducerBefore_of_unique hwf hjLt hjSz hJOut
-          obtain ⟨rfl, hH, m, k, n, hmGt1, hkLe128, hOrigASh, haTySh, hbTySh, houtSh⟩ :=
-            (hBit idx hidx' false trB scaleBits aId bId outId outTy trOutTy bTy
-              hIOp hIIn hIOut haTy hbTy).1 (g.nodes[j]'hjSz) perm newA origATy rfl hfpJ hJOp hJIn hOrigATy
-          have hwfR : WellFormed (rewriteNodeInPlace g idx (.matmul true trB scaleBits) #[newA, bId]) := by
-            apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul true trB scaleBits) #[newA, bId]
-            intro v hv
-            simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-            rcases hv with rfl | rfl
-            · exact hNewADefIdx
-            · exact hwf.defBeforeUse idx hidx' v (by rw [hIIn]; simp)
-          have hsemR : SemRefines coreFp16Sem g (rewriteNodeInPlace g idx (.matmul true trB scaleBits) #[newA, bId]) := by
-            apply rewriteNodeInPlace_preservesSem coreFp16Sem hidx' (.matmul true trB scaleBits) #[newA, bId]
-            intro env envIdx envAfter hInMatch hevPre hevI
-            obtain ⟨trIns, aT, hluJ, hEnvA, hopJ⟩ :=
-              evalNodes_take_node_at_j coreFp16Sem hwf hjLt hidx' hJOut hevPre
-            rw [hJIn] at hluJ; rw [hJOp] at hopJ
-            cases hEnvOrig : envIdx newA with
-            | none => simp [lookupAll, hEnvOrig] at hluJ
-            | some origA =>
-              simp only [lookupAll, hEnvOrig, Option.some.injEq] at hluJ; subst hluJ
-              unfold evalNode at hevI ⊢
-              rw [hIOp, hIIn, hIOut] at hevI; rw [hIOut]
-              simp only [lookupAll, hEnvA, List.map_cons, List.map_nil] at hevI
-              cases hEnvB : envIdx bId with
-              | none => simp [hEnvB] at hevI
-              | some bVal =>
-                simp only [hEnvB] at hevI
-                have hbDef : bId ∈ g.allDefinedIdsBefore idx := hwf.defBeforeUse idx hidx' bId (by rw [hIIn]; simp)
-                have hOrigShVal : origA.shape = [1, hH, k, m] := by
-                  rw [evalNodes_take_typed coreFp16Sem hwf (Nat.le_of_lt hidx') hInMatch hevPre hNewADefIdx hOrigATy hEnvOrig, hOrigASh]
-                have hbShVal : bVal.shape = (if trB then [1, hH, n, k] else [1, hH, k, n]) := by
-                  rw [evalNodes_take_typed coreFp16Sem hwf (Nat.le_of_lt hidx') hInMatch hevPre hbDef hbTy hEnvB, hbTySh]
-                  cases trB <;> rfl
-                have hopJ' : coreFp16Sem.evalOp (.transpose #[0, 1, 3, 2]) [origA]
-                    [{ shape := #[1, hH, m, k], dtype := .fp16 }] = some [aT] := hopJ
-                have hEqMm := matmulTranspose4D_bitExact_coreFp16Sem.2 trB scaleBits hH m k n
-                  origA aT bVal outTy hmGt1 hkLe128 hOrigShVal hbShVal houtSh hopJ'
-                simp only [lookupAll, hEnvOrig, hEnvB, List.map_cons, List.map_nil, ← hEqMm]
-                exact hevI
-          intro env outs hout
-          exact evalGraph_dce coreFp16Sem _ hwfR env outs (hsemR env outs hout)
-      | none =>
-        obtain ⟨optB, hchkB, hrestB⟩ := except_bind_ok_f hrestA
-        cases optB with
-        | none => cases hrestB
-        | some newB =>
-          cases hrestB
-          obtain ⟨hTrBF, j, hjLt, hjSz, perm, trOutTy, hJOp, hJIn, hJOut, _⟩ :=
-            matmulCheckTransposeSide_elim hchkB
-          subst hTrBF
-          have hTrTyEq : trOutTy = bTy := valueType_eq_of_soleProducer hwf hjSz hJOut hbTy
-          subst hTrTyEq
-          have hNewBDefJ : newB ∈ g.allDefinedIdsBefore j :=
-            hwf.defBeforeUse j hjSz newB (by rw [hJIn]; exact List.mem_cons_self ..)
-          have hNewBDefIdx : newB ∈ g.allDefinedIdsBefore idx :=
-            allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt) hNewBDefJ
-          have hNewBSome := valueType?_isSome_of_mem_allDefinedIds (allDefinedIdsBefore_sub_all hNewBDefIdx)
-          cases hOrigBTy : g.valueType? newB with
-          | none => simp [hOrigBTy] at hNewBSome
-          | some origBTy =>
-            have hfpJ : findSoleProducerBefore g.nodes.toList idx bId = some (g.nodes[j]'hjSz) :=
-              findSoleProducerBefore_of_unique hwf hjLt hjSz hJOut
-            obtain ⟨rfl, hH, m, k, n, hkGt1, hnLe128, haTySh, hOrigBSh, hbTySh, houtSh⟩ :=
-              (hBit idx hidx' trA false scaleBits aId bId outId outTy aTy trOutTy
-                hIOp hIIn hIOut haTy hbTy).2 (g.nodes[j]'hjSz) perm newB origBTy rfl hfpJ hJOp hJIn hOrigBTy
-            have hwfR : WellFormed (rewriteNodeInPlace g idx (.matmul trA true scaleBits) #[aId, newB]) := by
-              apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul trA true scaleBits) #[aId, newB]
-              intro v hv
-              simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-              rcases hv with rfl | rfl
-              · exact hwf.defBeforeUse idx hidx' v (by rw [hIIn]; simp)
-              · exact hNewBDefIdx
-            have hsemR : SemRefines coreFp16Sem g (rewriteNodeInPlace g idx (.matmul trA true scaleBits) #[aId, newB]) := by
-              apply rewriteNodeInPlace_preservesSem coreFp16Sem hidx' (.matmul trA true scaleBits) #[aId, newB]
-              intro env envIdx envAfter hInMatch hevPre hevI
-              obtain ⟨trIns, bT, hluJ, hEnvB, hopJ⟩ :=
-                evalNodes_take_node_at_j coreFp16Sem hwf hjLt hidx' hJOut hevPre
-              rw [hJIn] at hluJ; rw [hJOp] at hopJ
-              cases hEnvOrig : envIdx newB with
-              | none => simp [lookupAll, hEnvOrig] at hluJ
-              | some origB =>
-                simp only [lookupAll, hEnvOrig, Option.some.injEq] at hluJ; subst hluJ
-                unfold evalNode at hevI ⊢
-                rw [hIOp, hIIn, hIOut] at hevI; rw [hIOut]
-                simp only [lookupAll, hEnvB, List.map_cons, List.map_nil] at hevI
-                cases hEnvA : envIdx aId with
-                | none => simp [hEnvA] at hevI
-                | some aVal =>
-                  simp only [hEnvA] at hevI
-                  have haDef : aId ∈ g.allDefinedIdsBefore idx := hwf.defBeforeUse idx hidx' aId (by rw [hIIn]; simp)
-                  have haShVal : aVal.shape = (if trA then [1, hH, k, m] else [1, hH, m, k]) := by
-                    rw [evalNodes_take_typed coreFp16Sem hwf (Nat.le_of_lt hidx') hInMatch hevPre haDef haTy hEnvA, haTySh]
-                    cases trA <;> rfl
-                  have hOrigShVal : origB.shape = [1, hH, n, k] := by
-                    rw [evalNodes_take_typed coreFp16Sem hwf (Nat.le_of_lt hidx') hInMatch hevPre hNewBDefIdx hOrigBTy hEnvOrig, hOrigBSh]
-                  have hopJ' : coreFp16Sem.evalOp (.transpose #[0, 1, 3, 2]) [origB]
-                      [{ shape := #[1, hH, k, n], dtype := .fp16 }] = some [bT] := hopJ
-                  have hEqMm := matmulTranspose4D_bitExact_coreFp16Sem.1 trA scaleBits hH m k n
-                    aVal origB bT outTy hkGt1 hnLe128 haShVal hOrigShVal houtSh hopJ'
-                  simp only [lookupAll, hEnvA, hEnvOrig, List.map_cons, List.map_nil, ← hEqMm]
-                  exact hevI
-            intro env outs hout
-            exact evalGraph_dce coreFp16Sem _ hwfR env outs (hsemR env outs hout)
-    · cases hmatch
-  · cases hmatch
+  obtain ⟨idx, hidx, trA, trB, scaleBits, aId, bId, outId, outTy, aTy, bTy,
+    hIOp, hIIn, hIOut, haTy, hbTy, hSides⟩ := fuseMatmulTransposeStep_elim hwf h
+  rcases hSides with ⟨rfl, j, hjLt, hjSz, perm, newA, hJOp, hJIn, hJOut, _, rfl⟩ |
+                     ⟨rfl, j, hjLt, hjSz, perm, newB, hJOp, hJIn, hJOut, _, rfl⟩
+  · have hNewADefIdx := defBeforeUse_of_lt hwf hjLt hjSz (by rw [hJIn]; exact List.mem_cons_self ..)
+    have hNewASome := valueType?_isSome_of_mem_allDefinedIds (allDefinedIdsBefore_sub_all hNewADefIdx)
+    cases hOrigATy : g.valueType? newA with
+    | none => simp [hOrigATy] at hNewASome
+    | some origATy =>
+      have hfpJ := findSoleProducerBefore_of_unique hwf hjLt hjSz hJOut
+      obtain ⟨rfl, hH, m, k, n, hmGt1, hkLe128, hOrigASh, _, hbTySh, houtSh⟩ :=
+        (hBit idx hidx false trB scaleBits aId bId outId outTy aTy bTy hIOp hIIn hIOut haTy hbTy).1
+          (g.nodes[j]'hjSz) perm newA origATy rfl hfpJ hJOp hJIn hOrigATy
+      have hwfR := matmulTranspose_rewrite_wf hwf hidx hjLt hjSz (.matmul true trB scaleBits) newA bId
+        (Or.inr (by rw [hJIn]; simp)) (Or.inl (by rw [hIIn]; simp))
+      have hsemR : SemRefines coreFp16Sem g (rewriteNodeInPlace g idx (.matmul true trB scaleBits) #[newA, bId]) := by
+        apply rewriteNodeInPlace_preservesSem coreFp16Sem hidx (.matmul true trB scaleBits) #[newA, bId]
+        intro env envIdx envAfter hInMatch hevPre hevI
+        obtain ⟨trIns, aT, hluJ, hEnvA, hopJ⟩ := evalNodes_take_node_at_j coreFp16Sem hwf hjLt hidx hJOut hevPre
+        rw [hJIn] at hluJ; rw [hJOp] at hopJ
+        obtain ⟨origA, hEnvOrig, rfl⟩ := lookupAll_one_elim hluJ
+        obtain ⟨mmIns, y, hluI, hopI, hsmI, rfl⟩ := evalNode_singleOut_elim hIOut hevI
+        rw [hIIn] at hluI; rw [hIOp] at hopI
+        obtain ⟨aT', bVal, hEnvA', hEnvB, rfl⟩ := lookupAll_two_elim hluI
+        rcases Option.some.inj (hEnvA.symm.trans hEnvA') with rfl
+        have hbDef := hwf.defBeforeUse idx hidx bId (by rw [hIIn]; simp)
+        have hOrigShVal : origA.shape = [1, hH, k, m] := by
+          rw [evalNodes_take_typed coreFp16Sem hwf (Nat.le_of_lt hidx) hInMatch hevPre hNewADefIdx hOrigATy hEnvOrig, hOrigASh]
+        have hbShVal : bVal.shape = (if trB then [1, hH, n, k] else [1, hH, k, n]) := by
+          rw [evalNodes_take_typed coreFp16Sem hwf (Nat.le_of_lt hidx) hInMatch hevPre hbDef hbTy hEnvB, hbTySh]; cases trB <;> rfl
+        have hEqMm := matmulTranspose4D_bitExact_coreFp16Sem.2 trB scaleBits hH m k n
+          origA aT bVal outTy hmGt1 hkLe128 hOrigShVal hbShVal houtSh hopJ
+        exact evalNode_singleOut_intro (by simpa using hIOut) (by simp [lookupAll, hEnvOrig, hEnvB]) (hEqMm ▸ hopI) hsmI
+      exact fun env outs hout => evalGraph_dce coreFp16Sem _ hwfR env outs (hsemR env outs hout)
+  · have hNewBDefIdx := defBeforeUse_of_lt hwf hjLt hjSz (by rw [hJIn]; exact List.mem_cons_self ..)
+    have hNewBSome := valueType?_isSome_of_mem_allDefinedIds (allDefinedIdsBefore_sub_all hNewBDefIdx)
+    cases hOrigBTy : g.valueType? newB with
+    | none => simp [hOrigBTy] at hNewBSome
+    | some origBTy =>
+      have hfpJ := findSoleProducerBefore_of_unique hwf hjLt hjSz hJOut
+      obtain ⟨rfl, hH, m, k, n, hkGt1, hnLe128, haTySh, hOrigBSh, _, houtSh⟩ :=
+        (hBit idx hidx trA false scaleBits aId bId outId outTy aTy bTy hIOp hIIn hIOut haTy hbTy).2
+          (g.nodes[j]'hjSz) perm newB origBTy rfl hfpJ hJOp hJIn hOrigBTy
+      have hwfR := matmulTranspose_rewrite_wf hwf hidx hjLt hjSz (.matmul trA true scaleBits) aId newB
+        (Or.inl (by rw [hIIn]; simp)) (Or.inr (by rw [hJIn]; simp))
+      have hsemR : SemRefines coreFp16Sem g (rewriteNodeInPlace g idx (.matmul trA true scaleBits) #[aId, newB]) := by
+        apply rewriteNodeInPlace_preservesSem coreFp16Sem hidx (.matmul trA true scaleBits) #[aId, newB]
+        intro env envIdx envAfter hInMatch hevPre hevI
+        obtain ⟨trIns, bT, hluJ, hEnvB, hopJ⟩ := evalNodes_take_node_at_j coreFp16Sem hwf hjLt hidx hJOut hevPre
+        rw [hJIn] at hluJ; rw [hJOp] at hopJ
+        obtain ⟨origB, hEnvOrig, rfl⟩ := lookupAll_one_elim hluJ
+        obtain ⟨mmIns, y, hluI, hopI, hsmI, rfl⟩ := evalNode_singleOut_elim hIOut hevI
+        rw [hIIn] at hluI; rw [hIOp] at hopI
+        obtain ⟨aVal, bT', hEnvA, hEnvB', rfl⟩ := lookupAll_two_elim hluI
+        rcases Option.some.inj (hEnvB.symm.trans hEnvB') with rfl
+        have haDef := hwf.defBeforeUse idx hidx aId (by rw [hIIn]; simp)
+        have haShVal : aVal.shape = (if trA then [1, hH, k, m] else [1, hH, m, k]) := by
+          rw [evalNodes_take_typed coreFp16Sem hwf (Nat.le_of_lt hidx) hInMatch hevPre haDef haTy hEnvA, haTySh]; cases trA <;> rfl
+        have hOrigShVal : origB.shape = [1, hH, n, k] := by
+          rw [evalNodes_take_typed coreFp16Sem hwf (Nat.le_of_lt hidx) hInMatch hevPre hNewBDefIdx hOrigBTy hEnvOrig, hOrigBSh]
+        have hEqMm := matmulTranspose4D_bitExact_coreFp16Sem.1 trA scaleBits hH m k n
+          aVal origB bT outTy hkGt1 hnLe128 haShVal hOrigShVal houtSh hopJ
+        exact evalNode_singleOut_intro (by simpa using hIOut) (by simp [lookupAll, hEnvA, hEnvOrig]) (hEqMm ▸ hopI) hsmI
+      exact fun env outs hout => evalGraph_dce coreFp16Sem _ hwfR env outs (hsemR env outs hout)
 
 private theorem fuseMatmulTransposeLoop_bitExact_coreFp16Sem (fuel : Nat) (g g' : SSAGraph CoreOp)
     (acc cnt : Nat) (hwf : WellFormed g) (hBit : GraphBitExactMatmul4D g)
     (h : fuseMatmulTransposeLoop fuel g acc = .ok (g', cnt)) :
     SemRefines coreFp16Sem g g' := by
   induction fuel generalizing g acc with
-  | zero => cases h; intro env outs hout; exact hout
+  | zero => cases h; exact fun _ _ hout => hout
   | succ f ih =>
     unfold fuseMatmulTransposeLoop at h
-    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok_f h
+    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok h
     cases opt with
-    | none => cases hrest; intro env outs hout; exact hout
+    | none => cases hrest; exact fun _ _ hout => hout
     | some g1 =>
-      have hwf1 := fuseMatmulTransposeStep_wf hwf hstep
-      have hBit1 := fuseMatmulTransposeStep_preserves_bitExactMatmul4D hwf hBit hstep
       have hsem1 := fuseMatmulTransposeStep_bitExact_coreFp16Sem hwf hBit hstep
-      have hsem2 := ih g1 (acc + 1) hwf1 hBit1 hrest
-      intro env outs hout; exact hsem2 env outs (hsem1 env outs hout)
+      have hsem2 := ih g1 (acc + 1) (fuseMatmulTransposeStep_wf hwf hstep)
+        (fuseMatmulTransposeStep_preserves_bitExactMatmul4D hwf hBit hstep) hrest
+      exact fun env outs hout => hsem2 env outs (hsem1 env outs hout)
 
 theorem fuseMatmulTranspose4D_bitExact_coreFp16Sem : S_fuseMatmulTranspose4D_bitExact_coreFp16Sem :=
   fun g g' cnt hwf hBit h => fuseMatmulTransposeLoop_bitExact_coreFp16Sem _ g g' 0 cnt hwf hBit h
@@ -7004,6 +5482,101 @@ private theorem evalConcat_all_fp16 {axis : Nat} {ts : List (TensorVal CoreQuant
             · exact hts t0 (List.mem_cons_self ..) _
         · cases h
 
+private theorem evalNodes_take_succ_elim {Op α : Type} (sem : OpSemantics Op α)
+    {g : SSAGraph Op} {env envNext : Env α} {k : Nat} (hkLt : k < g.nodes.size)
+    (hev : evalNodes sem env (g.nodes.toList.take (k + 1)) = some envNext) :
+    ∃ envPre ins outs,
+      evalNodes sem env (g.nodes.toList.take k) = some envPre ∧
+      lookupAll envPre (g.nodes[k]'hkLt).inputs.toList = some ins ∧
+      sem.evalOp (g.nodes[k]'hkLt).op ins ((g.nodes[k]'hkLt).outputs.toList.map Prod.snd) = some outs ∧
+      shapesMatch (g.nodes[k]'hkLt).outputs.toList outs = true ∧
+      envNext = bindOutputs envPre (g.nodes[k]'hkLt).outputs.toList outs := by
+  have htake : g.nodes.toList.take (k + 1) = g.nodes.toList.take k ++ [g.nodes[k]'hkLt] := by
+    rw [List.take_succ_eq_append_getElem (by simpa using hkLt)]; rfl
+  rw [htake, evalNodes_append] at hev
+  cases hevPre : evalNodes sem env (g.nodes.toList.take k) with
+  | none => simp [hevPre] at hev
+  | some envPre =>
+    simp only [hevPre, evalNodes] at hev
+    cases hevK : evalNode sem envPre (g.nodes[k]'hkLt) with
+    | none => simp [hevK] at hev
+    | some envAfter =>
+      simp only [hevK, Option.some.injEq] at hev; subst hev
+      obtain ⟨ins, outs, hlu, hop, hsm, hEq⟩ := evalNode_elim hevK
+      exact ⟨envPre, ins, outs, rfl, hlu, hop, hsm, hEq⟩
+
+private theorem mem_allDefinedIdsBefore_prev {Op : Type} {g : SSAGraph Op} {k : Nat}
+    (hkLt : k < g.nodes.size) {v : ValueId}
+    (hvDef : v ∈ g.allDefinedIdsBefore (k + 1))
+    (hNotOut : v ∉ (g.nodes[k]'hkLt).outputs.toList.map Prod.fst) :
+    v ∈ g.allDefinedIdsBefore k := by
+  have htake : g.nodes.toList.take (k + 1) = g.nodes.toList.take k ++ [g.nodes[k]'hkLt] := by
+    rw [List.take_succ_eq_append_getElem (by simpa using hkLt)]; rfl
+  unfold SSAGraph.allDefinedIdsBefore at hvDef ⊢
+  rw [htake, List.flatMap_append, List.flatMap_singleton] at hvDef
+  rcases List.mem_append.mp hvDef with hIn | hNds
+  · exact List.mem_append_left _ hIn
+  · rcases List.mem_append.mp hNds with hPrev | hCur
+    · exact List.mem_append_right _ hPrev
+    · exact absurd hCur hNotOut
+
+private theorem findProducerNode?_at_k {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
+    {k : Nat} (hkLt : k < g.nodes.size) {v : ValueId}
+    (hIsOut : v ∈ (g.nodes[k]'hkLt).outputs.toList.map Prod.fst) :
+    findProducerNode? g.nodes.toList v = some (g.nodes[k]'hkLt) :=
+  findProducerNode?_of_nodup (List.nodup_append.mp hwf.uniqueIds).2.1
+    (List.getElem_mem (l := g.nodes.toList) (by simpa using hkLt)) hIsOut
+
+private theorem coreFp16Quant_fallback_fp16 {op : CoreOp} {ins outs : List (TensorVal CoreQuantScalar)}
+    {outTys : List TensorType} {qv : TensorVal CoreQuantScalar}
+    (hMem : qv ∈ outs)
+    (h : (match unliftFp16Tensors? ins with
+          | some insF => (coreFp16EvalCompute op insF outTys).map (·.map liftFp16Tensor)
+          | none => none) = some outs) :
+    ∃ tF : TensorVal UInt16, qv = liftFp16Tensor tF := by
+  cases hUnl : unliftFp16Tensors? ins with
+  | none => simp [hUnl] at h
+  | some insF =>
+    simp only [hUnl, Option.map_eq_some_iff] at h
+    rcases h with ⟨outsF, _, rfl⟩
+    obtain ⟨tF, _, rfl⟩ := List.mem_map.mp hMem
+    exact ⟨tF, rfl⟩
+
+private theorem coreFp16Quant_unary_fp16 {op : CoreOp} {ins outs : List (TensorVal CoreQuantScalar)}
+    {outTys : List TensorType} {qv : TensorVal CoreQuantScalar}
+    {f : TensorVal CoreQuantScalar → Option (TensorVal CoreQuantScalar)}
+    (hMem : qv ∈ outs)
+    (hIns : ∀ t ∈ ins, ∀ i, isFp16Scalar (t.data i) = true)
+    (hPres : ∀ t out, (∀ i, isFp16Scalar (t.data i) = true) → f t = some out →
+      ∀ i, isFp16Scalar (out.data i) = true)
+    (h1 : ∀ t ty, coreFp16QuantSem.evalOp op [t] [ty] = (f t).map (fun r => [r]))
+    (hFallback : ∀ is ots, (is.length ≠ 1 ∨ ots.length ≠ 1) →
+      coreFp16QuantSem.evalOp op is ots =
+        match unliftFp16Tensors? is with
+        | some insF => (coreFp16EvalCompute op insF ots).map (·.map liftFp16Tensor)
+        | none => none)
+    (h : coreFp16QuantSem.evalOp op ins outTys = some outs) :
+    ∃ tF : TensorVal UInt16, qv = liftFp16Tensor tF := by
+  cases ins with
+  | nil => rw [hFallback _ _ (Or.inl (by simp))] at h; exact coreFp16Quant_fallback_fp16 (op := op) (ins := []) (outTys := outTys) hMem h
+  | cons t rest =>
+    cases rest with
+    | cons t2 rest2 => rw [hFallback _ _ (Or.inl (by simp))] at h; exact coreFp16Quant_fallback_fp16 (op := op) (ins := t :: t2 :: rest2) (outTys := outTys) hMem h
+    | nil =>
+      cases outTys with
+      | nil => rw [hFallback _ _ (Or.inr (by simp))] at h; exact coreFp16Quant_fallback_fp16 (op := op) (ins := [t]) (outTys := []) hMem h
+      | cons ty restTy =>
+        cases restTy with
+        | cons ty2 restTy2 => rw [hFallback _ _ (Or.inr (by simp))] at h; exact coreFp16Quant_fallback_fp16 (op := op) (ins := [t]) (outTys := ty :: ty2 :: restTy2) hMem h
+        | nil =>
+          rw [h1] at h
+          cases hf : f t with
+          | none => simp [hf] at h
+          | some out =>
+            simp only [hf, Option.map_some, Option.some.injEq] at h; subst h
+            rcases List.mem_singleton.mp hMem with rfl
+            exact eq_liftFp16Tensor_of_all_fp16 (hPres t qv (hIns t (List.mem_cons_self ..)) hf)
+
 private theorem evalNodes_nonQuantCarrier_fp16 {g : SSAGraph CoreOp} (hwf : WellFormed g)
     (env : Env UInt16) :
     ∀ (idx : Nat) (_hidx : idx ≤ g.nodes.size) (envIdx : Env CoreQuantScalar),
@@ -7018,301 +5591,131 @@ private theorem evalNodes_nonQuantCarrier_fp16 {g : SSAGraph CoreOp} (hwf : Well
   induction idx with
   | zero =>
     intro _ envIdx hev v qv _ _ _ hEnv _
-    simp only [List.take_zero, evalNodes, Option.some.injEq] at hev
-    subst hev
+    simp only [List.take_zero, evalNodes, Option.some.injEq] at hev; subst hev
     unfold liftFp16Env at hEnv
     cases h0 : env v with
     | none => simp [h0] at hEnv
-    | some tF =>
-      simp only [h0, Option.map_some, Option.some.injEq] at hEnv
-      exact ⟨tF, hEnv.symm⟩
+    | some tF => simp only [h0, Option.map_some, Option.some.injEq] at hEnv; exact ⟨tF, hEnv.symm⟩
   | succ k ih =>
     intro hkLe envNext hev v qv fuel hFuel hvDef hEnv hNotQ
     have hkLt : k < g.nodes.size := Nat.lt_of_succ_le hkLe
-    have htake : g.nodes.toList.take (k + 1) = g.nodes.toList.take k ++ [g.nodes[k]] := by
-      have hkL : k < g.nodes.toList.length := by simpa using hkLt
-      rw [List.take_succ_eq_append_getElem hkL]; rfl
-    rw [htake, evalNodes_append] at hev
-    cases hevPre : evalNodes coreFp16QuantSem (liftFp16Env env) (g.nodes.toList.take k) with
-    | none => simp [hevPre] at hev
-    | some envPre =>
-      simp only [hevPre, evalNodes] at hev
-      cases hevK : evalNode coreFp16QuantSem envPre g.nodes[k] with
-      | none => simp [hevK] at hev
-      | some envAfter =>
-        simp only [hevK, Option.some.injEq] at hev; subst hev
-        let nd := g.nodes[k]
-        change evalNode coreFp16QuantSem envPre nd = some envAfter at hevK
-        unfold evalNode at hevK
-        cases hlu : lookupAll envPre nd.inputs.toList with
-        | none => simp [hlu] at hevK
-        | some ins =>
-          simp only [hlu] at hevK
-          cases hop : coreFp16QuantSem.evalOp nd.op ins (nd.outputs.toList.map Prod.snd) with
-          | none => simp [hop] at hevK
-          | some outs =>
-            simp only [hop] at hevK
-            split at hevK
-            · rename_i hSm
-              simp only [Option.some.injEq] at hevK; subst hevK
-              rcases bindOutputs_mem_or_prev (shapesMatch_len hSm) hEnv with ⟨hNotOut, hPre⟩ | ⟨hIsOut, hMemOut⟩
-              · have hvPre : v ∈ g.allDefinedIdsBefore k := by
-                  unfold SSAGraph.allDefinedIdsBefore at hvDef ⊢
-                  rw [htake, List.flatMap_append, List.flatMap_singleton] at hvDef
-                  rcases List.mem_append.mp hvDef with hIn | hNds
-                  · exact List.mem_append_left _ hIn
-                  · rcases List.mem_append.mp hNds with hPrev | hCur
-                    · exact List.mem_append_right _ hPrev
-                    · exact absurd hCur hNotOut
-                exact ih (Nat.le_of_lt hkLt) envPre hevPre v qv fuel (by omega) hvPre hPre hNotQ
-              · have hNdFlat : (g.nodes.toList.flatMap IRNode.outputIds).Nodup := by
-                  have hu := hwf.uniqueIds
-                  unfold SSAGraph.allDefinedIds at hu
-                  exact (List.nodup_append.mp hu).2.1
-                have hNdMem : nd ∈ g.nodes.toList := by
-                  show g.nodes[k] ∈ g.nodes.toList
-                  exact List.getElem_mem (l := g.nodes.toList) (by simpa using hkLt)
-                have hProd : findProducerNode? g.nodes.toList v = some nd :=
-                  findProducerNode?_of_nodup hNdFlat hNdMem hIsOut
-                cases fuel with
-                | zero => omega
-                | succ fuel' =>
-                  unfold isQuantWeightCarrierCore at hNotQ
-                  rw [hProd] at hNotQ
-                  have hInsFp16 :
-                      (nd.inputs.any (isQuantWeightCarrierCore fuel' g) = false) →
-                      ∀ t ∈ ins, ∀ i, isFp16Scalar (t.data i) = true := by
-                    intro hAny t ht
-                    have hAllF : ∀ u ∈ nd.inputs.toList, isQuantWeightCarrierCore fuel' g u = false := by
-                      intro u hu
-                      cases hq : isQuantWeightCarrierCore fuel' g u with
-                      | false => rfl
-                      | true =>
-                        have hTrue : nd.inputs.any (isQuantWeightCarrierCore fuel' g) = true := by
-                          rw [← Array.any_toList, List.any_eq_true]; exact ⟨u, hu, hq⟩
-                        rw [hTrue] at hAny; cases hAny
-                    have hLift : ∃ tF, t = liftFp16Tensor tF :=
-                      lookupAll_forall_mem hlu (fun u hu x hx =>
-                        ih (Nat.le_of_lt hkLt) envPre hevPre u x fuel' (by omega)
-                          (hwf.defBeforeUse k hkLt u hu) hx (hAllF u hu)) t ht
-                    rcases hLift with ⟨tF, rfl⟩
-                    exact isFp16Scalar_lift tF
-                  cases hOp : nd.op with
-                  | const payload =>
-                    cases payload with
-                    | quant _ => simp [hOp] at hNotQ
-                    | f32 _ | fp16 _ =>
-                      rw [hOp] at hop
-                      unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hop
-                      dsimp only at hop
-                      cases hUnl : unliftFp16Tensors? ins with
-                      | none => simp [hUnl] at hop
-                      | some insF =>
-                        simp only [hUnl, Option.map_eq_some_iff] at hop
-                        rcases hop with ⟨outsF, _, rfl⟩
-                        obtain ⟨tF, _, rfl⟩ := List.mem_map.mp hMemOut
-                        exact ⟨tF, rfl⟩
-                  | dequantize _ => simp [hOp] at hNotQ
-                  | reshape targetShape =>
-                    simp only [hOp] at hNotQ hop
-                    unfold coreFp16QuantSem mkCoreSemantics at hop
-                    cases hOT : nd.outputs.toList.map Prod.snd with
-                    | nil =>
-                      rw [hOT] at hop; dsimp only at hop
-                      cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
-                    | cons outTy restTy =>
-                      cases restTy with
-                      | cons _ _ =>
-                        rw [hOT] at hop; dsimp only at hop
-                        cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
-                      | nil =>
-                        rw [hOT] at hop
-                        cases ins with
-                        | nil =>
-                          dsimp only at hop
-                          cases hUnl : unliftFp16Tensors? [] <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
-                        | cons t rest =>
-                          cases rest with
-                          | cons t2 r2 =>
-                            dsimp only at hop
-                            cases hUnl : unliftFp16Tensors? (t :: t2 :: r2) <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
-                          | nil =>
-                            dsimp only at hop
-                            cases hR : evalReshape targetShape t with
-                            | none => simp [hR] at hop
-                            | some out =>
-                              simp only [hR, Option.map_some, Option.some.injEq] at hop; subst hop
-                              rcases List.mem_singleton.mp hMemOut with rfl
-                              exact eq_liftFp16Tensor_of_all_fp16
-                                (evalReshape_all_fp16 (hInsFp16 hNotQ t (List.mem_cons_self ..)) hR)
-                  | transpose perm =>
-                    simp only [hOp] at hNotQ hop
-                    unfold coreFp16QuantSem mkCoreSemantics at hop
-                    cases hOT : nd.outputs.toList.map Prod.snd with
-                    | nil =>
-                      rw [hOT] at hop; dsimp only at hop
-                      cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
-                    | cons outTy restTy =>
-                      cases restTy with
-                      | cons _ _ =>
-                        rw [hOT] at hop; dsimp only at hop
-                        cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
-                      | nil =>
-                        rw [hOT] at hop
-                        cases ins with
-                        | nil =>
-                          dsimp only at hop
-                          cases hUnl : unliftFp16Tensors? [] <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
-                        | cons t rest =>
-                          cases rest with
-                          | cons t2 r2 =>
-                            dsimp only at hop
-                            cases hUnl : unliftFp16Tensors? (t :: t2 :: r2) <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
-                          | nil =>
-                            dsimp only at hop
-                            cases hT : evalTranspose perm t with
-                            | none => simp [hT] at hop
-                            | some out =>
-                              simp only [hT, Option.map_some, Option.some.injEq] at hop; subst hop
-                              rcases List.mem_singleton.mp hMemOut with rfl
-                              exact eq_liftFp16Tensor_of_all_fp16
-                                (evalTranspose_all_fp16 (hInsFp16 hNotQ t (List.mem_cons_self ..)) hT)
-                  | slice b e s =>
-                    simp only [hOp] at hNotQ hop
-                    unfold coreFp16QuantSem mkCoreSemantics at hop
-                    cases hOT : nd.outputs.toList.map Prod.snd with
-                    | nil =>
-                      rw [hOT] at hop; dsimp only at hop
-                      cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
-                    | cons outTy restTy =>
-                      cases restTy with
-                      | cons _ _ =>
-                        rw [hOT] at hop; dsimp only at hop
-                        cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
-                      | nil =>
-                        rw [hOT] at hop
-                        cases ins with
-                        | nil =>
-                          dsimp only at hop
-                          cases hUnl : unliftFp16Tensors? [] <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
-                        | cons t rest =>
-                          cases rest with
-                          | cons t2 r2 =>
-                            dsimp only at hop
-                            cases hUnl : unliftFp16Tensors? (t :: t2 :: r2) <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
-                          | nil =>
-                            dsimp only at hop
-                            cases hS : evalSlice b e s t with
-                            | none => simp [hS] at hop
-                            | some out =>
-                              simp only [hS, Option.map_some, Option.some.injEq] at hop; subst hop
-                              rcases List.mem_singleton.mp hMemOut with rfl
-                              exact eq_liftFp16Tensor_of_all_fp16
-                                (evalSlice_all_fp16 (hInsFp16 hNotQ t (List.mem_cons_self ..)) hS)
-                  | concat axis =>
-                    simp only [hOp] at hNotQ hop
-                    unfold coreFp16QuantSem mkCoreSemantics at hop
-                    cases hOT : nd.outputs.toList.map Prod.snd with
-                    | nil =>
-                      rw [hOT] at hop; dsimp only at hop
-                      cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
-                    | cons outTy restTy =>
-                      cases restTy with
-                      | cons _ _ =>
-                        rw [hOT] at hop; dsimp only at hop
-                        cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
-                      | nil =>
-                        rw [hOT] at hop
-                        dsimp only at hop
-                        cases hC : evalConcat axis ins with
-                        | none => simp [hC] at hop
-                        | some out =>
-                          simp only [hC, Option.map_some, Option.some.injEq] at hop; subst hop
-                          rcases List.mem_singleton.mp hMemOut with rfl
-                          exact eq_liftFp16Tensor_of_all_fp16
-                            (evalConcat_all_fp16 (hInsFp16 hNotQ) hC)
-                  | conv kh kw sh sw pads groups hasBias act =>
-                    rw [hOp] at hop
-                    unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hop
-                    dsimp only at hop
-                    cases hOT : nd.outputs.toList.map Prod.snd with
-                    | nil =>
-                      rw [hOT] at hop
-                      cases hUnl : unliftFp16Tensors? ins <;> simp [hUnl, coreFp16EvalCompute] at hop
-                    | cons outTy restTy =>
-                      cases restTy with
-                      | cons _ _ =>
-                        rw [hOT] at hop
-                        cases hUnl : unliftFp16Tensors? ins <;> simp [hUnl, coreFp16EvalCompute] at hop
-                      | nil =>
-                        rw [hOT] at hop
-                        have hConvQOut : ∀ {xF w b?},
-                            evalCoreConvQuantVal kh kw sh sw pads groups act xF w b? outTy = some outs →
-                            ∃ tF, qv = liftFp16Tensor tF := by
-                          intro xF w b? hQ
-                          unfold evalCoreConvQuantVal at hQ
-                          split at hQ
-                          · cases hQ
-                          · split at hQ
-                            · split at hQ
-                              · cases b? <;> (
-                                  dsimp only at hQ
-                                  split at hQ
-                                  · simp only [Option.map_eq_some_iff] at hQ
-                                    rcases hQ with ⟨outT, _, rfl⟩
-                                    rcases List.mem_singleton.mp hMemOut with rfl
-                                    exact ⟨_, rfl⟩
-                                  · cases hQ)
-                              · cases hQ
-                            · cases hQ
-                        match ins, hop with
-                        | [x, w], hop =>
-                          dsimp only at hop
-                          split at hop
-                          · cases hop
-                          · cases hx : unliftFp16Tensor? x with
-                            | none => simp [hx] at hop
-                            | some xF =>
-                              simp only [hx] at hop
-                              cases hw : unliftFp16Tensor? w with
-                              | some wF =>
-                                simp only [hw, Option.map_eq_some_iff] at hop
-                                rcases hop with ⟨outsF, _, rfl⟩
-                                obtain ⟨tF, _, rfl⟩ := List.mem_map.mp hMemOut
-                                exact ⟨tF, rfl⟩
-                              | none => simp only [hw] at hop; exact hConvQOut hop
-                        | [x, w, b], hop =>
-                          dsimp only at hop
-                          split at hop
-                          · cases hop
-                          · cases hx : unliftFp16Tensor? x with
-                            | none => simp [hx] at hop
-                            | some xF =>
-                              cases hb : unliftFp16Tensor? b with
-                              | none => simp [hx, hb] at hop
-                              | some bF =>
-                                simp only [hx, hb] at hop
-                                cases hw : unliftFp16Tensor? w with
-                                | some wF =>
-                                  simp only [hw, Option.map_eq_some_iff] at hop
-                                  rcases hop with ⟨outsF, _, rfl⟩
-                                  obtain ⟨tF, _, rfl⟩ := List.mem_map.mp hMemOut
-                                  exact ⟨tF, rfl⟩
-                                | none => simp only [hw] at hop; exact hConvQOut hop
-                        | [], hop | [_], hop | _ :: _ :: _ :: _ :: _, hop => cases hop
-                  | elemUnary _ | elemBinary _ | lut _ | pool _ _ _ _ _ _ _
-                  | reduce _ _ _ _ | matmul _ _ _ =>
-                    rw [hOp] at hop
-                    unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hop
-                    dsimp only at hop
-                    cases hUnl : unliftFp16Tensors? ins with
-                    | none => simp [hUnl] at hop
-                    | some insF =>
-                      simp only [hUnl, Option.map_eq_some_iff] at hop
-                      rcases hop with ⟨outsF, _, rfl⟩
-                      obtain ⟨tF, _, rfl⟩ := List.mem_map.mp hMemOut
-                      exact ⟨tF, rfl⟩
-            · cases hevK
+    obtain ⟨envPre, ins, outs, hevPre, hlu, hop, hSm, rfl⟩ := evalNodes_take_succ_elim coreFp16QuantSem hkLt hev
+    let nd := g.nodes[k]
+    rcases bindOutputs_mem_or_prev (shapesMatch_len hSm) hEnv with ⟨hNotOut, hPre⟩ | ⟨hIsOut, hMemOut⟩
+    · exact ih (Nat.le_of_lt hkLt) envPre hevPre v qv fuel (by omega)
+        (mem_allDefinedIdsBefore_prev hkLt hvDef hNotOut) hPre hNotQ
+    · have hProd : findProducerNode? g.nodes.toList v = some nd := findProducerNode?_at_k hwf hkLt hIsOut
+      cases fuel with
+      | zero => omega
+      | succ fuel' =>
+        unfold isQuantWeightCarrierCore at hNotQ; rw [hProd] at hNotQ
+        have hInsFp16 : (nd.inputs.any (isQuantWeightCarrierCore fuel' g) = false) →
+            ∀ t ∈ ins, ∀ i, isFp16Scalar (t.data i) = true := by
+          intro hAny t ht
+          have hAllF : ∀ u ∈ nd.inputs.toList, isQuantWeightCarrierCore fuel' g u = false := by
+            intro u hu
+            cases hq : isQuantWeightCarrierCore fuel' g u with
+            | false => rfl
+            | true =>
+              have hTrue : nd.inputs.any (isQuantWeightCarrierCore fuel' g) = true := by
+                rw [← Array.any_toList, List.any_eq_true]; exact ⟨u, hu, hq⟩
+              rw [hTrue] at hAny; cases hAny
+          obtain ⟨tF, rfl⟩ := lookupAll_forall_mem hlu (fun u hu x hx =>
+            ih (Nat.le_of_lt hkLt) envPre hevPre u x fuel' (by omega)
+              (hwf.defBeforeUse k hkLt u hu) hx (hAllF u hu)) t ht
+          exact isFp16Scalar_lift tF
+        cases hOp : (g.nodes[k]'hkLt).op with
+        | const payload =>
+          cases payload with
+          | quant _ => simp [nd, hOp] at hNotQ
+          | f32 _ | fp16 _ => rw [hOp] at hop; exact coreFp16Quant_fallback_fp16 hMemOut hop
+        | dequantize _ => simp [nd, hOp] at hNotQ
+        | reshape targetShape =>
+          simp only [nd, hOp] at hNotQ hop
+          exact coreFp16Quant_unary_fp16 (f := evalReshape targetShape) hMemOut (hInsFp16 hNotQ)
+            (fun _ _ => evalReshape_all_fp16) (fun _ _ => rfl)
+            (fun is ots hne => by rcases is with _ | ⟨_, _ | _⟩ <;> rcases ots with _ | ⟨_, _ | _⟩ <;> first | rfl | (simp at hne)) hop
+        | transpose perm =>
+          simp only [nd, hOp] at hNotQ hop
+          exact coreFp16Quant_unary_fp16 (f := evalTranspose perm) hMemOut (hInsFp16 hNotQ)
+            (fun _ _ => evalTranspose_all_fp16) (fun _ _ => rfl)
+            (fun is ots hne => by rcases is with _ | ⟨_, _ | _⟩ <;> rcases ots with _ | ⟨_, _ | _⟩ <;> first | rfl | (simp at hne)) hop
+        | slice b e s =>
+          simp only [nd, hOp] at hNotQ hop
+          exact coreFp16Quant_unary_fp16 (f := evalSlice b e s) hMemOut (hInsFp16 hNotQ)
+            (fun _ _ => evalSlice_all_fp16) (fun _ _ => rfl)
+            (fun is ots hne => by rcases is with _ | ⟨_, _ | _⟩ <;> rcases ots with _ | ⟨_, _ | _⟩ <;> first | rfl | (simp at hne)) hop
+        | concat axis =>
+          simp only [nd, hOp] at hNotQ hop; unfold coreFp16QuantSem mkCoreSemantics at hop; dsimp only at hop
+          cases hOT : (g.nodes[k]'hkLt).outputs.toList.map Prod.snd with
+          | nil => rw [hOT] at hop; exact coreFp16Quant_fallback_fp16 hMemOut hop
+          | cons _ restTy =>
+            cases restTy with
+            | cons _ _ => rw [hOT] at hop; exact coreFp16Quant_fallback_fp16 hMemOut hop
+            | nil =>
+              rw [hOT] at hop; dsimp only at hop
+              cases hC : evalConcat axis ins with
+              | none => simp [hC] at hop
+              | some out =>
+                simp only [hC, Option.map_some, Option.some.injEq] at hop; subst hop
+                rcases List.mem_singleton.mp hMemOut with rfl
+                exact eq_liftFp16Tensor_of_all_fp16 (evalConcat_all_fp16 (hInsFp16 hNotQ) hC)
+        | conv kh kw sh sw pads groups hasBias act =>
+          rw [hOp] at hop; unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hop; dsimp only at hop
+          cases hOT : (g.nodes[k]'hkLt).outputs.toList.map Prod.snd with
+          | nil => rw [hOT] at hop; exact coreFp16Quant_fallback_fp16 hMemOut hop
+          | cons outTy restTy =>
+            cases restTy with
+            | cons _ _ => rw [hOT] at hop; exact coreFp16Quant_fallback_fp16 hMemOut hop
+            | nil =>
+              rw [hOT] at hop
+              have hConvQOut : ∀ {xF w b?},
+                  evalCoreConvQuantVal kh kw sh sw pads groups act xF w b? outTy = some outs →
+                  ∃ tF, qv = liftFp16Tensor tF := by
+                intro xF w b? hQ; unfold evalCoreConvQuantVal at hQ
+                split at hQ
+                · cases hQ
+                · split at hQ
+                  · split at hQ
+                    · cases b? <;> (
+                        dsimp only at hQ
+                        split at hQ
+                        · simp only [Option.map_eq_some_iff] at hQ; rcases hQ with ⟨_, _, rfl⟩
+                          rcases List.mem_singleton.mp hMemOut with rfl; exact ⟨_, rfl⟩
+                        · cases hQ)
+                    · cases hQ
+                  · cases hQ
+              have hMapFp16 : ∀ {m : Option (List (TensorVal UInt16))},
+                  m.map (·.map liftFp16Tensor) = some outs → ∃ tF, qv = liftFp16Tensor tF := by
+                intro m hm; simp only [Option.map_eq_some_iff] at hm; rcases hm with ⟨_, _, rfl⟩
+                obtain ⟨tF, _, rfl⟩ := List.mem_map.mp hMemOut; exact ⟨tF, rfl⟩
+              match ins, hop with
+              | [x, w], hop =>
+                dsimp only at hop; split at hop
+                · cases hop
+                · cases hx : unliftFp16Tensor? x with
+                  | none => simp [hx] at hop
+                  | some xF =>
+                    simp only [hx] at hop
+                    cases hw : unliftFp16Tensor? w with
+                    | some wF => simp only [hw] at hop; exact hMapFp16 hop
+                    | none => simp only [hw] at hop; exact hConvQOut hop
+              | [x, w, b], hop =>
+                dsimp only at hop; split at hop
+                · cases hop
+                · cases hx : unliftFp16Tensor? x with
+                  | none => simp [hx] at hop
+                  | some xF =>
+                    cases hb : unliftFp16Tensor? b with
+                    | none => simp [hx, hb] at hop
+                    | some bF =>
+                      simp only [hx, hb] at hop
+                      cases hw : unliftFp16Tensor? w with
+                      | some wF => simp only [hw] at hop; exact hMapFp16 hop
+                      | none => simp only [hw] at hop; exact hConvQOut hop
+              | [], hop | [_], hop | _ :: _ :: _ :: _ :: _, hop => cases hop
+        | elemUnary _ | elemBinary _ | lut _ | pool _ _ _ _ _ _ _ | reduce _ _ _ _ | matmul _ _ _ =>
+          rw [hOp] at hop; exact coreFp16Quant_fallback_fp16 hMemOut hop
 
 private theorem eq_some_of_ite_none {α : Type} {c : Bool} {x : Option α} {y : α}
     (h : (if c then none else x) = some y) : c = false ∧ x = some y := by
@@ -7400,35 +5803,7 @@ private theorem extToF16_valid (x : ExtF16) (hm : x.mant < 2048) :
         split
         · rename_i hexpGe1
           apply Or.inr ∘ Or.inr ∘ Or.inr
-          have heLo : 1 ≤ (x.exp + 25).toNat := by omega
-          have heHi : (x.exp + 25).toNat < 31 := by omega
-          have hfLt : x.mant - 1024 < 1024 := by omega
-          have hSignAnd : ((if x.sign then (0x8000 : UInt16) else 0x0000) &&& (0x7c00 : UInt16)) = 0 := by
-            cases x.sign <;> decide
-          have hfAnd : ((x.mant - 1024).toUInt16 &&& (0x7c00 : UInt16)) = 0 :=
-            uint16_and_0x7c00_of_lt_1024 hfLt
-          have hMask : (((if x.sign then (0x8000 : UInt16) else 0x0000) |||
-              ((x.exp + 25).toNat.toUInt16 <<< 10) ||| (x.mant - 1024).toUInt16) &&& (0x7c00 : UInt16)) =
-              (((x.exp + 25).toNat.toUInt16 <<< 10) &&& (0x7c00 : UInt16)) := by
-            apply uint16_eq_of_toNat_eq
-            apply Nat.eq_of_testBit_eq
-            intro i
-            simp only [UInt16.toNat_and, UInt16.toNat_or, Nat.testBit_and, Nat.testBit_or]
-            have hs0 : (Nat.testBit (if x.sign then (0x8000 : UInt16) else 0x0000).toNat i &&
-                Nat.testBit (0x7c00 : UInt16).toNat i) = false := by
-              have h := congrArg (fun v : UInt16 => Nat.testBit v.toNat i) hSignAnd
-              simpa [UInt16.toNat_and, Nat.testBit_and] using h
-            have hf0 : (Nat.testBit (x.mant - 1024).toUInt16.toNat i &&
-                Nat.testBit (0x7c00 : UInt16).toNat i) = false := by
-              have h := congrArg (fun v : UInt16 => Nat.testBit v.toNat i) hfAnd
-              simpa [UInt16.toNat_and, Nat.testBit_and] using h
-            cases hbit : Nat.testBit (0x7c00 : UInt16).toNat i <;> simp_all
-          have ⟨hNeInf, hNeZero⟩ := uint16_exp_shift_and_0x7c00 heLo heHi
-          refine ⟨by rw [hMask]; exact hNeInf, ?_⟩
-          intro hEqNeg0
-          have hAnd := congrArg (fun v : UInt16 => v &&& 0x7c00) hEqNeg0
-          rw [hMask] at hAnd
-          exact hNeZero (hAnd.trans (by decide))
+          exact uint16_normal_fp16_valid x.sign (by omega) (by omega) (by omega)
         · split
           · exact Or.inl rfl
           · split
@@ -7744,77 +6119,29 @@ private theorem evalNodes_directPalWeight_notDeqInt {g : SSAGraph CoreOp} (hwf :
   induction idx with
   | zero =>
     intro _ envIdx hev v qv _ hEnv _ hPos
-    simp only [List.take_zero, evalNodes, Option.some.injEq] at hev
-    subst hev
+    simp only [List.take_zero, evalNodes, Option.some.injEq] at hev; subst hev
     unfold liftFp16Env at hEnv
     cases h0 : env v with
     | none => simp [h0] at hEnv
-    | some tF =>
-      simp only [h0, Option.map_some, Option.some.injEq] at hEnv
-      subst hEnv; trivial
+    | some tF => simp only [h0, Option.map_some, Option.some.injEq] at hEnv; subst hEnv; trivial
   | succ k ih =>
     intro hkLe envNext hev v qv hvDef hEnv hPal hPos
     have hkLt : k < g.nodes.size := Nat.lt_of_succ_le hkLe
-    have htake : g.nodes.toList.take (k + 1) = g.nodes.toList.take k ++ [g.nodes[k]] := by
-      have hkL : k < g.nodes.toList.length := by simpa using hkLt
-      rw [List.take_succ_eq_append_getElem hkL]; rfl
-    rw [htake, evalNodes_append] at hev
-    cases hevPre : evalNodes coreFp16QuantSem (liftFp16Env env) (g.nodes.toList.take k) with
-    | none => simp [hevPre] at hev
-    | some envPre =>
-      simp only [hevPre, evalNodes] at hev
-      cases hevK : evalNode coreFp16QuantSem envPre g.nodes[k] with
-      | none => simp [hevK] at hev
-      | some envAfter =>
-        simp only [hevK, Option.some.injEq] at hev; subst hev
-        let nd := g.nodes[k]
-        change evalNode coreFp16QuantSem envPre nd = some envAfter at hevK
-        unfold evalNode at hevK
-        cases hlu : lookupAll envPre nd.inputs.toList with
-        | none => simp [hlu] at hevK
-        | some ins =>
-          simp only [hlu] at hevK
-          cases hop : coreFp16QuantSem.evalOp nd.op ins (nd.outputs.toList.map Prod.snd) with
-          | none => simp [hop] at hevK
-          | some outs =>
-            simp only [hop] at hevK
-            split at hevK
-            · rename_i hSm
-              simp only [Option.some.injEq] at hevK; subst hevK
-              rcases bindOutputs_mem_or_prev (shapesMatch_len hSm) hEnv with ⟨hNotOut, hPre⟩ | ⟨hIsOut, hMemOut⟩
-              · have hvPre : v ∈ g.allDefinedIdsBefore k := by
-                  unfold SSAGraph.allDefinedIdsBefore at hvDef ⊢
-                  rw [htake, List.flatMap_append, List.flatMap_singleton] at hvDef
-                  rcases List.mem_append.mp hvDef with hIn | hNds
-                  · exact List.mem_append_left _ hIn
-                  · rcases List.mem_append.mp hNds with hPrev | hCur
-                    · exact List.mem_append_right _ hPrev
-                    · exact absurd hCur hNotOut
-                exact ih (Nat.le_of_lt hkLt) envPre hevPre v qv hvPre hPre hPal hPos
-              · have hNdFlat : (g.nodes.toList.flatMap IRNode.outputIds).Nodup := by
-                  have hu := hwf.uniqueIds
-                  unfold SSAGraph.allDefinedIds at hu
-                  exact (List.nodup_append.mp hu).2.1
-                have hNdMem : nd ∈ g.nodes.toList := by
-                  show g.nodes[k] ∈ g.nodes.toList
-                  exact List.getElem_mem (l := g.nodes.toList) (by simpa using hkLt)
-                have hProd : findProducerNode? g.nodes.toList v = some nd :=
-                  findProducerNode?_of_nodup hNdFlat hNdMem hIsOut
-                unfold isDirectPalWeightCore at hPal
-                rw [hProd] at hPal
-                cases hOp : nd.op with
-                | const payload =>
-                  cases payload with
-                  | quant q =>
-                    rw [hOp] at hop
-                    exact coreFp16QuantEvalCompute_constQuant_notDeqInt q _ _ _ hop qv hMemOut hPos
-                  | f32 _ | fp16 _ => simp [hOp] at hPal
-                | dequantize fmt =>
-                  simp only [hOp] at hPal
-                  rw [hOp] at hop
-                  exact coreFp16QuantEvalCompute_deqPal_notDeqInt fmt _ _ _ hPal hop qv hMemOut hPos
-                | _ => simp [hOp] at hPal
-            · cases hevK
+    obtain ⟨envPre, ins, outs, hevPre, _, hop, hSm, rfl⟩ := evalNodes_take_succ_elim coreFp16QuantSem hkLt hev
+    let nd := g.nodes[k]
+    rcases bindOutputs_mem_or_prev (shapesMatch_len hSm) hEnv with ⟨hNotOut, hPre⟩ | ⟨hIsOut, hMemOut⟩
+    · exact ih (Nat.le_of_lt hkLt) envPre hevPre v qv
+        (mem_allDefinedIdsBefore_prev hkLt hvDef hNotOut) hPre hPal hPos
+    · unfold isDirectPalWeightCore at hPal; rw [findProducerNode?_at_k hwf hkLt hIsOut] at hPal
+      cases hOp : (g.nodes[k]'hkLt).op with
+      | const payload =>
+        cases payload with
+        | quant q => rw [hOp] at hop; exact coreFp16QuantEvalCompute_constQuant_notDeqInt q _ _ _ hop qv hMemOut hPos
+        | f32 _ | fp16 _ => simp [hOp] at hPal
+      | dequantize fmt =>
+        simp only [hOp] at hPal; rw [hOp] at hop
+        exact coreFp16QuantEvalCompute_deqPal_notDeqInt fmt _ _ _ hPal hop qv hMemOut hPos
+      | _ => simp [hOp] at hPal
 
 private theorem evalCoreConvQuantVal_bitExact_act
     (kh kw sh sw : Nat) (pads : Array Nat) (groups : Nat)
@@ -7925,20 +6252,14 @@ private theorem rewriteNodeInPlace_preservesSem_at {Op α : Type} (sem : OpSeman
   cases hInMatch : inputShapesMatch env g.inputs.toList with
   | false => simp [hInMatch] at hout
   | true =>
-    simp only [hInMatch, ↓reduceIte] at hout
-    simp only [rewriteNodeInPlace, hInMatch, ↓reduceIte]
+    simp only [rewriteNodeInPlace, hInMatch, ↓reduceIte] at hout ⊢
     cases hev : evalNodes sem env g.nodes.toList with
     | none => simp [hev] at hout
     | some envFinal =>
       simp only [hev] at hout
       have hsplit : g.nodes.toList =
-          g.nodes.toList.take idx ++ [g.nodes[idx]] ++ g.nodes.toList.drop (idx + 1) := by
-        have hdrop : g.nodes.toList.drop idx = g.nodes[idx] :: g.nodes.toList.drop (idx + 1) := by
-          rw [List.drop_eq_getElem_cons (by simpa using hidx)]; rfl
-        calc g.nodes.toList
-            = g.nodes.toList.take idx ++ g.nodes.toList.drop idx := (List.take_append_drop idx _).symm
-          _ = g.nodes.toList.take idx ++ (g.nodes[idx] :: g.nodes.toList.drop (idx + 1)) := by rw [hdrop]
-          _ = g.nodes.toList.take idx ++ [g.nodes[idx]] ++ g.nodes.toList.drop (idx + 1) := by simp [List.append_assoc]
+          g.nodes.toList.take idx ++ [g.nodes[idx]] ++ g.nodes.toList.drop (idx + 1) :=
+        list_split_at_idx g.nodes.toList (by simpa using hidx)
       let newNd : IRNode Op := { g.nodes[idx] with
         name := newName?.getD g.nodes[idx].name, op := newOp, inputs := newInputs }
       have hmod : (g.nodes.modify idx fun nd =>
@@ -7950,8 +6271,7 @@ private theorem rewriteNodeInPlace_preservesSem_at {Op α : Type} (sem : OpSeman
           have hkSz : k < g.nodes.size := by simpa using hk1
           simp only [Array.getElem_toList, Array.getElem_modify]
           by_cases hlt : k < idx
-          · have hne : idx ≠ k := by omega
-            simp only [hne, ↓reduceIte]
+          · simp only [show idx ≠ k by omega, ↓reduceIte]
             rw [List.getElem_append_left (by simp [Nat.min_eq_left (Nat.le_of_lt hidx)]; omega),
                 List.getElem_append_left (by simp; omega), List.getElem_take]; rfl
           · by_cases heq : idx = k
@@ -7974,70 +6294,37 @@ private theorem rewriteNodeInPlace_preservesSem_at {Op α : Type} (sem : OpSeman
         | none => simp [evalNodes, hevNd] at hev
         | some envAfter =>
           simp only [evalNodes, hevNd] at hev
-          have hevNew := hstep envIdx envAfter hInMatch hevPre hevNd
-          simp only [evalNodes, newNd, hevNew, hev]
-          exact hout
+          simp only [evalNodes, newNd, hstep envIdx envAfter hInMatch hevPre hevNd, hev]; exact hout
 
-private def cF16Of (t : TensorVal CoreQuantScalar) : TensorVal UInt16 :=
-  { shape := t.shape, data := fun i => match t.data i with | .fp16 u => u | _ => 0x0000 }
+private theorem lookupAll_snd_of_pair {α : Type} {env : Env α} {ids : List ValueId} {x w : TensorVal α}
+    (h : lookupAll env ids = some [x, w]) : ∃ xId wId, ids = [xId, wId] ∧ env wId = some w := by
+  match ids, h with
+  | [xId, wId], h =>
+    obtain ⟨_, _, _, hw, hEq⟩ := lookupAll_two_elim h; cases hEq; exact ⟨xId, wId, rfl, hw⟩
+  | [], h => cases h
+  | [_], h => obtain ⟨_, _, hEq⟩ := lookupAll_one_elim h; cases hEq
+  | _ :: _ :: _ :: _, h =>
+    obtain ⟨_, _, _, h1, hEq1⟩ := lookupAll_cons_elim h
+    obtain ⟨_, _, _, h2, hEq2⟩ := lookupAll_cons_elim h1
+    obtain ⟨_, _, _, _, hEq3⟩ := lookupAll_cons_elim h2
+    subst hEq3 hEq2; cases hEq1
 
-private theorem cF16Of_lift (t : TensorVal UInt16) : cF16Of (liftFp16Tensor t) = t := by
-  cases t; rfl
-
-private theorem lookupAll_cons_some {α : Type} {env : Env α} {id : ValueId} {rest : List ValueId}
-    {vals : List (TensorVal α)} (h : lookupAll env (id :: rest) = some vals) :
-    ∃ v vs, env id = some v ∧ lookupAll env rest = some vs ∧ vals = v :: vs := by
-  unfold lookupAll at h
-  cases h1 : env id with
-  | none => simp [h1] at h
-  | some v =>
-    cases h2 : lookupAll env rest with
-    | none => simp [h1, h2] at h
-    | some vs =>
-      simp only [h1, h2, Option.some.injEq] at h
-      exact ⟨v, vs, rfl, rfl, h.symm⟩
-
-private theorem lookupAll_eq_pair {α : Type} {env : Env α} {ids : List ValueId} {x w : TensorVal α}
-    (h : lookupAll env ids = some [x, w]) :
-    ∃ xId wId, ids = [xId, wId] ∧ env wId = some w := by
-  cases ids with
-  | nil => cases h
-  | cons xId r1 =>
-    obtain ⟨v1, vs1, _, h1, heq1⟩ := lookupAll_cons_some h
-    cases r1 with
-    | nil => cases h1; cases heq1
-    | cons wId r2 =>
-      obtain ⟨v2, vs2, hw2, h2, heq2⟩ := lookupAll_cons_some h1
-      cases r2 with
-      | nil =>
-        cases h2; subst heq2; cases heq1
-        exact ⟨xId, wId, rfl, hw2⟩
-      | cons _ _ =>
-        obtain ⟨_, _, _, _, heq3⟩ := lookupAll_cons_some h2
-        subst heq3; subst heq2; cases heq1
-
-private theorem lookupAll_eq_triple {α : Type} {env : Env α} {ids : List ValueId}
-    {x w b : TensorVal α} (h : lookupAll env ids = some [x, w, b]) :
-    ∃ xId wId bId, ids = [xId, wId, bId] ∧ env wId = some w := by
-  cases ids with
-  | nil => cases h
-  | cons xId r1 =>
-    obtain ⟨v1, vs1, _, h1, heq1⟩ := lookupAll_cons_some h
-    cases r1 with
-    | nil => cases h1; cases heq1
-    | cons wId r2 =>
-      obtain ⟨v2, vs2, hw2, h2, heq2⟩ := lookupAll_cons_some h1
-      cases r2 with
-      | nil => cases h2; subst heq2; cases heq1
-      | cons bId r3 =>
-        obtain ⟨v3, vs3, _, h3, heq3⟩ := lookupAll_cons_some h2
-        cases r3 with
-        | nil =>
-          cases h3; subst heq3; subst heq2; cases heq1
-          exact ⟨xId, wId, bId, rfl, hw2⟩
-        | cons _ _ =>
-          obtain ⟨_, _, _, _, heq4⟩ := lookupAll_cons_some h3
-          subst heq4; subst heq3; subst heq2; cases heq1
+private theorem lookupAll_snd_of_triple {α : Type} {env : Env α} {ids : List ValueId} {x w b : TensorVal α}
+    (h : lookupAll env ids = some [x, w, b]) : ∃ xId wId bId, ids = [xId, wId, bId] ∧ env wId = some w := by
+  match ids, h with
+  | [xId, wId, bId], h =>
+    obtain ⟨_, _, _, h1, hEq1⟩ := lookupAll_cons_elim h
+    obtain ⟨_, _, hw, _, hEq2⟩ := lookupAll_two_elim h1
+    subst hEq2; cases hEq1; exact ⟨xId, wId, bId, rfl, hw⟩
+  | [], h => cases h
+  | [_], h => obtain ⟨_, _, hEq⟩ := lookupAll_one_elim h; cases hEq
+  | [_, _], h => obtain ⟨_, _, _, _, hEq⟩ := lookupAll_two_elim h; cases hEq
+  | _ :: _ :: _ :: _ :: _, h =>
+    obtain ⟨_, _, _, h1, hEq1⟩ := lookupAll_cons_elim h
+    obtain ⟨_, _, _, h2, hEq2⟩ := lookupAll_cons_elim h1
+    obtain ⟨_, _, _, h3, hEq3⟩ := lookupAll_cons_elim h2
+    obtain ⟨_, _, _, _, hEq4⟩ := lookupAll_cons_elim h3
+    subst hEq4 hEq3 hEq2; cases hEq1
 
 private theorem ruleFuseConvAct_bitExact_quant_sem {g g' : SSAGraph CoreOp}
     (hwf : WellFormed g) (hBit : GraphBitExactConvActs g)
@@ -8045,264 +6332,142 @@ private theorem ruleFuseConvAct_bitExact_quant_sem {g g' : SSAGraph CoreOp}
     ∀ (env : Env UInt16) (qOuts : List (TensorVal CoreQuantScalar)),
       evalGraphOutputs coreFp16QuantSem g (liftFp16Env env) = some qOuts →
       evalGraphOutputs coreFp16QuantSem g' (liftFp16Env env) = some qOuts := by
-  unfold ruleFuseConvAct at happ
-  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
-  have hidx' : idx < g.nodes.size := by simpa using hidx
-  simp only [Nat.zero_add] at hmatch
-  rw [show g.nodes.toList[idx] = g.nodes[idx] from rfl] at hmatch
-  split at hmatch
-  · rename_i neAct inId actOutId actOutTy hIOp hIIn hIOut
-    cases hna : neActToConvAct neAct with
-    | none => simp [hna] at hmatch
-    | some convAct =>
-      simp only [hna] at hmatch
-      split at hmatch
-      · cases hfp : findSoleProducerBefore g.nodes.toList idx inId with
-        | none => simp [hfp] at hmatch
-        | some convNd =>
-          simp only [hfp] at hmatch
-          obtain ⟨j, hjLt, hjLen, midTy, hgetJ, hJOut0⟩ := findSoleProducerBefore_some hfp
-          have hjSz : j < g.nodes.size := by simpa using hjLen
-          have hgetJ' : g.nodes[j]'hjSz = convNd := hgetJ
-          split at hmatch
-          · rename_i kh kw sh sw pads groups hasBias convOutId convOutTy hJOp hJOut1
-            split at hmatch
-            · rename_i hcond
-              simp only [Bool.and_eq_true] at hcond
-              have hTyEq : convOutTy = actOutTy := tensorType_eq_of_beq_f hcond.1
-              have hMidEq : midTy = convOutTy := by
-                rw [hJOut0] at hJOut1; exact congrArg Prod.snd (List.cons.inj hJOut1).1
-              have hBitAct : isBitExactConvAct neAct = true :=
-                hBit idx hidx' neAct inId convNd kh kw sh sw pads groups hasBias
-                  hIOp hIIn (by rw [hna]; simp) hfp hJOp
-              simp only [Option.some.injEq] at hmatch; subst hmatch
-              intro env qOuts hqOuts
-              apply rewriteNodeInPlace_preservesSem_at coreFp16QuantSem hidx'
-                (.conv kh kw sh sw pads groups hasBias convAct) convNd.inputs (some convNd.name)
-                (liftFp16Env env) _ qOuts hqOuts
-              intro envIdx envAfter _ hevPre hevI
-              obtain ⟨convIns, c, hluJ, hEnvIn, hopJ⟩ :=
-                evalNodes_take_node_at_j coreFp16QuantSem hwf hjLt hidx' (hgetJ'.symm ▸ hJOut0) hevPre
-              rw [hgetJ'] at hluJ hopJ; rw [hJOp, hMidEq] at hopJ
-              unfold evalNode at hevI ⊢
-              rw [hIOp, hIIn, hIOut] at hevI; rw [hIOut]
-              simp only [lookupAll, hEnvIn, List.map_cons, List.map_nil] at hevI
-              cases hopI : coreFp16QuantSem.evalOp (.lut neAct) [c] [actOutTy] with
-              | none => simp [hopI] at hevI
-              | some outI =>
-                simp only [hopI] at hevI
-                match outI, hevI with
-                | [y], hevI =>
-                  split at hevI
-                  · rename_i hsmI; simp only [Option.some.injEq] at hevI; subst hevI
-                    have hFused :
-                        coreFp16QuantSem.evalOp (.conv kh kw sh sw pads groups hasBias convAct)
-                          convIns [actOutTy] = some [y] := by
-                      have hFromFp16 : ∀ (convInsF : List (TensorVal UInt16)),
-                          convIns = convInsF.map liftFp16Tensor →
-                          coreFp16Sem.evalOp (.conv kh kw sh sw pads groups hasBias .none)
-                            convInsF [convOutTy] = some [cF16Of c] →
-                          c = liftFp16Tensor (cF16Of c) →
-                          coreFp16QuantSem.evalOp (.conv kh kw sh sw pads groups hasBias convAct)
-                            convIns [actOutTy] = some [y] := by
-                        intro convInsF hInsEq hConvF hCEq
-                        have hActF : ∃ yF, y = liftFp16Tensor yF ∧
-                            coreFp16Sem.evalOp (.lut neAct) [cF16Of c] [actOutTy] = some [yF] := by
-                          rw [hCEq] at hopI
-                          unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hopI
-                          dsimp only at hopI
-                          rw [show unliftFp16Tensors? [liftFp16Tensor (cF16Of c)] = some [cF16Of c] from
-                            by simp [unliftFp16Tensors?, unliftFp16Tensor_lift]] at hopI
-                          simp only [Option.map_eq_some_iff] at hopI
-                          rcases hopI with ⟨ysF, hysF, hmap⟩
-                          cases ysF with
-                          | nil => cases hmap
-                          | cons yF rest =>
-                            cases rest with
-                            | cons _ _ => cases hmap
-                            | nil =>
-                              simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hmap
-                              exact ⟨yF, hmap.symm, hysF⟩
-                        rcases hActF with ⟨yF, rfl, hActF⟩
-                        have hf := convAct_bitExact_coreFp16Sem kh kw sh sw pads groups hasBias
-                          neAct convAct convInsF (cF16Of c) yF convOutTy actOutTy hna hBitAct hTyEq hConvF hActF
-                        rw [hInsEq]
-                        unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute
-                        dsimp only
-                        unfold coreFp16Sem mkCoreSemantics coreFp16EvalCompute at hf
-                        dsimp only at hf
-                        match convInsF, hf with
-                        | [xF, wF], hf =>
-                          simp only [List.map_cons, List.map_nil, unliftFp16Tensor_lift]
-                          cases hasBias with
-                          | true => simp at hf
-                          | false => simp only [Bool.false_eq_true, ↓reduceIte] at hf ⊢; rw [hf]; rfl
-                        | [xF, wF, bF], hf =>
-                          simp only [List.map_cons, List.map_nil, unliftFp16Tensor_lift]
-                          cases hasBias with
-                          | false => simp at hf
-                          | true => simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hf ⊢; rw [hf]; rfl
-                        | [], hf | [_], hf | _ :: _ :: _ :: _ :: _, hf => cases hf
-                      have hWQuantSup : ∀ (w : TensorVal CoreQuantScalar) (wId : ValueId),
-                          convNd.inputs[1]? = some wId → envIdx wId = some w →
-                          unliftFp16Tensor? w = none →
-                          ∀ actDesc, extractConvAct? convAct = some actDesc →
-                            ∀ (hPos : 0 < shapeProd w.shape),
-                              match w.data ⟨0, hPos⟩ with
-                              | .deqPal _ _ _ => actDesc.quantSupported true = true
-                              | .deqInt _ _ _ _ _ _ => actDesc.quantSupported false = true
-                              | _ => True := by
-                        intro w wId hwId hEnvW hwNone actDesc hExtA hPos
-                        have hwDefIdx : wId ∈ g.allDefinedIdsBefore idx := by
-                          apply allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt)
-                          apply hwf.defBeforeUse j hjSz wId
-                          rw [hgetJ']
-                          have h1Lt : 1 < convNd.inputs.size := by
-                            cases h1 : convNd.inputs[1]? with
-                            | none => rw [h1] at hwId; cases hwId
-                            | some _ =>
-                              simp only [Array.getElem?_eq_some_iff] at h1; exact h1.1
-                          have hEqW : convNd.inputs[1] = wId := by
-                            simp only [Array.getElem?_eq_some_iff] at hwId
-                            exact hwId.2
-                          rw [← hEqW]
-                          exact List.getElem_mem (l := convNd.inputs.toList) (by simpa using h1Lt)
-                        have hLegal := hcond.2
-                        unfold isConvActQuantLegalCore at hLegal
-                        cases hIsQ : isConvQuantWeightCore g convNd with
-                        | false =>
-                          unfold isConvQuantWeightCore at hIsQ
-                          rw [hwId] at hIsQ
-                          have ⟨wF, hwLift⟩ := evalNodes_nonQuantCarrier_fp16 hwf env idx
-                            (Nat.le_of_lt hidx') envIdx hevPre wId w (g.nodes.size + 1)
-                            (by omega) hwDefIdx hEnvW hIsQ
-                          rw [hwLift, unliftFp16Tensor_lift] at hwNone; cases hwNone
-                        | true =>
-                          simp only [hIsQ, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hLegal
-                          cases convAct with
-                          | none =>
-                            simp only [extractConvAct?, Option.some.injEq] at hExtA; subst hExtA
-                            cases w.data ⟨0, hPos⟩ <;> trivial
-                          | relu =>
-                            simp only [extractConvAct?, Option.some.injEq] at hExtA; subst hExtA
-                            cases w.data ⟨0, hPos⟩ <;> trivial
-                          | lut lspec =>
-                            simp only [hwId] at hLegal
-                            cases hPal : isDirectPalWeightCore g wId with
-                            | true =>
-                              simp only [hPal, ↓reduceIte] at hLegal
-                              have hNotInt := evalNodes_directPalWeight_notDeqInt hwf env idx
-                                (Nat.le_of_lt hidx') envIdx hevPre wId w hwDefIdx hEnvW hPal hPos
-                              cases hw0 : w.data ⟨0, hPos⟩ with
-                              | deqPal _ _ _ =>
-                                exact quantSupported_of_quantFormatSupportsLut (isPal := true) hExtA hLegal
-                              | deqInt _ _ _ _ _ _ =>
-                                rw [hw0] at hNotInt; exact False.elim hNotInt
-                              | fp16 _ | quantPal _ _ _ | quantInt _ _ _ _ _ _ => trivial
-                            | false =>
-                              simp only [hPal, Bool.false_eq_true, ↓reduceIte] at hLegal
-                              have hSupF := quantSupported_of_quantFormatSupportsLut (isPal := false) hExtA hLegal
-                              have hSupT : actDesc.quantSupported true = true := by
-                                unfold ConvActDesc.quantSupported at hSupF ⊢
-                                cases actDesc with
-                                | none | relu => rfl
-                                | lut op =>
-                                  simp only [Bool.and_eq_true] at hSupF
-                                  simp [hSupF.1]
-                              cases w.data ⟨0, hPos⟩ <;> first | exact hSupT | exact hSupF | trivial
-                      unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hopJ
-                      dsimp only at hopJ
-                      rcases convIns with _ | ⟨x, _ | ⟨w, _ | ⟨b, _ | _⟩⟩⟩
-                      · cases hopJ
-                      · cases hopJ
-                      · dsimp only at hopJ
-                        cases hasBias with
-                        | true => simp at hopJ
-                        | false =>
-                          simp only [Bool.false_eq_true, ↓reduceIte] at hopJ
-                          cases hx : unliftFp16Tensor? x with
-                          | none => simp [hx] at hopJ
-                          | some xF =>
-                            simp only [hx] at hopJ
-                            cases hw : unliftFp16Tensor? w with
-                            | some wF =>
-                              simp only [hw, Option.map_eq_some_iff] at hopJ
-                              rcases hopJ with ⟨csF, hcsF, hmap⟩
-                              cases csF with
-                              | nil => cases hmap
-                              | cons cF rest =>
-                                cases rest with
-                                | cons _ _ => cases hmap
-                                | nil =>
-                                  simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hmap
-                                  have hCEq : c = liftFp16Tensor cF := hmap.symm
-                                  have hCF : cF16Of c = cF := by rw [hCEq, cF16Of_lift]
-                                  apply hFromFp16 [xF, wF]
-                                  · rw [liftFp16Tensor_of_unlift hx, liftFp16Tensor_of_unlift hw]; rfl
-                                  · rw [hCF]
-                                    unfold coreFp16Sem mkCoreSemantics coreFp16EvalCompute
-                                    dsimp only; simp only [Bool.false_eq_true, ↓reduceIte]; exact hcsF
-                                  · rw [hCF]; exact hCEq
-                            | none =>
-                              simp only [hw] at hopJ
-                              obtain ⟨xId, wId, hInL, hEnvW⟩ := lookupAll_eq_pair hluJ
-                              have hwId : convNd.inputs[1]? = some wId := by
-                                rw [← Array.getElem?_toList, hInL]; rfl
-                              unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute
-                              dsimp only; simp only [Bool.false_eq_true, ↓reduceIte, hx, hw]
-                              exact evalCoreConvQuantVal_bitExact_act kh kw sh sw pads groups neAct convAct
-                                xF w none c y convOutTy actOutTy hna hBitAct hTyEq hopJ hopI
-                                (hWQuantSup w wId hwId hEnvW hw)
-                      · dsimp only at hopJ
-                        cases hasBias with
-                        | false => simp at hopJ
-                        | true =>
-                          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hopJ
-                          cases hx : unliftFp16Tensor? x with
-                          | none => simp [hx] at hopJ
-                          | some xF =>
-                            cases hb : unliftFp16Tensor? b with
-                            | none => simp [hx, hb] at hopJ
-                            | some bF =>
-                              simp only [hx, hb] at hopJ
-                              cases hw : unliftFp16Tensor? w with
-                              | some wF =>
-                                simp only [hw, Option.map_eq_some_iff] at hopJ
-                                rcases hopJ with ⟨csF, hcsF, hmap⟩
-                                cases csF with
-                                | nil => cases hmap
-                                | cons cF rest =>
-                                  cases rest with
-                                  | cons _ _ => cases hmap
-                                  | nil =>
-                                    simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hmap
-                                    have hCEq : c = liftFp16Tensor cF := hmap.symm
-                                    have hCF : cF16Of c = cF := by rw [hCEq, cF16Of_lift]
-                                    apply hFromFp16 [xF, wF, bF]
-                                    · rw [liftFp16Tensor_of_unlift hx, liftFp16Tensor_of_unlift hw,
-                                          liftFp16Tensor_of_unlift hb]; rfl
-                                    · rw [hCF]
-                                      unfold coreFp16Sem mkCoreSemantics coreFp16EvalCompute
-                                      dsimp only; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]; exact hcsF
-                                    · rw [hCF]; exact hCEq
-                              | none =>
-                                simp only [hw] at hopJ
-                                obtain ⟨xId, wId, bId, hInL, hEnvW⟩ := lookupAll_eq_triple hluJ
-                                have hwId : convNd.inputs[1]? = some wId := by
-                                  rw [← Array.getElem?_toList, hInL]; rfl
-                                unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute
-                                dsimp only; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hx, hb, hw]
-                                exact evalCoreConvQuantVal_bitExact_act kh kw sh sw pads groups neAct convAct
-                                  xF w (some bF) c y convOutTy actOutTy hna hBitAct hTyEq hopJ hopI
-                                  (hWQuantSup w wId hwId hEnvW hw)
-                      · cases hopJ
-                    simp only [hluJ, List.map_cons, List.map_nil, hFused, hsmI, ↓reduceIte]
-                  · cases hevI
-                | [], hevI | _ :: _ :: _, hevI => simp [shapesMatch] at hevI
-            · cases hmatch
-          · cases hmatch
-      · cases hmatch
-  · cases hmatch
+  obtain ⟨idx, hidx, j, hjLt, hjSz, neAct, convAct, inId, actOutId, actOutTy,
+    kh, kw, sh, sw, pads, groups, hasBias, hIOp, hIIn, hIOut, hna, _, hfp, hJOp, hJOut, hLegal, rfl⟩ :=
+    ruleFuseConvAct_elim happ
+  have hBitAct : isBitExactConvAct neAct = true :=
+    hBit idx hidx neAct inId (g.nodes[j]'hjSz) kh kw sh sw pads groups hasBias
+      hIOp hIIn (by rw [hna]; simp) hfp hJOp
+  intro env qOuts hqOuts
+  apply rewriteNodeInPlace_preservesSem_at coreFp16QuantSem hidx
+    (.conv kh kw sh sw pads groups hasBias convAct) (g.nodes[j]'hjSz).inputs (some (g.nodes[j]'hjSz).name)
+    (liftFp16Env env) _ qOuts hqOuts
+  intro envIdx envAfter _ hevPre hevI
+  obtain ⟨convIns, c, hluJ, hEnvIn, hopJ⟩ :=
+    evalNodes_take_node_at_j coreFp16QuantSem hwf hjLt hidx hJOut hevPre
+  rw [hJOp] at hopJ
+  obtain ⟨lutIns, y, hluI, hopI, hsmI, rfl⟩ := evalNode_singleOut_elim hIOut hevI
+  rw [hIIn] at hluI; rw [hIOp] at hopI
+  simp only [lookupAll, hEnvIn, Option.some.injEq] at hluI; subst hluI
+  have hActFromFp16 : ∀ (cF : TensorVal UInt16), c = liftFp16Tensor cF →
+      ∃ yF, y = liftFp16Tensor yF ∧ coreFp16Sem.evalOp (.lut neAct) [cF] [actOutTy] = some [yF] := by
+    intro cF hCEq; rw [hCEq] at hopI
+    unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hopI; dsimp only at hopI
+    rw [show unliftFp16Tensors? [liftFp16Tensor cF] = some [cF] by simp [unliftFp16Tensors?, unliftFp16Tensor_lift]] at hopI
+    simp only [Option.map_eq_some_iff] at hopI
+    rcases hopI with ⟨ysF, hysF, hmap⟩
+    match ysF, hysF, hmap with
+    | [yF], hysF, hmap => simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hmap; exact ⟨yF, hmap.symm, hysF⟩
+    | [], _, hmap | _ :: _ :: _, _, hmap => cases hmap
+  have hWQuantSup : ∀ (w : TensorVal CoreQuantScalar) (wId : ValueId),
+      (g.nodes[j]'hjSz).inputs[1]? = some wId → envIdx wId = some w → unliftFp16Tensor? w = none →
+      ∀ actDesc, extractConvAct? convAct = some actDesc →
+        ∀ (hPos : 0 < shapeProd w.shape),
+          match w.data ⟨0, hPos⟩ with
+          | .deqPal _ _ _ => actDesc.quantSupported true = true
+          | .deqInt _ _ _ _ _ _ => actDesc.quantSupported false = true
+          | _ => True := by
+    intro w wId hwId hEnvW hwNone actDesc hExtA hPos
+    have hwDefIdx : wId ∈ g.allDefinedIdsBefore idx := by
+      simp only [Array.getElem?_eq_some_iff] at hwId
+      exact defBeforeUse_of_lt hwf hjLt hjSz (hwId.2 ▸ List.getElem_mem (l := (g.nodes[j]'hjSz).inputs.toList) (by simpa using hwId.1))
+    unfold isConvActQuantLegalCore at hLegal
+    cases hIsQ : isConvQuantWeightCore g (g.nodes[j]'hjSz) with
+    | false =>
+      unfold isConvQuantWeightCore at hIsQ; rw [hwId] at hIsQ
+      have ⟨wF, hwLift⟩ := evalNodes_nonQuantCarrier_fp16 hwf env idx (Nat.le_of_lt hidx) envIdx hevPre wId w
+        (g.nodes.size + 1) (by omega) hwDefIdx hEnvW hIsQ
+      rw [hwLift, unliftFp16Tensor_lift] at hwNone; cases hwNone
+    | true =>
+      simp only [hIsQ, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hLegal
+      cases convAct with
+      | none | relu => simp only [extractConvAct?, Option.some.injEq] at hExtA; subst hExtA; cases w.data ⟨0, hPos⟩ <;> trivial
+      | lut lspec =>
+        simp only [hwId] at hLegal
+        cases hPal : isDirectPalWeightCore g wId with
+        | true =>
+          simp only [hPal, ↓reduceIte] at hLegal
+          have hNotInt := evalNodes_directPalWeight_notDeqInt hwf env idx (Nat.le_of_lt hidx) envIdx hevPre wId w hwDefIdx hEnvW hPal hPos
+          cases hw0 : w.data ⟨0, hPos⟩ with
+          | deqPal _ _ _ => exact quantSupported_of_quantFormatSupportsLut (isPal := true) hExtA hLegal
+          | deqInt _ _ _ _ _ _ => rw [hw0] at hNotInt; exact False.elim hNotInt
+          | fp16 _ | quantPal _ _ _ | quantInt _ _ _ _ _ _ => trivial
+        | false =>
+          simp only [hPal, Bool.false_eq_true, ↓reduceIte] at hLegal
+          have hSupF := quantSupported_of_quantFormatSupportsLut (isPal := false) hExtA hLegal
+          have hSupT : actDesc.quantSupported true = true := by
+            unfold ConvActDesc.quantSupported at hSupF ⊢
+            cases actDesc with
+            | none | relu => rfl
+            | lut op => simp only [Bool.and_eq_true] at hSupF; simp [hSupF.1]
+          cases w.data ⟨0, hPos⟩ <;> first | exact hSupT | exact hSupF | trivial
+  have hFp16ConvFuse : ∀ (xF wF : TensorVal UInt16) (bF? : Option (TensorVal UInt16))
+      (hB : hasBias = bF?.isSome),
+      (evalCoreConvVal kh kw sh sw pads groups .none xF wF bF? actOutTy).map (·.map liftFp16Tensor) = some [c] →
+      (evalCoreConvVal kh kw sh sw pads groups convAct xF wF bF? actOutTy).map (·.map liftFp16Tensor) = some [y] := by
+    intro xF wF bF? hB hConvM
+    simp only [Option.map_eq_some_iff] at hConvM
+    rcases hConvM with ⟨csF, hcsF, hmap⟩
+    match csF, hcsF, hmap with
+    | [cF], hcsF, hmap =>
+      simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hmap
+      obtain ⟨yF, rfl, hActF⟩ := hActFromFp16 cF hmap.symm
+      cases bF? with
+      | none =>
+        subst hB
+        have hf := convAct_bitExact_coreFp16Sem kh kw sh sw pads groups false neAct convAct [xF, wF] cF yF
+          actOutTy actOutTy hna hBitAct rfl (by simpa [coreFp16Sem, mkCoreSemantics, coreFp16EvalCompute] using hcsF) hActF
+        simpa [coreFp16Sem, mkCoreSemantics, coreFp16EvalCompute] using congrArg (Option.map (·.map liftFp16Tensor)) hf
+      | some bF =>
+        subst hB
+        have hf := convAct_bitExact_coreFp16Sem kh kw sh sw pads groups true neAct convAct [xF, wF, bF] cF yF
+          actOutTy actOutTy hna hBitAct rfl (by simpa [coreFp16Sem, mkCoreSemantics, coreFp16EvalCompute] using hcsF) hActF
+        simpa [coreFp16Sem, mkCoreSemantics, coreFp16EvalCompute] using congrArg (Option.map (·.map liftFp16Tensor)) hf
+    | [], _, hmap | _ :: _ :: _, _, hmap => cases hmap
+  have hFused : coreFp16QuantSem.evalOp (.conv kh kw sh sw pads groups hasBias convAct) convIns [actOutTy] = some [y] := by
+    unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hopJ ⊢; dsimp only at hopJ ⊢
+    rcases convIns with _ | ⟨x, _ | ⟨w, _ | ⟨b, _ | _⟩⟩⟩
+    · cases hopJ
+    · cases hopJ
+    · dsimp only at hopJ ⊢
+      cases hasBias with
+      | true => simp at hopJ
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte] at hopJ ⊢
+        cases hx : unliftFp16Tensor? x with
+        | none => simp [hx] at hopJ
+        | some xF =>
+          simp only [hx] at hopJ ⊢
+          cases hw : unliftFp16Tensor? w with
+          | some wF => simp only [hw] at hopJ ⊢; exact hFp16ConvFuse xF wF none rfl hopJ
+          | none =>
+            simp only [hw] at hopJ ⊢
+            obtain ⟨_, wId, hInL, hEnvW⟩ := lookupAll_snd_of_pair hluJ
+            exact evalCoreConvQuantVal_bitExact_act kh kw sh sw pads groups neAct convAct
+              xF w none c y actOutTy actOutTy hna hBitAct rfl hopJ hopI
+              (hWQuantSup w wId (by rw [← Array.getElem?_toList, hInL]; rfl) hEnvW hw)
+    · dsimp only at hopJ ⊢
+      cases hasBias with
+      | false => simp at hopJ
+      | true =>
+        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hopJ ⊢
+        cases hx : unliftFp16Tensor? x with
+        | none => simp [hx] at hopJ
+        | some xF =>
+          cases hb : unliftFp16Tensor? b with
+          | none => simp [hx, hb] at hopJ
+          | some bF =>
+            simp only [hx, hb] at hopJ ⊢
+            cases hw : unliftFp16Tensor? w with
+            | some wF => simp only [hw] at hopJ ⊢; exact hFp16ConvFuse xF wF (some bF) rfl hopJ
+            | none =>
+              simp only [hw] at hopJ ⊢
+              obtain ⟨_, wId, _, hInL, hEnvW⟩ := lookupAll_snd_of_triple hluJ
+              exact evalCoreConvQuantVal_bitExact_act kh kw sh sw pads groups neAct convAct
+                xF w (some bF) c y actOutTy actOutTy hna hBitAct rfl hopJ hopI
+                (hWQuantSup w wId (by rw [← Array.getElem?_toList, hInL]; rfl) hEnvW hw)
+    · cases hopJ
+  exact evalNode_singleOut_intro (by simpa using hIOut) hluJ hFused hsmI
 
 private theorem applyRewrites_convAct_bitExact_quant (fuel : Nat) (g : SSAGraph CoreOp)
     (hwf : WellFormed g) (hBit : GraphBitExactConvActs g) :
@@ -8317,11 +6482,9 @@ private theorem applyRewrites_convAct_bitExact_quant (fuel : Nat) (g : SSAGraph 
     cases happ : ruleFuseConvAct.apply g with
     | none => exact ⟨hwf, fun _ _ h => h⟩
     | some g1 =>
-      have hwf1 := ruleFuseConvAct_preservesWF g g1 hwf happ
-      have hBit1 := ruleFuseConvAct_preserves_bitExact hwf hBit happ
-      have hsem1 := ruleFuseConvAct_bitExact_quant_sem hwf hBit happ
-      have ⟨hwf2, hsem2⟩ := ih g1 hwf1 hBit1
-      exact ⟨hwf2, fun env outs hout => hsem2 env outs (hsem1 env outs hout)⟩
+      have ⟨hwf2, hsem2⟩ := ih g1 (ruleFuseConvAct_preservesWF g g1 hwf happ)
+        (ruleFuseConvAct_preserves_bitExact hwf hBit happ)
+      exact ⟨hwf2, fun env outs hout => hsem2 env outs (ruleFuseConvAct_bitExact_quant_sem hwf hBit happ env outs hout)⟩
 
 private theorem fuseConvActCore_bitExact_coreFp16QuantSem (g : SSAGraph CoreOp)
     (hwf : WellFormed g) (hBit : GraphBitExactConvActs g) :
@@ -8331,8 +6494,7 @@ private theorem fuseConvActCore_bitExact_coreFp16QuantSem (g : SSAGraph CoreOp)
   rw [show (fuseConvActCore g).1 = dce (applyRewrites (g.nodes.size + 1) [ruleFuseConvAct] g) by
     unfold fuseConvActCore; dsimp only; rw [applyRewritesCounted_fst]]
   have ⟨hwf1, hsem1⟩ := applyRewrites_convAct_bitExact_quant (g.nodes.size + 1) g hwf hBit
-  intro env outs hout
-  exact evalGraph_dce coreFp16QuantSem _ hwf1 (liftFp16Env env) outs (hsem1 env outs hout)
+  exact fun env outs hout => evalGraph_dce coreFp16QuantSem _ hwf1 (liftFp16Env env) outs (hsem1 env outs hout)
 
 private theorem evalTranspose_0132_unlift {h r c : Nat} (hh : 0 < h) (hr : 0 < r) (hc : 0 < c)
     {orig tT : TensorVal CoreQuantScalar} {tTF : TensorVal UInt16}
@@ -8341,324 +6503,182 @@ private theorem evalTranspose_0132_unlift {h r c : Nat} (hh : 0 < h) (hr : 0 < r
     (hUnl : unliftFp16Tensor? tT = some tTF) :
     ∃ origF : TensorVal UInt16,
       orig = liftFp16Tensor origF ∧ evalTranspose #[0, 1, 3, 2] origF = some tTF := by
-  have hTlift : tT = liftFp16Tensor tTF := liftFp16Tensor_of_unlift hUnl
-  subst hTlift
-  obtain ⟨hTSh, hData⟩ := evalTranspose_0132_data hh hr hc hSh hTr
+  have hTlift : tT = liftFp16Tensor tTF := liftFp16Tensor_of_unlift hUnl; subst hTlift
+  obtain ⟨hTSh, hData⟩ := evalTranspose_0132_data_poly hh hr hc hSh hTr
   have hOrigFp16 : ∀ i : Fin (shapeProd orig.shape), isFp16Scalar (orig.data i) = true := by
     intro i
-    have hProd : shapeProd orig.shape = h * (r * c) := by
-      rw [hSh]; simp [shapeProd, Nat.one_mul, Nat.mul_one]
-    have hi : i.val < h * (r * c) := hProd ▸ i.isLt
+    have hi : i.val < h * (r * c) := Nat.lt_of_lt_of_eq i.isLt (by rw [hSh]; simp [shapeProd, Nat.one_mul, Nat.mul_one])
     have hrcPos : 0 < r * c := Nat.mul_pos hr hc
-    let bi : Fin h := ⟨i.val / (r * c), Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])⟩
+    let bi : Fin h := ⟨i.val / (r * c), (Nat.div_lt_iff_lt_mul hrcPos).mpr hi⟩
     let rem := i.val % (r * c)
-    have hRem : rem < r * c := Nat.mod_lt _ hrcPos
-    let ri : Fin r := ⟨rem / c, Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])⟩
+    let ri : Fin r := ⟨rem / c, (Nat.div_lt_iff_lt_mul hc).mpr (Nat.mod_lt _ hrcPos)⟩
     let ci : Fin c := ⟨rem % c, Nat.mod_lt _ hc⟩
     have hIdxEq : flatIdx4D { c := h, h := r, w := c } bi.val ri.val ci.val = i.val := by
       dsimp only [flatIdx4D, bi, ri, ci, rem]
-      have h1 : (i.val % (r * c)) / c * c + (i.val % (r * c)) % c = i.val % (r * c) := by
-        rw [Nat.mul_comm]; exact Nat.div_add_mod _ _
-      have h2 : i.val / (r * c) * (r * c) + i.val % (r * c) = i.val := by
-        rw [Nat.mul_comm]; exact Nat.div_add_mod _ _
+      have h1 : (i.val % (r * c)) / c * c + (i.val % (r * c)) % c = i.val % (r * c) := by rw [Nat.mul_comm]; exact Nat.div_add_mod _ _
+      have h2 : i.val / (r * c) * (r * c) + i.val % (r * c) = i.val := by rw [Nat.mul_comm]; exact Nat.div_add_mod _ _
       omega
     have hEq := hData bi ci ri
-    have hFinEq : (⟨flatIdx4D { c := h, h := r, w := c } bi.val ri.val ci.val,
-        hSh ▸ flatIdx4D_lt { c := h, h := r, w := c } bi ri ci⟩ : Fin (shapeProd orig.shape)) = i :=
-      Fin.ext hIdxEq
-    rw [hFinEq] at hEq
+    rw [show (⟨flatIdx4D { c := h, h := r, w := c } bi.val ri.val ci.val, _⟩ : Fin (shapeProd orig.shape)) = i from Fin.ext hIdxEq] at hEq
     rw [← hEq]; rfl
   obtain ⟨origF, rfl⟩ := eq_liftFp16Tensor_of_all_fp16 hOrigFp16
   refine ⟨origF, rfl, ?_⟩
-  have hTrF : evalTranspose #[0, 1, 3, 2] origF =
-      some { shape := tTF.shape, data := tTF.data } := by
-    have hShF : origF.shape = [1, h, r, c] := hSh
-    unfold evalTranspose at hTr ⊢
-    have hPermValid : isValidPerm #[0, 1, 3, 2] = true := by
-      unfold isValidPerm; rw [← Array.all_toList]; decide
-    have hAllPos : ([1, h, r, c].all (· > 0)) = true := by simp [hh, hr, hc]
-    have hLen4 : (#[0, 1, 3, 2].size == [1, h, r, c].length) = true := rfl
-    have hnPos : 0 < shapeProd [1, h, r, c] := by
-      rw [shapeProd_dimsToShape4D { c := h, h := r, w := c }]
-      exact Nat.mul_pos hh (Nat.mul_pos hr hc)
-    cases origF with | mk oSh oData =>
-    dsimp only at hShF; subst hShF
-    simp only [liftFp16Tensor, hPermValid, hLen4, hAllPos, Bool.and_self, ↓reduceIte, hnPos, ↓reduceDIte,
-      Option.some.injEq] at hTr ⊢
-    have hEqT : liftFp16Tensor tTF =
-        { shape := transposeShape [1, h, r, c] #[0, 1, 3, 2],
-          data := fun outIdx =>
-            let outCoords := unflatten (transposeShape [1, h, r, c] #[0, 1, 3, 2]) outIdx.val
-            let inCoords := (List.range [1, h, r, c].length).map fun a =>
-              outCoords.getD (invPerm #[0, 1, 3, 2] |>.getD a 0) 0
-            let fIdx := flatIndex [1, h, r, c] inCoords
-            if hlt : fIdx < shapeProd [1, h, r, c] then
-              .fp16 (oData ⟨fIdx, hlt⟩)
-            else
-              .fp16 (oData ⟨0, hnPos⟩) } := hTr.symm
-    cases tTF with | mk tSh tData =>
-    have hShEq : tSh = transposeShape [1, h, r, c] #[0, 1, 3, 2] :=
-      congrArg TensorVal.shape hEqT
-    subst hShEq
-    congr 1; funext outIdx
-    have hD := congrFun (eq_of_heq (TensorVal.mk.inj hEqT).2) outIdx
-    dsimp only [liftFp16Tensor] at hD ⊢
-    by_cases hlt :
-        flatIndex [1, h, r, c]
-          ((List.range [1, h, r, c].length).map fun a =>
-            (unflatten (transposeShape [1, h, r, c] #[0, 1, 3, 2]) outIdx.val).getD
-              ((invPerm #[0, 1, 3, 2]).getD a 0) 0) < shapeProd [1, h, r, c]
-    · simp only [hlt, ↓reduceDIte] at hD ⊢; exact (CoreQuantScalar.fp16.inj hD).symm
-    · simp only [hlt, ↓reduceDIte] at hD ⊢; exact (CoreQuantScalar.fp16.inj hD).symm
-  cases tTF; exact hTrF
+  have hShF : origF.shape = [1, h, r, c] := hSh
+  have hIsSome : (evalTranspose #[0, 1, 3, 2] origF).isSome = true := by
+    unfold evalTranspose
+    have hPermValid : isValidPerm #[0, 1, 3, 2] = true := by unfold isValidPerm; rw [← Array.all_toList]; decide
+    have hnPos : 0 < shapeProd [1, h, r, c] := by simp [shapeProd]; exact Nat.mul_pos hh (Nat.mul_pos hr hc)
+    simp [hShF, hPermValid, hh, hr, hc, hnPos]
+  let tTF' := (evalTranspose #[0, 1, 3, 2] origF).get hIsSome
+  have hTrF : evalTranspose #[0, 1, 3, 2] origF = some tTF' := (Option.some_get hIsSome).symm
+  obtain ⟨hTSh', hData'⟩ := evalTranspose_0132_data_poly hh hr hc hShF hTrF
+  have hShEq : tTF'.shape = tTF.shape := hTSh'.trans hTSh.symm
+  rw [hTrF]; congr 1
+  refine tensorVal_eq_of_data hShEq fun i => ?_
+  have hi : i.val < h * (c * r) := Nat.lt_of_lt_of_eq i.isLt (by rw [hTSh']; simp [shapeProd, Nat.one_mul, Nat.mul_one])
+  have hcrPos : 0 < c * r := Nat.mul_pos hc hr
+  let bi : Fin h := ⟨i.val / (c * r), (Nat.div_lt_iff_lt_mul hcrPos).mpr hi⟩
+  let rem := i.val % (c * r)
+  let ci : Fin c := ⟨rem / r, (Nat.div_lt_iff_lt_mul hr).mpr (Nat.mod_lt _ hcrPos)⟩
+  let ri : Fin r := ⟨rem % r, Nat.mod_lt _ hr⟩
+  have hIdxEq : flatIdx4D { c := h, h := c, w := r } bi.val ci.val ri.val = i.val := by
+    dsimp only [flatIdx4D, bi, ci, ri, rem]
+    have h1 : (i.val % (c * r)) / r * r + (i.val % (c * r)) % r = i.val % (c * r) := by rw [Nat.mul_comm]; exact Nat.div_add_mod _ _
+    have h2 : i.val / (c * r) * (c * r) + i.val % (c * r) = i.val := by rw [Nat.mul_comm]; exact Nat.div_add_mod _ _
+    omega
+  have h1 := hData' bi ci ri
+  have h2 := CoreQuantScalar.fp16.inj (hData bi ci ri)
+  exact (congrArg tTF'.data (Fin.ext hIdxEq.symm)).trans <|
+    h1.trans <| h2.symm.trans (congrArg tTF.data (Fin.ext hIdxEq))
 
 private theorem fuseMatmulTransposeStep_bitExact_coreFp16QuantSem {g g' : SSAGraph CoreOp}
     (hwf : WellFormed g) (hBit : GraphBitExactMatmul4D g)
     (h : fuseMatmulTransposeStep g = .ok (some g')) : SemRefines coreFp16QuantSem g g' := by
-  unfold fuseMatmulTransposeStep at h
-  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatchExcept_some h
-  have hidx' : idx < g.nodes.size := by simpa using hidx
-  simp only [Nat.zero_add] at hmatch
-  rw [show g.nodes.toList[idx] = g.nodes[idx] from rfl] at hmatch
-  split at hmatch
-  · rename_i trA trB scaleBits aId bId outId outTy hIOp hIIn hIOut
-    split at hmatch
-    · rename_i aTy bTy haTy hbTy
-      obtain ⟨optA, hchkA, hrestA⟩ := except_bind_ok_f hmatch
-      cases optA with
-      | some newA =>
-        cases hrestA
-        obtain ⟨hTrAF, j, hjLt, hjSz, perm, trOutTy, hJOp, hJIn, hJOut, _⟩ :=
-          matmulCheckTransposeSide_elim hchkA
-        subst hTrAF
-        have hTrTyEq : trOutTy = aTy := valueType_eq_of_soleProducer hwf hjSz hJOut haTy
-        subst hTrTyEq
-        have hNewADefJ : newA ∈ g.allDefinedIdsBefore j :=
-          hwf.defBeforeUse j hjSz newA (by rw [hJIn]; exact List.mem_cons_self ..)
-        have hNewADefIdx : newA ∈ g.allDefinedIdsBefore idx :=
-          allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt) hNewADefJ
-        have hNewASome := valueType?_isSome_of_mem_allDefinedIds (allDefinedIdsBefore_sub_all hNewADefIdx)
-        cases hOrigATy : g.valueType? newA with
-        | none => simp [hOrigATy] at hNewASome
-        | some origATy =>
-          have hfpJ : findSoleProducerBefore g.nodes.toList idx aId = some (g.nodes[j]'hjSz) :=
-            findSoleProducerBefore_of_unique hwf hjLt hjSz hJOut
-          obtain ⟨rfl, hH, m, k, n, hmGt1, hkLe128, hOrigASh, haTySh, hbTySh, houtSh⟩ :=
-            (hBit idx hidx' false trB scaleBits aId bId outId outTy trOutTy bTy
-              hIOp hIIn hIOut haTy hbTy).1 (g.nodes[j]'hjSz) perm newA origATy rfl hfpJ hJOp hJIn hOrigATy
-          have hwfR : WellFormed (rewriteNodeInPlace g idx (.matmul true trB scaleBits) #[newA, bId]) := by
-            apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul true trB scaleBits) #[newA, bId]
-            intro v hv
-            simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-            rcases hv with rfl | rfl
-            · exact hNewADefIdx
-            · exact hwf.defBeforeUse idx hidx' v (by rw [hIIn]; simp)
-          have hsemR : SemRefines coreFp16QuantSem g (rewriteNodeInPlace g idx (.matmul true trB scaleBits) #[newA, bId]) := by
-            apply rewriteNodeInPlace_preservesSem coreFp16QuantSem hidx' (.matmul true trB scaleBits) #[newA, bId]
-            intro env envIdx envAfter hInMatch hevPre hevI
-            obtain ⟨trIns, aT, hluJ, hEnvA, hopJ⟩ :=
-              evalNodes_take_node_at_j coreFp16QuantSem hwf hjLt hidx' hJOut hevPre
-            rw [hJIn] at hluJ; rw [hJOp] at hopJ
-            cases hEnvOrig : envIdx newA with
-            | none => simp [lookupAll, hEnvOrig] at hluJ
-            | some origA =>
-              simp only [lookupAll, hEnvOrig, Option.some.injEq] at hluJ; subst hluJ
-              unfold evalNode at hevI ⊢
-              rw [hIOp, hIIn, hIOut] at hevI; rw [hIOut]
-              simp only [lookupAll, hEnvA, List.map_cons, List.map_nil] at hevI
-              cases hEnvB : envIdx bId with
-              | none => simp [hEnvB] at hevI
-              | some bVal =>
-                simp only [hEnvB] at hevI
-                have hbDef : bId ∈ g.allDefinedIdsBefore idx := hwf.defBeforeUse idx hidx' bId (by rw [hIIn]; simp)
-                have hOrigShVal : origA.shape = [1, hH, k, m] := by
-                  rw [evalNodes_take_typed coreFp16QuantSem hwf (Nat.le_of_lt hidx') hInMatch hevPre hNewADefIdx hOrigATy hEnvOrig, hOrigASh]
-                have hbShVal : bVal.shape = (if trB then [1, hH, n, k] else [1, hH, k, n]) := by
-                  rw [evalNodes_take_typed coreFp16QuantSem hwf (Nat.le_of_lt hidx') hInMatch hevPre hbDef hbTy hEnvB, hbTySh]
-                  cases trB <;> rfl
-                have hTrPos : 0 < hH ∧ 0 < k ∧ 0 < m := by
-                  have hPos := evalTranspose_0132_pos hOrigShVal hopJ
-                  exact hPos
-                cases hMm : coreFp16QuantSem.evalOp (.matmul false trB scaleBits) [aT, bVal] [outTy] with
-                | none => simp [hMm] at hevI
-                | some mmOuts =>
-                  simp only [hMm] at hevI
-                  unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hMm
-                  dsimp only at hMm
-                  cases huA : unliftFp16Tensor? aT with
-                  | none => simp [unliftFp16Tensors?, huA] at hMm
-                  | some aTF =>
-                    cases huB : unliftFp16Tensor? bVal with
-                    | none => simp [unliftFp16Tensors?, huA, huB] at hMm
-                    | some bF =>
-                      simp only [unliftFp16Tensors?, huA, huB] at hMm
-                      have hTrRaw : evalTranspose #[0, 1, 3, 2] origA = some aT := by
-                        unfold coreFp16QuantSem mkCoreSemantics at hopJ
-                        dsimp only at hopJ
-                        cases h1 : evalTranspose #[0, 1, 3, 2] origA with
-                        | none => simp [h1] at hopJ
-                        | some t1 =>
-                          simp only [h1, Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hopJ
-                          rw [← hopJ]
-                      obtain ⟨origAF, hOrigLift, hTrF⟩ :=
-                        evalTranspose_0132_unlift hTrPos.1 hTrPos.2.1 hTrPos.2.2 hOrigShVal hTrRaw huA
-                      have hOrigFSh : origAF.shape = [1, hH, k, m] := by
-                        rw [hOrigLift] at hOrigShVal; exact hOrigShVal
-                      have hbFSh : bF.shape = (if trB then [1, hH, n, k] else [1, hH, k, n]) := by
-                        rw [liftFp16Tensor_of_unlift huB] at hbShVal; exact hbShVal
-                      have hopJ' : coreFp16Sem.evalOp (.transpose #[0, 1, 3, 2]) [origAF]
-                          [{ shape := #[1, hH, m, k], dtype := .fp16 }] = some [aTF] := by
-                        unfold coreFp16Sem mkCoreSemantics; dsimp only; rw [hTrF]; rfl
-                      have hEqMm := matmulTranspose4D_bitExact_coreFp16Sem.2 trB scaleBits hH m k n
-                        origAF aTF bF outTy hmGt1 hkLe128 hOrigFSh hbFSh houtSh hopJ'
-                      have hMmNew : coreFp16QuantSem.evalOp (.matmul true trB scaleBits) [origA, bVal] [outTy] = some mmOuts := by
-                        unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute
-                        dsimp only
-                        rw [hOrigLift, liftFp16Tensor_of_unlift huB]
-                        simp only [unliftFp16Tensors?, unliftFp16Tensor_lift]
-                        change (coreFp16Sem.evalOp (.matmul true trB scaleBits) [origAF, bF] [outTy]).map
-                          (·.map liftFp16Tensor) = some mmOuts
-                        rw [← hEqMm]; exact hMm
-                      simp only [lookupAll, hEnvOrig, hEnvB, List.map_cons, List.map_nil, hMmNew]
-                      exact hevI
-          intro env outs hout
-          exact evalGraph_dce coreFp16QuantSem _ hwfR env outs (hsemR env outs hout)
-      | none =>
-        obtain ⟨optB, hchkB, hrestB⟩ := except_bind_ok_f hrestA
-        cases optB with
-        | none => cases hrestB
-        | some newB =>
-          cases hrestB
-          obtain ⟨hTrBF, j, hjLt, hjSz, perm, trOutTy, hJOp, hJIn, hJOut, _⟩ :=
-            matmulCheckTransposeSide_elim hchkB
-          subst hTrBF
-          have hTrTyEq : trOutTy = bTy := valueType_eq_of_soleProducer hwf hjSz hJOut hbTy
-          subst hTrTyEq
-          have hNewBDefJ : newB ∈ g.allDefinedIdsBefore j :=
-            hwf.defBeforeUse j hjSz newB (by rw [hJIn]; exact List.mem_cons_self ..)
-          have hNewBDefIdx : newB ∈ g.allDefinedIdsBefore idx :=
-            allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt) hNewBDefJ
-          have hNewBSome := valueType?_isSome_of_mem_allDefinedIds (allDefinedIdsBefore_sub_all hNewBDefIdx)
-          cases hOrigBTy : g.valueType? newB with
-          | none => simp [hOrigBTy] at hNewBSome
-          | some origBTy =>
-            have hfpJ : findSoleProducerBefore g.nodes.toList idx bId = some (g.nodes[j]'hjSz) :=
-              findSoleProducerBefore_of_unique hwf hjLt hjSz hJOut
-            obtain ⟨rfl, hH, m, k, n, hkGt1, hnLe128, haTySh, hOrigBSh, hbTySh, houtSh⟩ :=
-              (hBit idx hidx' trA false scaleBits aId bId outId outTy aTy trOutTy
-                hIOp hIIn hIOut haTy hbTy).2 (g.nodes[j]'hjSz) perm newB origBTy rfl hfpJ hJOp hJIn hOrigBTy
-            have hwfR : WellFormed (rewriteNodeInPlace g idx (.matmul trA true scaleBits) #[aId, newB]) := by
-              apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul trA true scaleBits) #[aId, newB]
-              intro v hv
-              simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
-              rcases hv with rfl | rfl
-              · exact hwf.defBeforeUse idx hidx' v (by rw [hIIn]; simp)
-              · exact hNewBDefIdx
-            have hsemR : SemRefines coreFp16QuantSem g (rewriteNodeInPlace g idx (.matmul trA true scaleBits) #[aId, newB]) := by
-              apply rewriteNodeInPlace_preservesSem coreFp16QuantSem hidx' (.matmul trA true scaleBits) #[aId, newB]
-              intro env envIdx envAfter hInMatch hevPre hevI
-              obtain ⟨trIns, bT, hluJ, hEnvB, hopJ⟩ :=
-                evalNodes_take_node_at_j coreFp16QuantSem hwf hjLt hidx' hJOut hevPre
-              rw [hJIn] at hluJ; rw [hJOp] at hopJ
-              cases hEnvOrig : envIdx newB with
-              | none => simp [lookupAll, hEnvOrig] at hluJ
-              | some origB =>
-                simp only [lookupAll, hEnvOrig, Option.some.injEq] at hluJ; subst hluJ
-                unfold evalNode at hevI ⊢
-                rw [hIOp, hIIn, hIOut] at hevI; rw [hIOut]
-                simp only [lookupAll, hEnvB, List.map_cons, List.map_nil] at hevI
-                cases hEnvA : envIdx aId with
-                | none => simp [hEnvA] at hevI
-                | some aVal =>
-                  simp only [hEnvA] at hevI
-                  have haDef : aId ∈ g.allDefinedIdsBefore idx := hwf.defBeforeUse idx hidx' aId (by rw [hIIn]; simp)
-                  have haShVal : aVal.shape = (if trA then [1, hH, k, m] else [1, hH, m, k]) := by
-                    rw [evalNodes_take_typed coreFp16QuantSem hwf (Nat.le_of_lt hidx') hInMatch hevPre haDef haTy hEnvA, haTySh]
-                    cases trA <;> rfl
-                  have hOrigShVal : origB.shape = [1, hH, n, k] := by
-                    rw [evalNodes_take_typed coreFp16QuantSem hwf (Nat.le_of_lt hidx') hInMatch hevPre hNewBDefIdx hOrigBTy hEnvOrig, hOrigBSh]
-                  have hTrPos : 0 < hH ∧ 0 < n ∧ 0 < k := evalTranspose_0132_pos hOrigShVal hopJ
-                  cases hMm : coreFp16QuantSem.evalOp (.matmul trA false scaleBits) [aVal, bT] [outTy] with
-                  | none => simp [hMm] at hevI
-                  | some mmOuts =>
-                    simp only [hMm] at hevI
-                    unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hMm
-                    dsimp only at hMm
-                    cases huA : unliftFp16Tensor? aVal with
-                    | none => simp [unliftFp16Tensors?, huA] at hMm
-                    | some aF =>
-                      cases huB : unliftFp16Tensor? bT with
-                      | none => simp [unliftFp16Tensors?, huA, huB] at hMm
-                      | some bTF =>
-                        simp only [unliftFp16Tensors?, huA, huB] at hMm
-                        have hTrRaw : evalTranspose #[0, 1, 3, 2] origB = some bT := by
-                          unfold coreFp16QuantSem mkCoreSemantics at hopJ
-                          dsimp only at hopJ
-                          cases h1 : evalTranspose #[0, 1, 3, 2] origB with
-                          | none => simp [h1] at hopJ
-                          | some t1 =>
-                            simp only [h1, Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hopJ
-                            rw [← hopJ]
-                        obtain ⟨origBF, hOrigLift, hTrF⟩ :=
-                          evalTranspose_0132_unlift hTrPos.1 hTrPos.2.1 hTrPos.2.2 hOrigShVal hTrRaw huB
-                        have hOrigFSh : origBF.shape = [1, hH, n, k] := by
-                          rw [hOrigLift] at hOrigShVal; exact hOrigShVal
-                        have haFSh : aF.shape = (if trA then [1, hH, k, m] else [1, hH, m, k]) := by
-                          rw [liftFp16Tensor_of_unlift huA] at haShVal; exact haShVal
-                        have hopJ' : coreFp16Sem.evalOp (.transpose #[0, 1, 3, 2]) [origBF]
-                            [{ shape := #[1, hH, k, n], dtype := .fp16 }] = some [bTF] := by
-                          unfold coreFp16Sem mkCoreSemantics; dsimp only; rw [hTrF]; rfl
-                        have hEqMm := matmulTranspose4D_bitExact_coreFp16Sem.1 trA scaleBits hH m k n
-                          aF origBF bTF outTy hkGt1 hnLe128 haFSh hOrigFSh houtSh hopJ'
-                        have hMmNew : coreFp16QuantSem.evalOp (.matmul trA true scaleBits) [aVal, origB] [outTy] = some mmOuts := by
-                          unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute
-                          dsimp only
-                          rw [liftFp16Tensor_of_unlift huA, hOrigLift]
-                          simp only [unliftFp16Tensors?, unliftFp16Tensor_lift]
-                          change (coreFp16Sem.evalOp (.matmul trA true scaleBits) [aF, origBF] [outTy]).map
-                            (·.map liftFp16Tensor) = some mmOuts
-                          rw [← hEqMm]; exact hMm
-                        simp only [lookupAll, hEnvA, hEnvOrig, List.map_cons, List.map_nil, hMmNew]
-                        exact hevI
-            intro env outs hout
-            exact evalGraph_dce coreFp16QuantSem _ hwfR env outs (hsemR env outs hout)
-    · cases hmatch
-  · cases hmatch
-where
-  evalTranspose_0132_pos {h r c : Nat} {orig tT : TensorVal CoreQuantScalar} {ty : TensorType}
-      (hSh : orig.shape = [1, h, r, c])
-      (hOp : coreFp16QuantSem.evalOp (.transpose #[0, 1, 3, 2]) [orig] [ty] = some [tT]) :
-      0 < h ∧ 0 < r ∧ 0 < c := by
-    unfold coreFp16QuantSem mkCoreSemantics at hOp
-    dsimp only at hOp
-    cases hTr : evalTranspose #[0, 1, 3, 2] orig with
-    | none => simp [hTr] at hOp
-    | some _ =>
-      unfold evalTranspose at hTr
-      split at hTr
-      · rename_i hc
-        simp only [Bool.and_eq_true, hSh, List.all_cons, List.all_nil, Bool.and_true,
-          decide_eq_true_eq] at hc
-        exact ⟨hc.2.2.1, hc.2.2.2.1, hc.2.2.2.2⟩
-      · cases hTr
+  obtain ⟨idx, hidx, trA, trB, scaleBits, aId, bId, outId, outTy, aTy, bTy,
+    hIOp, hIIn, hIOut, haTy, hbTy, hSides⟩ := fuseMatmulTransposeStep_elim hwf h
+  have hTrRawElim : ∀ {orig tT : TensorVal CoreQuantScalar} {ty : TensorType},
+      coreFp16QuantSem.evalOp (.transpose #[0, 1, 3, 2]) [orig] [ty] = some [tT] →
+      evalTranspose #[0, 1, 3, 2] orig = some tT := by
+    intro orig tT ty hOp
+    unfold coreFp16QuantSem mkCoreSemantics at hOp; dsimp only at hOp
+    cases h1 : evalTranspose #[0, 1, 3, 2] orig with
+    | none => simp [h1] at hOp
+    | some t1 => simp only [h1, Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hOp; rw [← hOp]
+  rcases hSides with ⟨rfl, j, hjLt, hjSz, perm, newA, hJOp, hJIn, hJOut, _, rfl⟩ |
+                     ⟨rfl, j, hjLt, hjSz, perm, newB, hJOp, hJIn, hJOut, _, rfl⟩
+  · have hNewADefIdx := defBeforeUse_of_lt hwf hjLt hjSz (by rw [hJIn]; exact List.mem_cons_self ..)
+    have hNewASome := valueType?_isSome_of_mem_allDefinedIds (allDefinedIdsBefore_sub_all hNewADefIdx)
+    cases hOrigATy : g.valueType? newA with
+    | none => simp [hOrigATy] at hNewASome
+    | some origATy =>
+      have hfpJ := findSoleProducerBefore_of_unique hwf hjLt hjSz hJOut
+      obtain ⟨rfl, hH, m, k, n, hmGt1, hkLe128, hOrigASh, _, hbTySh, houtSh⟩ :=
+        (hBit idx hidx false trB scaleBits aId bId outId outTy aTy bTy hIOp hIIn hIOut haTy hbTy).1
+          (g.nodes[j]'hjSz) perm newA origATy rfl hfpJ hJOp hJIn hOrigATy
+      have hwfR := matmulTranspose_rewrite_wf hwf hidx hjLt hjSz (.matmul true trB scaleBits) newA bId
+        (Or.inr (by rw [hJIn]; simp)) (Or.inl (by rw [hIIn]; simp))
+      have hsemR : SemRefines coreFp16QuantSem g (rewriteNodeInPlace g idx (.matmul true trB scaleBits) #[newA, bId]) := by
+        apply rewriteNodeInPlace_preservesSem coreFp16QuantSem hidx (.matmul true trB scaleBits) #[newA, bId]
+        intro env envIdx envAfter hInMatch hevPre hevI
+        obtain ⟨trIns, aT, hluJ, hEnvA, hopJ⟩ := evalNodes_take_node_at_j coreFp16QuantSem hwf hjLt hidx hJOut hevPre
+        rw [hJIn] at hluJ; rw [hJOp] at hopJ
+        obtain ⟨origA, hEnvOrig, rfl⟩ := lookupAll_one_elim hluJ
+        obtain ⟨mmIns, y, hluI, hMm, hsmI, rfl⟩ := evalNode_singleOut_elim hIOut hevI
+        rw [hIIn] at hluI; rw [hIOp] at hMm
+        obtain ⟨aT', bVal, hEnvA', hEnvB, rfl⟩ := lookupAll_two_elim hluI
+        rcases Option.some.inj (hEnvA.symm.trans hEnvA') with rfl
+        have hbDef := hwf.defBeforeUse idx hidx bId (by rw [hIIn]; simp)
+        have hOrigShVal : origA.shape = [1, hH, k, m] := by
+          rw [evalNodes_take_typed coreFp16QuantSem hwf (Nat.le_of_lt hidx) hInMatch hevPre hNewADefIdx hOrigATy hEnvOrig, hOrigASh]
+        have hbShVal : bVal.shape = (if trB then [1, hH, n, k] else [1, hH, k, n]) := by
+          rw [evalNodes_take_typed coreFp16QuantSem hwf (Nat.le_of_lt hidx) hInMatch hevPre hbDef hbTy hEnvB, hbTySh]; cases trB <;> rfl
+        have hTrRaw := hTrRawElim hopJ
+        obtain ⟨hhP, hkP, hmP⟩ := evalTranspose_0132_pos_4D hOrigShVal hTrRaw
+        unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hMm; dsimp only at hMm
+        cases huA : unliftFp16Tensor? aT with
+        | none => simp [unliftFp16Tensors?, huA] at hMm
+        | some aTF =>
+          cases huB : unliftFp16Tensor? bVal with
+          | none => simp [unliftFp16Tensors?, huA, huB] at hMm
+          | some bF =>
+            simp only [unliftFp16Tensors?, huA, huB] at hMm
+            obtain ⟨origAF, hOrigLift, hTrF⟩ := evalTranspose_0132_unlift hhP hkP hmP hOrigShVal hTrRaw huA
+            have hEqMm := matmulTranspose4D_bitExact_coreFp16Sem.2 trB scaleBits hH m k n origAF aTF bF outTy hmGt1 hkLe128
+              (by rw [hOrigLift] at hOrigShVal; exact hOrigShVal)
+              (by rw [liftFp16Tensor_of_unlift huB] at hbShVal; exact hbShVal) houtSh
+              (by unfold coreFp16Sem mkCoreSemantics; dsimp only; rw [hTrF]; rfl)
+            have hMmNew : coreFp16QuantSem.evalOp (.matmul true trB scaleBits) [origA, bVal] [outTy] = some [y] := by
+              unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute; dsimp only
+              rw [hOrigLift, liftFp16Tensor_of_unlift huB]; simp only [unliftFp16Tensors?, unliftFp16Tensor_lift]
+              change (coreFp16Sem.evalOp (.matmul true trB scaleBits) [origAF, bF] [outTy]).map (·.map liftFp16Tensor) = some [y]
+              rw [← hEqMm]; exact hMm
+            exact evalNode_singleOut_intro (by simpa using hIOut) (by simp [lookupAll, hEnvOrig, hEnvB]) hMmNew hsmI
+      exact fun env outs hout => evalGraph_dce coreFp16QuantSem _ hwfR env outs (hsemR env outs hout)
+  · have hNewBDefIdx := defBeforeUse_of_lt hwf hjLt hjSz (by rw [hJIn]; exact List.mem_cons_self ..)
+    have hNewBSome := valueType?_isSome_of_mem_allDefinedIds (allDefinedIdsBefore_sub_all hNewBDefIdx)
+    cases hOrigBTy : g.valueType? newB with
+    | none => simp [hOrigBTy] at hNewBSome
+    | some origBTy =>
+      have hfpJ := findSoleProducerBefore_of_unique hwf hjLt hjSz hJOut
+      obtain ⟨rfl, hH, m, k, n, hkGt1, hnLe128, haTySh, hOrigBSh, _, houtSh⟩ :=
+        (hBit idx hidx trA false scaleBits aId bId outId outTy aTy bTy hIOp hIIn hIOut haTy hbTy).2
+          (g.nodes[j]'hjSz) perm newB origBTy rfl hfpJ hJOp hJIn hOrigBTy
+      have hwfR := matmulTranspose_rewrite_wf hwf hidx hjLt hjSz (.matmul trA true scaleBits) aId newB
+        (Or.inl (by rw [hIIn]; simp)) (Or.inr (by rw [hJIn]; simp))
+      have hsemR : SemRefines coreFp16QuantSem g (rewriteNodeInPlace g idx (.matmul trA true scaleBits) #[aId, newB]) := by
+        apply rewriteNodeInPlace_preservesSem coreFp16QuantSem hidx (.matmul trA true scaleBits) #[aId, newB]
+        intro env envIdx envAfter hInMatch hevPre hevI
+        obtain ⟨trIns, bT, hluJ, hEnvB, hopJ⟩ := evalNodes_take_node_at_j coreFp16QuantSem hwf hjLt hidx hJOut hevPre
+        rw [hJIn] at hluJ; rw [hJOp] at hopJ
+        obtain ⟨origB, hEnvOrig, rfl⟩ := lookupAll_one_elim hluJ
+        obtain ⟨mmIns, y, hluI, hMm, hsmI, rfl⟩ := evalNode_singleOut_elim hIOut hevI
+        rw [hIIn] at hluI; rw [hIOp] at hMm
+        obtain ⟨aVal, bT', hEnvA, hEnvB', rfl⟩ := lookupAll_two_elim hluI
+        rcases Option.some.inj (hEnvB.symm.trans hEnvB') with rfl
+        have haDef := hwf.defBeforeUse idx hidx aId (by rw [hIIn]; simp)
+        have haShVal : aVal.shape = (if trA then [1, hH, k, m] else [1, hH, m, k]) := by
+          rw [evalNodes_take_typed coreFp16QuantSem hwf (Nat.le_of_lt hidx) hInMatch hevPre haDef haTy hEnvA, haTySh]; cases trA <;> rfl
+        have hOrigShVal : origB.shape = [1, hH, n, k] := by
+          rw [evalNodes_take_typed coreFp16QuantSem hwf (Nat.le_of_lt hidx) hInMatch hevPre hNewBDefIdx hOrigBTy hEnvOrig, hOrigBSh]
+        have hTrRaw := hTrRawElim hopJ
+        obtain ⟨hhP, hnP, hkP⟩ := evalTranspose_0132_pos_4D hOrigShVal hTrRaw
+        unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hMm; dsimp only at hMm
+        cases huA : unliftFp16Tensor? aVal with
+        | none => simp [unliftFp16Tensors?, huA] at hMm
+        | some aF =>
+          cases huB : unliftFp16Tensor? bT with
+          | none => simp [unliftFp16Tensors?, huA, huB] at hMm
+          | some bTF =>
+            simp only [unliftFp16Tensors?, huA, huB] at hMm
+            obtain ⟨origBF, hOrigLift, hTrF⟩ := evalTranspose_0132_unlift hhP hnP hkP hOrigShVal hTrRaw huB
+            have hEqMm := matmulTranspose4D_bitExact_coreFp16Sem.1 trA scaleBits hH m k n aF origBF bTF outTy hkGt1 hnLe128
+              (by rw [liftFp16Tensor_of_unlift huA] at haShVal; exact haShVal)
+              (by rw [hOrigLift] at hOrigShVal; exact hOrigShVal) houtSh
+              (by unfold coreFp16Sem mkCoreSemantics; dsimp only; rw [hTrF]; rfl)
+            have hMmNew : coreFp16QuantSem.evalOp (.matmul trA true scaleBits) [aVal, origB] [outTy] = some [y] := by
+              unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute; dsimp only
+              rw [liftFp16Tensor_of_unlift huA, hOrigLift]; simp only [unliftFp16Tensors?, unliftFp16Tensor_lift]
+              change (coreFp16Sem.evalOp (.matmul trA true scaleBits) [aF, origBF] [outTy]).map (·.map liftFp16Tensor) = some [y]
+              rw [← hEqMm]; exact hMm
+            exact evalNode_singleOut_intro (by simpa using hIOut) (by simp [lookupAll, hEnvA, hEnvOrig]) hMmNew hsmI
+      exact fun env outs hout => evalGraph_dce coreFp16QuantSem _ hwfR env outs (hsemR env outs hout)
 
 private theorem fuseMatmulTransposeLoop_bitExact_coreFp16QuantSem (fuel : Nat) (g g' : SSAGraph CoreOp)
     (acc cnt : Nat) (hwf : WellFormed g) (hBit : GraphBitExactMatmul4D g)
     (h : fuseMatmulTransposeLoop fuel g acc = .ok (g', cnt)) :
     SemRefines coreFp16QuantSem g g' := by
   induction fuel generalizing g acc with
-  | zero => cases h; intro env outs hout; exact hout
+  | zero => cases h; exact fun _ _ hout => hout
   | succ f ih =>
     unfold fuseMatmulTransposeLoop at h
-    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok_f h
+    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok h
     cases opt with
-    | none => cases hrest; intro env outs hout; exact hout
+    | none => cases hrest; exact fun _ _ hout => hout
     | some g1 =>
-      have hwf1 := fuseMatmulTransposeStep_wf hwf hstep
-      have hBit1 := fuseMatmulTransposeStep_preserves_bitExactMatmul4D hwf hBit hstep
       have hsem1 := fuseMatmulTransposeStep_bitExact_coreFp16QuantSem hwf hBit hstep
-      have hsem2 := ih g1 (acc + 1) hwf1 hBit1 hrest
-      intro env outs hout; exact hsem2 env outs (hsem1 env outs hout)
+      have hsem2 := ih g1 (acc + 1) (fuseMatmulTransposeStep_wf hwf hstep)
+        (fuseMatmulTransposeStep_preserves_bitExactMatmul4D hwf hBit hstep) hrest
+      exact fun env outs hout => hsem2 env outs (hsem1 env outs hout)
 
 theorem e2e_strict_verified_fused_concurrent_sound : S_e2e_strict_verified_fused_concurrent := by
   intro g0 g1 mmTrCnt fuel opts stripMode allowW aneProg aneOut cm
@@ -8763,6 +6783,38 @@ private theorem foldBNAffineWeights_concrete :
     Nat.div_one, Nat.zero_mul, Nat.zero_add, hg1, hg2, h1, h2, bind, pure]
   rfl
 
+private theorem wellFormed_of_checks {Op : Type} (g : SSAGraph Op)
+    (h1 : (g.inputs.toList.zipIdx.all fun p => p.1.1 == p.2) = true)
+    (h2 : (g.inputs.toList.all fun e => e.2.2.shape.toList.all (· > 0)) = true)
+    (h3 : g.allDefinedIds.Nodup)
+    (h4 : (g.nodes.toList.zipIdx.all fun p =>
+      let avail := g.allDefinedIdsBefore p.2
+      p.1.inputs.toList.all (avail.elem ·)) = true)
+    (h5 : (g.nodes.toList.all fun nd => nd.outputs.toList.all fun o => o.2.shape.toList.all (· > 0)) = true)
+    (h6 : (g.outputs.toList.all (g.allDefinedIds.elem ·)) = true) :
+    WellFormed g := by
+  refine ⟨?_, ?_, h3, ?_, ?_, ?_⟩
+  · intro i hi
+    have hmem : (g.inputs[i]'hi, i) ∈ g.inputs.toList.zipIdx := by
+      have hi' : i < g.inputs.toList.zipIdx.length := by simp [hi]
+      have hget : g.inputs.toList.zipIdx[i]'hi' = (g.inputs[i]'hi, i) := by simp
+      rw [← hget]; exact List.getElem_mem hi'
+    exact beq_iff_eq.mp (List.all_eq_true.mp h1 _ hmem)
+  · intro i hi d hd
+    have hmem : g.inputs[i]'hi ∈ g.inputs.toList := List.getElem_mem (by simpa using hi)
+    exact decide_eq_true_eq.mp (List.all_eq_true.mp (List.all_eq_true.mp h2 _ hmem) d hd)
+  · intro i hi v hv
+    have hmem : (g.nodes[i]'hi, i) ∈ g.nodes.toList.zipIdx := by
+      have hi' : i < g.nodes.toList.zipIdx.length := by simp [hi]
+      have hget : g.nodes.toList.zipIdx[i]'hi' = (g.nodes[i]'hi, i) := by simp
+      rw [← hget]; exact List.getElem_mem hi'
+    exact List.mem_of_elem_eq_true (List.all_eq_true.mp (List.all_eq_true.mp h4 _ hmem) v hv)
+  · intro i hi o ho d hd
+    have hmem : g.nodes[i]'hi ∈ g.nodes.toList := List.getElem_mem (by simpa using hi)
+    exact decide_eq_true_eq.mp (List.all_eq_true.mp (List.all_eq_true.mp (List.all_eq_true.mp h5 _ hmem) o ho) d hd)
+  · intro v hv
+    exact List.mem_of_elem_eq_true (List.all_eq_true.mp h6 v hv)
+
 private def witnessTy2 : TensorType := { shape := #[1, 1, 2, 2], dtype := .fp16 }
 private def witnessTy1 : TensorType := { shape := #[1, 1, 1, 1], dtype := .fp16 }
 private def witnessWTy4 : TensorType := { shape := #[1, 1, 1, 1], dtype := .f32 }
@@ -8816,17 +6868,8 @@ private theorem witness_matmulDiv_firing :
     unfold fuseMatmulScaleLoop
     rw [hScaleStep2]
     rfl
-  refine ⟨?_, ?_, ?_, ?_, hFuseMm, by omega, ?_⟩
-  · refine ⟨?_, ?_, by decide, ?_, ?_, by decide⟩
-    · intro i hi; match i, hi with | 0, _ => rfl | 1, _ => rfl
-    · intro i hi d hd; match i, hi with
-      | 0, _ | 1, _ => change d ∈ [1, 1, 2, 2] at hd; simp at hd; rcases hd with rfl | rfl <;> omega
-    · intro i hi v hv; match i, hi with
-      | 0, _ => change v ∈ [0, 1] at hv; change v ∈ [0, 1]; exact hv
-      | 1, _ => change v ∈ [2] at hv; change v ∈ [0, 1, 2]; simp at hv ⊢; exact Or.inr (Or.inr hv)
-    · intro i hi o ho d hd; match i, hi with
-      | 0, _ => change o ∈ [(2, witnessTy2)] at ho; simp at ho; subst ho; change d ∈ [1, 1, 2, 2] at hd; simp at hd; rcases hd with rfl | rfl <;> omega
-      | 1, _ => change o ∈ [(3, witnessTy2)] at ho; simp at ho; subst ho; change d ∈ [1, 1, 2, 2] at hd; simp at hd; rcases hd with rfl | rfl <;> omega
+  refine ⟨wellFormed_of_checks _ (by decide) (by decide) (by decide) (by decide) (by decide) (by decide),
+    ?_, ?_, ?_, hFuseMm, by omega, ?_⟩
   · intro g1 cnt1 hTr1
     rw [hTrLoop] at hTr1
     cases hTr1
@@ -9013,6 +7056,9 @@ private theorem witness_convBn_step1 :
     (computeBNAffineF64_concrete _) foldBNAffineWeights_concrete
   exact hstep.trans (congrArg (Except.ok ∘ some) witness_convBn_dce)
 
+private theorem nat_lt_8 {n : Nat} (h : n < 8) :
+    n = 0 ∨ n = 1 ∨ n = 2 ∨ n = 3 ∨ n = 4 ∨ n = 5 ∨ n = 6 ∨ n = 7 := by omega
+
 private theorem witness_convBn_firing :
     WellFormed witnessConvBnGraph ∧
     GraphExactBnFolds witnessConvBnGraph ∧
@@ -9036,23 +7082,8 @@ private theorem witness_convBn_firing :
     unfold highFuse
     rw [hBnPass]
     rfl
-  refine ⟨?_, ?_, ?_, hHighFuse, by omega, ?_, ?_⟩
-  · refine ⟨?_, ?_, by decide, ?_, ?_, by decide⟩
-    · intro i hi; match i, hi with | 0, _ => rfl
-    · intro i hi d hd; match i, hi with | 0, _ => change d ∈ [1, 1, 1, 1] at hd; simp at hd; subst hd; omega
-    · intro i hi v hv; match i, hi with
-      | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ => change v ∈ ([] : List ValueId) at hv; cases hv
-      | 6, _ => change v ∈ [0, 1, 2] at hv; change v ∈ [0, 1, 2, 3, 4, 5, 6]; simp at hv ⊢; rcases hv with rfl | rfl | rfl <;> simp
-      | 7, _ => change v ∈ [7, 3, 4, 5, 6] at hv; change v ∈ [0, 1, 2, 3, 4, 5, 6, 7]; simp at hv ⊢; rcases hv with rfl | rfl | rfl | rfl | rfl <;> simp
-    · intro i hi o ho d hd; match i, hi with
-      | 0, _ => change o ∈ [(1, witnessWTy4)] at ho; simp at ho; subst ho; change d ∈ [1, 1, 1, 1] at hd; simp at hd; subst hd; omega
-      | 1, _ => change o ∈ [(2, witnessTy1f32)] at ho; simp at ho; subst ho; change d ∈ [1] at hd; simp at hd; subst hd; omega
-      | 2, _ => change o ∈ [(3, witnessTy1f32)] at ho; simp at ho; subst ho; change d ∈ [1] at hd; simp at hd; subst hd; omega
-      | 3, _ => change o ∈ [(4, witnessTy1f32)] at ho; simp at ho; subst ho; change d ∈ [1] at hd; simp at hd; subst hd; omega
-      | 4, _ => change o ∈ [(5, witnessTy1f32)] at ho; simp at ho; subst ho; change d ∈ [1] at hd; simp at hd; subst hd; omega
-      | 5, _ => change o ∈ [(6, witnessTy1f32)] at ho; simp at ho; subst ho; change d ∈ [1] at hd; simp at hd; subst hd; omega
-      | 6, _ => change o ∈ [(7, witnessTy1)] at ho; simp at ho; subst ho; change d ∈ [1, 1, 1, 1] at hd; simp at hd; subst hd; omega
-      | 7, _ => change o ∈ [(8, witnessTy1)] at ho; simp at ho; subst ho; change d ∈ [1, 1, 1, 1] at hd; simp at hd; subst hd; omega
+  refine ⟨wellFormed_of_checks _ (by decide) (by decide) (by decide) (by decide) (by decide) (by decide),
+    ?_, ?_, hHighFuse, by omega, ?_, ?_⟩
   · refine ⟨?_, ?_⟩
     · intro idx hidx eps xId scaleId bId meanId varId bnOutId bnOutTy convNd wNd
         kh kw sh sw pads groups hasBias convOutId convOutTy inXId wId biasId?
@@ -9060,9 +7091,7 @@ private theorem witness_convBn_firing :
         scalePay bnBPay meanPay varPay
         hBnOp hBnIn hBnOut _ hConvProd hConvOp _ _ hConvIn hWProd hWOp _ hWOut _ _cout _ hWF64 _ _
         hBiasCase hScCase hBCase hMCase hVCase hCompBn
-      have hIdxCases : idx = 0 ∨ idx = 1 ∨ idx = 2 ∨ idx = 3 ∨ idx = 4 ∨ idx = 5 ∨ idx = 6 ∨ idx = 7 := by
-        have : witnessConvBnGraph.nodes.size = 8 := rfl
-        omega
+      have hIdxCases := nat_lt_8 (show idx < 8 from hidx)
       rcases hIdxCases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
       · cases hBnOp
       · cases hBnOp
@@ -9121,7 +7150,7 @@ private theorem witness_convBn_firing :
           rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
         refine ⟨by decide, by decide, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
         intro oc hoc
-        have hoc0 : oc = 0 := by omega
+        have hoc0 : oc = 0 := Nat.eq_zero_of_le_zero (Nat.le_of_lt_succ hoc)
         subst hoc0
         have hHalf : (mkRat 1 2) = { num := 1, den := 2, den_nz := by decide, reduced := by decide } := rfl
         refine ⟨by decide, ?_, ?_, ?_, ?_, ?_⟩
@@ -9130,7 +7159,7 @@ private theorem witness_convBn_firing :
         · simp [Rat.mul_one, Rat.sub_def, Rat.normalize]
         · simp [Rat.mul_one, Rat.add_def, Rat.normalize]
         · intro k hk
-          have hk0 : k = 0 := by omega
+          have hk0 : k = 0 := Nat.eq_zero_of_le_zero (Nat.le_of_lt_succ hk)
           subst hk0; simp [Rat.mul_one]
     · intro g1' hstep1
       rw [hBnStep1] at hstep1
@@ -9216,18 +7245,7 @@ private theorem witness_convRelu_firing :
     simp only [applyFirstRule, witnessConvRelu_rule1]
     unfold applyRewritesCounted
     simp only [applyFirstRule, h2]
-  refine ⟨?_, ?_, by omega⟩
-  · refine ⟨?_, ?_, by decide, ?_, ?_, by decide⟩
-    · intro i hi; match i, hi with | 0, _ => rfl
-    · intro i hi d hd; match i, hi with | 0, _ => change d ∈ [1, 1, 1, 1] at hd; simp at hd; subst hd; omega
-    · intro i hi v hv; match i, hi with
-      | 0, _ => change v ∈ ([] : List ValueId) at hv; cases hv
-      | 1, _ => change v ∈ [0, 1] at hv; change v ∈ [0, 1]; exact hv
-      | 2, _ => change v ∈ [2] at hv; change v ∈ [0, 1, 2]; simp at hv ⊢; exact Or.inr (Or.inr hv)
-    · intro i hi o ho d hd; match i, hi with
-      | 0, _ => change o ∈ [(1, witnessWTy4)] at ho; simp at ho; subst ho; change d ∈ [1, 1, 1, 1] at hd; simp at hd; subst hd; omega
-      | 1, _ => change o ∈ [(2, witnessTy1)] at ho; simp at ho; subst ho; change d ∈ [1, 1, 1, 1] at hd; simp at hd; subst hd; omega
-      | 2, _ => change o ∈ [(3, witnessTy1)] at ho; simp at ho; subst ho; change d ∈ [1, 1, 1, 1] at hd; simp at hd; subst hd; omega
+  refine ⟨wellFormed_of_checks _ (by decide) (by decide) (by decide) (by decide) (by decide) (by decide), ?_, by omega⟩
   · intro idx hidx neAct _ _ _ _ _ _ _ _ _ hop _ _ _ _
     match idx, hidx with
     | 0, _ | 1, _ => cases hop
@@ -9257,17 +7275,7 @@ private theorem witness_matmulTr4D_firing :
     GraphBitExactMatmul4D witnessMmTr4DGraph ∧
     fuseMatmulTransposeLoop (witnessMmTr4DGraph.nodes.size + 1) witnessMmTr4DGraph 0 = .ok (witnessMmTr4DFused, 1) ∧
     (1 : Nat) ≥ 1 := by
-  refine ⟨?_, ?_, rfl, by omega⟩
-  · refine ⟨?_, ?_, by decide, ?_, ?_, by decide⟩
-    · intro i hi; match i, hi with | 0, _ => rfl | 1, _ => rfl
-    · intro i hi d hd; match i, hi with
-      | 0, _ | 1, _ => change d ∈ [1, 1, 2, 2] at hd; simp at hd; rcases hd with rfl | rfl <;> omega
-    · intro i hi v hv; match i, hi with
-      | 0, _ => change v ∈ [1] at hv; change v ∈ [0, 1]; simp at hv ⊢; exact Or.inr hv
-      | 1, _ => change v ∈ [0, 2] at hv; change v ∈ [0, 1, 2]; simp at hv ⊢; rcases hv with rfl | rfl <;> simp
-    · intro i hi o ho d hd; match i, hi with
-      | 0, _ => change o ∈ [(2, witnessTy2)] at ho; simp at ho; subst ho; change d ∈ [1, 1, 2, 2] at hd; simp at hd; rcases hd with rfl | rfl <;> omega
-      | 1, _ => change o ∈ [(3, witnessTy2)] at ho; simp at ho; subst ho; change d ∈ [1, 1, 2, 2] at hd; simp at hd; rcases hd with rfl | rfl <;> omega
+  refine ⟨wellFormed_of_checks _ (by decide) (by decide) (by decide) (by decide) (by decide) (by decide), ?_, rfl, by omega⟩
   · intro idx hidx trA trB scaleBits aId bId outId outTy aTy bTy hop hin hout haTy hbTy
     match idx, hidx with
     | 0, _ => cases hop
