@@ -585,9 +585,17 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
       outputs := #[3]
     }
     checkNeg "quant-neg-stride2" "CoreIR graph is outside the formally verified fp16 DAG subset" gStride2
-    -- 6d. Quantized conv with fused non-ReLU LUT (.lut .silu)
-    let gLut := mkQuantConvGraph .h16 (mkTy 4 4 4) (mkTy 4 4 4) 1 1 #[0, 0, 0, 0] qGood none (.lut .silu)
-    checkNeg "quant-neg-lut-silu" "CoreIR graph is outside the formally verified fp16 DAG subset" gLut
+    -- 6d. Quantized conv with unsupported fused LUTs:
+    --     - int8 + .lut .exp (preScaleBits != 0x3c00)
+    --     - int8 + .lut (.rsqrt 0.001) (inputShiftBits != none)
+    --     - pal4 + .lut (.rsqrt 0.001) (inputShiftBits != none)
+    let gInt8Exp := mkQuantConvGraph .h16 (mkTy 4 4 4) (mkTy 4 4 4) 1 1 #[0, 0, 0, 0] qGood none (.lut .exp)
+    checkNeg "quant-neg-int8-lut-exp" "CoreIR graph is outside the formally verified fp16 DAG subset" gInt8Exp
+    let gInt8Rsqrt := mkQuantConvGraph .h16 (mkTy 4 4 4) (mkTy 4 4 4) 1 1 #[0, 0, 0, 0] qGood none (.lut (.rsqrt 0.001))
+    checkNeg "quant-neg-int8-lut-rsqrt-eps" "CoreIR graph is outside the formally verified fp16 DAG subset" gInt8Rsqrt
+    let qPal4Neg := mkPalQuantSpec 4 4 4 1 1 205
+    let gPal4Rsqrt := mkQuantConvGraph .h16 (mkTy 4 4 4) (mkTy 4 4 4) 1 1 #[0, 0, 0, 0] qPal4Neg none (.lut (.rsqrt 0.001))
+    checkNeg "quant-neg-pal4-lut-rsqrt-eps" "CoreIR graph is outside the formally verified fp16 DAG subset" gPal4Rsqrt
     -- 6e. Quantized conv on 3D input shape [2, 4, 4]
     let g3D := mkQuantConvGraph .h16 (mkTy3D 2 4 4) (mkTy3D 2 4 4) 1 1 #[0, 0, 0, 0] qGood none .none
     checkNeg "quant-neg-3d-input" "conv requires 4D [1,C,H,W] or 2D [1,C] input" g3D

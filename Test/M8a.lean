@@ -488,12 +488,31 @@ public def runM8aTests (parallel : Bool := true) : IO (Array TestResult) := do
     tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig &&& (~~~((1 : UInt32) <<< 20)))
   ) "neOp base20 (bit 20) must be 1")
 
-  -- Tamper 5a1: fused LUT (0x4904 bit 17) on quantized weights rejected
-  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 fused LUT bit 17 set on quantized int8 rejected" (do
+  -- Tamper 5a1: setting fused LUT bit 17 on an un-LUT'd quantized int8 chunk fails chunk size check
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 fused LUT bit 17 set without 128B LUT in quantized int8 rejected" (do
     let fOp ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeOp
     let orig ← readU32LE baseI8H17.hwx fOp
     tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig ||| ((1 : UInt32) <<< 17))
-  ) "fused LUT activation (0x4904 bit 17) is not supported for quantized weights")
+  ) "quantized size 128B != expected 256B")
+
+  -- Tamper 5a2: neOp relu=1 && lut=1 simultaneously set on quantized int8 rejected
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 relu=1 && lut=1 on quantized int8 rejected" (do
+    let fOp ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeOp
+    let orig ← readU32LE baseI8H17.hwx fOp
+    tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig ||| ((1 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 17))
+  ) "neOp cannot enable both relu (bit 16) and lut (bit 17)")
+
+  -- Tamper 5a3: pal4 with lut=1 and Inf neScale rejected
+  tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: pal4 fused LUT with Inf neScale rejected" (do
+    let fOp ← findM5aTaskRegOffset basePal4H17.hwx basePal4H17.info 0 regNeOp
+    let orig ← readU32LE basePal4H17.hwx fOp
+    let hwx1 ← putU32LE basePal4H17.hwx fOp (orig ||| ((1 : UInt32) <<< 17))
+    let fSc ← findM5aTaskRegOffset hwx1 basePal4H17.info 0 regNeScale
+    let hwx2 ← putU32LE hwx1 fSc 0x00007c00
+    let badInfo ← validateHwx hwx2
+    let _ ← verifyHwxTasks hwx2 badInfo (requireKnownTask := true)
+    pure ()
+  ) "must be finite fp16 for palette weights with fused LUT")
 
   -- Tamper 5a: 0x4904 0x3c00 (unscaled) left set on scaled int8
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 0x3c00 bits set on scaled int8 rejected" (do

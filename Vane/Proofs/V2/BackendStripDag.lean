@@ -1092,8 +1092,8 @@ private theorem validateStripNodeTask_sound
     unfold Machine.stepTask
     simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     exact hStep
-  | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
-    rcases hNdV with ⟨hc0, hh0, hw0, _, _, _, _, _, _, _, _, _, hBiasOk⟩
+  | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
+    rcases hNdV with ⟨hc0, hh0, hw0, _, _, _, _, _, _, _, _, _, hBiasOk, hActV, _⟩
     obtain ⟨_, hSpat, hBody1⟩ := ex_bind_sd hBody
     have hSpat := guardOk_sd hSpat; simp only [Bool.and_eq_true, beq_iff_eq] at hSpat
     rcases hSpat with ⟨⟨⟨hInH, hInW⟩, hOutH⟩, hOutW⟩
@@ -1118,19 +1118,19 @@ private theorem validateStripNodeTask_sound
     obtain ⟨t, htLookup, hSrcM⟩ := resolveStripInput_sound hInv hInH hInHiDim hResIn
     have hConv' : validateDagNeConvQuant hwx info out0 totalTasks taskId task.writes
         { inDims with h := inHi - inLo } { outDims with h := outHi - outLo }
-        kh kw (if kh == 3 then stripPadTop outLo else 0) pl qWeights bias? relu srcReg =
+        kh kw (if kh == 3 then stripPadTop outLo else 0) pl qWeights bias? act srcReg =
         .ok (dst, stages) := by
       simpa [hIs3x3Eq] using hConv
     have hOutStripPos : 0 < ({ outDims with h := outHi - outLo } : TensorDims).c ∧
         0 < ({ outDims with h := outHi - outLo } : TensorDims).h ∧
         0 < ({ outDims with h := outHi - outLo } : TensorDims).w := ⟨hc0, by dsimp only; omega, hw0⟩
     obtain ⟨outT, hEvalQ⟩ := evalNeConvQuantTensor_isSome (inDims := inDims) (outDims := outDims)
-      (kh := kh) (kw := kw) (pt := pt) (pl := pl) (relu := relu) hBiasOk t
-    have hEval : evalDagNode vEnv (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu) =
+      (kh := kh) (kw := kw) (pt := pt) (pl := pl) (act := act) hBiasOk t
+    have hEval : evalDagNode vEnv (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act) =
         some ((outId, ⟨outDims, outT⟩) :: vEnv) := by
       simp only [evalDagNode, htLookup, hEvalQ, ↓reduceDIte]
     have hStripEval : evalNeConvQuantTensor { inDims with h := inHi - inLo } { outDims with h := outHi - outLo }
-        kh kw (if kh == 3 then stripPadTop outLo else 0) pl qWeights bias? relu
+        kh kw (if kh == 3 then stripPadTop outLo else 0) pl qWeights bias? act
         (sliceTensor inDims t inLo inHi hInHiDim) =
         some (sliceTensor outDims outT outLo outHi hOutHiDim) := by
       unfold evalNeConvQuantTensor at hEvalQ ⊢
@@ -1144,9 +1144,7 @@ private theorem validateStripNodeTask_sound
           (weightAt := fun o ci tp => pal.getD (codes.getD ((o * inDims.c + ci) * (kh * kw) + tp) 0).toNat 0x0000)
           (biasAt := fun o => match (generalizing := false) bias? with | none => 0x0000 | some b => b.getD o 0x0000)
           t hInH ⟨hOutLoHi, hOutHiLe⟩ hInHiDim hKernel hHalo oc.val oy.val ox.val oy.isLt
-        cases relu with
-        | false => exact hPix
-        | true => exact congrArg neRelu hPix
+        exact congrArg act.eval hPix
       | int wKind codes storedScales scalePexp zeroPoints? fbs? =>
         simp only [hQW] at hEvalQ ⊢
         cases hbi : bias? with
@@ -1155,8 +1153,9 @@ private theorem validateStripNodeTask_sound
           rw [← hEvalQ]
           funext oc oy ox
           dsimp only [sliceTensor]
-          exact strip_neConvQuantInt_eval_eq t hInH ⟨hOutLoHi, hOutHiLe⟩ hInHiDim hKernel hHalo
-            oc.val oy.val ox.val oy.isLt
+          exact congrArg act.eval
+            (strip_neConvQuantInt_eval_eq t hInH ⟨hOutLoHi, hOutHiLe⟩ hInHiDim hKernel hHalo
+              oc.val oy.val ox.val oy.isLt)
         | some b =>
           simp only [hbi] at hEvalQ ⊢
           cases hf : Vane.Quant.foldQuantBiasesExact storedScales scalePexp b fbs? with
@@ -1166,15 +1165,16 @@ private theorem validateStripNodeTask_sound
             rw [← hEvalQ]
             funext oc oy ox
             dsimp only [sliceTensor]
-            exact strip_neConvQuantInt_eval_eq t hInH ⟨hOutLoHi, hOutHiLe⟩ hInHiDim hKernel hHalo
-              oc.val oy.val ox.val oy.isLt
+            exact congrArg act.eval
+              (strip_neConvQuantInt_eval_eq t hInH ⟨hOutLoHi, hOutHiLe⟩ hInHiDim hKernel hHalo
+                oc.val oy.val ox.val oy.isLt)
     obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
       validateDagNeConvQuant_sound (inDims := { inDims with h := inHi - inLo })
         (outDims := { outDims with h := outHi - outLo })
-        hOutStripPos hStripEval hInv.1 hSrcM hConv'
+        hOutStripPos hActV hStripEval hInv.1 hSrcM hConv'
     have hNormOut : TensorNormed { outDims with h := outHi - outLo }
         (sliceTensor outDims outT outLo outHi hOutHiDim) :=
-      neNorm_evalNeConvQuantTensor hStripEval
+      neNorm_evalNeConvQuantTensor hActV hStripEval
     refine ⟨outT, st', hOutLoHi, hOutHiLe, hOutH, hEval, ?_, hDstV, hOuts', hDstM, hNormOut, hOutPres, hFrame⟩
     unfold Machine.stepTask
     simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]

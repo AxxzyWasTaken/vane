@@ -152,7 +152,7 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
   let n := mp.tasks.size
   let mut kernBuf := ByteArray.empty
   let mut convKernCache : Array (ConvKernCacheKey × ByteArray × Option ByteArray × Option ByteArray × Nat × PackedKernel) := #[]
-  let mut quantKernCache : Array (ConvKernCacheKey × QuantWeightSpec × Option ByteArray × Nat × PackedQuantKernel) := #[]
+  let mut quantKernCache : Array (ConvKernCacheKey × QuantWeightSpec × Option ByteArray × Option ByteArray × Nat × PackedQuantKernel) := #[]
   let mut lutKernCache : Array (Nat × ByteArray × Nat) := #[]
   let mut out : Array PreparedEmitTask := Array.mkEmpty n
 
@@ -197,18 +197,20 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
       }
       match weight with
       | .quant q =>
+        let lutBytes? := lp?.map (·.bytes)
         let cached? :=
           if wgId == 0 then none
-          else quantKernCache.find? fun (k, cq, cb, _, _) => k == cKey && cq == q && cb == bias
+          else quantKernCache.find? fun (k, cq, cb, cl, _, _) =>
+            k == cKey && cq == q && cb == bias && cl == lutBytes?
         let (kOff, packed) ← match cached? with
-          | some (_, _, _, off, p) => pure (off, p)
+          | some (_, _, _, _, off, p) => pure (off, p)
           | none =>
             kernBuf := padToAlign kernBuf dmaLineBytes
             let newOff := kernBuf.size
-            let p ← packQuantKernel mp.target cp.shape cp.tiling q bias
+            let p ← packQuantKernel mp.target cp.shape cp.tiling q bias lp?
             kernBuf := kernBuf ++ p.bytes
             if wgId != 0 then
-              quantKernCache := quantKernCache.push (cKey, q, bias, newOff, p)
+              quantKernCache := quantKernCache.push (cKey, q, bias, lutBytes?, newOff, p)
             pure (newOff, p)
         kernBaseOff := kOff
         packedQuantKern? := some packed
@@ -1031,12 +1033,15 @@ def encodeNeConvQuantCfgWord (target : Target) (wKind : UInt32) (wWidth : Nat) (
   ]
 
 /-- Encode `neOp` (`0x4904`) for quantized `AneOp.neConv`. -/
-def encodeNeConvQuantOpWord (biasInKernel isPalette perLaneScale isRelu : Bool) : Except String UInt32 :=
+def encodeNeConvQuantOpWord (biasInKernel isPalette perLaneScale isRelu : Bool)
+    (isLut : Bool := false) : Except String UInt32 :=
   encodeWord neOpQuantLayout #[
     ("biasInKernel", if biasInKernel then 1 else 0),
     ("unscaled", if isPalette then neOpUnscaledBits else 0),
     ("perLaneScale", if perLaneScale then 1 else 0),
-    ("relu", if isRelu then 1 else 0), ("lut", 0), ("base20", 1)
+    ("relu", if isRelu && !isLut then 1 else 0),
+    ("lut", if isLut then 1 else 0),
+    ("base20", 1)
   ]
 
 /-- Encode `neCommon` (`0x003c`) for `AneOp.neConv`. -/
@@ -1147,9 +1152,12 @@ private def emitNeConvTask
     match pt.packedQuantKernel? with
     | some pq =>
       let wide3x3 := false
+      let hasLut := pq.lutPayload.isSome
+      if hasLut && act.isRelu then
+        throw s!"emitNeConvTask: cannot enable both relu and fused LUT on '{pt.task.name}'"
       let b27 := neCommonQuantBit27 wide3x3 pq.hasZeroPoint pq.format.wKind
       let wCfg ← encodeNeConvQuantCfgWord target pq.format.wKind pq.format.wWidth pq.hasZeroPoint
-      let wOp ← encodeNeConvQuantOpWord pq.biasInKernel pq.format.isPalette pq.perLaneScale act.isRelu
+      let wOp ← encodeNeConvQuantOpWord pq.biasInKernel pq.format.isPalette pq.perLaneScale act.isRelu hasLut
       let wSc ← encodeWord neScaleExtLayout #[
         ("val", pq.tensorScaleFp16.toUInt32), ("pexp", ← natToU32Checked pq.scalePexp "scalePexp")
       ]

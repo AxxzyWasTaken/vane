@@ -393,7 +393,7 @@ def checkNeConvQuantKernel (cout cin taps : Nat) (qWeights : QuantConvWeights)
 def validateDagNeConvQuant (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
     (totalTasks taskId : Nat) (ws : Array DecodedWrite)
     (inDims outDims : TensorDims) (kh kw pt pl : Nat)
-    (qWeights : QuantConvWeights) (bias? : Option (Array UInt16)) (relu : Bool)
+    (qWeights : QuantConvWeights) (bias? : Option (Array UInt16)) (act : ConvActDesc)
     (expSrc : Machine.MemRegion) :
     Except String (Machine.MemRegion × List Machine.L2Range) := do
   requireNone (ws.find? (fun w => !Machine.neConvRegs.contains w.byteAddr)) fun w =>
@@ -420,8 +420,9 @@ def validateDagNeConvQuant (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedS
   checkDagNeConvDw ws taskId cin cout kh kw 1 1 ocg false
   let kern ← Machine.decodeNeConvKernel hwx info ws taskId (taskId + 1 == totalTasks)
     cin cout kh kw 1 1 false f ocg fat wu
-  guardOk (kern.relu == relu && kern.lut?.isNone)
-    s!"DAG validator (task {taskId}): NE quant conv post-op mismatch"
+  guardOk (act.quantSupported qWeights.isPalette)
+    s!"DAG validator (task {taskId}): NE quant conv fused LUT unsupported for weight format"
+  checkDagNeConvAct taskId kern act
   checkNeConvQuantKernel cout cin (kh * kw) qWeights bias? kern taskId
   let src ← Machine.decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
     regSrc1Base regSrc1ChanStride regSrc1RowStride
@@ -1148,7 +1149,7 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
       s!"DAG validator (task {taskId}): expected NE conv task"
     validateDagNeConv hwx info out0 totalTasks taskId ws inDims outDims kh kw sy sx pt pl isDw
       weights bias? act srcReg
-  | .neConvQuant inId _ inDims outDims kh kw pt pl qWeights bias? relu =>
+  | .neConvQuant inId _ inDims outDims kh kw pt pl qWeights bias? act =>
     let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
       s!"DAG validator (task {taskId}): input value {inId} is not live"
     guardOk (decide (srcD = inDims))
@@ -1156,7 +1157,7 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
     guardOk (classifyTask task == .neConv)
       s!"DAG validator (task {taskId}): expected NE conv task for neConvQuant"
     validateDagNeConvQuant hwx info out0 totalTasks taskId ws inDims outDims kh kw pt pl
-      qWeights bias? relu srcReg
+      qWeights bias? act srcReg
   | .pePool inId _ inDims outDims kh kw sy sx pt pl kind =>
     let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
       s!"DAG validator (task {taskId}): PE pool input value {inId} is not live"
@@ -1601,7 +1602,7 @@ def sliceQuantConvWeights (qWeights : QuantConvWeights) (c0 dc cin taps : Nat)
 def collectSokQuantConvSlices (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
     (totalTasks : Nat) (inDims outDims : TensorDims)
     (kh kw pt pl : Nat) (qWeights : QuantConvWeights) (bias? : Option (Array UInt16))
-    (forcedBShift? : Option Nat) (relu : Bool)
+    (forcedBShift? : Option Nat) (act : ConvActDesc)
     (srcReg : Machine.MemRegion) (baseLoc : LiveLocMap)
     (cOff taskId : Nat) (tasks : List DecodedTask)
     (acc : List (Machine.MemRegion × TensorDims × Nat)) (sliceLoc : LiveLocMap)
@@ -1628,7 +1629,7 @@ def collectSokQuantConvSlices (hwx : ByteArray) (info : HwxInfo) (out0 : Validat
       let qSlice := sliceQuantConvWeights qWeights cOff dc inDims.c taps forcedBShift?
       let bSlice? := bias?.map fun b => b.extract cOff (cOff + dc)
       let (dst, stages) ← validateDagNeConvQuant hwx info out0 totalTasks taskId task.writes
-        inDims sliceOutDims kh kw pt pl qSlice bSlice? relu srcReg
+        inDims sliceOutDims kh kw pt pl qSlice bSlice? act srcReg
       if forbidOutputSurf then
         guardOk (match dst.target with | .outputSurf _ _ => false | _ => true)
           s!"DAG validator (task {taskId}): SOK quant conv slice output surface destination forbidden in this context"
@@ -1637,7 +1638,7 @@ def collectSokQuantConvSlices (hwx : ByteArray) (info : HwxInfo) (out0 : Validat
       checkStageDisjointAll stages taskId allLive
       let nextSliceLoc := (0, dst, sliceOutDims, true) :: sliceLoc
       collectSokQuantConvSlices hwx info out0 totalTasks inDims outDims kh kw pt pl
-        qWeights bias? forcedBShift? relu srcReg baseLoc
+        qWeights bias? forcedBShift? act srcReg baseLoc
         (cOff + dc) (taskId + 1) rest ((dst, sliceOutDims, cOff) :: acc) nextSliceLoc
         (forbidOutputSurf := forbidOutputSurf)
 termination_by tasks.length
@@ -1967,7 +1968,7 @@ def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out
             validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
               (nodeIdx + 1) afterJoinId restNds afterJoinTasks ((outId, parentReg, outDims, true) :: pruned)
               (forbidOutputSurf := forbidOutputSurf)
-    | .neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
+    | .neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
       match tasks with
       | [] => .error s!"DAG validator (task {taskId}): ran out of decoded tasks at node {nodeIdx}"
       | task0 :: rest0 => do
@@ -1992,7 +1993,7 @@ def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out
             | _, _ => pure none
           let (slices, afterConvId, afterConvTasks) ←
             collectSokQuantConvSlices hwx info out0 totalTasks inDims outDims kh kw pt pl
-              qWeights bias? forcedBShift? relu srcReg loc 0 taskId tasks [] []
+              qWeights bias? forcedBShift? act srcReg loc 0 taskId tasks [] []
               (forbidOutputSurf := forbidOutputSurf)
           let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
           let pat1ARes : Except String α := do

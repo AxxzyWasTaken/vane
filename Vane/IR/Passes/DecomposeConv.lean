@@ -488,12 +488,16 @@ def decomposeConvPass (g : SSAGraph CoreOp) : Except String (SSAGraph CoreOp) :=
           let nativePerGroup := isNativeConvOp #[1, cinG, h, w] kh kw sh sw pads 1 coutG
           let quantPerGroup? : Option (QuantFormat × QuantWeightSpec) :=
             if nativePerGroup && sh == 1 && sw == 1 &&
-               ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) &&
-               (act == .none || act == .relu) then
+               ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) then
               match lookupDeqCoreMap st.deqMap wId with
               | some (fmt, qId) =>
                 match lookupConstCoreMap st.constMap qId with
-                | some (_, .quant qSpec) => some (fmt, qSpec)
+                | some (_, .quant qSpec) =>
+                  let actOk := act == .none || act == .relu ||
+                    match act with
+                    | .lut ls => quantFormatSupportsLut qSpec.format ls
+                    | _ => false
+                  if actOk then some (fmt, qSpec) else none
                 | _ => none
               | none => none
             else none

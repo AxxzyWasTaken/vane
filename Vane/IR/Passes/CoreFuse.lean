@@ -8,6 +8,7 @@ public section
 namespace Vane.IR
 
 open Vane.Float16
+open Vane.Quant
 open Vane.Conv
 open Vane.Lut
 
@@ -177,13 +178,37 @@ def isConvQuantWeightCore (g : SSAGraph CoreOp) (convNd : IRNode CoreOp) : Bool 
   | some wId => isQuantWeightCarrierCore (g.nodes.size + 1) g wId
   | none => false
 
-/-- Check whether a `ConvActivation` is `.relu`. -/
-def isReluConvAct : ConvActivation → Bool
-  | .relu => true
-  | _ => false
+/-- Check whether `v` is directly produced by a palette `const (.quant q)` or `dequantize (.pal _)`. -/
+def isDirectPalWeightCore (g : SSAGraph CoreOp) (v : ValueId) : Bool :=
+  match findProducerNode? g.nodes.toList v with
+  | some nd =>
+    match nd.op with
+    | .const (.quant q) => q.format.isPalette
+    | .dequantize fmt => fmt.isPalette
+    | _ => false
+  | none => false
+
+/-- Check whether `convAct` is legal to fuse onto `convNd`:
+    - FP16 weights (`!isConvQuantWeightCore`): any `ConvActivation` (`.relu` or any `.lut lspec`).
+    - Direct palette weights (`isDirectPalWeightCore`): `.relu` or any unshifted LUT
+      (`quantFormatSupportsLut (.pal 4) lspec`).
+    - Scaled-integer or view-carried quantized weights: `.relu` or any unscaled & unshifted LUT
+      (`quantFormatSupportsLut .int8 lspec`). -/
+def isConvActQuantLegalCore (g : SSAGraph CoreOp) (convNd : IRNode CoreOp)
+    (convAct : ConvActivation) : Bool :=
+  if !isConvQuantWeightCore g convNd then
+    true
+  else match convAct with
+  | .none | .relu => true
+  | .lut lspec =>
+    let isPal := match convNd.inputs[1]? with
+      | some wId => isDirectPalWeightCore g wId
+      | none => false
+    if isPal then quantFormatSupportsLut (.pal 4) lspec
+    else quantFormatSupportsLut .int8 lspec
 
 /-- Declarative rule: fuse single-consumer `Conv(..., act = .none) -> lut (.relu | .lut lspec)`
-    (with matching output type and M8A quantized-weight legality guard) in-place at the
+    (with matching output type and M8A quantized/palettized LUT legality guard) in-place at the
     activation node, leaving the original unfused `Conv` dead for `dce`. -/
 def ruleFuseConvAct : RewriteRule CoreOp where
   name := "core.fuse_conv_act"
@@ -198,7 +223,7 @@ def ruleFuseConvAct : RewriteRule CoreOp where
             | some convNd =>
               match convNd.op, convNd.outputs.toList with
               | .conv kh kw sh sw pads groups hasBias .none, [(_, convOutTy)] =>
-                if convOutTy == actOutTy && (!isConvQuantWeightCore g convNd || isReluConvAct convAct) then
+                if convOutTy == actOutTy && isConvActQuantLegalCore g convNd convAct then
                   some (rewriteNodeInPlace g idx
                     (.conv kh kw sh sw pads groups hasBias convAct)
                     convNd.inputs (some convNd.name))
@@ -209,8 +234,8 @@ def ruleFuseConvAct : RewriteRule CoreOp where
         | none => none
       | _, _, _ => none) 0 g.nodes.toList
 
-/-- 3. Fuse single-consumer `Conv + ReLU/LUT` epilogue (respecting M8A rule: do NOT fuse `.lut`
-       onto a `dequantize`-weighted conv, only `.relu`). -/
+/-- 3. Fuse single-consumer `Conv + ReLU/LUT` epilogue (respecting M8A quantized/palettized LUT
+       legality: palette supports any unshifted LUT, scaled integer supports any unscaled unshifted LUT). -/
 def fuseConvActCore (g : SSAGraph CoreOp) : SSAGraph CoreOp × Nat :=
   let (g', fused) := applyRewritesCounted (g.nodes.size + 1) [ruleFuseConvAct] g
   (dce g', fused)

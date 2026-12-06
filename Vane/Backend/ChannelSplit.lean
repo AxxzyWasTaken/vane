@@ -85,8 +85,8 @@ private def chooseConvDenseOutputSlices
 
 /-- Check whether a single-task quantized `3x3` dense stride-1 conv fits within 64 KiB kernel chunks. -/
 private def conv3x3SingleTaskFitsQuant (target : Target) (sh : ConvSpec)
-    (q : QuantWeightSpec) (hasBias : Bool) : Bool := Id.run do
-  let qp := quantChunkParamsFor q sh.cout hasBias
+    (q : QuantWeightSpec) (hasBias : Bool) (hasLut : Bool := false) : Bool := Id.run do
+  let qp := quantChunkParamsFor q sh.cout hasBias hasLut
   let maxF := min 4 (ceilLog2 sh.cout)
   for logNE in #[4, 3, 2, 1, 0] do
     for fat in #[0, 1] do
@@ -105,10 +105,10 @@ private def conv3x3SingleTaskFitsQuant (target : Target) (sh : ConvSpec)
 
 /-- Compute SOK channel slices for a quantized `3x3` dense stride-1 conv when single-task chunks exceed 64 KiB. -/
 private def chooseConv3x3OutputSlicesQuant
-    (target : Target) (h w cin cout : Nat) (q : QuantWeightSpec) (hasBias : Bool) :
-    Except String (Array Nat) := do
+    (target : Target) (h w cin cout : Nat) (q : QuantWeightSpec) (hasBias : Bool)
+    (hasLut : Bool := false) : Except String (Array Nat) := do
   let fullSh : ConvSpec := { kernelSize := 3, mode := .dense, h := h, w := w, cin := cin, cout := cout, stride := 1, pad := .same }
-  if conv3x3SingleTaskFitsQuant target fullSh q hasBias then
+  if conv3x3SingleTaskFitsQuant target fullSh q hasBias hasLut then
     return #[cout]
   let mut bestDc : Nat := 0
   let mut lo : Nat := 1
@@ -117,7 +117,7 @@ private def chooseConv3x3OutputSlicesQuant
     if lo > hi then break
     let mid := (lo + hi) / 2
     let shM : ConvSpec := { fullSh with cout := mid }
-    if conv3x3SingleTaskFitsQuant target shM q hasBias then
+    if conv3x3SingleTaskFitsQuant target shM q hasBias hasLut then
       bestDc := mid
       lo := mid + 1
     else
@@ -184,9 +184,10 @@ def channelSplitPass (prog : AneProgram) : Except String AneProgram := do
         match weight with
         | .quant q =>
           if let .lut lspec := act then
-            throw s!"node '{nd.name}' ({opLbl}): fused LUT activation '{lspec.name}' is not supported with quantized weights"
+            if !quantFormatSupportsLut q.format lspec then
+              throw s!"node '{nd.name}' ({opLbl}): fused LUT activation '{lspec.name}' is not supported with {q.format.name} weights"
           validateQuantWeightSpec q cout cin 1
-          let slices ← chooseConv1x1OutputSlicesQuant g.target inSh.h inSh.w cin cout q bias.isSome
+          let slices ← chooseConv1x1OutputSlicesQuant g.target inSh.h inSh.w cin cout q bias.isSome act.isLut
           if slices.size <= 1 then
             newNodes := newNodes.push nd
             newMeta := newMeta.push ndMeta
@@ -340,9 +341,10 @@ def channelSplitPass (prog : AneProgram) : Except String AneProgram := do
         | .quant q =>
           if kh == 3 && kw == 3 && sh == 1 && sw == 1 then
             if let .lut lspec := act then
-              throw s!"node '{nd.name}' ({opLbl}): fused LUT activation '{lspec.name}' is not supported with quantized weights"
+              if !quantFormatSupportsLut q.format lspec then
+                throw s!"node '{nd.name}' ({opLbl}): fused LUT activation '{lspec.name}' is not supported with {q.format.name} weights"
             validateQuantWeightSpec q cout cin 9
-            let slices ← chooseConv3x3OutputSlicesQuant g.target inSh.h inSh.w cin cout q bias.isSome
+            let slices ← chooseConv3x3OutputSlicesQuant g.target inSh.h inSh.w cin cout q bias.isSome act.isLut
             if slices.size <= 1 then
               newNodes := newNodes.push nd
               newMeta := newMeta.push ndMeta

@@ -10,6 +10,7 @@ public import Test.V2StrictVerified.GeneralView
 public import Test.V2StrictVerified.CompositeUnaryAndNoOp
 public import Test.V2StrictVerified.Logical2D3D
 public import Test.V2StrictVerified.QuantWeights
+public import Test.V2StrictVerified.QuantLut
 import Vane.Backend.ValidateStripDag
 import Vane.Backend.ValidateWStripDag
 
@@ -1051,6 +1052,7 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
   tasks := tasks ++ compositeUnaryAndNoOpStrictTasks parallel
   tasks := tasks ++ logical2D3DStrictTasks parallel
   tasks := tasks ++ quantWeightsStrictTasks parallel
+  tasks := tasks ++ quantLutStrictTasks parallel
 
   runTasks parallel tasks
 

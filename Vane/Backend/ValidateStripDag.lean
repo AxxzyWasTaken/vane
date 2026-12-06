@@ -377,7 +377,7 @@ def validateStripNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSu
       s!"strip DAG validator (task {taskId}): expected NE conv task"
     validateDagNeConv hwx info out0 totalTasks taskId ws stripInDims stripOutDims
       kh kw 1 1 stripPt pl isDw weights bias? act srcReg
-  | .neConvQuant inId _ inDims outDims kh kw pt pl qWeights bias? relu =>
+  | .neConvQuant inId _ inDims outDims kh kw pt pl qWeights bias? act =>
     guardOk (inDims.h == hFull && inDims.w == wFull &&
              outDims.h == hFull && outDims.w == wFull)
       s!"strip DAG validator (task {taskId}): neConvQuant dims ineligible for H-strip"
@@ -395,7 +395,7 @@ def validateStripNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSu
     guardOk (classifyTask task == .neConv)
       s!"strip DAG validator (task {taskId}): expected NE conv task for neConvQuant"
     validateDagNeConvQuant hwx info out0 totalTasks taskId ws stripInDims stripOutDims
-      kh kw stripPt pl qWeights bias? relu srcReg
+      kh kw stripPt pl qWeights bias? act srcReg
   | .pePool .. => .error s!"strip DAG validator (task {taskId}): pePool is not eligible for H-strip"
   | .nePool .. => .error s!"strip DAG validator (task {taskId}): nePool is not eligible for H-strip"
   | .cSlice .. => .error s!"strip DAG validator (task {taskId}): cSlice is not eligible for H-strip"

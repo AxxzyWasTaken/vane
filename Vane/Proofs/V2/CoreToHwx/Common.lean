@@ -1070,13 +1070,13 @@ theorem extractDagInputs_to_logical :
           tensorValToTensorLogical outDims tyVal hy ch r col =
             act.eval (evalNeConvPixel inDims.h inDims.w cinW kh kw sy sx pt pl isDw
               readIn weightAt biasAt ch.val r.val col.val)
-  | .neConvQuant cIn cOut inDims outDims kh kw pt pl qWeights bias? relu =>
+  | .neConvQuant cIn cOut inDims outDims kh kw pt pl qWeights bias? act =>
     ∃ (txVal tyVal : TensorVal UInt16)
       (hx : logicalToDims? txVal.shape = some inDims)
       (hy : logicalToDims? tyVal.shape = some outDims),
       cEnvFinal cIn = some txVal ∧
       cEnvFinal cOut = some tyVal ∧
-      evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? relu
+      evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? act
         (tensorValToTensorLogical inDims txVal hx) =
         some (tensorValToTensorLogical outDims tyVal hy)
   | .pePool cIn cOut inDims outDims kh kw sy sx pt pl kind =>
@@ -1782,7 +1782,7 @@ theorem coreNodeSatisfied_of_agree {cEnv1 cEnv2 : Env UInt16} {cn : DagAneNode}
     refine ⟨effBias?, hEff, txVal, tyVal, hx, hy, ?_, ?_, heq⟩
     · rw [hIn cIn (by simp [DagAneNode.inIds])]; exact h1
     · rw [hOut]; exact h2
-  | neConvQuant cIn cOut inDims outDims kh kw pt pl qWeights bias? relu =>
+  | neConvQuant cIn cOut inDims outDims kh kw pt pl qWeights bias? act =>
     rcases hsat with ⟨txVal, tyVal, hx, hy, h1, h2, heq⟩
     simp only [DagAneNode.outId] at hOut
     refine ⟨txVal, tyVal, hx, hy, ?_, ?_, heq⟩

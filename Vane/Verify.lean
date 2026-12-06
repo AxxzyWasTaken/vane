@@ -1507,8 +1507,6 @@ def verifyConvTaskMulti
   let biasInKernel := biasInKernelBit == 1
   let perLaneScale := perLaneScaleBit == 1
   let hasLut := lutBit == 1
-  if !isFp16 && hasLut then
-    throw s!"{prefixMsg}: fused LUT activation (0x4904 bit 17) is not supported for quantized weights"
   if isFp16 || isPal then
     if perLaneScale then
       throw s!"{prefixMsg}: neOp perLaneScale (bit 14) must be 0 for fp16 and palette weights"
@@ -1566,8 +1564,12 @@ def verifyConvTaskMulti
   else if isPal then
     if neScalePexp != 0 then
       throw s!"{prefixMsg}: neScale pexp ({neScalePexp}) must be 0 for palette weights"
-    if neScaleVal != fp16OneBits then
-      throw s!"{prefixMsg}: neScale {toHex neScaleVal.toNat} != expected fp16 1.0 ({toHex fp16OneBits.toNat}) for palette weights"
+    if !hasLut then
+      if neScaleVal != fp16OneBits then
+        throw s!"{prefixMsg}: neScale {toHex neScaleVal.toNat} != expected fp16 1.0 ({toHex fp16OneBits.toNat}) for palette weights"
+    else
+      if (neScaleVal.toUInt16 &&& 0x7c00) == 0x7c00 then
+        throw s!"{prefixMsg}: neScale {toHex neScaleVal.toNat} must be finite fp16 for palette weights with fused LUT"
   else if isInt then
     if neScalePexp.toNat > maxQuantScalePexp then
       throw s!"{prefixMsg}: neScale pexp ({neScalePexp}) exceeds maximum {maxQuantScalePexp}"
@@ -1657,14 +1659,18 @@ def verifyConvTaskMulti
         throw s!"{prefixMsg}: chunk slot {s} range [{kernBaseOff + cOff}, {kernBaseOff + cOff + cSz}) exceeds kernel size {kSec.size}"
 
       if !isFp16 then
+        let lutOverhead := if hasLut then vLutBytes else 0
         let unpaddedBytes := blocks.foldl
           (fun acc (_, n) => acc + quantBlockBytes wWidth.toNat cinW taps perLaneScale biasInKernel hasZeroPoint n)
-          (quantTableBytes wKind wWidth.toNat)
+          (lutOverhead + quantTableBytes wKind wWidth.toNat)
         let expBytes := alignUp unpaddedBytes vDmaLineBytes
         if cSz != expBytes then
           throw s!"{prefixMsg}: chunk slot {s} quantized size {cSz}B != expected {expBytes}B"
         if let some kBytes := kernelBytes? then
-          vVerifyQuantChunkBytes kBytes (kernBaseOff + cOff) cSz unpaddedBytes wKind wWidth.toNat
+          if hasLut then
+            vVerifyLutBytes kBytes (kernBaseOff + cOff) s!"{prefixMsg} chunk slot {s} fused LUT"
+          vVerifyQuantChunkBytes kBytes (kernBaseOff + cOff + lutOverhead) (cSz - lutOverhead)
+            (unpaddedBytes - lutOverhead) wKind wWidth.toNat
             cinW taps perLaneScale biasInKernel hasZeroPoint blocks
             s!"{prefixMsg} chunk slot {s}"
       else

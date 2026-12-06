@@ -369,8 +369,8 @@ private theorem validateDagStep_sound
       unfold Machine.stepTask
       simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
       exact hStep
-  | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
-    rcases hNdV with ⟨hc0, hh0, hw0, hFreshS, _, _, _, _, _, _, _, hQWValid, hBiasOk⟩
+  | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
+    rcases hNdV with ⟨hc0, hh0, hw0, hFreshS, _, _, _, _, _, _, _, hQWValid, hBiasOk, hActV, _⟩
     have hFreshV := lookupDagVal_none_of_shape_none hDom hFreshS
     obtain ⟨⟨srcReg, srcD, srcNorm⟩, hLocIn, hBody1⟩ := except_bind_ok_dag hBody
     have hLocIn := requireSome_ok_dag hLocIn; dsimp only at hBody1
@@ -381,15 +381,15 @@ private theorem validateDagStep_sound
     have hCls := taskKind_eq_of_beq (guardOk_ok_dag hCls)
     have ⟨_, t, htLookup, hSrcM, _⟩ := hInv.2 inId srcReg inDims srcNorm (lookupLoc_mem hLocIn)
     obtain ⟨outT, hEvalQ⟩ := evalNeConvQuantTensor_isSome (inDims := inDims) (outDims := outDims)
-      (kh := kh) (kw := kw) (pt := pt) (pl := pl) (relu := relu) hBiasOk t
+      (kh := kh) (kw := kw) (pt := pt) (pl := pl) (act := act) hBiasOk t
     obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
-      validateDagNeConvQuant_sound ⟨hc0, hh0, hw0⟩ hEvalQ hInv.1 hSrcM hConv
-    have hEval : evalDagNode vEnv (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu) =
+      validateDagNeConvQuant_sound ⟨hc0, hh0, hw0⟩ hActV hEvalQ hInv.1 hSrcM hConv
+    have hEval : evalDagNode vEnv (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act) =
         some ((outId, ⟨outDims, outT⟩) :: vEnv) := by
       simp only [evalDagNode, htLookup, hEvalQ, ↓reduceDIte]
     refine ⟨_, st', hEval, ?_, hDomExt outId outDims _,
       liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM
-        (fun _ => neNorm_evalNeConvQuantTensor hEvalQ) hFrame hDisjAll hStageAll,
+        (fun _ => neNorm_evalNeConvQuantTensor hActV hEvalQ) hFrame hDisjAll hStageAll,
       hOutPres.1, fun hF => hOutPres.2.1 (hNoOutF hF)⟩
     unfold Machine.stepTask
     simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
@@ -2051,13 +2051,14 @@ private theorem collectSokQuantConvSlices_sound
     {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface} {totalTasks : Nat}
     {inDims outDims : TensorDims} {kh kw pt pl : Nat}
     {qWeights : QuantConvWeights} {bias? : Option (Array UInt16)}
-    {forcedBShift? : Option Nat} {relu : Bool}
+    {forcedBShift? : Option Nat} {act : ConvActDesc}
     {srcReg : MemRegion} {vEnv : DagEnv} {baseLoc : LiveLocMap} {forbidOutputSurf : Bool}
     {t : Tensor UInt16 inDims} {fullOutT : Tensor UInt16 outDims}
     (hOutPos : 0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w)
+    (hActV : act.Valid)
     (hQWValid : qWeights.Valid outDims.c inDims.c (kh * kw))
     (hBSz : ∀ b, bias? = some b → b.size = outDims.c)
-    (hEvalQ : evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? relu t = some fullOutT)
+    (hEvalQ : evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? act t = some fullOutT)
     (hForced : match (generalizing := false) qWeights, bias? with
       | .int _ _ storedScales scalePexp _ fbs?, some b =>
         ∃ bShift folded,
@@ -2074,7 +2075,7 @@ private theorem collectSokQuantConvSlices_sound
       SokPartition 0 cOff acc.reverse →
       (∀ r sd c0, (r, sd, c0) ∈ acc → (0, r, sd, true) ∈ sliceLoc) →
       collectSokQuantConvSlices hwx info out0 totalTasks inDims outDims kh kw pt pl
-        qWeights bias? forcedBShift? relu srcReg baseLoc cOff taskId tasks acc sliceLoc forbidOutputSurf =
+        qWeights bias? forcedBShift? act srcReg baseLoc cOff taskId tasks acc sliceLoc forbidOutputSurf =
         .ok (slices, nextTaskId, remTasks) →
       ∃ tsConsumed stFinal,
         tasks = tsConsumed ++ remTasks ∧
@@ -2142,7 +2143,7 @@ private theorem collectSokQuantConvSlices_sound
       let sliceOutT : Tensor UInt16 sliceOutDims := fun ch row col =>
         fullOutT ⟨cOff + ch.val, by have hChLt : ch.val < dc := ch.isLt; omega⟩
           ⟨row.val, row.isLt⟩ ⟨col.val, col.isLt⟩
-      have hSliceEval : evalNeConvQuantTensor inDims sliceOutDims kh kw pt pl qSlice bSlice? relu t =
+      have hSliceEval : evalNeConvQuantTensor inDims sliceOutDims kh kw pt pl qSlice bSlice? act t =
           some sliceOutT := by
         cases hQW : qWeights with
         | pal wWidth pal codes =>
@@ -2219,9 +2220,7 @@ private theorem collectSokQuantConvSlices_sound
             · intro _ _; exact Iff.rfl
             · intro _ _; exact Iff.rfl
             · intro _ _ _ _ _ _; rfl
-          cases relu with
-          | true => simp only [↓reduceIte]; exact congrArg neRelu hPix
-          | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact hPix
+          exact congrArg act.eval hPix
         | int wKind codes storedScales scalePexp zeroPoints? fbs? =>
           rw [hQW] at hEvalQ hQWValid hForced
           rcases hQWValid with ⟨_, hCSz, hScSz, _, _, hZpSz, _⟩
@@ -2302,19 +2301,20 @@ private theorem collectSokQuantConvSlices_sound
             dsimp only
             have hSh :
                 evalNeConvQuantIntPixel inDims.h inDims.w inDims.c kh kw pt pl wKind zeroPoints?.isSome false
-                  scalePexp 0 relu
+                  scalePexp 0 false
                   (fun c y x => if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
                   (fun oc ci tp => codes.getD (((cOff + oc) * inDims.c + ci) * (kh * kw) + tp) 0)
                   (fun oc => match (generalizing := false) zeroPoints? with | none => 0 | some zps => zps.getD (cOff + oc) 0)
                   (fun oc => if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD (cOff + oc) 0x3c00)
                   (fun _ => 0x0000) ch.val row.val col.val =
                 evalNeConvQuantIntPixel inDims.h inDims.w inDims.c kh kw pt pl wKind zeroPoints?.isSome false
-                  scalePexp 0 relu
+                  scalePexp 0 false
                   (fun c y x => if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
                   (fun oc ci tp => codes.getD ((oc * inDims.c + ci) * (kh * kw) + tp) 0)
                   (fun oc => match (generalizing := false) zeroPoints? with | none => 0 | some zps => zps.getD oc 0)
                   (fun oc => if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD oc 0x3c00)
                   (fun _ => 0x0000) (cOff + ch.val) row.val col.val := rfl
+            apply congrArg act.eval
             refine Eq.trans ?_ hSh
             apply evalNeConvQuantIntPixel_congr
             · intro hc; cases hc
@@ -2344,19 +2344,20 @@ private theorem collectSokQuantConvSlices_sound
             dsimp only
             have hSh :
                 evalNeConvQuantIntPixel inDims.h inDims.w inDims.c kh kw pt pl wKind zeroPoints?.isSome true
-                  scalePexp bShift relu
+                  scalePexp bShift false
                   (fun c y x => if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
                   (fun oc ci tp => codes.getD (((cOff + oc) * inDims.c + ci) * (kh * kw) + tp) 0)
                   (fun oc => match (generalizing := false) zeroPoints? with | none => 0 | some zps => zps.getD (cOff + oc) 0)
                   (fun oc => if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD (cOff + oc) 0x3c00)
                   (fun oc => folded.getD (cOff + oc) 0x0000) ch.val row.val col.val =
                 evalNeConvQuantIntPixel inDims.h inDims.w inDims.c kh kw pt pl wKind zeroPoints?.isSome true
-                  scalePexp bShift relu
+                  scalePexp bShift false
                   (fun c y x => if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
                   (fun oc ci tp => codes.getD ((oc * inDims.c + ci) * (kh * kw) + tp) 0)
                   (fun oc => match (generalizing := false) zeroPoints? with | none => 0 | some zps => zps.getD oc 0)
                   (fun oc => if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD oc 0x3c00)
                   (fun oc => folded.getD oc 0x0000) (cOff + ch.val) row.val col.val := rfl
+            apply congrArg act.eval
             refine Eq.trans ?_ hSh
             apply evalNeConvQuantIntPixel_congr
             · intro _
@@ -2373,7 +2374,7 @@ private theorem collectSokQuantConvSlices_sound
               · exact hZpAt ch
       obtain ⟨hDstV, st1, hStepNeConv, hOuts1, hDstM1, hOutPres1, hFrame1⟩ :=
         validateDagNeConvQuant_sound (outDims := sliceOutDims)
-          ⟨hDcPos, hOutPos.2.1, hOutPos.2.2⟩ hSliceEval hInv.1 hSrcM' hConv
+          ⟨hDcPos, hOutPos.2.1, hOutPos.2.2⟩ hActV hSliceEval hInv.1 hSrcM' hConv
       have hStep1 : Machine.stepTask hwx info totalTasks taskId task st = .ok st1 := by
         unfold Machine.stepTask
         simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
@@ -3260,7 +3261,7 @@ theorem validateDagStepsWithCont_sound {α : Type}
               simp only [bind, Except.bind]
               rw [← hAfterJoinId]
               exact hRunRest
-    | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
+    | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
       unfold validateDagStepsWithCont at hVal; dsimp only at hVal
       cases tasks with
       | nil => cases hVal
@@ -3281,7 +3282,7 @@ theorem validateDagStepsWithCont_sound {α : Type}
             by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind],
             hInvF, hFin, hInF.trans hIn1, fun hF => (hOutF hF).trans (hOut1 hF)⟩
         · simp only [hDcEq, Bool.false_eq_true, ↓reduceIte] at hVal2
-          rcases hndV with ⟨hc0, hh0, hw0, hFreshS, _, _, _, _, _, _, _, hQWValid, hBiasOk⟩
+          rcases hndV with ⟨hc0, hh0, hw0, hFreshS, _, _, _, _, _, _, _, hQWValid, hBiasOk, hActV, _⟩
           have hBSz : ∀ b, bias? = some b → b.size = outDims.c := by
             intro b hb; subst hb; unfold neConvQuantBiasOk at hBiasOk
             simp only [Bool.and_eq_true, beq_iff_eq] at hBiasOk; exact hBiasOk.1.1
@@ -3301,7 +3302,7 @@ theorem validateDagStepsWithCont_sound {α : Type}
               (do
                 let (slices, afterConvId, afterConvTasks) ←
                   collectSokQuantConvSlices hwx info out0 totalTasks inDims outDims kh kw pt pl
-                    qWeights bias? forcedBShift? relu srcReg loc 0 taskId (task0 :: rest0) [] [] forbidOutputSurf
+                    qWeights bias? forcedBShift? act srcReg loc 0 taskId (task0 :: rest0) [] [] forbidOutputSurf
                 let pruned := loc.filter fun (e : ValueId × MemRegion × TensorDims × Bool) => lastUse e.1 > nodeIdx
                 match (do
                   let parentReg ← checkSokZeroCopy outDims taskId slices
@@ -3326,15 +3327,15 @@ theorem validateDagStepsWithCont_sound {α : Type}
           dsimp only at hVal5
           have ⟨_, t, htLookup, _, _⟩ := hInv.2 inId srcReg inDims srcNorm (lookupLoc_mem hLocIn)
           obtain ⟨fullOutT, hEvalQ⟩ := evalNeConvQuantTensor_isSome (inDims := inDims) (outDims := outDims)
-            (kh := kh) (kw := kw) (pt := pt) (pl := pl) (relu := relu) hBiasOk t
+            (kh := kh) (kw := kw) (pt := pt) (pl := pl) (act := act) hBiasOk t
           have hEval1 : evalDagNode vEnv
-              (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu) =
+              (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act) =
               some ((outId, ⟨outDims, fullOutT⟩) :: vEnv) := by
             simp only [evalDagNode, htLookup, hEvalQ, ↓reduceDIte]
-          have hFullNorm : TensorNormed outDims fullOutT := neNorm_evalNeConvQuantTensor hEvalQ
+          have hFullNorm : TensorNormed outDims fullOutT := neNorm_evalNeConvQuantTensor hActV hEvalQ
           obtain ⟨tsConv, stConv, hTasksConv, hAfterConvId, hRunConv, hInvConv, hSlicesM, hPart,
               hInConv, hOutConv⟩ :=
-            collectSokQuantConvSlices_sound ⟨hc0, hh0, hw0⟩ hQWValid hBSz hEvalQ hForcedProp
+            collectSokQuantConvSlices_sound ⟨hc0, hh0, hw0⟩ hActV hQWValid hBSz hEvalQ hForcedProp
               ⟨inId, srcNorm, lookupLoc_mem hLocIn, htLookup⟩
               (task0 :: rest0) (cOff := 0) (acc := []) hInv (fun _ _ _ hm => by cases hm) rfl
               (fun _ _ _ hm => by cases hm) hCollect

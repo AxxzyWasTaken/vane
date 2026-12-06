@@ -2039,8 +2039,8 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
   let base20U32 ← decodeFieldChecked neOpQuantLayout neOpWord "base20"
   if base20U32 != 1 then
     .error "NE conv quant: neOp base20 must be 1"
-  if lutU32 != 0 then
-    .error "NE conv quant: fused LUT is not supported"
+  if reluU32 == 1 && lutU32 == 1 then
+    .error "NE conv quant: cannot enable both relu and fused LUT"
   let isPal := wKind == wKindPal
   if unscaledU32 != (if isPal then neOpUnscaledBits else 0) then
     .error s!"NE conv quant: neOp unscaled field {toHex unscaledU32.toNat} mismatch"
@@ -2052,14 +2052,21 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
   let perLaneScale := perLaneScaleU32 == 1
   let hasZP := hasZPU32 == 1
   let isRelu := reluU32 == 1
+  let hasLut := lutU32 == 1
   let neScaleWord ← reg ws regNeScale "neScale"
   let scaleVal ← decodeFieldChecked neScaleExtLayout neScaleWord "val"
   let scalePexp := (← decodeFieldChecked neScaleExtLayout neScaleWord "pexp").toNat
   if scalePexp > maxQuantScalePexp then
     .error s!"NE conv quant: scalePexp {scalePexp} exceeds {maxQuantScalePexp}"
   if isPal then
-    if scaleVal != fp16OneBits || scalePexp != 0 then
-      .error "NE conv quant: palette format requires neScale=1.0 and pexp=0"
+    if scalePexp != 0 then
+      .error "NE conv quant: palette format requires neScale pexp=0"
+    if !hasLut then
+      if scaleVal != fp16OneBits then
+        .error "NE conv quant: palette format requires neScale=1.0 and pexp=0"
+    else
+      if !neIsFiniteNorm scaleVal.toUInt16 then
+        unsupported s!"NE conv quant: palette fused LUT neScale {toHex scaleVal.toNat} is not finite normalized fp16"
   else if perLaneScale then
     if scaleVal != 0 then
       .error "NE conv quant: per-lane scale requires neScale.val=0"
@@ -2158,6 +2165,7 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
   let mut zpArr : Array UInt8 := Array.replicate cout 0
   let mut zpSeen : Array Bool := Array.replicate cout (!hasZP)
   let mut palette? : Option (Array UInt16) := none
+  let mut lut? : Option LutTable := none
   for g in [:groups] do
     let blocks := convGroupBlocks false cout f ocg g
     if !blocks.isEmpty then
@@ -2177,6 +2185,16 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
           if repSlice != refSlice then
             throw s!"NE conv quant: replicated chunk slot {sj} bytes differ from primary slot {s0}"
       let mut pos := chunkStart
+      if hasLut then
+        if pos + 128 > chunkEnd then
+          throw s!"NE conv quant: fused LUT truncated in group {g}"
+        let tbl ← decodeLutBytes kBytes pos
+        match lut? with
+        | none => lut? := some tbl
+        | some tbl0 =>
+          if tbl != tbl0 then
+            throw s!"NE conv quant: fused LUT in group {g} differs from earlier group"
+        pos := pos + 128
       if pos + tblBytes > chunkEnd then
         throw s!"NE conv quant: table truncated in group {g}"
       let curPal : Array UInt16 ←
@@ -2289,14 +2307,16 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
     .error "NE conv quant: incomplete scale coverage across kernel chunks"
   if !zpSeen.all id then
     .error "NE conv quant: incomplete zero-point coverage across kernel chunks"
+  if hasLut && lut?.isNone then
+    .error "NE conv quant: lut enabled but no LUT decoded"
   if isPal then
     let some pal := palette? | .error "NE conv quant: palette format decoded no palette table"
     pure {
       weights := weightsArr
       bias := biasArr
       relu := isRelu
-      lut? := none
-      neScale := fp16OneBits.toUInt16
+      lut? := lut?
+      neScale := scaleVal.toUInt16
       quant? := some (.pal wWidth pal codesArr)
     }
   else
@@ -2304,8 +2324,8 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
       weights := #[]
       bias := biasArr
       relu := isRelu
-      lut? := none
-      neScale := scaleVal.toUInt16
+      lut? := lut?
+      neScale := fp16OneBits.toUInt16
       quant? := some (.int wKind hasZP biasInKernel codesArr scalesArr scalePexp zpArr biasShift)
     }
 
@@ -2690,15 +2710,16 @@ def stepNeConv (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
     | some (.pal _ _ _) =>
       let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
       st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
-        some (neConvPostOp kern.relu none fp16OneBits.toUInt16
+        some (neConvPostOp kern.relu kern.lut? kern.neScale
           (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
     | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
       let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cinW + ci) * taps + tp) 0
       let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
       let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
       st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
-        some (evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
-          scalePexp biasShift kern.relu readIn codeAt zpAt scaleAt biasAt oc oy ox)
+        some (neConvPostOp kern.relu kern.lut? fp16OneBits.toUInt16
+          (evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
+            scalePexp biasShift false readIn codeAt zpAt scaleAt biasAt oc oy ox))
   pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }
 
 /-! ### Bit-Exact fp16 PE Window Pooling (`.pePool`) & Weightless NE Window Pooling (`.nePool`) -/

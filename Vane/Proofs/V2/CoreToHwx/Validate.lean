@@ -282,15 +282,15 @@ private theorem quantConvWeights_eq_of_beq {a b : QuantConvWeights} (h : (a == b
 
 private theorem matchesCoreNeConvQuant_spec {rel : List (ValueId × ValueId)} {aIn : ValueId}
     {aInDims aOutDims : TensorDims} {aKh aKw aPt aPl : Nat}
-    {aQW : QuantConvWeights} {aBias? : Option (Array UInt16)} {aRelu : Bool}
+    {aQW : QuantConvWeights} {aBias? : Option (Array UInt16)} {aAct : ConvActDesc}
     {cn : DagAneNode}
-    (h : matchesCoreNeConvQuant rel aIn aInDims aOutDims aKh aKw aPt aPl aQW aBias? aRelu cn = true) :
+    (h : matchesCoreNeConvQuant rel aIn aInDims aOutDims aKh aKw aPt aPl aQW aBias? aAct cn = true) :
     ∃ cIn, isRelated rel aIn cIn = true ∧
-      cn = .neConvQuant cIn cn.outId aInDims aOutDims aKh aKw aPt aPl aQW aBias? aRelu := by
+      cn = .neConvQuant cIn cn.outId aInDims aOutDims aKh aKw aPt aPl aQW aBias? aAct := by
   cases cn with
-  | neConvQuant cIn' cOut cInDims cOutDims cKh cKw cPt cPl cQW cBias? cRelu =>
+  | neConvQuant cIn' cOut cInDims cOutDims cKh cKw cPt cPl cQW cBias? cAct =>
     simp only [matchesCoreNeConvQuant, Bool.and_eq_true] at h
-    rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hInRel, hid⟩, hod⟩, hkh⟩, hkw⟩, hpt⟩, hpl⟩, hqw⟩, hb⟩, hrelu⟩
+    rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hInRel, hid⟩, hod⟩, hkh⟩, hkw⟩, hpt⟩, hpl⟩, hqw⟩, hb⟩, hact⟩
     have h1 := tensorDims_eq_of_beq hid
     have h2 := tensorDims_eq_of_beq hod
     have h3 := beq_iff_eq.mp hkh
@@ -299,7 +299,7 @@ private theorem matchesCoreNeConvQuant_spec {rel : List (ValueId × ValueId)} {a
     have h6 := beq_iff_eq.mp hpl
     have h7 := quantConvWeights_eq_of_beq hqw
     have h8 := beq_iff_eq.mp hb
-    have h9 := beq_iff_eq.mp hrelu
+    have h9 := convActDesc_eq_of_beq hact
     subst h1 h2 h3 h4 h5 h6 h7 h8 h9
     exact ⟨cIn', hInRel, rfl⟩
   | _ => simp [matchesCoreNeConvQuant] at h
@@ -922,7 +922,7 @@ theorem validateDagNodes_sound :
                       subst hAOutEq; simp at heq
                     · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
                 · cases hEv1
-        | neConvQuant aIn aOut aInDims aOutDims aKh aKw aPt aPl aQW aBias? aRelu =>
+        | neConvQuant aIn aOut aInDims aOutDims aKh aKw aPt aPl aQW aBias? aAct =>
           unfold findMatchingCoreNodes at hFind
           dsimp only at hFind
           split at hFind
@@ -937,7 +937,7 @@ theorem validateDagNodes_sound :
               split at hEv1
               · rename_i hdEq
                 subst hdEq
-                cases hEvalA : evalNeConvQuantTensor dIn aOutDims aKh aKw aPt aPl aQW aBias? aRelu tIn with
+                cases hEvalA : evalNeConvQuantTensor dIn aOutDims aKh aKw aPt aPl aQW aBias? aAct tIn with
                 | none => simp [hEvalA] at hEv1
                 | some outTA =>
                   simp only [hEvalA, Option.some.injEq] at hEv1

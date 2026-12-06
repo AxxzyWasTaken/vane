@@ -392,8 +392,8 @@ public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
         throw s!"{tgt.name} UINT8 DequantizeLinear expected 1 quantized conv, got qCnt={coU8.lowered.summary.quantizedConvCount} s={repr sU8}"
   ))
 
-  -- 7. Post-Training Quantization (--quantize int8/int4/pal4/pal2) + __KERN_0 compression + M8A LUT unfusion
-  tasks := tasks.push (fun () => checkOk "c1 ptq: --quantize int8/int4/pal4/pal2 compiles verified HWX, unfuses LUT, compresses __KERN_0 on H16 & H17" (do
+  -- 7. Post-Training Quantization (--quantize int8/int4/pal4/pal2) + __KERN_0 compression + Phase B fused LUT
+  tasks := tasks.push (fun () => checkOk "c1 ptq: --quantize int8/int4/pal4/pal2 compiles verified HWX, fuses Gelu LUT, unfuses int8 Exp, compresses __KERN_0 on H16 & H17" (do
     let w1 := mkDetF32 (64 * 64) 0.05
     let b1 := mkDetF32 64 0.01
     let w2 := mkDetF32 (64 * 64 * 9) 0.03
@@ -408,6 +408,13 @@ public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
         pbNode "Conv" "c2" #["h2", "w2", "b2"] #["h3"] #[pbAttrInts "pads" #[1, 1, 1, 1]],
         pbNode "Relu" "r2" #["h3"] #["y"]]
     let modelBytes := pbWrapModel 20 gPtq
+    let gPtqExp := pbGraph "ptq_conv_exp"
+      #[pbVI "x" #[1, 16, 4, 8]]
+      #[pbVI "y" #[1, 16, 4, 8]]
+      #[pbF32Tensor "w" #[16, 16, 1, 1] (mkDetF32 (16 * 16) 0.05)]
+      #[pbNode "Conv" "c1" #["x", "w"] #["h1"],
+        pbNode "Exp" "e1" #["h1"] #["y"]]
+    let expBytes := pbWrapModel 20 gPtqExp
     runChecks parallel (#[Target.h16, Target.h17].map fun tgt => fun () => do
       let coFp16 ← compileOnnxBytes modelBytes { target := tgt }
       let sFp16 ← verifyCompiledOnnx coFp16
@@ -420,9 +427,9 @@ public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
         let thunk : Unit → Except String (String × Nat) := fun () => do
           let coQ ← compileOnnxBytes modelBytes { target := tgt, quantize := some fmt }
           let sQ ← verifyCompiledOnnx coQ
-          -- M8A rule: Gelu LUT must be unfused into a separate neAct task on quantized conv, while Relu stays fused!
-          if coQ.lowered.summary.quantizedConvCount != 2 || sQ.neConv != 2 || sQ.neAct != 1 then
-            throw s!"{tgt.name} PTQ {lbl} expected 2 quantized convs + 1 unfused Gelu LUT, got qCnt={coQ.lowered.summary.quantizedConvCount} s={repr sQ}"
+          -- Phase B: Gelu LUT fuses directly into quantized/palettized conv (0 separate neAct tasks!)
+          if coQ.lowered.summary.quantizedConvCount != 2 || sQ.neConv != 2 || sQ.neAct != 0 then
+            throw s!"{tgt.name} PTQ {lbl} expected 2 fused quantized convs (neAct=0), got qCnt={coQ.lowered.summary.quantizedConvCount} s={repr sQ}"
           pure (lbl, coQ.compiled.kernelBytes)
         if parallel then Task.spawn (prio := .default) thunk else Task.pure (thunk ())
       let mut kernSizes : Array (String × Nat) := #[]
@@ -435,7 +442,18 @@ public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
       let kP4 := kernSizes[2]!.2
       let kP2 := kernSizes[3]!.2
       if !(kP2 < kI4 && kI4 < kI8 && kI8 < kFp16 && kP4 < kI8) then
-        throw s!"{tgt.name} expected __KERN_0 compression pal2({kP2}) < int4({kI4}) < int8({kI8}) < fp16({kFp16}) and pal4({kP4}) < int8({kI8})")
+        throw s!"{tgt.name} expected __KERN_0 compression pal2({kP2}) < int4({kI4}) < int8({kI8}) < fp16({kFp16}) and pal4({kP4}) < int8({kI8})"
+
+      -- Exp (preScaleBits = 1/ln2): unfused for int8 (neAct=1), fused for pal4 (neAct=0)
+      let coExpI8 ← compileOnnxBytes expBytes { target := tgt, quantize := some .int8 }
+      let sExpI8 ← verifyCompiledOnnx coExpI8
+      if coExpI8.lowered.summary.quantizedConvCount != 1 || sExpI8.neConv != 1 || sExpI8.neAct != 1 then
+        throw s!"{tgt.name} PTQ int8 Conv+Exp expected qCnt=1 neConv=1 neAct=1, got qCnt={coExpI8.lowered.summary.quantizedConvCount} s={repr sExpI8}"
+      let coExpP4 ← compileOnnxBytes expBytes { target := tgt, quantize := some (.pal 4) }
+      let sExpP4 ← verifyCompiledOnnx coExpP4
+      if coExpP4.lowered.summary.quantizedConvCount != 1 || sExpP4.neConv != 1 || sExpP4.neAct != 0 then
+        throw s!"{tgt.name} PTQ pal4 Conv+Exp expected qCnt=1 neConv=1 neAct=0, got qCnt={coExpP4.lowered.summary.quantizedConvCount} s={repr sExpP4}"
+    )
   ))
 
   -- 8. IR Dump (dumpHigh / dumpCore) & Polymorphic evalCore on TensorVal Int
@@ -698,7 +716,7 @@ public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
     if coDw.lowered.summary.quantizedConvCount != 0 || sDw.neConv != 1 then
       throw s!"depthwise DequantizeLinear expected FP16 fallback (qCnt=0, neConv=1), got qCnt={coDw.lowered.summary.quantizedConvCount} s={repr sDw}"
 
-    -- Quantized Conv1x1 + Gelu keeps native quantized conv and unfuses Gelu onto separate neAct task
+    -- Quantized Conv1x1 + Gelu fuses directly into 1 quantized NE conv task (neAct=0)
     let gGelu := pbGraph "dq_conv_gelu" #[pbVI "x" #[1, 16, 8, 8]] #[pbVI "y" #[1, 16, 8, 8]]
       #[pbByteTensor "wq" onnxInt8 #[16, 16, 1, 1] w1, pbF32Tensor "sc" #[16] sc16]
       #[pbNode "DequantizeLinear" "dq" #["wq", "sc"] #["w"] #[pbAttrInt "axis" 0],
@@ -706,8 +724,19 @@ public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
         pbNode "Gelu" "g" #["h"] #["y"]]
     let coGelu ← compileOnnxBytes (pbWrapModel 20 gGelu) { target := .h17 }
     let sGelu ← verifyCompiledOnnx coGelu
-    if coGelu.lowered.summary.quantizedConvCount != 1 || sGelu.neConv != 1 || sGelu.neAct != 1 then
-      throw s!"DequantizeLinear Conv+Gelu expected qCnt=1, neConv=1, neAct=1, got qCnt={coGelu.lowered.summary.quantizedConvCount} s={repr sGelu}"
+    if coGelu.lowered.summary.quantizedConvCount != 1 || sGelu.neConv != 1 || sGelu.neAct != 0 then
+      throw s!"DequantizeLinear Conv+Gelu expected qCnt=1, neConv=1, neAct=0, got qCnt={coGelu.lowered.summary.quantizedConvCount} s={repr sGelu}"
+
+    -- Quantized int8 Conv1x1 + Exp keeps native quantized conv and unfuses Exp onto separate neAct task
+    let gExp := pbGraph "dq_conv_exp" #[pbVI "x" #[1, 16, 8, 8]] #[pbVI "y" #[1, 16, 8, 8]]
+      #[pbByteTensor "wq" onnxInt8 #[16, 16, 1, 1] w1, pbF32Tensor "sc" #[16] sc16]
+      #[pbNode "DequantizeLinear" "dq" #["wq", "sc"] #["w"] #[pbAttrInt "axis" 0],
+        pbNode "Conv" "conv" #["x", "w"] #["h"],
+        pbNode "Exp" "e" #["h"] #["y"]]
+    let coExp ← compileOnnxBytes (pbWrapModel 20 gExp) { target := .h17 }
+    let sExp ← verifyCompiledOnnx coExp
+    if coExp.lowered.summary.quantizedConvCount != 1 || sExp.neConv != 1 || sExp.neAct != 1 then
+      throw s!"DequantizeLinear int8 Conv+Exp expected qCnt=1, neConv=1, neAct=1, got qCnt={coExp.lowered.summary.quantizedConvCount} s={repr sExp}"
   ))
 
   -- PR #41 review regression: wide-dynamic-range ONNX DequantizeLinear ([2^-46, 1]) feeding
@@ -914,6 +943,47 @@ public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
         let sOff ← verifyCompiledOnnx coOff
         if coOff.lowered.summary.fusedMatmulCount != 0 || sOff.neMatmul != 1 || sOff.peOp != 1 then
           throw s!"{tgt.name} same-rank scalar Mul (noFuse=true) unexpected: fused={coOff.lowered.summary.fusedMatmulCount} s={repr sOff}"
+  ))
+
+  -- PR #41 regression: ONNX DequantizeLinear(axis=0) [2,1,3,3] INT8 +1 with wide per-channel scales
+  -- [2^-46, 1] feeding stride-2 3x3 VALID Conv on [1,1,5,5] must not fail eager scale materialization
+  -- and must fall back cleanly to finite fp16 dequantization (0x0000 and 0x3c00).
+  tasks := tasks.push (fun () => checkOk "c1 reg: DequantizeLinear(axis=0) [2,1,3,3] INT8 scales [2^-46, 1] -> stride-2 3x3 VALID Conv compiles via fp16 fallback" (do
+    let wI8 := ByteArray.mk (Array.replicate (2 * 1 * 3 * 3) (1 : UInt8))
+    let wideScales : Array Float := #[ldexp 1.0 (-46), 1.0]
+    let rawSpec : QuantWeightSpec := {
+      format := .int8
+      codes := wI8
+      scales := wideScales
+      zeroPoints := none
+      palette := #[]
+    }
+    let deqBytes ← dequantizeSpecToFp16 rawSpec 2 9
+    if deqBytes.size != 2 * 18 then
+      throw s!"dequantizeSpecToFp16 expected 36 bytes, got {deqBytes.size}"
+    for j in [:9] do
+      let w0 ← readU16LE deqBytes (2 * j)
+      let w1 ← readU16LE deqBytes (2 * (9 + j))
+      if w0 != 0x0000 then
+        throw s!"dequantizeSpecToFp16 ch0[{j}] expected 0x0000, got {toHex w0.toNat}"
+      if w1 != 0x3c00 then
+        throw s!"dequantizeSpecToFp16 ch1[{j}] expected 0x3c00, got {toHex w1.toNat}"
+    let gWide := pbGraph "dq_int8_wide_scales_s2_valid"
+      #[pbVI "x" #[1, 1, 5, 5]]
+      #[pbVI "y" #[1, 2, 2, 2]]
+      #[pbByteTensor "wq" onnxInt8 #[2, 1, 3, 3] wI8,
+        pbF32Tensor "sc" #[2] wideScales]
+      #[pbNode "DequantizeLinear" "dq" #["wq", "sc"] #["w"] #[pbAttrInt "axis" 0],
+        pbNode "Conv" "conv" #["x", "w"] #["y"]
+          #[pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[0, 0, 0, 0]]]
+    let modelBytes := pbWrapModel 18 gWide
+    for tgt in #[Target.h16, Target.h17] do
+      let co ← compileOnnxBytes modelBytes { target := tgt }
+      let s ← verifyCompiledOnnx co
+      if co.lowered.summary.outputShape != { n := 1, c := 2, h := 2, w := 2 } then
+        throw s!"{tgt.name} wide-scale stride-2 valid Conv unexpected outputShape {repr co.lowered.summary.outputShape}"
+      if s.neConv != 1 || s.total != 1 then
+        throw s!"{tgt.name} wide-scale stride-2 valid Conv expected 1 neConv task, got {repr s}"
   ))
 
   runTasks parallel tasks

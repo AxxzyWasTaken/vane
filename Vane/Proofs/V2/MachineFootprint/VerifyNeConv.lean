@@ -438,15 +438,14 @@ theorem verifyConvTaskMulti_footprint
   obtain ⟨_, _, _, _, _, _, hVer6_⟩ := ex_bind_3 hVer6; clear hVer6; revert hVer6_; intro hVer6
   have hVer6_ := (ex_throw_ite hVer6).2; clear hVer6; revert hVer6_; intro hVer6
   have hVer6_ := (ex_throw_ite hVer6).2; clear hVer6; revert hVer6_; intro hVer6
-  have hVer6_ := (ex_throw_ite hVer6).2; clear hVer6; revert hVer6_; intro hVer6
   dsimp -zeta only at hVer6
-  extract_lets -underBinder +onlyGivenNames jpOpSc at hVer6
+  extract_lets -underBinder +onlyGivenNames biasInKernel perLaneScale hasLut jpOpSc at hVer6
   have hVer6a : jpOpSc () = Except.ok fp := by
     split at hVer6
     · have hVer6_ := (ex_throw_ite hVer6).2; clear hVer6; revert hVer6_; intro hVer6
       exact (ex_throw_ite hVer6).2
     · exact (ex_throw_ite hVer6).2
-  dsimp -zeta only [jpOpSc] at hVer6a; clear hVer6; try clear jpOpSc
+  dsimp -zeta only [jpOpSc] at hVer6a; clear hVer6; try clear biasInKernel perLaneScale hasLut jpOpSc
   extract_lets -underBinder +onlyGivenNames sbMode jpSb at hVer6a
   have hVer6b : jpSb () = Except.ok fp := by
     split at hVer6a
@@ -480,7 +479,9 @@ theorem verifyConvTaskMulti_footprint
       exact (ex_throw_ite hVer6b).2
     · split at hVer6b
       · have hVer6b_ := (ex_throw_ite hVer6b).2; clear hVer6b; revert hVer6b_; intro hVer6b
-        exact (ex_throw_ite hVer6b).2
+        split at hVer6b
+        · exact (ex_throw_ite hVer6b).2
+        · exact (ex_throw_ite hVer6b).2
       · split at hVer6b
         · have hVer6b_ := (ex_throw_ite_prop hVer6b).2; clear hVer6b; revert hVer6b_; intro hVer6b
           dsimp -zeta only at hVer6b
