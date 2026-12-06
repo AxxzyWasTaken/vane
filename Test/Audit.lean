@@ -845,20 +845,24 @@ def collectRegisteredInstances (env : Environment) : NameHashSet := Id.run do
         insts := insts.insert nm
   return insts
 
-def isDeadCodeCandidate (env : Environment) (insts : NameHashSet) (n : Name) (ci : ConstantInfo) :
+def isDeadCodeCandidate (env : Environment) (insts : NameHashSet) (n : Name) (ci : ConstantInfo)
+    (findRanges : Name → CoreM (Option DeclarationRanges) := findDeclarationRanges?) :
     CoreM Bool := do
   match ci with
   | .defnInfo _ | .opaqueInfo _ => pure ()
   | _ => return false
   let u := privateToUserName n
-  if u.isInternalDetail then return false
-  if Lean.isAuxRecursor env n then return false
-  if Lean.Meta.isMatcherLikeCore env n then return false
+  if u.isInternalOrNum then return false
+  if Lean.isAuxRecursor env n || Lean.isNoConfusion env n then return false
+  if Lean.Meta.isMatcherCore env n || Lean.Meta.isMatcherLikeCore env n then return false
   if env.isProjectionFn n then return false
+  -- Exclude registered instances (derived + handwritten) by policy.
   if insts.contains n || Lean.Meta.isInstanceCore env n then return false
-  let some dr ← findDeclarationRanges? n | return false
+  let some dr ← findRanges n | return false
   -- Exclude compiler-generated children sharing the exact source declaration range
-  -- of their actual parent registered instance, inductive type, or constructor.
+  -- of their actual parent registered instance, inductive type, or constructor
+  -- in the same module.
+  let childMod? := env.getModuleIdxFor? n
   let parentActual := n.getPrefix
   let parentUser := u.getPrefix
   let mut parentOwners : List Name := []
@@ -875,9 +879,13 @@ def isDeadCodeCandidate (env : Environment) (insts : NameHashSet) (n : Name) (ci
   parentOwners := parentOwners ++
     (if actualConstOwners.isEmpty then constOwners parentUser else actualConstOwners)
   for own in parentOwners do
-    if let some odr ← findDeclarationRanges? own then
-      if dr.range.pos == odr.range.pos && dr.range.endPos == odr.range.endPos then
-        return false
+    let sameMod := match childMod?, env.getModuleIdxFor? own with
+      | some cm, some om => cm == om
+      | _, _ => false
+    if sameMod then
+      if let some odr ← findRanges own then
+        if dr.range.pos == odr.range.pos && dr.range.endPos == odr.range.endPos then
+          return false
   return true
 
 /-- Fast O(V+E) reachability over `Vane.*` and `Main` using Lean's pointer-cached
@@ -1035,6 +1043,8 @@ namespace DeadCodeSelfTest
 
 private def mk : Nat := 0
 private def noConfusion : Nat := 0
+private def eq_1 : Nat := 0
+private def match_1 : Nat := 0
 private def instBEqDummy : Nat := 0
 private def instBEqDummy.beq : Nat := 0
 
@@ -1043,20 +1053,31 @@ private inductive Sample where
   | b
   deriving BEq
 
+private def Sample.deadHelper : Nat := 0
+private def instBEqSample.deadHelper : Nat := 0
+
+private def _root_.Lean.Position.deadCodeSelfTestImportedParent : Nat := 0
+
 end DeadCodeSelfTest
 
 /-- Negative self-test for `isDeadCodeCandidate`: handwritten declarations whose
-names collide with Lean's auto-generated / derived naming patterns must still be
-flagged as dead-code candidates, whereas genuine compiler-generated / derived
-declarations on `DeadCodeSelfTest.Sample` must be excluded. -/
+names collide with Lean's auto-generated / derived naming patterns (including
+same-module children with distinct `DeclarationRange`s and prefixes naming an
+imported inductive from another module at identical `DeclarationRange`
+coordinates) must still be flagged as dead-code candidates, whereas genuine
+compiler-generated / derived declarations on `DeadCodeSelfTest.Sample` in the
+same module must be excluded. -/
 def deadCodeSelfTest : IO (Except String Unit) := do
   let selfEnv ← importModules #[{ module := `Test.Audit, importAll := true }] {}
   let envAll := selfEnv.setExporting false
   let modules := envAll.header.moduleNames
   let insts := collectRegisteredInstances envAll
   let selfPrefix := "Vane.Audit.DeadCodeSelfTest."
+  let importedParent : Name := `Lean.Position
+  let importedFixtureUser : Name := `Lean.Position.deadCodeSelfTestImportedParent
   let mut byUser : Std.HashMap Name (Name × ConstantInfo) := {}
   let mut fixtureDecls : Array (Name × ConstantInfo) := #[]
+  let mut importedFixture? : Option (Name × ConstantInfo) := none
   for (n, ci) in envAll.constants.map₁.toList do
     let some idx := envAll.getModuleIdxFor? n | continue
     let some m := modules[idx.toNat]? | continue
@@ -1065,12 +1086,18 @@ def deadCodeSelfTest : IO (Except String Unit) := do
       if u.toString.startsWith selfPrefix then
         byUser := byUser.insert u (n, ci)
         fixtureDecls := fixtureDecls.push (n, ci)
+      else if u == importedFixtureUser then
+        importedFixture? := some (n, ci)
   let (res, _) ← (show CoreM (Except String Unit) from do
     let mustFlag : List Name := [
       `Vane.Audit.DeadCodeSelfTest.mk,
       `Vane.Audit.DeadCodeSelfTest.noConfusion,
+      `Vane.Audit.DeadCodeSelfTest.eq_1,
+      `Vane.Audit.DeadCodeSelfTest.match_1,
       `Vane.Audit.DeadCodeSelfTest.instBEqDummy,
-      `Vane.Audit.DeadCodeSelfTest.instBEqDummy.beq
+      `Vane.Audit.DeadCodeSelfTest.instBEqDummy.beq,
+      `Vane.Audit.DeadCodeSelfTest.Sample.deadHelper,
+      `Vane.Audit.DeadCodeSelfTest.instBEqSample.deadHelper
     ]
     let mustExclude : List Name := [
       `Vane.Audit.DeadCodeSelfTest.instBEqSample,
@@ -1096,6 +1123,25 @@ def deadCodeSelfTest : IO (Except String Unit) := do
     let expectedSorted := mustFlag.toArray.qsort fun a b => a.toString < b.toString
     if flaggedSorted != expectedSorted then
       return .error s!"unexpected unreachable candidates in DeadCodeSelfTest: got {flaggedSorted.toList}, expected {expectedSorted.toList}"
+    let some (importedActual, importedCi) := importedFixture?
+      | return .error s!"self-test fixture {importedFixtureUser} missing from Test.Audit"
+    match envAll.find? importedParent with
+    | some (.inductInfo _) => pure ()
+    | _ => return .error s!"imported parent {importedParent} is not an inductive in Test.Audit environment"
+    let some parentModIdx := envAll.getModuleIdxFor? importedParent
+      | return .error s!"imported parent {importedParent} has no module index"
+    let some childModIdx := envAll.getModuleIdxFor? importedActual
+      | return .error s!"imported-parent fixture {importedFixtureUser} has no module index"
+    let some parentMod := modules[parentModIdx.toNat]?
+      | return .error s!"imported parent {importedParent} module index out of bounds"
+    if parentModIdx == childModIdx || parentMod == `Test.Audit then
+      return .error s!"imported parent {importedParent} unexpectedly shares module {parentMod} with Test.Audit"
+    let some odr ← findDeclarationRanges? importedParent
+      | return .error s!"imported parent {importedParent} has no DeclarationRanges"
+    let overrideRanges (nm : Name) : CoreM (Option DeclarationRanges) :=
+      if nm == importedActual then pure (some odr) else findDeclarationRanges? nm
+    if !(← isDeadCodeCandidate envAll insts importedActual importedCi overrideRanges) then
+      return .error s!"cross-module colliding declaration {importedFixtureUser} was falsely excluded despite different owning modules"
     return .ok ()
   ).toIO { fileName := "<dead-code-selftest>", fileMap := default } { env := selfEnv }
   return res
