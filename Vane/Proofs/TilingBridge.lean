@@ -261,7 +261,18 @@ theorem validateConvTiling_full_bounds
   unfold validateConvTiling at h
   obtain ⟨⟨⟩, hsaf, hpol⟩ := except_bind_ok h
   unfold validateConvSafety at hsaf
-  obtain ⟨⟨⟩, _, hsaf⟩ := except_bind_ok hsaf
+  obtain ⟨⟨⟩, hshOk, hsaf⟩ := except_bind_ok hsaf
+  have hvyPos : 1 ≤ sh.vy := by
+    unfold validateConvShape at hshOk
+    obtain ⟨_, hshOk⟩ := except_if_do_throw_ok hshOk
+    obtain ⟨_, hshOk⟩ := except_if_do_throw_ok hshOk
+    obtain ⟨_, hshOk⟩ := except_if_do_throw_ok hshOk
+    obtain ⟨_, hshOk⟩ := except_if_do_throw_ok hshOk
+    obtain ⟨_, hshOk⟩ := except_if_do_throw_ok hshOk
+    obtain ⟨_, hshOk⟩ := except_if_do_throw_ok hshOk
+    obtain ⟨hhv, _⟩ := except_if_do_throw_ok hshOk
+    simp only [Bool.or_eq_true, Bool.and_eq_true, bne_iff_ne, not_or, not_and] at hhv
+    omega
   obtain ⟨hLogNE, hsaf⟩ := except_if_err_ok hsaf
   obtain ⟨hFat, hsaf⟩ := except_if_err_ok hsaf
   obtain ⟨hFfat, hsaf⟩ := except_if_err_ok hsaf
@@ -282,6 +293,10 @@ theorem validateConvTiling_full_bounds
   obtain ⟨_, hpol⟩ := except_if_do_throw_ok hpol
   obtain ⟨_, hpol⟩ := except_if_do_throw_ok hpol
   obtain ⟨hthHo, _⟩ := except_if_do_throw_ok hpol
+  have hThOutH : t.tileHeight ≤ sh.outH := by
+    have hq : t.tileHeight ≤ sh.outHq := by omega
+    have hle : sh.outHq ≤ sh.outHq * sh.vy := Nat.le_mul_of_pos_right _ (by omega)
+    exact Nat.le_trans hq hle
   have hocgDw : sh.effMode = .depthwise → t.ocg = 0 := by
     intro hdw
     unfold validateConvOcgSafety at hocg
@@ -306,7 +321,7 @@ theorem validateConvTiling_full_bounds
     obtain ⟨hle, _⟩ := except_if_err_ok hcov
     omega
   exact ⟨by omega, by omega, by omega, by omega, hocgDw, hocgDense, hcov1x1,
-    by omega, by omega, by omega, by omega, by omega, by omega,
+    by omega, by omega, by omega, by omega, by omega, hThOutH,
     alignUp_dvd _ 64 (by omega), by omega⟩
 
 /-- Any tiling returned by production `chooseConvTiling` passes `validateConvTiling`. -/
@@ -381,9 +396,12 @@ theorem chooseTiling_conv1x1_legal
   have hk1 : sh.toConvSpec.is1x1 = true := rfl
   have hocg4 := hb.2.2.2.2.2.1 heff
   have hcov := hb.2.2.2.2.2.2.1 heff hk1
+  have houtH : sh.toConvSpec.outH = sh.h := by
+    simp [Conv1x1Shape.toConvSpec, ConvSpec.outH, ConvSpec.outHq, ConvSpec.is1x1,
+      ConvSpec.kh, ConvSpec.kw, ConvSpec.sy, ConvSpec.sx]
   exact ⟨hb.1, hb.2.1, hb.2.2.1, hb.2.2.2.1, hocg4, hcov,
     hb.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.2.2.1,
-    hb.2.2.2.2.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
+    hb.2.2.2.2.2.2.2.2.2.2.2.1, houtH ▸ hb.2.2.2.2.2.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
 
 /-- Direct legality bridge for 3x3 conv tiling (`chooseConv3x3Tiling`): every `.ok t` satisfies
     `ocg` bounds, strip width, tile height, and `l2UseBytes3x3 ≤ 2 MiB`. -/

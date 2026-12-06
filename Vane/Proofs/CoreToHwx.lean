@@ -394,7 +394,7 @@ private theorem buildMatmulSliceNodes_synOk (curA curB : ValueId) (heads totalM 
 
 private def CoreNodeSynOk (allNodes : List DagAneNode) : DagAneNode → Prop
   | .unary _ _ _ op => op.Valid
-  | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ act => act.Valid
+  | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ act _ _ _ => act.Valid
   | .neConvQuant _ _ _ _ _ _ _ _ _ _ act => act.Valid
   | .matmulJoin inIds _ _ _ _ _ =>
     ∀ v ∈ inIds, ∃ a b h m k n m0 tm sc, DagAneNode.neMatmul a b v h m k n m0 tm sc ∈ allNodes
@@ -1516,10 +1516,12 @@ private theorem coreNodes_normed_of_dagNodesNormOk
       intro cn hcn; rcases List.mem_cons.mp hcn with rfl | hrest
       · trivial
       · exact ih cn hrest
-    | neConv cIn cOut inD outD kh kw sy sx pt pl isDw weights bias? act =>
+    | neConv cIn cOut inD outD kh kw sy sx pt pl isDw weights bias? act hx' vy' ep' =>
       unfold dagNodesNormOk at hNormOk
       have hOutN : ∀ t, cEnvExt cOut = some t → ∀ idx, neNorm (t.data idx) = t.data idx := by
         intro t ht
+        rcases hx' with _ | _ | _ <;> rcases vy' with _ | _ | _ <;> rcases ep' with _ | _
+        all_goals try exact False.elim hSatNd
         rcases hSatNd with ⟨effBias?, _, txVal, tyVal, hx, hy, _, hTy, hPix⟩
         have hEq := Option.some.inj (ht.symm.trans hTy); subst hEq
         exact tensorValNormed_of_logical hy fun ch r col => by

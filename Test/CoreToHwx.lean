@@ -894,38 +894,38 @@ public def runCoreToHwxTests (parallel : Bool := true) : IO (Array TestResult) :
     }
     -- (a) Tampered weight byte
     let aneBadW := mapConv fun op => match op with
-      | .neConv kh kw sh sw pad mode cin cout (.fp16 wb) b? act tl wg lbl =>
-        .neConv kh kw sh sw pad mode cin cout (.fp16 (wb.set! 0 (wb.get! 0 ^^^ 0x3c))) b? act tl wg lbl
+      | .neConv kh kw sh sw pad mode cin cout (.fp16 wb) b? act tl wg lbl hx vy ep =>
+        .neConv kh kw sh sw pad mode cin cout (.fp16 (wb.set! 0 (wb.get! 0 ^^^ 0x3c))) b? act tl wg lbl hx vy ep
       | other => other
     expectValidateRejected "neConv-bad-weight" "no matching CoreIR neConv node" gConvBase aneBadW
     -- (b) Tampered bias byte
     let aneBadB := mapConv fun op => match op with
-      | .neConv kh kw sh sw pad mode cin cout wd (some bb) act tl wg lbl =>
-        .neConv kh kw sh sw pad mode cin cout wd (some (bb.set! 0 (bb.get! 0 ^^^ 0x3c))) act tl wg lbl
+      | .neConv kh kw sh sw pad mode cin cout wd (some bb) act tl wg lbl hx vy ep =>
+        .neConv kh kw sh sw pad mode cin cout wd (some (bb.set! 0 (bb.get! 0 ^^^ 0x3c))) act tl wg lbl hx vy ep
       | other => other
     expectValidateRejected "neConv-bad-bias" "no matching CoreIR neConv node" gConvBase aneBadB
     -- (c) Dropped bias
     let aneDropB := mapConv fun op => match op with
-      | .neConv kh kw sh sw pad mode cin cout wd _ act tl wg lbl =>
-        .neConv kh kw sh sw pad mode cin cout wd none act tl wg lbl
+      | .neConv kh kw sh sw pad mode cin cout wd _ act tl wg lbl hx vy ep =>
+        .neConv kh kw sh sw pad mode cin cout wd none act tl wg lbl hx vy ep
       | other => other
     expectValidateRejected "neConv-drop-bias" "no matching CoreIR neConv node" gConvBase aneDropB
     -- (d) Tampered padding (explicit 0 1 2 1 instead of 1 1 1 1: same outH/outW but wrong pt!)
     let aneBadPad := mapConv fun op => match op with
-      | .neConv kh kw sh sw _ mode cin cout wd b? act tl wg lbl =>
-        .neConv kh kw sh sw (.explicit 0 1 2 1) mode cin cout wd b? act tl wg lbl
+      | .neConv kh kw sh sw _ mode cin cout wd b? act tl wg lbl hx vy ep =>
+        .neConv kh kw sh sw (.explicit 0 1 2 1) mode cin cout wd b? act tl wg lbl hx vy ep
       | other => other
     expectValidateRejected "neConv-bad-pad" "no matching CoreIR neConv node" gConvBase aneBadPad
     -- (e) Tampered activation (.relu -> .none)
     let aneBadAct := mapConv fun op => match op with
-      | .neConv kh kw sh sw pad mode cin cout wd b? _ tl wg lbl =>
-        .neConv kh kw sh sw pad mode cin cout wd b? .none tl wg lbl
+      | .neConv kh kw sh sw pad mode cin cout wd b? _ tl wg lbl hx vy ep =>
+        .neConv kh kw sh sw pad mode cin cout wd b? .none tl wg lbl hx vy ep
       | other => other
     expectValidateRejected "neConv-bad-act" "no matching CoreIR neConv node" gConvBase aneBadAct
     -- (f) Tampered stride (1 -> 2)
     let aneBadStride := mapConv fun op => match op with
-      | .neConv kh kw _ sw pad mode cin cout wd b? act tl wg lbl =>
-        .neConv kh kw 2 sw pad mode cin cout wd b? act tl wg lbl
+      | .neConv kh kw _ sw pad mode cin cout wd b? act tl wg lbl hx vy ep =>
+        .neConv kh kw 2 sw pad mode cin cout wd b? act tl wg lbl hx vy ep
       | other => other
     expectValidateRejected "neConv-bad-stride" "not a modelled fp16" gConvBase aneBadStride
   ))

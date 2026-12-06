@@ -490,6 +490,31 @@ private theorem evalNeConvQuantIntPixel_read_congr
         rw [heq ci (Nat.lt_of_lt_of_le hci hCinW) _ hY _ hX]
       · rfl
 
+private theorem decodeNeConvCfg_hv_pos {ws : Array DecodedWrite}
+    {hin win hout wout kh kw sy sx pt pl hx vy : Nat}
+    (h : decodeNeConvCfg ws hin win hout wout = .ok (kh, kw, sy, sx, pt, pl, hx, vy)) :
+    0 < hx ∧ 0 < vy := by
+  unfold decodeNeConvCfg at h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  obtain ⟨hxU, _, h⟩ := ex_bind_mf h
+  obtain ⟨vyU, _, h⟩ := ex_bind_mf h
+  have ⟨_, h⟩ := ex_ite_err h
+  have ⟨_, h⟩ := ex_ite_err h
+  have ⟨hHv, h⟩ := ex_ite_err h
+  have ⟨_, h⟩ := ex_ite_err h
+  have ⟨_, h⟩ := ex_ite_err h
+  have ⟨_, h⟩ := ex_ite_err h
+  have ⟨_, h⟩ := ex_ite_err h
+  cases h
+  simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, bne_eq_false_iff_eq] at hHv
+  exact ⟨by rcases hHv.1 with h1 | h2 <;> omega, by rcases hHv.2 with h1 | h2 <;> omega⟩
+
 private theorem stepNeConv_eq_decode_and_micro
     {hwx : ByteArray} {info : HwxInfo} {totalTasks taskId : Nat}
     {ws : Array DecodedWrite} {st st' : ProgState}
@@ -510,8 +535,9 @@ private theorem stepNeConv_eq_decode_and_micro
     simp only [hkn] at hStep ⊢
     obtain ⟨⟨cin, hin, win, cout, hout, wout⟩, hDims, hStep⟩ := ex_bind_mf hStep
     rw [hDims]; dsimp only [bind, Except.bind]
-    obtain ⟨⟨kh, kw, sy, sx, pt, pl⟩, hCfg, hStep⟩ := ex_bind_mf hStep
+    obtain ⟨⟨kh, kw, sy, sx, pt, pl, hx, vy⟩, hCfg, hStep⟩ := ex_bind_mf hStep
     rw [hCfg]; dsimp only [bind, Except.bind]
+    have ⟨hHxPos, hVyPos⟩ := decodeNeConvCfg_hv_pos hCfg
     obtain ⟨th, hTh, hStep⟩ := ex_bind_mf hStep
     rw [hTh]; dsimp only [bind, Except.bind]
     have hStepS2 : (match ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
@@ -540,17 +566,17 @@ private theorem stepNeConv_eq_decode_and_micro
                 .error "NE conv dwGroups forbidden on 1x1 stride-(1,1)"
               pure true
           let kern ← decodeNeConvKernel hwx info ws taskId (taskId + 1 == totalTasks)
-            cin cout kh kw sy sx isDw f ocg fat wu
+            cin cout kh kw sy sx isDw f ocg fat wu hx vy
           let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
             regSrc1Base regSrc1ChanStride regSrc1RowStride
             regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
             cin hin win "source port"
-          let dst ← decodeResMemPort info ws cout hout wout "result port"
-          checkSrcDstDisjoint src cin hin win dst cout hout wout "NE conv task"
+          let dst ← decodeResMemPort info ws cout (hout * vy) (wout * hx) "result port"
+          checkSrcDstDisjoint src cin hin win dst cout (hout * vy) (wout * hx) "NE conv task"
           let srcStage? ← decodeNeConvSrcStage ws src kh kw hin sy sx pt hout th "source port"
           let effOcg := if isDw then 0 else ocg
-          let dstStage? ← decodeNeConvResStage ws dst f effOcg fat th "result port"
-          checkIntraTaskL2 (neConvL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
+          let dstStage? ← decodeNeConvResStage ws dst f effOcg fat th "result port" hx vy
+          checkIntraTaskL2 (neConvL2Accesses src cin hin win dst cout (hout * vy) (wout * hx) srcStage? dstStage?)
           let srcBuf ← st.readBuf src.target
           let readOpt (ch y x : Nat) : Option UInt16 := srcBuf.getD (src.port.offset ch y x / 2) none
           if !allCoords cin hin win (fun ch y x => (readOpt ch y x).isSome) then
@@ -558,23 +584,29 @@ private theorem stepNeConv_eq_decode_and_micro
           let cinW := if isDw then 1 else cin
           let taps := kh * kw
           let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
-          let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
+          let biasAt (lane : Nat) : UInt16 := kern.bias.getD lane 0x0000
           let st' ← match kern.quant? with
             | none =>
-              let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
-              st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+              let weightAt (lane ci tp : Nat) : UInt16 := kern.weights.getD ((lane * cinW + ci) * taps + tp) 0x0000
+              st.writeBuf dst.target dst.port cout (hout * vy) (wout * hx) fun oc oy ox =>
+                let qy := oy / vy
+                let py := oy % vy
+                let qx := ox / hx
+                let px := ox % hx
+                let lane := (oc * vy + py) * hx + px
                 some (neConvPostOp kern.relu kern.lut? kern.neScale
-                  (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
+                  (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn
+                    (fun _ ci tp => weightAt lane ci tp) (fun _ => biasAt lane) oc qy qx kern.edgePad))
             | some (.pal _ _ _) =>
               let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
-              st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+              st.writeBuf dst.target dst.port cout (hout * vy) (wout * hx) fun oc oy ox =>
                 some (neConvPostOp kern.relu kern.lut? kern.neScale
                   (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
             | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
               let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cinW + ci) * taps + tp) 0
               let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
               let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
-              st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+              st.writeBuf dst.target dst.port cout (hout * vy) (wout * hx) fun oc oy ox =>
                 some (neConvPostOp kern.relu kern.lut? fp16OneBits.toUInt16
                   (evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
                     scalePexp biasShift false readIn codeAt zpAt scaleAt biasAt oc oy ox))
@@ -613,17 +645,17 @@ private theorem stepNeConv_eq_decode_and_micro
         (isDw = true → cin = cout) ∧
         (do
           let kern ← decodeNeConvKernel hwx info ws taskId (taskId + 1 == totalTasks)
-            cin cout kh kw sy sx isDw fU.toNat ocgU.toNat fatU.toNat wuU.toNat
+            cin cout kh kw sy sx isDw fU.toNat ocgU.toNat fatU.toNat wuU.toNat hx vy
           let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
             regSrc1Base regSrc1ChanStride regSrc1RowStride
             regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
             cin hin win "source port"
-          let dst ← decodeResMemPort info ws cout hout wout "result port"
-          checkSrcDstDisjoint src cin hin win dst cout hout wout "NE conv task"
+          let dst ← decodeResMemPort info ws cout (hout * vy) (wout * hx) "result port"
+          checkSrcDstDisjoint src cin hin win dst cout (hout * vy) (wout * hx) "NE conv task"
           let srcStage? ← decodeNeConvSrcStage ws src kh kw hin sy sx pt hout th "source port"
           let effOcg := if isDw then 0 else ocgU.toNat
-          let dstStage? ← decodeNeConvResStage ws dst fU.toNat effOcg fatU.toNat th "result port"
-          checkIntraTaskL2 (neConvL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
+          let dstStage? ← decodeNeConvResStage ws dst fU.toNat effOcg fatU.toNat th "result port" hx vy
+          checkIntraTaskL2 (neConvL2Accesses src cin hin win dst cout (hout * vy) (wout * hx) srcStage? dstStage?)
           let srcBuf ← st.readBuf src.target
           let readOpt (ch y x : Nat) : Option UInt16 := srcBuf.getD (src.port.offset ch y x / 2) none
           if !allCoords cin hin win (fun ch y x => (readOpt ch y x).isSome) then
@@ -631,23 +663,29 @@ private theorem stepNeConv_eq_decode_and_micro
           let cinW := if isDw then 1 else cin
           let taps := kh * kw
           let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
-          let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
+          let biasAt (lane : Nat) : UInt16 := kern.bias.getD lane 0x0000
           let st' ← match kern.quant? with
             | none =>
-              let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
-              st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+              let weightAt (lane ci tp : Nat) : UInt16 := kern.weights.getD ((lane * cinW + ci) * taps + tp) 0x0000
+              st.writeBuf dst.target dst.port cout (hout * vy) (wout * hx) fun oc oy ox =>
+                let qy := oy / vy
+                let py := oy % vy
+                let qx := ox / hx
+                let px := ox % hx
+                let lane := (oc * vy + py) * hx + px
                 some (neConvPostOp kern.relu kern.lut? kern.neScale
-                  (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
+                  (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn
+                    (fun _ ci tp => weightAt lane ci tp) (fun _ => biasAt lane) oc qy qx kern.edgePad))
             | some (.pal _ _ _) =>
               let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
-              st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+              st.writeBuf dst.target dst.port cout (hout * vy) (wout * hx) fun oc oy ox =>
                 some (neConvPostOp kern.relu kern.lut? kern.neScale
                   (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
             | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
               let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cinW + ci) * taps + tp) 0
               let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
               let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
-              st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+              st.writeBuf dst.target dst.port cout (hout * vy) (wout * hx) fun oc oy ox =>
                 some (neConvPostOp kern.relu kern.lut? fp16OneBits.toUInt16
                   (evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
                     scalePexp biasShift false readIn codeAt zpAt scaleAt biasAt oc oy ox))
@@ -700,19 +738,19 @@ private theorem stepNeConv_eq_decode_and_micro
                 .error "NE conv dwGroups forbidden on 1x1 stride-(1,1)"
               pure true
           let kern ← decodeNeConvKernel hwx info ws taskId (taskId + 1 == totalTasks)
-            cin cout kh kw sy sx isDw f ocg fat wu
+            cin cout kh kw sy sx isDw f ocg fat wu hx vy
           let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
             regSrc1Base regSrc1ChanStride regSrc1RowStride
             regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
             cin hin win "source port"
-          let dst ← decodeResMemPort info ws cout hout wout "result port"
-          checkSrcDstDisjoint src cin hin win dst cout hout wout "NE conv task"
+          let dst ← decodeResMemPort info ws cout (hout * vy) (wout * hx) "result port"
+          checkSrcDstDisjoint src cin hin win dst cout (hout * vy) (wout * hx) "NE conv task"
           let srcStage? ← decodeNeConvSrcStage ws src kh kw hin sy sx pt hout th "source port"
           let effOcg := if isDw then 0 else ocg
-          let dstStage? ← decodeNeConvResStage ws dst f effOcg fat th "result port"
-          checkIntraTaskL2 (neConvL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
-          pure (DecodedTaskOp.neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage?)) =
-        .ok (.neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage?) := by
+          let dstStage? ← decodeNeConvResStage ws dst f effOcg fat th "result port" hx vy
+          checkIntraTaskL2 (neConvL2Accesses src cin hin win dst cout (hout * vy) (wout * hx) srcStage? dstStage?)
+          pure (DecodedTaskOp.neConv cin hin win cout (hout * vy) (wout * hx) kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? hx vy)) =
+        .ok (.neConv cin hin win cout (hout * vy) (wout * hx) kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? hx vy) := by
       have hRest : (do
           let neCom ← reg ws regNeCommon "neCommon"
           if (← decodeFieldChecked neCommonLayout neCom "kind") != 0 ||
@@ -736,19 +774,19 @@ private theorem stepNeConv_eq_decode_and_micro
                 .error "NE conv dwGroups forbidden on 1x1 stride-(1,1)"
               pure true
           let kern ← decodeNeConvKernel hwx info ws taskId (taskId + 1 == totalTasks)
-            cin cout kh kw sy sx isDw f ocg fat wu
+            cin cout kh kw sy sx isDw f ocg fat wu hx vy
           let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
             regSrc1Base regSrc1ChanStride regSrc1RowStride
             regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
             cin hin win "source port"
-          let dst ← decodeResMemPort info ws cout hout wout "result port"
-          checkSrcDstDisjoint src cin hin win dst cout hout wout "NE conv task"
+          let dst ← decodeResMemPort info ws cout (hout * vy) (wout * hx) "result port"
+          checkSrcDstDisjoint src cin hin win dst cout (hout * vy) (wout * hx) "NE conv task"
           let srcStage? ← decodeNeConvSrcStage ws src kh kw hin sy sx pt hout th "source port"
           let effOcg := if isDw then 0 else ocg
-          let dstStage? ← decodeNeConvResStage ws dst f effOcg fat th "result port"
-          checkIntraTaskL2 (neConvL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
-          pure (DecodedTaskOp.neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage?)) =
-        .ok (.neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage?) := by
+          let dstStage? ← decodeNeConvResStage ws dst f effOcg fat th "result port" hx vy
+          checkIntraTaskL2 (neConvL2Accesses src cin hin win dst cout (hout * vy) (wout * hx) srcStage? dstStage?)
+          pure (DecodedTaskOp.neConv cin hin win cout (hout * vy) (wout * hx) kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? hx vy)) =
+        .ok (.neConv cin hin win cout (hout * vy) (wout * hx) kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? hx vy) := by
         rw [hNeCom]; dsimp only [bind, Except.bind]
         rw [hKind]; dsimp only [bind, Except.bind]
         rw [hWide]; dsimp only [bind, Except.bind]
@@ -789,13 +827,15 @@ private theorem stepNeConv_eq_decode_and_micro
           | true => simp [hb, unsupported] at hS2Rw
         simp only [hne, Bool.false_eq_true, ↓reduceIte]; exact hRest
     have ⟨hcin0, hhin0, hwin0, hcout0, hhout0, hwout0⟩ := decodeNeConvDims_pos hDims
+    have hOutH0 : 0 < hout * vy := Nat.mul_pos hhout0 hVyPos
+    have hOutW0 : 0 < wout * hx := Nat.mul_pos hwout0 hHxPos
     have ⟨hsSrc, hSrcNoOut⟩ := decodeSrcMemPort_props hSrc
     have ⟨hsDst, hDstNoIn⟩ := decodeResMemPort_props hDst
     have ⟨hSSl2, hSSlt⟩ := decodeNeConvSrcStage_props hSS
     have ⟨hDSl2, hDSlt⟩ := decodeNeConvResStage_props hDS
-    refine ⟨.neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage?,
+    refine ⟨.neConv cin hin win cout (hout * vy) (wout * hx) kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? hx vy,
       hDecOk,
-      ⟨hcin0, hhin0, hwin0, hcout0, hhout0, hwout0, hDwEq, hsSrc, hsDst, hSSl2, hDSl2, hSSlt, hDSlt,
+      ⟨hcin0, hhin0, hwin0, hcout0, hOutH0, hOutW0, hDwEq, hsSrc, hsDst, hSSl2, hDSl2, hSSlt, hDSlt,
         hSrcNoOut, hDstNoIn, hL2⟩, ?_⟩
     intro ops t mst hOps hProg
     subst hProg
@@ -804,12 +844,12 @@ private theorem stepNeConv_eq_decode_and_micro
     have hCinWLe : (if isDw then 1 else cin) ≤ cin := by cases isDw <;> simp <;> omega
     have hWrAndEq : ∃ (st1 : ProgState) (pixVal : Nat → Nat → Nat → UInt16),
         st' = { st1 with l2 := poisonRanges st1.l2 (srcStage?.toList ++ dstStage?.toList) } ∧
-        mst.prog.writeBuf dst.target dst.port cout hout wout (fun oc oy ox => some (pixVal oc oy ox)) = .ok st1 ∧
-        (∀ oc < cout, ∀ oy < hout, ∀ ox < wout,
-          (if oc < cout ∧ oy < hout ∧ ox < wout then
+        mst.prog.writeBuf dst.target dst.port cout (hout * vy) (wout * hx) (fun oc oy ox => some (pixVal oc oy ox)) = .ok st1 ∧
+        (∀ oc < cout, ∀ oy < hout * vy, ∀ ox < wout * hx,
+          (if oc < cout ∧ oy < hout * vy ∧ ox < wout * hx then
             some (evalNeConvKernelPixel hin win (if isDw then 1 else cin) kh kw sy sx pt pl isDw kern
               (fun ch y x => (if ch < cin ∧ y < hin ∧ x < win then srcBuf.getD (src.port.offset ch y x / 2) none else none).getD 0x0000)
-              oc oy ox)
+              oc oy ox hx vy)
            else none) = some (pixVal oc oy ox)) := by
       cases hQuant : kern.quant? with
       | none =>
@@ -819,10 +859,10 @@ private theorem stepNeConv_eq_decode_and_micro
         refine ⟨st1, _, rfl, hWr, fun oc hoc oy hoy ox hox => ?_⟩
         simp only [hoc, hoy, hox, and_self, ↓reduceIte, evalNeConvKernelPixel, hQuant]
         congr 2
-        apply evalNeConvPixel_read_congr (cin := cin)
+        apply evalNeConvPixel_read_congr (cin := cin) (edgePad := kern.edgePad)
         · intro his; rw [hDwEq his]; exact hoc
         · intro his; simp [his]
-        · intro ch hch y hy x hx; simp [hch, hy, hx]
+        · intro ch hch y hy x hx'; simp [hch, hy, hx']
       | some q =>
         cases q with
         | pal _ _ _ =>
@@ -835,7 +875,7 @@ private theorem stepNeConv_eq_decode_and_micro
           apply evalNeConvPixel_read_congr (cin := cin)
           · intro his; rw [hDwEq his]; exact hoc
           · intro his; simp [his]
-          · intro ch hch y hy x hx; simp [hch, hy, hx]
+          · intro ch hch y hy x hx'; simp [hch, hy, hx']
         | int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift =>
           simp only [hQuant] at hStep
           obtain ⟨st1, hWr, hPure⟩ := ex_bind_mf hStep
@@ -844,13 +884,13 @@ private theorem stepNeConv_eq_decode_and_micro
           simp only [hoc, hoy, hox, and_self, ↓reduceIte, evalNeConvKernelPixel, hQuant]
           congr 2
           apply evalNeConvQuantIntPixel_read_congr hCinWLe
-          intro ch hch y hy x hx; simp [hch, hy, hx]
+          intro ch hch y hy x hx'; simp [hch, hy, hx']
     obtain ⟨st1, pixVal, hSt'Eq, hWr, hOutValEq⟩ := hWrAndEq
     subst hSt'Eq
     have hAllEq : allCoords cin hin win (fun ch y x =>
         (if ch < cin ∧ y < hin ∧ x < win then srcBuf.getD (src.port.offset ch y x / 2) none else none).isSome) =
         allCoords cin hin win (fun ch y x => (srcBuf.getD (src.port.offset ch y x / 2) none).isSome) := by
-      apply allCoords_congr; intro ch hch y hy x hx; simp [hch, hy, hx]
+      apply allCoords_congr; intro ch hch y hy x hx'; simp [hch, hy, hx']
     have hAllFalse : (!allCoords cin hin win (fun ch y x =>
         (if ch < cin ∧ y < hin ∧ x < win then srcBuf.getD (src.port.offset ch y x / 2) none else none).isSome)) = false := by
       rw [hAllEq]; exact hAll
@@ -866,17 +906,17 @@ private theorem stepNeConv_eq_decode_and_micro
       simp only [hDSnone, Option.toList_none, List.append_nil]
       congr 1
       rw [writeRegion_val_congr _ _ _ _ _ _ hOutValEq,
-        ← writeRegion_poisonRanges_comm srcStage?.toList mst.prog.l2 hsDst hcout0 hhout0 hwout0]
+        ← writeRegion_poisonRanges_comm srcStage?.toList mst.prog.l2 hsDst hcout0 hOutH0 hOutW0]
       intro r hr
       cases hsr : srcStage? with
       | none => rw [hsr] at hr; cases hr
       | some r0 =>
         rw [hsr] at hr; simp only [Option.toList_some, List.mem_singleton] at hr; subst hr
         have hd := checkIntraTaskL2_pairs hL2 (l1 := (l2AccessOfRegion src cin hin win false).toList)
-          (l2 := { range := { lo := dst.port.base, hi := dst.port.base + dst.port.extent cout hout wout }, isWrite := true } ::
+          (l2 := { range := { lo := dst.port.base, hi := dst.port.base + dst.port.extent cout (hout * vy) (wout * hx) }, isWrite := true } ::
                  (dstStage?.map fun r => { range := r, isWrite := true : L2Access }).toList)
           (a := { range := r, isWrite := true })
-          (b := { range := { lo := dst.port.base, hi := dst.port.base + dst.port.extent cout hout wout }, isWrite := true })
+          (b := { range := { lo := dst.port.base, hi := dst.port.base + dst.port.extent cout (hout * vy) (wout * hx) }, isWrite := true })
           (by simp [neConvL2Accesses, hsr, l2AccessOfRegion, hDt, List.append_assoc])
           (List.mem_cons_self ..) (Or.inl rfl)
         unfold L2Range.disjoint at hd; simp only [Bool.or_eq_true, decide_eq_true_eq] at hd
@@ -884,16 +924,16 @@ private theorem stepNeConv_eq_decode_and_micro
     | inputSurf a sp | outputSurf a sp | scratch sp =>
       have hNeL2 : dst.target ≠ .l2 := by rw [hDt]; intro hc; cases hc
       let vOut : Nat → Nat → Nat → Option UInt16 := fun oc oy ox =>
-        if oc < cout ∧ oy < hout ∧ ox < wout then
+        if oc < cout ∧ oy < hout * vy ∧ ox < wout * hx then
           some (evalNeConvKernelPixel hin win (if isDw then 1 else cin) kh kw sy sx pt pl isDw kern
             (fun ch y x => (if ch < cin ∧ y < hin ∧ x < win then srcBuf.getD (src.port.offset ch y x / 2) none else none).getD 0x0000)
-            oc oy ox)
+            oc oy ox hx vy)
         else none
-      have hValWr : mst.prog.writeBuf dst.target dst.port cout hout wout vOut = .ok st1 := by
-        rw [writeBuf_val_congr mst.prog dst.target dst.port cout hout wout hOutValEq, hWr]
+      have hValWr : mst.prog.writeBuf dst.target dst.port cout (hout * vy) (wout * hx) vOut = .ok st1 := by
+        rw [writeBuf_val_congr mst.prog dst.target dst.port cout (hout * vy) (wout * hx) hOutValEq, hWr]
       have hW2 := writeBuf_with_l2 mst.prog
         (poisonRanges (poisonRanges mst.prog.l2 srcStage?.toList) dstStage?.toList)
-        hNeL2 dst.port cout hout wout vOut
+        hNeL2 dst.port cout (hout * vy) (wout * hx) vOut
       rw [hValWr] at hW2
       simp only [Except.map] at hW2
       rw [hDt] at hW2

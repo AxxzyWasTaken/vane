@@ -49,8 +49,9 @@ structure GraphInput where
 
 /-- Supported node operations in a multi-task ANE DAG. -/
 inductive NodeOp where
-  | conv1x1 (cin cout : Nat) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none) (quant : Option QuantWeightSpec := none)
-  | conv3x3 (mode : Conv3x3Mode) (cin cout stride : Nat) (padding : PadMode) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none) (quant : Option QuantWeightSpec := none)
+  | conv1x1 (cin cout : Nat) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none) (quant : Option QuantWeightSpec := none) (hx : Nat := 1) (vy : Nat := 1) (edgePad : Bool := false)
+  | conv3x3 (mode : Conv3x3Mode) (cin cout stride : Nat) (padding : PadMode) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none) (quant : Option QuantWeightSpec := none) (hx : Nat := 1) (vy : Nat := 1) (edgePad : Bool := false)
+  | conv (kh kw : Nat) (mode : Conv3x3Mode) (cin cout sy sx : Nat) (padding : PadMode) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none) (quant : Option QuantWeightSpec := none) (hx : Nat := 1) (vy : Nat := 1) (edgePad : Bool := false)
   | linear (cin cout : Nat) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none) (quant : Option QuantWeightSpec := none)
   | pe1 (op : PeOp)
   | pe2 (op : PeBinOp) (rev : Bool := false)
@@ -142,17 +143,22 @@ private def validateGraphConvWeightData (ctx : String) (cs : ConvSpec)
     (weights : ByteArray) (bias : Option ByteArray) (quant? : Option QuantWeightSpec) :
     Except String WeightData := do
   if let some b := bias then
-    if b.size != 2 * cs.cout then
-      throw s!"{ctx}: bias byte size {b.size} != expected {2 * cs.cout}"
+    let expBias := 2 * cs.cout * cs.phases
+    if b.size != expBias then
+      throw s!"{ctx}: bias byte size {b.size} != expected {expBias}"
   let cinPerG := if cs.effMode == Conv3x3Mode.depthwise then 1 else cs.cin
-  let kArea := cs.kernelSize * cs.kernelSize
+  let kArea := cs.taps
   match quant? with
   | none =>
-    let expBytes := 2 * cs.cout * cinPerG * kArea
+    let expBytes := 2 * cs.cout * cs.phases * cinPerG * kArea
     if weights.size != expBytes then
       throw s!"{ctx}: weights byte size {weights.size} != expected {expBytes}"
     pure (.fp16 weights)
   | some q =>
+    if cs.isPhaseConv then
+      throw s!"{ctx}: phase-conv (hx={cs.hx}, vy={cs.vy}) requires fp16 weights"
+    if cs.edgePad then
+      throw s!"{ctx}: edge-replicate padding requires fp16 weights"
     validateQuantWeightSpec q cs.cout cinPerG kArea
     let q ← q.materializeExactScales
     pure (.quant q)
@@ -206,8 +212,33 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
     let lookup := lookupInput nameToVid nameToDims
 
     let (outVid, outDims) : ValueId × TensorDims ← match nd.op with
-      | .conv1x1 cin cout weights bias act quant? | .linear cin cout weights bias act quant? =>
-        let opNm := match nd.op with | .linear .. => "linear" | _ => "conv1x1"
+      | .conv1x1 cin cout weights bias act quant? hx vy edgePad =>
+        let opNm := "conv1x1"
+        if nd.inputs.size != 1 then
+          throw s!"node '{nd.id}' ({opNm}) expects 1 input, got {nd.inputs.size}"
+        let (xVid, xDims) ← lookup nd.id nd.inputs[0]!
+        if xDims.c != cin then
+          throw s!"node '{nd.id}' ({opNm}): input channels {xDims.c} != cin={cin}"
+        let cs : ConvSpec := {
+          kernelSize := 1, mode := .dense, h := xDims.h, w := xDims.w,
+          cin := cin, cout := cout, stride := 1, pad := .same,
+          hx := hx, vy := vy, edgePad := edgePad
+        }
+        validateConvShape cs
+        let wd ← validateGraphConvWeightData s!"node '{nd.id}' ({opNm})" cs weights bias quant?
+        let oDims : TensorDims := { c := cout, h := cs.outH, w := cs.outW }
+        let ov := nextVid; nextVid := nextVid + 1
+        aneNodes := aneNodes.push {
+          name := nd.id
+          op := .neConv 1 1 1 1 .same .dense cin cout wd bias act none wgId opNm hx vy edgePad
+          inputs := #[xVid]
+          outputs := #[(ov, shape4DToTensorType { n := 1, c := oDims.c, h := oDims.h, w := oDims.w })]
+        }
+        nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := place }
+        pure (ov, oDims)
+
+      | .linear cin cout weights bias act quant? =>
+        let opNm := "linear"
         if nd.inputs.size != 1 then
           throw s!"node '{nd.id}' ({opNm}) expects 1 input, got {nd.inputs.size}"
         let (xVid, xDims) ← lookup nd.id nd.inputs[0]!
@@ -230,7 +261,7 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
         nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := place }
         pure (ov, oDims)
 
-      | .conv3x3 mode cin cout stride pad weights bias act quant? =>
+      | .conv3x3 mode cin cout stride pad weights bias act quant? hx vy edgePad =>
         if nd.inputs.size != 1 then
           throw s!"node '{nd.id}' (conv3x3) expects 1 input, got {nd.inputs.size}"
         let (xVid, xDims) ← lookup nd.id nd.inputs[0]!
@@ -238,7 +269,8 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
           throw s!"node '{nd.id}' (conv3x3): input channels {xDims.c} != cin={cin}"
         let cs : ConvSpec := {
           kernelSize := 3, mode := mode, h := xDims.h, w := xDims.w,
-          cin := cin, cout := cout, stride := stride, pad := pad
+          cin := cin, cout := cout, stride := stride, pad := pad,
+          hx := hx, vy := vy, edgePad := edgePad
         }
         validateConvShape cs
         let wd ← validateGraphConvWeightData s!"node '{nd.id}' (conv3x3)" cs weights bias quant?
@@ -247,7 +279,33 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
         let cMode : ConvMode := match mode with | .dense => .dense | .depthwise => .depthwise
         aneNodes := aneNodes.push {
           name := nd.id
-          op := .neConv 3 3 stride stride pad cMode cin cout wd bias act none wgId "conv3x3"
+          op := .neConv 3 3 stride stride pad cMode cin cout wd bias act none wgId "conv3x3" hx vy edgePad
+          inputs := #[xVid]
+          outputs := #[(ov, shape4DToTensorType { n := 1, c := oDims.c, h := oDims.h, w := oDims.w })]
+        }
+        nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := place }
+        pure (ov, oDims)
+
+      | .conv kh kw mode cin cout sy sx pad weights bias act quant? hx vy edgePad =>
+        if nd.inputs.size != 1 then
+          throw s!"node '{nd.id}' (conv) expects 1 input, got {nd.inputs.size}"
+        let (xVid, xDims) ← lookup nd.id nd.inputs[0]!
+        if xDims.c != cin then
+          throw s!"node '{nd.id}' (conv): input channels {xDims.c} != cin={cin}"
+        let cs : ConvSpec := {
+          kernelSize := max kh kw, mode := mode, h := xDims.h, w := xDims.w,
+          cin := cin, cout := cout, stride := max sy sx, pad := pad,
+          kh? := some kh, kw? := some kw, sy? := some sy, sx? := some sx,
+          hx := hx, vy := vy, edgePad := edgePad
+        }
+        validateConvShape cs
+        let wd ← validateGraphConvWeightData s!"node '{nd.id}' (conv)" cs weights bias quant?
+        let oDims : TensorDims := { c := cout, h := cs.outH, w := cs.outW }
+        let ov := nextVid; nextVid := nextVid + 1
+        let cMode : ConvMode := match mode with | .dense => .dense | .depthwise => .depthwise
+        aneNodes := aneNodes.push {
+          name := nd.id
+          op := .neConv kh kw sy sx pad cMode cin cout wd bias act none wgId s!"conv{kh}x{kw}" hx vy edgePad
           inputs := #[xVid]
           outputs := #[(ov, shape4DToTensorType { n := 1, c := oDims.c, h := oDims.h, w := oDims.w })]
         }

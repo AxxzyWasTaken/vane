@@ -24,6 +24,7 @@ import Test.CoreFuse
 import Test.CoreToHwx
 import Test.Verified
 import Test.DirectResStageFootprint
+import Test.PhaseConvEdgePad
 
 public def main (args : List String) : IO UInt32 := do
   let mut parallel := true
@@ -72,6 +73,7 @@ public def main (args : List String) : IO UInt32 := do
     timedSuite "VerifiedTests.runVerifiedTests" (fun () => VerifiedTests.runVerifiedTests parallel),
     timedSuite "DirectResStageFootprintTests.runDirectResStageFootprintTests" (fun () => DirectResStageFootprintTests.runDirectResStageFootprintTests parallel),
     timedSuite "ConvNMTests.runConvNMTests" (fun () => ConvNMTests.runConvNMTests parallel),
+    timedSuite "PhaseConvEdgePadTests.runPhaseConvEdgePadTests" (fun () => PhaseConvEdgePadTests.runPhaseConvEdgePadTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
   let results ← runSuites parallel suites

@@ -579,17 +579,22 @@ def resCfgMultiLayout : WordLayout := {
   ]
 }
 
-/-- `0x4904` neOp (NE conv): base `0x00103c00`, `biasInKernel[4:4]`, `relu[16:16]`, `lut[17:17]`. -/
+/-- `0x4904` neOp (NE conv): base `0x00103c00`, `biasInKernel[4:4]`, `relu[16:16]`,
+    `lut[17:17]`, `edgePad[18:18]`. -/
 def neOpLayout : WordLayout := {
   name := "neOp"
-  fixedMask := 0xfffcffef
+  fixedMask := 0xfff8ffef
   fixedValue := 0x00103c00
   fields := #[
     { name := "biasInKernel", lo := 4, width := 1 },
     { name := "relu", lo := 16, width := 1 },
-    { name := "lut", lo := 17, width := 1 }
+    { name := "lut", lo := 17, width := 1 },
+    { name := "edgePad", lo := 18, width := 1 }
   ]
 }
+
+/-- `0x4100` (`cmpFlags`) value paired with `neOp.edgePad = 1` for NE edge-replicate padding. -/
+def cmpFlagsEdgePad : UInt32 := 8
 
 /-- `0x4904` neActOp (standalone NE activation): base `0x00103c08`,
     `noShift[2:2]`, `relu[16:16]`, `lut[17:17]`. -/
@@ -643,7 +648,7 @@ def neCfgQuantLayout : WordLayout := {
 }
 
 /-- `0x4904` neOpQuant: `biasInKernel[4:4]`, `unscaled[13:10]`, `perLaneScale[14:14]`,
-    `relu[16:16]`, `lut[17:17]`, `base20[20:20]` (all other bits must be 0). -/
+    `relu[16:16]`, `lut[17:17]`, `edgePad[18:18]`, `base20[20:20]` (all other bits must be 0). -/
 def neOpQuantLayout : WordLayout := {
   name := "neOpQuant"
   fields := #[
@@ -652,6 +657,7 @@ def neOpQuantLayout : WordLayout := {
     { name := "perLaneScale", lo := 14, width := 1 },
     { name := "relu", lo := 16, width := 1 },
     { name := "lut", lo := 17, width := 1 },
+    { name := "edgePad", lo := 18, width := 1 },
     { name := "base20", lo := 20, width := 1 }
   ]
 }

@@ -30,7 +30,7 @@ def balancedSlices (cout numSlices : Nat) : List Nat :=
 
 /-- Extract the weight group identifier of an `AneOp` (`0` if weightless / ungrouped). -/
 def opWeightGroupId : AneOp → Nat
-  | .neConv _ _ _ _ _ _ _ _ _ _ _ _ wg _ => wg
+  | .neConv _ _ _ _ _ _ _ _ _ _ _ _ wg _ _ _ _ => wg
   | .neAct _ _ wg => wg
   | _ => 0
 
@@ -172,7 +172,7 @@ def channelSplitPass (prog : AneProgram) : Except String AneProgram := do
     let nd := g.nodes[idx]!
     let ndMeta := prog.getNodeMeta idx
     match nd.op with
-    | .neConv kh kw sh sw pad mode cin cout weight bias act tiling _wgId opLbl =>
+    | .neConv kh kw sh sw pad mode cin cout weight bias act tiling _wgId opLbl hx vy edgePad =>
       if nd.inputs.size != 1 || nd.outputs.size != 1 then
         throw s!"ChannelSplit: neConv '{nd.name}' expects 1 input and 1 output"
       let inVid := nd.inputs[0]!
@@ -180,7 +180,7 @@ def channelSplitPass (prog : AneProgram) : Except String AneProgram := do
       let inSh ← lookupSh shMap inVid
       let outSh ← tensorTypeToShape4D outTy s!"ChannelSplit '{nd.name}'"
 
-      if kh == 1 && kw == 1 && sh == 1 && sw == 1 && mode == .dense then
+      if hx == 1 && vy == 1 && !edgePad && kh == 1 && kw == 1 && sh == 1 && sw == 1 && mode == .dense then
         match weight with
         | .quant q =>
           if let .lut lspec := act then
@@ -277,7 +277,7 @@ def channelSplitPass (prog : AneProgram) : Except String AneProgram := do
             newMeta := newMeta.push { ndMeta with logicalId := nd.name }
             shMap := shMap.push (outVid, outSh)
 
-      else if mode == .dense && !(kh == 3 && kw == 3 && sh == 2 && sw == 2) then
+      else if hx == 1 && vy == 1 && !edgePad && mode == .dense && !(kh == 3 && kw == 3 && sh == 2 && sw == 2) then
         match weight with
         | .fp16 wBytes =>
           let fullSh : ConvSpec :=

@@ -285,19 +285,25 @@ def validateDagNeConv (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurfac
     (totalTasks taskId : Nat) (ws : Array DecodedWrite)
     (inDims outDims : TensorDims) (kh kw sy sx pt pl : Nat) (isDw : Bool)
     (weights : Array UInt16) (bias? : Option (Array UInt16)) (act : ConvActDesc)
-    (expSrc : Machine.MemRegion) :
+    (expSrc : Machine.MemRegion)
+    (hx : Nat := 1) (vy : Nat := 1) (edgePad : Bool := false) :
     Except String (Machine.MemRegion × List Machine.L2Range) := do
   requireNone (ws.find? (fun w => !Machine.neConvRegs.contains w.byteAddr)) fun w =>
     s!"DAG validator (task {taskId}): register {toHex w.byteAddr} outside allowed NE conv register set"
+  guardOk ((hx == 1 || hx == 2) && (vy == 1 || vy == 2) &&
+           outDims.h % vy == 0 && outDims.w % hx == 0)
+    s!"DAG validator (task {taskId}): invalid phase-conv factors (hx={hx}, vy={vy}) for outDims={repr outDims}"
+  let expHq := outDims.h / vy
+  let expWq := outDims.w / hx
   let (cin, hin, win, cout, hout, wout) ← Machine.decodeNeConvDims ws
-  let expHin := Machine.convHinReg inDims.h kh sy pt outDims.h
-  let expWin := Machine.convWinReg inDims.w kw sx pl outDims.w
+  let expHin := Machine.convHinReg inDims.h kh sy pt expHq edgePad
+  let expWin := Machine.convWinReg inDims.w kw sx pl expWq edgePad
   guardOk (cin == inDims.c && hin == expHin && win == expWin &&
-      cout == outDims.c && hout == outDims.h && wout == outDims.w)
-    s!"DAG validator (task {taskId}): NE conv dims ({cin}x{hin}x{win} -> {cout}x{hout}x{wout}) != expected ({inDims.c}x{expHin}x{expWin} -> {outDims.c}x{outDims.h}x{outDims.w})"
-  let (dkh, dkw, dsy, dsx, dpt, dpl) ← Machine.decodeNeConvCfg ws hin win hout wout
-  guardOk (dkh == kh && dkw == kw && dsy == sy && dsx == sx && dpt == pt && dpl == pl)
-    s!"DAG validator (task {taskId}): NE convCfg ({dkh}x{dkw}, s={dsy}x{dsx}, p={dpt},{dpl}) != expected ({kh}x{kw}, s={sy}x{sx}, p={pt},{pl})"
+      cout == outDims.c && hout == expHq && wout == expWq)
+    s!"DAG validator (task {taskId}): NE conv dims ({cin}x{hin}x{win} -> {cout}x{hout}x{wout}) != expected ({inDims.c}x{expHin}x{expWin} -> {outDims.c}x{expHq}x{expWq})"
+  let (dkh, dkw, dsy, dsx, dpt, dpl, dhx, dvy) ← Machine.decodeNeConvCfg ws hin win hout wout
+  guardOk (dkh == kh && dkw == kw && dsy == sy && dsx == sx && dpt == pt && dpl == pl && dhx == hx && dvy == vy)
+    s!"DAG validator (task {taskId}): NE convCfg ({dkh}x{dkw}, s={dsy}x{dsx}, p={dpt},{dpl}, hv={dhx}x{dvy}) != expected ({kh}x{kw}, s={sy}x{sx}, p={pt},{pl}, hv={hx}x{vy})"
   let th ← Machine.decodeTh ws hout
   checkDisabledSrc2 ws
   let neComWord ← Machine.reg ws regNeCommon "neCommon"
@@ -312,16 +318,19 @@ def validateDagNeConv (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurfac
   let wu := (← decodeFieldChecked neTileLayout neTileWord "WU").toNat
   checkDagNeConvDw ws taskId cin cout kh kw sy sx ocg isDw
   let kern ← Machine.decodeNeConvKernel hwx info ws taskId (taskId + 1 == totalTasks)
-    cin cout kh kw sy sx isDw f ocg fat wu
+    cin cout kh kw sy sx isDw f ocg fat wu hx vy
   guardOk kern.quant?.isNone
     s!"DAG validator (task {taskId}): expected fp16 NE conv kernel, got quantized/palettized kernel"
+  guardOk (kern.edgePad == edgePad)
+    s!"DAG validator (task {taskId}): NE conv edgePad mismatch ({kern.edgePad} != {edgePad})"
   guardOk (weightsMatch kern.weights weights)
     s!"DAG validator (task {taskId}): decoded NE conv weights mismatch"
-  let effBias? ← requireSome (effectiveConvBias? cout bias? act)
+  let totalLanes := cout * (hx * vy)
+  let effBias? ← requireSome (effectiveConvBias? totalLanes bias? act)
     s!"DAG validator (task {taskId}): NE conv effective bias shift overflow"
   let expBias : Array UInt16 := match effBias? with
     | some b => b
-    | none => Array.replicate cout 0x0000
+    | none => Array.replicate totalLanes 0x0000
   guardOk (kern.bias == expBias)
     s!"DAG validator (task {taskId}): decoded NE conv bias mismatch"
   checkDagNeConvAct taskId kern act
@@ -333,14 +342,14 @@ def validateDagNeConv (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurfac
     s!"DAG validator (task {taskId}): NE conv source port region mismatch"
   guardOk (match src.target with | .l2 => hin == inDims.h && win == inDims.w | _ => true)
     s!"DAG validator (task {taskId}): L2-resident NE conv source cannot be cropped"
-  let dst ← Machine.decodeResMemPort info ws cout hout wout "result port"
+  let dst ← Machine.decodeResMemPort info ws cout outDims.h outDims.w "result port"
   guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
     s!"DAG validator (task {taskId}): NE conv result port targets unknown output surface"
-  Machine.checkSrcDstDisjoint src cin hin win dst cout hout wout "NE conv task"
+  Machine.checkSrcDstDisjoint src cin hin win dst cout outDims.h outDims.w "NE conv task"
   let srcStage? ← Machine.decodeNeConvSrcStage ws src kh kw hin sy sx pt hout th "source port"
   let effOcg := if isDw then 0 else ocg
-  let dstStage? ← Machine.decodeNeConvResStage ws dst f effOcg fat th "result port"
-  Machine.checkIntraTaskL2 (Machine.neConvL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
+  let dstStage? ← Machine.decodeNeConvResStage ws dst f effOcg fat th "result port" hx vy
+  Machine.checkIntraTaskL2 (Machine.neConvL2Accesses src cin hin win dst cout outDims.h outDims.w srcStage? dstStage?)
   pure (dst, srcStage?.toList ++ dstStage?.toList)
 
 /-- Expected expanded fp16 weight array for a palette-encoded quantized NE conv. -/
@@ -403,8 +412,8 @@ def validateDagNeConvQuant (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedS
   guardOk (cin == inDims.c && hin == inDims.h && win == inDims.w &&
       cout == outDims.c && hout == outDims.h && wout == outDims.w)
     s!"DAG validator (task {taskId}): NE quant conv dims mismatch"
-  let (dkh, dkw, dsy, dsx, dpt, dpl) ← Machine.decodeNeConvCfg ws hin win hout wout
-  guardOk (dkh == kh && dkw == kw && dsy == 1 && dsx == 1 && dpt == pt && dpl == pl)
+  let (dkh, dkw, dsy, dsx, dpt, dpl, dhx, dvy) ← Machine.decodeNeConvCfg ws hin win hout wout
+  guardOk (dkh == kh && dkw == kw && dsy == 1 && dsx == 1 && dpt == pt && dpl == pl && dhx == 1 && dvy == 1)
     s!"DAG validator (task {taskId}): NE quant convCfg mismatch"
   let th ← Machine.decodeTh ws hout
   checkDisabledSrc2 ws
@@ -1141,7 +1150,7 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
     guardOk (mode == peCommonTwoSrcValue)
       s!"DAG validator (task {taskId}): expected two-source PE mode, got {toHex mode.toNat}"
     validateDagTwoSrc info out0 ws binOp rev xDims zDims outDims xReg zReg taskId
-  | .neConv inId _ inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
+  | .neConv inId _ inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
     let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
       s!"DAG validator (task {taskId}): input value {inId} is not live"
     guardOk (decide (srcD = inDims))
@@ -1149,7 +1158,7 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
     guardOk (classifyTask task == .neConv)
       s!"DAG validator (task {taskId}): expected NE conv task"
     validateDagNeConv hwx info out0 totalTasks taskId ws inDims outDims kh kw sy sx pt pl isDw
-      weights bias? act srcReg
+      weights bias? act srcReg hx vy edgePad
   | .neConvQuant inId _ inDims outDims kh kw pt pl qWeights bias? act =>
     let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
       s!"DAG validator (task {taskId}): input value {inId} is not live"
@@ -1933,7 +1942,7 @@ def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out
       validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
         (nodeIdx + 1) nextTaskId restNds restTasks ((outId, parentReg, outDims, true) :: pruned)
         (forbidOutputSurf := forbidOutputSurf)
-    | .neConv inId outId inDims outDims kh kw sy sx pt pl false weights bias? act =>
+    | .neConv inId outId inDims outDims kh kw sy sx pt pl false weights bias? act 1 1 false =>
       match tasks with
       | [] => .error s!"DAG validator (task {taskId}): ran out of decoded tasks at node {nodeIdx}"
       | task0 :: rest0 => do

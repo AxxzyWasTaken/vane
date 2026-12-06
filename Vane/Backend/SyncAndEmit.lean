@@ -122,6 +122,8 @@ structure ConvKernCacheKey where
   f : Nat
   fat : Nat
   ocg : Nat
+  hx : Nat := 1
+  vy : Nat := 1
   deriving BEq
 
 structure PreparedEmitTask where
@@ -178,7 +180,7 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
     let mut extProd? : Option Nat := none
 
     match mt.op, mt.tilePlan with
-    | .neConv _ _ _ _ _ _ _ _ weight bias act _ wgId _, .neConv cp lp? _ =>
+    | .neConv _ _ _ _ _ _ _ _ weight bias act _ wgId _ _ _ _, .neConv cp lp? _ =>
       let qFmt? : Option QuantFormat := match weight with | .quant q => some q.format | .fp16 _ => none
       let cKey : ConvKernCacheKey := {
         weightGroupId := wgId
@@ -194,6 +196,8 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
         f := cp.tiling.f
         fat := cp.tiling.fat
         ocg := cp.tiling.ocg
+        hx := cp.shape.hx
+        vy := cp.shape.vy
       }
       match weight with
       | .quant q =>
@@ -257,14 +261,14 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
       | .l2 base bytes =>
         l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := true, role := .resL2 }
       | .dramScratch off _ =>
-        let sz := if cp.direct then neDirectResBytes cp.tiling.f cp.tiling.fat cp.tiling.wu (effOcgConv sh cp.tiling)
-                  else cp.tiling.tileHeight * resRowStrideConv sh cp.tiling
+        let sz := if cp.direct then neDirectResBytes cp.tiling.f cp.tiling.fat cp.tiling.wu (effOcgConv sh cp.tiling) * sh.phases
+                  else cp.tiling.tileHeight * sh.vy * resRowStrideConv sh cp.tiling
         l2Accs := l2Accs.push { lo := cp.resStageBase, hi := cp.resStageBase + sz, isWrite := true, role := .resStage }
         let span := dramSpanDims sh.cout sh.outH sh.outW
         dramAccs := dramAccs.push { resource := .scratch, lo := off, hi := off + span, isWrite := true, port := .resDma, coverage := .dense off (off + span) }
       | .surface idx _ _ bOff win _ =>
-        let sz := if cp.direct then neDirectResBytes cp.tiling.f cp.tiling.fat cp.tiling.wu (effOcgConv sh cp.tiling)
-                  else cp.tiling.tileHeight * resRowStrideConv sh cp.tiling
+        let sz := if cp.direct then neDirectResBytes cp.tiling.f cp.tiling.fat cp.tiling.wu (effOcgConv sh cp.tiling) * sh.phases
+                  else cp.tiling.tileHeight * sh.vy * resRowStrideConv sh cp.tiling
         l2Accs := l2Accs.push { lo := cp.resStageBase, hi := cp.resStageBase + sz, isWrite := true, role := .resStage }
         let (wOff, _, _, ext) := surfaceDmaWindow win sh.cout sh.outH sh.outW
         let actOff := bOff + wOff
@@ -1041,6 +1045,7 @@ def encodeNeConvQuantOpWord (biasInKernel isPalette perLaneScale isRelu : Bool)
     ("perLaneScale", if perLaneScale then 1 else 0),
     ("relu", if isRelu && !isLut then 1 else 0),
     ("lut", if isLut then 1 else 0),
+    ("edgePad", 0),
     ("base20", 1)
   ]
 
@@ -1128,6 +1133,7 @@ private def emitNeConvTask
 
   let sh := cp.shape
   let sparse := sh.isSparse
+  let hq := sh.outHq; let wq := sh.outWq
   let ho := sh.outH; let wo := sh.outW
   let chs := chsBytesConv sh cp.tiling
   let dchs := dchsBytesConv sh cp.tiling
@@ -1137,14 +1143,14 @@ private def emitNeConvTask
   let wWin ← encodeWord (dim16Layout "Win") #[("val", ← natToU32Checked sh.winReg "Win")]
   let wHin ← encodeWord (dim16Layout "Hin") #[("val", ← natToU32Checked sh.hinReg "Hin")]
   let cinU32 ← natToU32Checked sh.cin "Cin"
-  let wWout ← encodeWord (dim16Layout "Wout") #[("val", ← natToU32Checked wo "Wout")]
-  let wHout ← encodeWord (dim16Layout "Hout") #[("val", ← natToU32Checked ho "Hout")]
+  let wWout ← encodeWord (dim16Layout "Wout") #[("val", ← natToU32Checked wq "Wout")]
+  let wHout ← encodeWord (dim16Layout "Hout") #[("val", ← natToU32Checked hq "Hout")]
   let coutU32 ← natToU32Checked sh.cout "Cout"
   let wConvCfg ← encodeWord convCfgLayout #[
     ("kw", ← natToU32Checked sh.kw "kw"), ("kh", ← natToU32Checked sh.kh "kh"),
     ("sx", ← natToU32Checked sh.sx "sx"), ("sy", ← natToU32Checked sh.sy "sy"),
     ("pl", ← natToU32Checked sh.padLeft "pl"), ("pt", ← natToU32Checked sh.padTop "pt"),
-    ("hx", 1), ("vy", 1)
+    ("hx", ← natToU32Checked sh.hx "hx"), ("vy", ← natToU32Checked sh.vy "vy")
   ]
   let wTH ← encodeWord (dim16Layout "TH") #[("val", ← natToU32Checked cp.tiling.tileHeight "TH")]
 
@@ -1174,10 +1180,11 @@ private def emitNeConvTask
       let wOp ← encodeWord neOpLayout #[
         ("biasInKernel", if packed.biasInKernel then 1 else 0),
         ("relu", if act.isRelu && !hasLut then 1 else 0),
-        ("lut", if hasLut then 1 else 0)
+        ("lut", if hasLut then 1 else 0),
+        ("edgePad", if sh.edgePad then 1 else 0)
       ]
       let wSc ← encodeWord neScaleLayout #[("val", neScaleVal)]
-      let sb? ← if sh.effMode == .dense && sh.cout == 1 then
+      let sb? ← if sh.effMode == .dense && sh.cout == 1 && !packed.biasInKernel then
           some <$> encodeWord scalarBiasLayout #[("val", packed.scalarBiasBits.toUInt32)]
         else pure none
       pure (if wide3x3 then 1 else 0, wCfg, wOp, wSc, sb?, packed.slots)
@@ -1197,6 +1204,8 @@ private def emitNeConvTask
     { byteAddr := regNeCfg, value := wNeCfg }, { byteAddr := regNeOp, value := wNeOp },
     { byteAddr := regNeScale, value := wNeScale }, { byteAddr := regKernelStage, value := wKernStage }
   ]
+  if sh.edgePad then
+    plain := plain.push { byteAddr := regCmpFlags, value := cmpFlagsEdgePad }
   if sh.effMode == .depthwise then
     plain := plain.push { byteAddr := regDwGroups, value := ← encodeWord dwGroupsLayout #[("perGroupIn", 1)] }
   if isFirst then
@@ -1945,7 +1954,7 @@ def syncAndEmit (mp : MachineProgram) : Except String CompiledMachineProgram := 
       | _ => false
 
     let td ← match pt.task.op, pt.task.tilePlan with
-      | .neConv _ _ _ _ _ _ _ _ _ _ act _ _ _, .neConv cp _ _ =>
+      | .neConv _ _ _ _ _ _ _ _ _ _ act _ _ _ _ _ _, .neConv cp _ _ =>
         emitNeConvTask mp.target n kernelBarSlot pt sync act cp
       | .neAct kind _ _, _ =>
         emitNeActTask mp.target n kernelBarSlot mp.buffers pt sync kind

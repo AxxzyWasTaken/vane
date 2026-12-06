@@ -298,6 +298,7 @@ theorem strip_neConv_eval_eq
   | some tp =>
     have ⟨hky, hkx, _⟩ := convPhaseTapSlots_mem_lt htpMem
     dsimp only
+    simp only [Bool.false_eq_true, ↓reduceIte]
     have hRowBridge :
         ((0 ≤ ((oy * 1 + tp / kw : Nat) : Int) - (stripPt : Int) ∧
           ((oy * 1 + tp / kw : Nat) : Int) - (stripPt : Int) < ((inHi - inLo : Nat) : Int)) ↔
@@ -1015,14 +1016,15 @@ private theorem validateStripNodeTask_sound
     unfold Machine.stepTask
     simp only [hNodupB, hCls, hPeComReg, hModeDec, hModeEq,
       Bool.not_true, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte, bind, Except.bind]; exact hStep
-  | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
-    rcases hNdV with ⟨hc0, hh0, hw0, _, _, _, _, _, _, _, _, _, _, _, _, _, hDwC, _, _, _, _, hActV, hEffSome⟩
+  | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
+    rcases hNdV with ⟨hc0, hh0, hw0, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hDwC, _, _, _, _, hActV, hEffSome⟩
+    obtain ⟨_, hSpat, hBody1⟩ := ex_bind_sd hBody
+    have hSpat := guardOk_sd hSpat; simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hSpat
+    rcases hSpat with ⟨⟨⟨⟨⟨⟨⟨⟨hInH, hInW⟩, hOutH⟩, hOutW⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
+    simp only [Nat.mul_one] at hEffSome
     cases hEff : effectiveConvBias? outDims.c bias? act with
     | none => simp [hEff] at hEffSome
     | some effBias? =>
-    obtain ⟨_, hSpat, hBody1⟩ := ex_bind_sd hBody
-    have hSpat := guardOk_sd hSpat; simp only [Bool.and_eq_true, beq_iff_eq] at hSpat
-    rcases hSpat with ⟨⟨⟨⟨⟨hInH, hInW⟩, hOutH⟩, hOutW⟩, rfl⟩, rfl⟩
     obtain ⟨_, hKOk, hBody2⟩ := ex_bind_sd hBody1
     have hKOk := guardOk_sd hKOk
     simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hKOk
@@ -1056,8 +1058,9 @@ private theorem validateStripNodeTask_sound
         ¬(kh = 1 ∧ kw = 1 ∧ 1 = 1 ∧ 1 = 1) := hDwC
     obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
       validateDagNeConv_sound (inDims := { inDims with h := inHi - inLo })
-        (outDims := { outDims with h := outHi - outLo })
-        hOutStripPos (Or.inl rfl) (Or.inl rfl) hDwCS hActV hEff hInv.1 hSrcM hConv'
+        (outDims := { outDims with h := outHi - outLo }) (hx := 1) (vy := 1) (edgePad := false)
+        hOutStripPos (Or.inl rfl) (Or.inl rfl) hDwCS hActV
+        (by simpa [Nat.mul_one] using hEff) hInv.1 hSrcM hConv'
     let cinW := if isDw then 1 else inDims.c
     let taps := kh * kw
     let readGlobal (c y x : Nat) : UInt16 :=
@@ -1073,15 +1076,16 @@ private theorem validateStripNodeTask_sound
     let outT : Tensor UInt16 outDims := fun ch r col =>
       act.eval (evalNeConvPixel inDims.h inDims.w cinW kh kw 1 1 pt pl isDw
         readGlobal weightAt biasAt ch.val r.val col.val)
-    have hEval : evalDagNode vEnv (.neConv inId outId inDims outDims kh kw 1 1 pt pl isDw weights bias? act) =
+    have hEval : evalDagNode vEnv (.neConv inId outId inDims outDims kh kw 1 1 pt pl isDw weights bias? act 1 1 false) =
         some ((outId, ⟨outDims, outT⟩) :: vEnv) := by
-      simp only [evalDagNode, htLookup, hEff, ↓reduceDIte]; rfl
+      simp only [evalDagNode, htLookup, Nat.mul_one, hEff, ↓reduceDIte, Nat.div_one, Nat.mod_one, Nat.add_zero]; rfl
     rcases hDstM with ⟨dstBuf, hReadDst, hDstElem⟩
     have hDstM' : RegionMatches st' dst { outDims with h := outHi - outLo }
         (sliceTensor outDims outT outLo outHi hOutHiDim) :=
       ⟨dstBuf, hReadDst, fun ch oy col => by
         rw [hDstElem ch oy col]
         dsimp only [sliceTensor, outT]
+        simp only [Nat.div_one, Nat.mod_one, Nat.mul_one, Nat.add_zero]
         apply congrArg some
         apply congrArg act.eval
         exact strip_neConv_eval_eq t hInH ⟨hOutLoHi, hOutHiLe⟩ hInHiDim hKernel hHalo

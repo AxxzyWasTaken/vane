@@ -386,7 +386,7 @@ theorem myVerifyDmaStridesAndBounds_extent_ge
   exact alignUp64_le_of_le_dvd hRawLe hDvd
 
 @[expose] def myVerifyConvGeometry
-    (fullH fullW kh kw sy sx hout wout pt pl : Nat) : Except String (Nat × Nat) := do
+    (fullH fullW kh kw sy sx hout wout pt pl : Nat) (edgePad : Bool := false) : Except String (Nat × Nat) := do
   if hout == 0 || wout == 0 then
     throw s!"{kh}x{kw} spatial geometry mismatch: Hout={hout}, Wout={wout} must be >= 1"
   if pt >= kh || pl >= kw then
@@ -407,13 +407,13 @@ theorem myVerifyDmaStridesAndBounds_extent_ge
     throw s!"{kh}x{kw} spatial geometry mismatch: input=({fullH}x{fullW}), stride=({sy}x{sx}), output=({hout}x{wout}), pad=(pt={pt}, pl={pl}) has no valid pb < {kh}, pr < {kw}"
   let rkW := alignUp kw sx
   let rkH := alignUp kh sy
-  let expWin := if sx == 1 then fullW else min fullW ((wout - 1) * sx + rkW - pl)
-  let expHin := if sy == 1 then fullH else min fullH ((hout - 1) * sy + rkH - pt)
+  let expWin := if sx == 1 || edgePad then fullW else min fullW ((wout - 1) * sx + rkW - pl)
+  let expHin := if sy == 1 || edgePad then fullH else min fullH ((hout - 1) * sy + rkH - pt)
   pure (expWin, expHin)
 
 theorem myVerifyConvGeometry_le
-    {fullH fullW kh kw sy sx hout wout pt pl expWin expHin : Nat}
-    (h : myVerifyConvGeometry fullH fullW kh kw sy sx hout wout pt pl = .ok (expWin, expHin)) :
+    {fullH fullW kh kw sy sx hout wout pt pl expWin expHin : Nat} {edgePad : Bool}
+    (h : myVerifyConvGeometry fullH fullW kh kw sy sx hout wout pt pl edgePad = .ok (expWin, expHin)) :
     expWin ≤ fullW ∧ expHin ≤ fullH := by
   unfold myVerifyConvGeometry at h
   have ⟨_, h⟩ := ex_throw_ite h
@@ -1093,8 +1093,8 @@ theorem decodeNeConvSrcStage_some_extract {ws : Array DecodedWrite} {src : MemRe
     exact ⟨(by intro hc; cases hc), wB, wR, hfB, hfR, rfl, rfl⟩
 
 theorem decodeNeConvResStage_some_extract {ws : Array DecodedWrite} {dst : MemRegion}
-    {f effOcg fat th : Nat} {label : String} {r : L2Range}
-    (hOk : decodeNeConvResStage ws dst f effOcg fat th label = .ok (some r)) :
+    {f effOcg fat th hx vy : Nat} {label : String} {r : L2Range}
+    (hOk : decodeNeConvResStage ws dst f effOcg fat th label hx vy = .ok (some r)) :
     dst.target ≠ .l2 ∧
     ∃ wCfg directU wB,
       ws.find? (fun w => w.byteAddr == regResCfg) = some wCfg ∧
@@ -1105,9 +1105,9 @@ theorem decodeNeConvResStage_some_extract {ws : Array DecodedWrite} {dst : MemRe
         ∃ wNT wuU,
           ws.find? (fun w => w.byteAddr == regNeTile) = some wNT ∧
           decodeFieldChecked neTileLayout wNT.value "WU" = .ok wuU ∧
-          r.hi = wB.value.toNat + neDirectResBytes f fat wuU.toNat effOcg) ∧
+          r.hi = wB.value.toNat + neDirectResBytes f fat wuU.toNat effOcg * (hx * vy)) ∧
       (directU ≠ 1 → ∃ wR, ws.find? (fun w => w.byteAddr == regResRowStride) = some wR ∧
-        r.hi = wB.value.toNat + th * wR.value.toNat) := by
+        r.hi = wB.value.toNat + th * vy * wR.value.toNat) := by
   unfold decodeNeConvResStage at hOk
   cases ht : dst.target with
   | l2 => simp [ht, pure, Except.pure] at hOk
@@ -1272,16 +1272,19 @@ theorem decodeNeConvDims_extract {ws : Array DecodedWrite}
       hfWin, hWin, rfl, hfHin, hHin, rfl, hfCin, rfl, hfWout, hWout, rfl, hfHout, hHout, rfl, hfCout, rfl⟩
 
 theorem decodeNeConvCfg_extract {ws : Array DecodedWrite}
-    {hin win hout wout kh kw sy sx pt pl : Nat}
-    (hOk : decodeNeConvCfg ws hin win hout wout = .ok (kh, kw, sy, sx, pt, pl)) :
-    ∃ wCfg kwU khU sxU syU plU ptU,
+    {hin win hout wout kh kw sy sx pt pl hx vy : Nat}
+    (hOk : decodeNeConvCfg ws hin win hout wout = .ok (kh, kw, sy, sx, pt, pl, hx, vy)) :
+    ∃ wCfg kwU khU sxU syU plU ptU hxU vyU,
       ws.find? (fun x => x.byteAddr == regConvCfg) = some wCfg ∧
       decodeFieldChecked convCfgLayout wCfg.value "kw" = .ok kwU ∧ kw = kwU.toNat ∧
       decodeFieldChecked convCfgLayout wCfg.value "kh" = .ok khU ∧ kh = khU.toNat ∧
       decodeFieldChecked convCfgLayout wCfg.value "sx" = .ok sxU ∧ sx = sxU.toNat ∧
       decodeFieldChecked convCfgLayout wCfg.value "sy" = .ok syU ∧ sy = syU.toNat ∧
       decodeFieldChecked convCfgLayout wCfg.value "pl" = .ok plU ∧ pl = plU.toNat ∧
-      decodeFieldChecked convCfgLayout wCfg.value "pt" = .ok ptU ∧ pt = ptU.toNat := by
+      decodeFieldChecked convCfgLayout wCfg.value "pt" = .ok ptU ∧ pt = ptU.toNat ∧
+      decodeFieldChecked convCfgLayout wCfg.value "hx" = .ok hxU ∧ hx = hxU.toNat ∧
+      decodeFieldChecked convCfgLayout wCfg.value "vy" = .ok vyU ∧ vy = vyU.toNat ∧
+      0 < hx ∧ 0 < vy := by
   unfold decodeNeConvCfg at hOk
   obtain ⟨vCfg, hCfg, hOk⟩ := ex_bind_mf hOk
   obtain ⟨kwU, hKw, hOk⟩ := ex_bind_mf hOk
@@ -1290,18 +1293,21 @@ theorem decodeNeConvCfg_extract {ws : Array DecodedWrite}
   obtain ⟨syU, hSy, hOk⟩ := ex_bind_mf hOk
   obtain ⟨plU, hPl, hOk⟩ := ex_bind_mf hOk
   obtain ⟨ptU, hPt, hOk⟩ := ex_bind_mf hOk
-  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
-  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨hxU, hHx, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨vyU, hVy, hOk⟩ := ex_bind_mf hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
+  have ⟨hhv, hOk⟩ := ex_ite_err hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
   simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hOk
-  rcases hOk with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  rcases hOk with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, bne_eq_false_iff_eq] at hhv
   obtain ⟨wCfg, hfCfg, rfl⟩ := reg_eq_find hCfg
-  exact ⟨wCfg, kwU, khU, sxU, syU, plU, ptU, hfCfg, hKw, rfl, hKh, rfl, hSx, rfl, hSy, rfl, hPl, rfl, hPt, rfl⟩
+  exact ⟨wCfg, kwU, khU, sxU, syU, plU, ptU, hxU, vyU, hfCfg, hKw, rfl, hKh, rfl, hSx, rfl, hSy, rfl,
+    hPl, rfl, hPt, rfl, hHx, rfl, hVy, rfl, by omega, by omega⟩
 
 theorem decodePePoolDims_extract {ws : Array DecodedWrite}
     {cin hin win cout hout wout : Nat}
@@ -1499,9 +1505,9 @@ theorem decodeNeConvOp_extract {hwx : ByteArray} {info : HwxInfo}
     {totalTasks taskId : Nat} {ws : Array DecodedWrite} {op : DecodedTaskOp}
     (hOk : decodeNeConvOp hwx info totalTasks taskId ws = .ok op) :
     ws.find? (fun w => !neConvRegs.contains w.byteAddr) = none ∧
-    ∃ cin hin win cout hout wout kh kw sy sx pt pl th neCom fU neTile ocgU fatU isDw kern src dst srcStage? dstStage?,
+    ∃ cin hin win cout hout wout kh kw sy sx pt pl hx vy th neCom fU neTile ocgU fatU isDw kern src dst srcStage? dstStage?,
       decodeNeConvDims ws = .ok (cin, hin, win, cout, hout, wout) ∧
-      decodeNeConvCfg ws hin win hout wout = .ok (kh, kw, sy, sx, pt, pl) ∧
+      decodeNeConvCfg ws hin win hout wout = .ok (kh, kw, sy, sx, pt, pl, hx, vy) ∧
       decodeTh ws hout = .ok th ∧
       reg ws regNeCommon "neCommon" = .ok neCom ∧
       decodeFieldChecked neCommonLayout neCom "F" = .ok fU ∧
@@ -1513,10 +1519,10 @@ theorem decodeNeConvOp_extract {hwx : ByteArray} {info : HwxInfo}
         regSrc1Base regSrc1ChanStride regSrc1RowStride
         regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
         cin hin win "source port" = .ok src ∧
-      decodeResMemPort info ws cout hout wout "result port" = .ok dst ∧
+      decodeResMemPort info ws cout (hout * vy) (wout * hx) "result port" = .ok dst ∧
       decodeNeConvSrcStage ws src kh kw hin sy sx pt hout th "source port" = .ok srcStage? ∧
-      decodeNeConvResStage ws dst fU.toNat (if isDw then 0 else ocgU.toNat) fatU.toNat th "result port" = .ok dstStage? ∧
-      op = .neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? := by
+      decodeNeConvResStage ws dst fU.toNat (if isDw then 0 else ocgU.toNat) fatU.toNat th "result port" hx vy = .ok dstStage? ∧
+      op = .neConv cin hin win cout (hout * vy) (wout * hx) kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? hx vy := by
   unfold decodeNeConvOp at hOk
   extract_lets -underBinder +onlyGivenNames jpKn at hOk
   have hKnEx : ws.find? (fun w => !neConvRegs.contains w.byteAddr) = none ∧ jpKn () = .ok op := by
@@ -1526,7 +1532,7 @@ theorem decodeNeConvOp_extract {hwx : ByteArray} {info : HwxInfo}
   obtain ⟨hKn, hOk⟩ := hKnEx
   dsimp -zeta only [jpKn] at hOk
   obtain ⟨⟨cin, hin, win, cout, hout, wout⟩, hDims, hOk⟩ := ex_bind_mf hOk
-  obtain ⟨⟨kh, kw, sy, sx, pt, pl⟩, hCfg, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨⟨kh, kw, sy, sx, pt, pl, hx, vy⟩, hCfg, hOk⟩ := ex_bind_mf hOk
   obtain ⟨th, hTh, hOk⟩ := ex_bind_mf hOk
   extract_lets -underBinder +onlyGivenNames jpS2 at hOk
   have hOk1 : jpS2 () = .ok op := by
@@ -1575,7 +1581,7 @@ theorem decodeNeConvOp_extract {hwx : ByteArray} {info : HwxInfo}
   obtain ⟨dstStage?, hDS, hOk1⟩ := ex_bind_mf hOk1
   obtain ⟨⟨⟩, _, hPure⟩ := ex_bind_mf hOk1
   simp only [pure, Except.pure, Except.ok.injEq] at hPure
-  exact ⟨hKn, cin, hin, win, cout, hout, wout, kh, kw, sy, sx, pt, pl, th, neCom, fU, neTile, ocgU, fatU,
+  exact ⟨hKn, cin, hin, win, cout, hout, wout, kh, kw, sy, sx, pt, pl, hx, vy, th, neCom, fU, neTile, ocgU, fatU,
     isDw, kern, src, dst, srcStage?, dstStage?, hDims, hCfg, hTh, hNeCom, hFU, hNeTile, hOcgU, hFatU,
     hDwIff, hSrc, hDst, hSS, hDS, hPure.symm⟩
 

@@ -461,7 +461,7 @@ theorem validateDonationsHwxRaw_elim
 private def opSrc1Target : DecodedTaskOp → MemTarget
   | .oneSrc _ _ _ src _ _ _ _ => src.target
   | .twoSrc _ _ _ _ _ _ _ _ _ src1 _ _ _ _ _ _ => src1.target
-  | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ src _ _ _ => src.target
+  | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ src _ _ _ _ _ => src.target
   | .pePool _ _ _ _ _ _ _ _ _ _ _ _ _ src _ _ _ => src.target
   | .nePool _ _ _ _ _ _ _ _ _ _ _ _ _ src _ _ _ => src.target
   | .peReduce _ _ _ _ _ _ src _ _ _ => src.target
@@ -480,7 +480,7 @@ private def opSrc2Target? : DecodedTaskOp → Option MemTarget
 private def opDstTarget : DecodedTaskOp → MemTarget
   | .oneSrc _ _ _ _ dst _ _ _ => dst.target
   | .twoSrc _ _ _ _ _ _ _ _ _ _ _ dst _ _ _ _ => dst.target
-  | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ dst _ _ => dst.target
+  | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ dst _ _ _ _ => dst.target
   | .pePool _ _ _ _ _ _ _ _ _ _ _ _ _ _ dst _ _ => dst.target
   | .nePool _ _ _ _ _ _ _ _ _ _ _ _ _ _ dst _ _ => dst.target
   | .peReduce _ _ _ _ _ _ _ dst _ _ => dst.target

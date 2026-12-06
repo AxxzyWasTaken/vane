@@ -362,12 +362,12 @@ theorem neConv_neTile_wu_invariant (t : Tiling) (hSum : t.f + t.fat ≤ t.logNE)
   omega
 
 /-- `ConvSpec` 1×1 `convCfg` field bounds: for any 1×1 stride-`(1,1)` `ConvSpec` with positive dims,
-    `(kw=1, kh=1, sx=1, sy=1, pl=0, pt=0, hx=1, vy=1)` and `outH = h > 0`, `outW = w > 0`. -/
+    `(kw=1, kh=1, sx=1, sy=1, pl=0, pt=0, hx=1, vy=1)` and `outHq = h > 0`, `outWq = w > 0`. -/
 theorem neConv_1x1_convCfg_legal (sh : ConvSpec)
     (h1x1 : sh.is1x1 = true)
     (hh : sh.h > 0) (hw : sh.w > 0) :
-    sh.padLeft = 0 ∧ sh.padTop = 0 ∧ sh.outH = sh.h ∧ sh.outW = sh.w ∧
-    sh.outH > 0 ∧ sh.outW > 0 ∧
+    sh.padLeft = 0 ∧ sh.padTop = 0 ∧ sh.outHq = sh.h ∧ sh.outWq = sh.w ∧
+    sh.outHq > 0 ∧ sh.outWq > 0 ∧
     ∃ wCfg, encodeWord convCfgLayout #[
       ("kw", sh.kw.toUInt32), ("kh", sh.kh.toUInt32),
       ("sx", sh.sx.toUInt32), ("sy", sh.sy.toUInt32),
@@ -382,8 +382,8 @@ theorem neConv_1x1_convCfg_legal (sh : ConvSpec)
       decodeFieldChecked convCfgLayout wCfg "pt" = .ok 0 := by
   have hpl : sh.padLeft = 0 := by unfold ConvSpec.padLeft; simp [h1x1]
   have hpt : sh.padTop = 0 := by unfold ConvSpec.padTop; simp [h1x1]
-  have hoH : sh.outH = sh.h := by unfold ConvSpec.outH; simp [h1x1]
-  have hoW : sh.outW = sh.w := by unfold ConvSpec.outW; simp [h1x1]
+  have hoH : sh.outHq = sh.h := by unfold ConvSpec.outHq; simp [h1x1]
+  have hoW : sh.outWq = sh.w := by unfold ConvSpec.outWq; simp [h1x1]
   have hFields : sh.kh = 1 ∧ sh.kw = 1 ∧ sh.sy = 1 ∧ sh.sx = 1 := by
     unfold ConvSpec.is1x1 at h1x1
     simp only [Bool.and_eq_true, beq_iff_eq] at h1x1
@@ -427,19 +427,21 @@ theorem convKernCacheKey_sound (k1 k2 : ConvKernCacheKey) (hEq : (k1 == k2) = tr
     k1.logNE = k2.logNE ∧
     k1.f = k2.f ∧
     k1.fat = k2.fat ∧
-    k1.ocg = k2.ocg := by
+    k1.ocg = k2.ocg ∧
+    k1.hx = k2.hx ∧
+    k1.vy = k2.vy := by
   cases k1 with
-  | mk a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 =>
+  | mk a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 =>
     cases k2 with
-    | mk b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 =>
+    | mk b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 =>
       simp only [BEq.beq, instBEqConvKernCacheKey.beq, Bool.and_eq_true] at hEq
-      rcases hEq with ⟨h1, h2, h3, h4, h5, h6, _, h8, _, h10, h11, h12, h13⟩
+      rcases hEq with ⟨h1, h2, h3, h4, h5, h6, _, h8, _, h10, h11, h12, h13, h14, h15⟩
       have hMode : a3 = b3 := by cases a3 <;> cases b3 <;> first | rfl | (exfalso; exact Bool.noConfusion h3)
       have hBias : a8 = b8 := by cases a8 <;> cases b8 <;> first | rfl | (exfalso; exact Bool.noConfusion h8)
       exact ⟨Nat.eq_of_beq_eq_true h1, Nat.eq_of_beq_eq_true h2, hMode,
              Nat.eq_of_beq_eq_true h4, Nat.eq_of_beq_eq_true h5, Nat.eq_of_beq_eq_true h6, hBias,
              Nat.eq_of_beq_eq_true h10, Nat.eq_of_beq_eq_true h11, Nat.eq_of_beq_eq_true h12,
-             Nat.eq_of_beq_eq_true h13⟩
+             Nat.eq_of_beq_eq_true h13, Nat.eq_of_beq_eq_true h14, Nat.eq_of_beq_eq_true h15⟩
 
 /-- Direct soundness of `encodeNeConvQuantCfgWord` (called inside `emitNeConvTask`):
     for ANY target, valid `QuantFormat` (`fmt.isValid = true`), and `hasZeroPoint` obeying the

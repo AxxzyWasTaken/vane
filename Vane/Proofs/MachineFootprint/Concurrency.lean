@@ -585,7 +585,7 @@ private theorem action_of_microStep
             dsimp only; rw [← hDt, hEqW]; cases s.prog.writeBuf dst.target dst.port c h w v <;> rfl
         · exact ⟨rfl, memPortWriter_wf hsDst hc0 hh0 hw0, hNeL2, hDstNoIn,
             touches_dramCovered_of_range (mf_port_base_ext_even hsDst) (hF8 hNeL2)⟩
-  | neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? =>
+  | neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? hx vy =>
     rw [hOp] at hAt hW hF
     rcases hW with ⟨hcin0, hhin0, hwin0, hcout0, hhout0, hwout0, _, hsSrc, hsDst, _, _, _, _, hSrcNoOut, hDstNoIn, _⟩
     rcases hF with ⟨hF1, hF2, hF3, hF4, hF5, hF6⟩
@@ -610,7 +610,7 @@ private theorem action_of_microStep
         let cinW := if isDw then 1 else cin
         let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
         if oc < cout ∧ oy < hout ∧ ox < wout then
-          some (evalNeConvKernelPixel hin win cinW kh kw sy sx pt pl isDw kern readIn oc oy ox)
+          some (evalNeConvKernelPixel hin win cinW kh kw sy sx pt pl isDw kern readIn oc oy ox hx vy)
         else none
       cases hDt : dst.target with
       | l2 =>

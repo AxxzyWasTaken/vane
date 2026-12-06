@@ -338,8 +338,8 @@ private theorem validateDagStep_sound
     unfold Machine.stepTask
     simp only [hNodupB, hCls, hPeComReg, hModeDec, hModeEq,
       Bool.not_true, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte, bind, Except.bind]; exact hStep
-  | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
-    rcases hNdV with ⟨hc0, hh0, hw0, hFreshS, _, _, _, _, _, _, _, _, hSy, hSx, _, _, hDwC, _, _, _, _, hActV, hEffSome⟩
+  | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
+    rcases hNdV with ⟨hc0, hh0, hw0, hFreshS, _, _, _, _, _, _, _, _, hSy, hSx, _, _, _, _, _, _, hDwC, _, _, _, _, hActV, hEffSome⟩
     have hFreshV := lookupDagVal_none_of_shape_none hDom hFreshS
     obtain ⟨⟨srcReg, srcD, srcNorm⟩, hLocIn, hBody1⟩ := except_bind_ok_dag hBody
     have hLocIn := requireSome_ok_dag hLocIn; dsimp only at hBody1
@@ -349,18 +349,23 @@ private theorem validateDagStep_sound
     obtain ⟨_, hCls, hConv⟩ := except_bind_ok_dag hBody2
     have hCls := taskKind_eq_of_beq (guardOk_ok_dag hCls)
     have ⟨_, t, htLookup, hSrcM, _⟩ := hInv.2 inId srcReg inDims srcNorm (lookupLoc_mem hLocIn)
-    cases hEff : effectiveConvBias? outDims.c bias? act with
+    cases hEff : effectiveConvBias? (outDims.c * (hx * vy)) bias? act with
     | none => simp [hEff] at hEffSome
     | some effBias? =>
       obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
         validateDagNeConv_sound ⟨hc0, hh0, hw0⟩ hSy hSx hDwC hActV hEff hInv.1 hSrcM hConv
-      have hEval : evalDagNode vEnv (.neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act) =
+      have hEval : evalDagNode vEnv (.neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad) =
           some ((outId, ⟨outDims, fun ch r col =>
+            let qy := r.val / vy
+            let py := r.val % vy
+            let qx := col.val / hx
+            let px := col.val % hx
+            let lane := (ch.val * vy + py) * hx + px
             act.eval (evalNeConvPixel inDims.h inDims.w (if isDw then 1 else inDims.c) kh kw sy sx pt pl isDw
               (fun c y x => if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
-              (fun oc ci tp => weights.getD ((oc * (if isDw then 1 else inDims.c) + ci) * (kh * kw) + tp) 0x0000)
-              (fun oc => match (generalizing := false) effBias? with | none => 0x0000 | some b => b.getD oc 0x0000)
-              ch.val r.val col.val)⟩) :: vEnv) := by
+              (fun _ ci tp => weights.getD ((lane * (if isDw then 1 else inDims.c) + ci) * (kh * kw) + tp) 0x0000)
+              (fun _ => match (generalizing := false) effBias? with | none => 0x0000 | some b => b.getD lane 0x0000)
+              ch.val qy qx edgePad)⟩) :: vEnv) := by
         simp only [evalDagNode, htLookup, hEff, ↓reduceDIte]; rfl
       refine ⟨_, st', hEval, ?_, hDomExt outId outDims _,
         liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM
@@ -1901,8 +1906,9 @@ private theorem collectSokConvSlices_sound
       obtain ⟨sliceEffBias?, hSliceEff, hSliceChEq⟩ :=
         effectiveConvBias?_slice hEff hBSz hDcBound
       obtain ⟨hDstV, st1, hStepNeConv, hOuts1, hDstM1, hOutPres1, hFrame1⟩ :=
-        validateDagNeConv_sound (isDw := false) (outDims := sliceOutDims)
-          ⟨hDcPos, hOutPos.2.1, hOutPos.2.2⟩ hSy hSx (fun hc => by cases hc) hActV hSliceEff hInv.1 hSrcM' hConv
+        validateDagNeConv_sound (isDw := false) (outDims := sliceOutDims) (hx := 1) (vy := 1) (edgePad := false)
+          ⟨hDcPos, hOutPos.2.1, hOutPos.2.2⟩ hSy hSx (fun hc => by cases hc) hActV
+          (by simpa [Nat.mul_one] using hSliceEff) hInv.1 hSrcM' hConv
       have hStep1 : Machine.stepTask hwx info totalTasks taskId task st = .ok st1 := by
         unfold Machine.stepTask
         simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
@@ -1910,20 +1916,26 @@ private theorem collectSokConvSlices_sound
       -- Prove the slice tensor matches `fullOutT` on channels `[cOff, cOff + dc)`
       have hSliceTensorEq :
           (fun (ch : Fin sliceOutDims.c) (row : Fin sliceOutDims.h) (col : Fin sliceOutDims.w) =>
+            let qy := row.val / 1
+            let py := row.val % 1
+            let qx := col.val / 1
+            let px := col.val % 1
+            let lane := (ch.val * 1 + py) * 1 + px
             act.eval (evalNeConvPixel inDims.h inDims.w (if false then 1 else inDims.c) kh kw sy sx pt pl false
               readIn
-              (fun oc ci tp => (weights.extract (cOff * inDims.c * taps) ((cOff + dc) * inDims.c * taps)).getD
-                ((oc * (if false then 1 else inDims.c) + ci) * taps + tp) 0x0000)
-              (fun oc => match (generalizing := false) sliceEffBias? with
+              (fun _ ci tp => (weights.extract (cOff * inDims.c * taps) ((cOff + dc) * inDims.c * taps)).getD
+                ((lane * (if false then 1 else inDims.c) + ci) * taps + tp) 0x0000)
+              (fun _ => match (generalizing := false) sliceEffBias? with
                 | none => 0x0000
-                | some b => b.getD oc 0x0000)
-              ch.val row.val col.val)) =
+                | some b => b.getD lane 0x0000)
+              ch.val qy qx false)) =
           (fun (ch : Fin sliceOutDims.c) (row : Fin sliceOutDims.h) (col : Fin sliceOutDims.w) =>
             fullOutT ⟨cOff + ch.val, by have hChLt : ch.val < dc := ch.isLt; omega⟩
               ⟨row.val, row.isLt⟩ ⟨col.val, col.isLt⟩) := by
         funext ch row col
         have hChLt : ch.val < dc := ch.isLt
         dsimp only [fullOutT]
+        simp only [Nat.div_one, Nat.mod_one, Nat.mul_one, Nat.add_zero]
         apply congrArg act.eval
         simp only [Bool.false_eq_true, ↓reduceIte]
         have hShift :
@@ -3122,25 +3134,9 @@ theorem validateDagStepsWithCont_sound {α : Type}
               simp only [bind, Except.bind]
               rw [← hNextIdMid]
               exact hRunRest
-    | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
-      cases isDw with
-      | true =>
-        unfold validateDagStepsWithCont at hVal; dsimp only at hVal
-        cases tasks with
-        | nil => cases hVal
-        | cons task restTasks =>
-          obtain ⟨loc', hStepVal, hRestVal⟩ := except_bind_ok_dag hVal
-          obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv', hIn1, hOut1⟩ :=
-            validateDagStep_sound hndV hDom hInv hStepVal
-          obtain ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId, hEvRest,
-              hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
-            validateDagStepsWithCont_sound hrestV hDom' hInv' hRestVal
-          exact ⟨vEnvF, stF, task :: tsRest, remTasks, nextTaskId, locF,
-            by simp [hTasksR], by simp [hNextId]; omega,
-            by simp [evalDagNodes, hEv1, hEvRest],
-            by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind],
-            hInvF, hFin, hInF.trans hIn1, fun hF => (hOutF hF).trans (hOut1 hF)⟩
-      | false =>
+    | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
+      by_cases hStd : isDw = false ∧ hx = 1 ∧ vy = 1 ∧ edgePad = false
+      · rcases hStd with ⟨rfl, rfl, rfl, rfl⟩
         unfold validateDagStepsWithCont at hVal; dsimp only at hVal
         cases tasks with
         | nil => cases hVal
@@ -3162,7 +3158,8 @@ theorem validateDagStepsWithCont_sound {α : Type}
               hInvF, hFin, hInF.trans hIn1, fun hF => (hOutF hF).trans (hOut1 hF)⟩
           · simp only [hDcEq, Bool.false_eq_true, ↓reduceIte] at hVal2
             rcases hndV with ⟨hc0, hh0, hw0, hFreshS, _, hInC, hInH, hInW, _, _, _, _,
-              hSy, hSx, _, _, _, _, _, hWSz, hBSz, hActV, hEffSome⟩
+              hSy, hSx, _, _, _, _, _, _, _, _, _, hWSz, hBSz, hActV, hEffSome⟩
+            simp only [Nat.mul_one] at hWSz hBSz hEffSome
             cases hEff : effectiveConvBias? outDims.c bias? act with
             | none => simp [hEff] at hEffSome
             | some effBias? =>
@@ -3190,9 +3187,9 @@ theorem validateDagStepsWithCont_sound {α : Type}
               act.eval (evalNeConvPixel inDims.h inDims.w inDims.c kh kw sy sx pt pl false
                 readIn weightAt biasAt ch.val row.val col.val)
             have hEval1 : evalDagNode vEnv
-                (.neConv inId outId inDims outDims kh kw sy sx pt pl false weights bias? act) =
+                (.neConv inId outId inDims outDims kh kw sy sx pt pl false weights bias? act 1 1 false) =
                 some ((outId, ⟨outDims, fullOutT⟩) :: vEnv) := by
-              simp only [evalDagNode, htLookup, hEff, ↓reduceDIte]; rfl
+              simp only [evalDagNode, htLookup, Nat.mul_one, hEff, ↓reduceDIte, Nat.div_one, Nat.mod_one, Nat.add_zero]; rfl
             have hFullNorm : TensorNormed outDims fullOutT :=
               fun ch row col => neNorm_convActDesc hActV (neNorm_q15ToFp16 _)
             have hWSz' : weights.size = outDims.c * inDims.c * (kh * kw) := by simpa using hWSz
@@ -3261,6 +3258,29 @@ theorem validateDagStepsWithCont_sound {α : Type}
               simp only [bind, Except.bind]
               rw [← hAfterJoinId]
               exact hRunRest
+      · have hVal' : (match tasks with
+          | task :: restTasks => do
+              let loc' ← validateDagStep hwx info out0 totalTasks lastUse nodeIdx taskId
+                (.neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad) task loc forbidOutputSurf
+              validateDagStepsWithCont hwx info out0 totalTasks lastUse finish (nodeIdx + 1) (taskId + 1) nds restTasks loc' forbidOutputSurf
+          | [] => Except.error s!"DAG validator (task {taskId}): ran out of decoded tasks at node {nodeIdx}") = .ok res := by
+          unfold validateDagStepsWithCont at hVal
+          rcases isDw with _ | _ <;> rcases hx with _ | _ | _ <;> rcases vy with _ | _ | _ <;> rcases edgePad with _ | _ <;>
+            first | exact absurd ⟨rfl, rfl, rfl, rfl⟩ hStd | exact hVal
+        cases tasks with
+        | nil => cases hVal'
+        | cons task restTasks =>
+          obtain ⟨loc', hStepVal, hRestVal⟩ := except_bind_ok_dag hVal'
+          obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv', hIn1, hOut1⟩ :=
+            validateDagStep_sound hndV hDom hInv hStepVal
+          obtain ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId, hEvRest,
+              hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+            validateDagStepsWithCont_sound hrestV hDom' hInv' hRestVal
+          exact ⟨vEnvF, stF, task :: tsRest, remTasks, nextTaskId, locF,
+            by simp [hTasksR], by simp [hNextId]; omega,
+            by simp [evalDagNodes, hEv1, hEvRest],
+            by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind],
+            hInvF, hFin, hInF.trans hIn1, fun hF => (hOutF hF).trans (hOut1 hF)⟩
     | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
       unfold validateDagStepsWithCont at hVal; dsimp only at hVal
       cases tasks with
