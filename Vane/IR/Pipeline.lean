@@ -22,6 +22,7 @@ structure PassConfig where
   allowViewOps : Bool := true
   quantize : Option QuantFormat := none
   viewSimplifyFuel : Nat := 0
+  strictVerified : Bool := false
   deriving BEq, Inhabited
 
 /-- Summary statistics collected across the L1 pass pipeline. -/
@@ -69,7 +70,7 @@ def runStandardPipeline (g : SSAGraph HighOp) (cfg : PassConfig := {}) :
     if cfg.enableFusion then coreFuse c2
     else pure (c2, 0, 0)
   let c3b ← decomposeConvPass c3
-  let (c4, qCnt) ← quantizePass c3b cfg.quantize
+  let (c4, qCnt) ← quantizePass c3b cfg.quantize cfg.strictVerified
   let c5 ← constFold (viewSimplify (dce c4) cfg.viewSimplifyFuel)
 
   validateGraph c5

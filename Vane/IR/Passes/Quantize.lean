@@ -92,7 +92,8 @@ private def roundClampInt (x : Float) (lo hi : Int) : Int :=
   if rounded < lo then lo else if rounded > hi then hi else rounded
 
 /-- Per-channel symmetric signed `int8` post-training quantizer (`[-127, 127]`, zero-point free). -/
-def quantizeWeightsInt8 (vals : Array Float) (cout inner : Nat) : Except String QuantWeightSpec := do
+def quantizeWeightsInt8 (vals : Array Float) (cout inner : Nat) (strictVerified : Bool := false) :
+    Except String QuantWeightSpec := do
   if cout == 0 || inner == 0 then
     throw s!"quantize int8: invalid dims cout={cout}, inner={inner}"
   if vals.size != cout * inner then
@@ -125,14 +126,19 @@ def quantizeWeightsInt8 (vals : Array Float) (cout inner : Nat) : Except String 
     zeroPoints := none
     palette := #[]
   }
-  let spec := match spec.materializeExactScales with
-    | .ok mat => mat
-    | .error _ => spec
+  let spec :=
+    if strictVerified then
+      match spec.materializeExactScales with
+      | .ok mat => mat
+      | .error _ => spec
+    else
+      spec
   validateQuantWeightSpec spec cout inner 1
   pure spec
 
 /-- Per-channel symmetric signed `int4` post-training quantizer (`[-7, 7]`, low nibble `0..15`). -/
-def quantizeWeightsInt4 (vals : Array Float) (cout inner : Nat) : Except String QuantWeightSpec := do
+def quantizeWeightsInt4 (vals : Array Float) (cout inner : Nat) (strictVerified : Bool := false) :
+    Except String QuantWeightSpec := do
   if cout == 0 || inner == 0 then
     throw s!"quantize int4: invalid dims cout={cout}, inner={inner}"
   if vals.size != cout * inner then
@@ -165,9 +171,13 @@ def quantizeWeightsInt4 (vals : Array Float) (cout inner : Nat) : Except String 
     zeroPoints := none
     palette := #[]
   }
-  let spec := match spec.materializeExactScales with
-    | .ok mat => mat
-    | .error _ => spec
+  let spec :=
+    if strictVerified then
+      match spec.materializeExactScales with
+      | .ok mat => mat
+      | .error _ => spec
+    else
+      spec
   validateQuantWeightSpec spec cout inner 1
   pure spec
 
@@ -262,11 +272,12 @@ def parsePTQFormat? (s : String) : Option QuantFormat :=
   | _ => none
 
 /-- Dispatch PTQ weight quantization for supported formats (`int8`, `int4`, `pal4`, `pal2`, etc.). -/
-def quantizeWeights (fmt : QuantFormat) (vals : Array Float) (cout inner : Nat) :
+def quantizeWeights (fmt : QuantFormat) (vals : Array Float) (cout inner : Nat)
+    (strictVerified : Bool := false) :
     Except String QuantWeightSpec :=
   match fmt with
-  | .int8 => quantizeWeightsInt8 vals cout inner
-  | .int4 => quantizeWeightsInt4 vals cout inner
+  | .int8 => quantizeWeightsInt8 vals cout inner strictVerified
+  | .int4 => quantizeWeightsInt4 vals cout inner strictVerified
   | .pal bits => quantizeWeightsPalette bits vals cout inner
   | other => throw s!"PTQ quantization format '{other.name}' is not supported (expected int8, int4, pal4, or pal2)"
 
@@ -290,7 +301,8 @@ def isQuantCapableConvWithAct : CoreOp → Bool
     2. When `ptqFormat? = some fmt` (`--quantize <int8|int4|pal4|pal2>`), quantizes fp16/f32 `const`
        weights of every dense stride-1 `conv` into `dequantize(const (.quant spec))` using `Vane.Quant`,
        un-fusing any `.lut` epilogue onto a separate `CoreOp.lut` node (keeping `.none` and `.relu` fused). -/
-def quantizePass (g : SSAGraph CoreOp) (ptqFormat? : Option QuantFormat) :
+def quantizePass (g : SSAGraph CoreOp) (ptqFormat? : Option QuantFormat)
+    (strictVerified : Bool := false) :
     Except String (SSAGraph CoreOp × Nat) := do
   -- Index constant and dequantize producers by ValueId
   let mut constMap : Array (ValueId × TensorType × ConstPayload) := #[]
@@ -357,7 +369,7 @@ def quantizePass (g : SSAGraph CoreOp) (ptqFormat? : Option QuantFormat) :
                 let cout := wTy.shape[0]!
                 let cin := wTy.shape[1]!
                 let inner := cin * kh * kw
-                let qSpec ← quantizeWeights fmt wF64 cout inner
+                let qSpec ← quantizeWeights fmt wF64 cout inner strictVerified
                 let qId := nextId
                 let dqId := nextId + 1
                 nextId := nextId + 2

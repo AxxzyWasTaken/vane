@@ -147,7 +147,8 @@ private def lookupAssoc {α : Type} (arr : Array (String × α)) (k : String) : 
   (arr.find? fun p => p.1 == k).map Prod.snd
 
 private def validateGraphConvWeightData (ctx : String) (cs : ConvSpec)
-    (weights : ByteArray) (bias : Option ByteArray) (quant? : Option QuantWeightSpec) :
+    (weights : ByteArray) (bias : Option ByteArray) (quant? : Option QuantWeightSpec)
+    (strictVerified : Bool := false) :
     Except String WeightData := do
   if let some b := bias then
     if b.size != 2 * cs.cout then
@@ -162,9 +163,13 @@ private def validateGraphConvWeightData (ctx : String) (cs : ConvSpec)
     pure (.fp16 weights)
   | some q =>
     validateQuantWeightSpec q cs.cout cinPerG kArea
-    let q := match q.materializeExactScales with
-      | .ok mat => mat
-      | .error _ => q
+    let q :=
+      if strictVerified then
+        match q.materializeExactScales with
+        | .ok mat => mat
+        | .error _ => q
+      else
+        q
     pure (.quant q)
 
 /-- Translate a `GraphSpec` JSON/struct DAG into a typed `AneProgram` (`SSAGraph AneOp`). -/
@@ -228,7 +233,7 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
           cin := cin, cout := cout, stride := 1, pad := .same
         }
         validateConvShape cs
-        let wd ← validateGraphConvWeightData s!"node '{nd.id}' ({opNm})" cs weights bias quant?
+        let wd ← validateGraphConvWeightData s!"node '{nd.id}' ({opNm})" cs weights bias quant? spec.strictVerified
         let oDims : TensorDims := { c := cout, h := xDims.h, w := xDims.w }
         let ov := nextVid; nextVid := nextVid + 1
         aneNodes := aneNodes.push {
@@ -251,7 +256,7 @@ def graphSpecToAne (spec : GraphSpec) : Except String AneProgram := do
           cin := cin, cout := cout, stride := stride, pad := pad
         }
         validateConvShape cs
-        let wd ← validateGraphConvWeightData s!"node '{nd.id}' (conv3x3)" cs weights bias quant?
+        let wd ← validateGraphConvWeightData s!"node '{nd.id}' (conv3x3)" cs weights bias quant? spec.strictVerified
         let oDims : TensorDims := { c := cout, h := cs.outH, w := cs.outW }
         let ov := nextVid; nextVid := nextVid + 1
         let cMode : ConvMode := match mode with | .dense => .dense | .depthwise => .depthwise

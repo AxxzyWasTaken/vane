@@ -198,7 +198,8 @@ private def loadQuantWeightSpecIO
     (fmtStr : String)
     (codesBytes : ByteArray)
     (scalesPath? zpPath? palPath? : Option System.FilePath)
-    (ctx : String) : IO (Except String (Option QuantWeightSpec)) := do
+    (ctx : String)
+    (strictVerified : Bool := false) : IO (Except String (Option QuantWeightSpec)) := do
   let low := fmtStr.toLower
   if low == "fp16" then
     if scalesPath?.isSome || zpPath?.isSome || palPath?.isSome then
@@ -229,9 +230,13 @@ private def loadQuantWeightSpecIO
       zeroPoints := zp?
       palette := #[]
     }
-    let matSpec := match rawSpec.materializeExactScales with
-      | .ok mat => mat
-      | .error _ => rawSpec
+    let matSpec :=
+      if strictVerified then
+        match rawSpec.materializeExactScales with
+        | .ok mat => mat
+        | .error _ => rawSpec
+      else
+        rawSpec
     return .ok (some matSpec)
   else
     if scalesPath?.isSome || zpPath?.isSome then

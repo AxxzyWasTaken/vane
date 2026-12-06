@@ -586,9 +586,13 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           zeroPoints := zps?
           palette := #[]
         }
-        let qSpec := match qSpec.materializeExactScales with
-          | .ok mat => mat
-          | .error _ => qSpec
+        let qSpec :=
+          if opts.strictVerified then
+            match qSpec.materializeExactScales with
+            | .ok mat => mat
+            | .error _ => qSpec
+          else
+            qSpec
         let qVid := nextId
         let dqVid := nextId + 1
         nextId := nextId + 2
@@ -2017,6 +2021,7 @@ private def lowerOnnxInternal (model : OnnxModel) (opts : LowerOptions := {})
     enableFusion := !opts.noFuse
     allowViewOps := opts.allowViewOps
     quantize := opts.quantize
+    strictVerified := opts.strictVerified
   }
   let pipeRes ← runStandardPipeline highGraph pipeCfg
   let outNames := model.graph.outputs.map fun o => o.name
