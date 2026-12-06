@@ -15,8 +15,6 @@ open Vane.Pe
 open Vane.Lut
 open Vane.Pool
 open Vane.Conv
-open Vane.Conv1x1
-open Vane.Conv3x3
 open Vane.View
 open Vane.Matmul
 open Vane.Frontend.SafeTensors
@@ -60,19 +58,10 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
     match validateConvTiling .h17 sh3 tRelaxed with
     | .ok () => throw "expected validateConvTiling to reject F=3 > ceil_log2(Cout=4)=2"
     | .error _ => pure ()
-    -- 2. Lower via lowerConvTask + emitProgram and verify with standalone Vane.Verify
+    -- 2. Emit via live verified syncAndEmit pipeline and verify with standalone Vane.Verify
     let ws := mkTaggedWeights3x3 4 8
     let bs := mkTaggedBias 4
-    let packed ← packConvKernelChunks .h17 sh3 tRelaxed ws (some bs)
-    let td ← lowerConvTask .h17 sh3 tRelaxed packed true
-    let inSurf ← makeFp16Surface .h17 "x" "input_x" .input sh3.cin sh3.h sh3.w
-    let outSurf ← makeFp16Surface .h17 "y" "output_y" .output sh3.cout sh3.outH sh3.outW
-    let emitted ← emitProgram {
-      target := .h17
-      surfaces := #[inSurf, outSurf]
-      tasks := #[td]
-      kernel := some packed.bytes
-    }
+    let emitted ← compileConvSingleWithTiling .h17 sh3 ws (some bs) .relu tRelaxed
     let nChecked ← verifyConvHwxTasks emitted.hwx emitted.info (requireConvTask := true)
     if nChecked != 1 then throw s!"expected 1 verified task, got {nChecked}"
 
@@ -85,14 +74,7 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
     | .ok () => throw "expected validateConvTiling to reject 1x1 F=3 > ceil_log2(Cout=4)=2"
     | .error _ => pure ()
     let ws1 := mkTaggedWeights 4 8
-    let packed1 ← packConvKernelChunks .h17 sh1 tRelaxed ws1 none
-    let td1 ← lowerConvTask .h17 sh1 tRelaxed packed1 false
-    let emitted1 ← emitProgram {
-      target := .h17
-      surfaces := #[inSurf, outSurf]
-      tasks := #[td1]
-      kernel := some packed1.bytes
-    }
+    let emitted1 ← compileConvSingleWithTiling .h17 sh1 ws1 none .none tRelaxed
     let nChecked1 ← verifyConvHwxTasks emitted1.hwx emitted1.info (requireConvTask := true)
     if nChecked1 != 1 then throw s!"expected 1 verified 1x1 task, got {nChecked1}"
     pure ()
@@ -147,11 +129,8 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
     makeFp16Surface .h17 "x" "input_x" .input 0xffffffff 0xffffffff 0x80000000
   ) "overflows UInt64")
 
-  tasks := tasks.push (fun () => checkErr "m3 neg: lowerConvTask rejects taskId = 1 <<< 32" (do
-    let sh : ConvSpec := { kernelSize := 1, h := 8, w := 16, cin := 16, cout := 16 }
-    let t ← chooseConvTiling .h17 sh
-    let pk ← packConvKernelChunks .h17 sh t (mkTaggedWeights 16 16) none
-    lowerConvTask .h17 sh t pk false (taskId := (1 : Nat) <<< 32)
+  tasks := tasks.push (fun () => checkErr "m3 neg: encodeKernelStageMulti rejects taskId = 1 <<< 32" (do
+    Vane.Backend.SyncAndEmit.encodeKernelStageMulti ((1 : Nat) <<< 32) true false
   ) "overflows UInt32")
 
   -- =========================================================================
@@ -211,21 +190,27 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
   let baseSh1 : ConvSpec := { kernelSize := 1, h := 8, w := 16, cin := 16, cout := 16 }
   let baseT1 ← unwrap "baseT1" (chooseConvTiling .h17 baseSh1)
   let basePk1 ← unwrap "basePk1" (packConvKernelChunks .h17 baseSh1 baseT1 (mkTaggedWeights 16 16) (some (mkTaggedBias 16)))
-  let baseTd1 ← unwrap "baseTd1" (lowerConvTask .h17 baseSh1 baseT1 basePk1 true)
+  let baseTd1 ← unwrap "baseTd1" (do
+    let c ← compileConvSingleWithTiling .h17 baseSh1 (mkTaggedWeights 16 16) (some (mkTaggedBias 16)) .relu baseT1
+    decodeSingleTaskDesc c.hwx c.info)
   let baseIn1 ← unwrap "baseIn1" (makeFp16Surface .h17 "x" "input_x" .input 16 8 16)
   let baseOut1 ← unwrap "baseOut1" (makeFp16Surface .h17 "y" "output_y" .output 16 8 16)
 
   let baseSh1Cout1 : ConvSpec := { kernelSize := 1, h := 4, w := 8, cin := 16, cout := 1 }
   let baseT1C1 ← unwrap "baseT1C1" (chooseConvTiling .h17 baseSh1Cout1)
   let basePk1C1 ← unwrap "basePk1C1" (packConvKernelChunks .h17 baseSh1Cout1 baseT1C1 (mkTaggedWeights 1 16) (some (mkTaggedBias 1)))
-  let baseTd1C1 ← unwrap "baseTd1C1" (lowerConvTask .h17 baseSh1Cout1 baseT1C1 basePk1C1 false)
+  let baseTd1C1 ← unwrap "baseTd1C1" (do
+    let c ← compileConvSingleWithTiling .h17 baseSh1Cout1 (mkTaggedWeights 1 16) (some (mkTaggedBias 1)) .none baseT1C1
+    decodeSingleTaskDesc c.hwx c.info)
   let baseIn1C1 ← unwrap "baseIn1C1" (makeFp16Surface .h17 "x" "input_x" .input 16 4 8)
   let baseOut1C1 ← unwrap "baseOut1C1" (makeFp16Surface .h17 "y" "output_y" .output 1 4 8)
 
   let baseSh3Dw1 : ConvSpec := { kernelSize := 3, mode := .depthwise, h := 8, w := 8, cin := 1, cout := 1, stride := 1, pad := .same }
   let baseT3Dw1 ← unwrap "baseT3Dw1" (chooseConvTiling .h17 baseSh3Dw1)
   let basePk3Dw1 ← unwrap "basePk3Dw1" (packConvKernelChunks .h17 baseSh3Dw1 baseT3Dw1 (mkTaggedWeights3x3 1 1) none)
-  let baseTd3Dw1 ← unwrap "baseTd3Dw1" (lowerConvTask .h17 baseSh3Dw1 baseT3Dw1 basePk3Dw1 false)
+  let baseTd3Dw1 ← unwrap "baseTd3Dw1" (do
+    let c ← compileConvSingleWithTiling .h17 baseSh3Dw1 (mkTaggedWeights3x3 1 1) none .none baseT3Dw1
+    decodeSingleTaskDesc c.hwx c.info)
   let baseIn3Dw1 ← unwrap "baseIn3Dw1" (makeFp16Surface .h17 "x" "input_x" .input 1 8 8)
   let baseOut3Dw1 ← unwrap "baseOut3Dw1" (makeFp16Surface .h17 "y" "output_y" .output 1 8 8)
 
@@ -344,7 +329,8 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
     let shUnequal : ConvSpec := { kernelSize := 3, mode := .dense, h := 8, w := 16, cin := 8, cout := 16, stride := 1, pad := .same }
     let tU ← chooseConvTiling .h17 shUnequal
     let pkU ← packConvKernelChunks .h17 shUnequal tU (mkTaggedWeights3x3 16 8) none
-    let tdU ← lowerConvTask .h17 shUnequal tU pkU false
+    let cU ← compileConvSingleWithTiling .h17 shUnequal (mkTaggedWeights3x3 16 8) none .none tU
+    let tdU ← decodeSingleTaskDesc cU.hwx cU.info
     let inU ← makeFp16Surface .h17 "x" "input_x" .input 8 8 16
     let outU ← makeFp16Surface .h17 "y" "output_y" .output 16 8 16
     let wDw ← encodeWord dwGroupsLayout #[("perGroupIn", 1)]
@@ -1023,10 +1009,7 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "targetCfg")
 
   tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): 2-source writing 0x4504 (peBias) rejected" (do
-    let d1 : TensorDims := { c := 4, h := 8, w := 16 }
-    let d2 : TensorDims := { c := 4, h := 1, w := 1 }
-    let t ← choosePeTiling .h17 d1 d1 (some d2)
-    let td ← lowerPeTask .h17 (.binary .add d1 d2 false) d1 d1 (some d2) 6 (some 7) t
+    let td ← decodeSingleTaskDesc basePe2.hwx basePe2.info
     let tdBad : TaskDesc := { td with plainWrites := td.plainWrites.push { byteAddr := regPeBias, value := 0x3f800000 } }
     let sX ← makeFp16Surface .h17 "x" "input_x" .input 4 8 16
     let sZ ← makeFp16Surface .h17 "z" "input_z" .input 4 1 1
@@ -1037,10 +1020,7 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "chain constant")
 
   tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): 2-source missing 0x4d28 (src2BaseLo) rejected" (do
-    let d1 : TensorDims := { c := 4, h := 8, w := 16 }
-    let d2 : TensorDims := { c := 4, h := 1, w := 1 }
-    let t ← choosePeTiling .h17 d1 d1 (some d2)
-    let td ← lowerPeTask .h17 (.binary .add d1 d2 false) d1 d1 (some d2) 6 (some 7) t
+    let td ← decodeSingleTaskDesc basePe2.hwx basePe2.info
     let tdBad : TaskDesc := { td with barWrites := td.barWrites.filter (fun b => b.baseByteAddr != regSrc2BaseLo) }
     let sX ← makeFp16Surface .h17 "x" "input_x" .input 4 8 16
     let sZ ← makeFp16Surface .h17 "z" "input_z" .input 4 1 1
@@ -1164,9 +1144,8 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
 
   -- B2: Strict per-task-kind register allowlist (reject smuggled cross-engine & unknown regs)
   tasks := tasks.push (fun () => checkErr "m3 rev [B2] neg (PE): smuggled regNeOp (0x4904) rejected" (do
-    let d : TensorDims := { c := 4, h := 8, w := 16 }
-    let t ← choosePeTiling .h17 d d none
-    let td ← lowerPeTask .h17 .abs d d none 6 none t
+    let c ← compilePe .h17 .abs { c := 4, h := 8, w := 16 }
+    let td ← decodeSingleTaskDesc c.hwx c.info
     let tdBad : TaskDesc := { td with plainWrites := td.plainWrites.push { byteAddr := regNeOp, value := 0x00103c0c } }
     let sX ← makeFp16Surface .h17 "x" "input_x" .input 4 8 16
     let sY ← makeFp16Surface .h17 "y" "output_y" .output 4 8 16
@@ -1176,9 +1155,8 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "disallowed register")
 
   tasks := tasks.push (fun () => checkErr "m3 rev [B2] neg (PE): smuggled regLutBaseLo (0x5618) rejected" (do
-    let d : TensorDims := { c := 4, h := 8, w := 16 }
-    let t ← choosePeTiling .h17 d d none
-    let td ← lowerPeTask .h17 .abs d d none 6 none t
+    let c ← compilePe .h17 .abs { c := 4, h := 8, w := 16 }
+    let td ← decodeSingleTaskDesc c.hwx c.info
     let tdBad : TaskDesc := { td with plainWrites := td.plainWrites.push { byteAddr := regLutBaseLo, value := 0 } }
     let sX ← makeFp16Surface .h17 "x" "input_x" .input 4 8 16
     let sY ← makeFp16Surface .h17 "y" "output_y" .output 4 8 16

@@ -77,10 +77,6 @@ instance (f1 l1 f2 l2 : Nat) : Decidable (meets f1 l1 f2 l2) := by
 def PlacedBuf.conflicts (a b : PlacedBuf) : Prop :=
   meets a.first a.last b.first b.last
 
-instance (a b : PlacedBuf) : Decidable (a.conflicts b) := by
-  unfold PlacedBuf.conflicts
-  infer_instance
-
 /-- Every pair of live-conflicting placed buffers occupies disjoint byte ranges. -/
 def Disjoint (ps : List PlacedBuf) : Prop :=
   ps.Pairwise (fun a b => a.conflicts b → Apart a.toRange b.toRange)

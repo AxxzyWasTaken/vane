@@ -15,8 +15,6 @@ open Vane.Pe
 open Vane.Lut
 open Vane.Pool
 open Vane.Conv
-open Vane.Conv1x1
-open Vane.Conv3x3
 open Vane.View
 open Vane.Matmul
 open Vane.Frontend.SafeTensors
@@ -89,7 +87,7 @@ private def h17ScratchMultiTaskProg : Except String HwxProgram := do
     .sequential 0x0000 (some 6) #[0x1, 0x2],
     .sequential 0x1240 (some 3) #[0x40] -- scratch BAR slot 3
   ]
-  let t1 := Task.mk10 #[
+  let t1 := taskMk10 #[
     .sequential 0x1340 (some 8) #[0x20], -- kernel BAR slot 8
     .bitmask 0x1440 0x0005 #[0x10, 0x20, 0x30],
     .sequential 0x1540 (some 7) #[0x99] -- output BAR slot 7
@@ -792,7 +790,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
       let compiled ← compileConv1x1 target sh ws bs? relu tOverride
       let info ← validateHwx compiled.hwx
       validateSectionsWithInfo info compiled.sections
-      let nVerified ← verifyHwxTasks compiled.hwx info (requireConvTask := true)
+      let nVerified ← verifyConvHwxTasks compiled.hwx info (requireConvTask := true)
       if nVerified != 1 then throw "expected 1 verified conv task"
 
       -- Verify target-specific prologue, __const size/alignment, and surface section sizing
@@ -1228,7 +1226,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
     let tDw1 ← chooseConv3x3Tiling .h17 shDw1
     let wDw1 := mkTaggedWeights3x3 1 1
     let bDw1 := mkTaggedBias 1
-    let pkDw1 ← packConv3x3KernelChunks .h17 shDw1 tDw1 wDw1 (some bDw1)
+    let pkDw1 ← packConvKernelChunks .h17 shDw1.toConvSpec tDw1 wDw1 (some bDw1)
     if pkDw1.biasInKernel then throw "depthwise C=1 must use scalarBias, not biasInKernel"
     if pkDw1.scalarBiasBits != (← readU16LE bDw1 0) then throw "depthwise C=1 scalarBiasBits mismatch"
     for tp in [:9] do
@@ -1241,7 +1239,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
     let tDw24 ← chooseConv3x3Tiling .h17 shDw24
     let wDw24 := mkTaggedWeights3x3 24 1
     let bDw24 := mkTaggedBias 24
-    let pkDw24 ← packConv3x3KernelChunks .h17 shDw24 tDw24 wDw24 (some bDw24)
+    let pkDw24 ← packConvKernelChunks .h17 shDw24.toConvSpec tDw24 wDw24 (some bDw24)
     if !pkDw24.biasInKernel then throw "depthwise C=24 must embed bias in kernel"
     if pkDw24.slots.size != 16 then throw s!"depthwise C=24 expected 16 slots, got {pkDw24.slots.size}"
     for g in [:16] do
@@ -1265,7 +1263,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
     let tS2 : Tiling := { logNE := 4, f := 2, fat := 0, ocg := 1, shPref := 0, shMax := 4, tileHeight := 5 }
     let wS2 := mkTaggedWeights3x3 5 3 (withZeros := true)
     let bS2 := mkTaggedBias 5
-    let pkS2 ← packConv3x3KernelChunks .h17 shS2 tS2 wS2 (some bS2)
+    let pkS2 ← packConvKernelChunks .h17 shS2.toConvSpec tS2 wS2 (some bS2)
     if !pkS2.biasInKernel then throw "dense Cout=5 stride-2 must embed bias in kernel"
     let groups := (1 : Nat) <<< tS2.f
     for g in [:groups] do
@@ -1302,8 +1300,8 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
     let shRep : Conv3x3Shape := { mode := .dense, h := 8, w := 8, cin := 4, cout := 4, stride := 2, pad := .same }
     let tRep : Tiling := { logNE := 4, f := 2, fat := 0, ocg := 0, shPref := 0, shMax := 4, tileHeight := 4 }
     let wRep := mkTaggedWeights3x3 4 4 (withZeros := true)
-    let pk17 ← packConv3x3KernelChunks .h17 shRep tRep wRep none
-    let pk16 ← packConv3x3KernelChunks .h16 shRep tRep wRep none
+    let pk17 ← packConvKernelChunks .h17 shRep.toConvSpec tRep wRep none
+    let pk16 ← packConvKernelChunks .h16 shRep.toConvSpec tRep wRep none
     if pk17.slots.map (·.slot) != #[0, 4, 8, 12] then throw "H17 3x3 slots mismatch"
     if pk16.slots.size != 16 then throw s!"H16 3x3 expected 16 replicated slots, got {pk16.slots.size}"
     for g in [:4] do
@@ -1432,20 +1430,20 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   ))
 
   -- Per-chunk 64 KiB cap negative tests (3x3 and 1x1)
-  tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects (4x8, Cin=460, Cout=128, s=1, same) (> 64 KiB chunk)" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects single-task (4x8, Cin=460, Cout=128, s=1, same) (> 64 KiB chunk)" (do
     let sh460 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 460, cout := 128, stride := 1, pad := .same }
-    compileConv3x3 .h17 sh460 (mkTaggedWeights3x3 128 460) none false
+    chooseConvTiling .h17 sh460.toConvSpec
   ) "no legal")
 
-  tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects (16x16, Cin=256, Cout=256, s=1, same) (73,792 B > 64 KiB chunk)" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects single-task (16x16, Cin=256, Cout=256, s=1, same) (73,792 B > 64 KiB chunk)" (do
     let sh256x256 : Conv3x3Shape := { mode := .dense, h := 16, w := 16, cin := 256, cout := 256, stride := 1, pad := .same }
-    compileConv3x3 .h17 sh256x256 (mkTaggedWeights3x3 256 256) (some (mkTaggedBias 256)) false
+    chooseConvTiling .h17 sh256x256.toConvSpec 0 true
   ) "no legal")
 
   tasks := tasks.push (fun () => checkErr "m2 neg: H17 rejects (4x8, Cin=4900, Cout=1, s=1, same) (> 64 KiB chunk)" (do
     let sh4900 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 4900, cout := 1, stride := 1, pad := .same }
     compileConv3x3 .h17 sh4900 (mkTaggedWeights3x3 1 4900) none false
-  ) "no legal")
+  ) "64 KiB")
 
   tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects Rule 13 (> 64 KiB dense chunk)" (do
     let sh4900 : Conv3x3Shape := { mode := .dense, h := 4, w := 8, cin := 4900, cout := 1, stride := 1, pad := .same }

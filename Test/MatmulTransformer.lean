@@ -15,8 +15,6 @@ open Vane.Pe
 open Vane.Lut
 open Vane.Pool
 open Vane.Conv
-open Vane.Conv1x1
-open Vane.Conv3x3
 open Vane.View
 open Vane.Matmul
 open Vane.Frontend.SafeTensors
@@ -177,7 +175,7 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- 1. Positive: standalone compileMatmul across H16 & H17 covering all modes (including Mi <= 16 row-slicing for M > 16)
-  for tgt in Target.all do
+  for tgt in allTargets do
     tasks := tasks.push (fun () => checkOk s!"m5d ({tgt.name}): standalone compileMatmul matrix (B=1/4, M=1/8/16/20/32, trA/trB/both, scale)" (do
       let scaleInvSqrt32 := floatToF16CanonicalZero (1.0 / Float.sqrt 32.0)
       let cases : Array (MatmulSpec × Nat × Nat) := #[
@@ -207,7 +205,7 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
     ))
 
   -- 2. Positive: Multi-Head Scaled Dot-Product Attention graph (`H=4, L=32, S=32, D=32`) on H16 & H17
-  for tgt in Target.all do
+  for tgt in allTargets do
     tasks := tasks.push (fun () => checkOk s!"m5d ({tgt.name}): Multi-Head SDPA graph (H=4, L=32, S=32, D=32) compiles & passes S1-S5" (do
       let g ← Vane.Graph.compileGraph (mkMultiHeadSdpaGraph tgt 4 32 32 32)
       let info ← validateHwx g.hwx
@@ -232,7 +230,7 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
     ))
 
   -- 3. Positive: Full Transformer Block graph (RMSNorm + QKV + Multi-Head SDPA + O + Residual + RMSNorm + Wide FFN + Residual) on H16 & H17
-  for tgt in Target.all do
+  for tgt in allTargets do
     tasks := tasks.push (fun () => checkOk s!"m5d ({tgt.name}): Full Transformer Block graph compiles & passes S1-S5" (do
       let g ← Vane.Graph.compileGraph (mkTransformerBlockGraph tgt)
       let info ← validateHwx g.hwx
@@ -244,7 +242,7 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
     ))
 
   -- 4. Positive: single-head matmul in graph IR with L2-resident B & Y (auto) and DRAM mode, plus multi-slice linear -> matmul A
-  for tgt in Target.all do
+  for tgt in allTargets do
     tasks := tasks.push (fun () => checkOk s!"m5d ({tgt.name}): single-head matmul L2/DRAM graph & multi-slice linear -> matmul kernel" (do
       for pl in #[Vane.Graph.EdgePlacementMode.auto, Vane.Graph.EdgePlacementMode.dram] do
         let g1 ← Vane.Graph.compileGraph {

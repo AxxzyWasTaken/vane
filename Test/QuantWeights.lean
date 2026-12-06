@@ -15,8 +15,6 @@ open Vane.Pe
 open Vane.Lut
 open Vane.Pool
 open Vane.Conv
-open Vane.Conv1x1
-open Vane.Conv3x3
 open Vane.View
 open Vane.Matmul
 open Vane.Frontend.SafeTensors
@@ -87,15 +85,15 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
     if Vane.Quant.computePexp #[0.5, ldexp 1.0 (-20)] != 4 then
       throw "computePexp([0.5, 2^-20]) != 4"
     let s15 := ldexp 1.0 (-15)
-    if Vane.Quant.computeBiasShift #[s15] #[1.5] != 1 then
+    if computeBiasShift #[s15] #[1.5] != 1 then
       throw "computeBiasShift(2^-15, 1.5) != 1"
-    if Vane.Quant.computeBiasShift #[0.125] #[1.5] != 0 then
+    if computeBiasShift #[0.125] #[1.5] != 0 then
       throw "computeBiasShift(0.125, 1.5) != 0"
     pure ()
   ))
 
   -- 3. Positive H16 & H17: int8 (per-tensor, per-channel, per-channel+ZP, tiny scale pexp>0, biasShift>0)
-  for tgt in Target.all do
+  for tgt in allTargets do
     tasks := tasks.push (fun () => checkOk s!"m8a ({tgt.name}): int8 per-tensor, per-channel, per-channel+ZP, pexp>0, biasShift>0 compile & verify" (do
       let sh : Conv1x1Shape := { h := 8, w := 16, cin := 32, cout := 32 }
       let bias32 := mkM5aBias 32
@@ -240,20 +238,38 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
           if cWide.slices.foldl (· + ·) 0 != 640 then
             throw s!"{tgt.name}: split slice sum != 640"
           matrixVerify tgt cWide.hwx cWide.sections { total := cWide.slices.size, neConv := cWide.slices.size, neAct := 0, peOp := 0 },
-        -- Verify mixed-biasShift split linear: slice 0 has biasShift=1, later slices explicitly reset 0x490c=0
+        -- Verify mixed-biasShift SOK split (shared global biasShift=1 across slices) AND
+        -- consecutive mixed-biasShift layers (task 0 biasShift=1 -> task 1 explicitly resets 0x490c=0)
         fun () => do
           let cWideMix ← compileLinearQuant tgt 16 256 640 { qWide with scales := mixedScales }
             (some (mkConstBiasBytes 640 1.5)) 1 false
           matrixVerify tgt cWideMix.hwx cWideMix.sections { total := cWideMix.slices.size, neConv := cWideMix.slices.size, neAct := 0, peOp := 0 }
-          let fSb0 ← findM5aTaskRegOffset cWideMix.hwx cWideMix.info 0 regScalarBias
-          let wSb0 ← readU32LE cWideMix.hwx fSb0
-          if wSb0 != 0x00010000 then
-            throw s!"{tgt.name}: mixed-biasShift slice 0 expected 0x490c=0x00010000, got {toHex wSb0.toNat}"
-          for si in [1 : cWideMix.slices.size] do
+          for si in [:cWideMix.slices.size] do
             let fSbi ← findM5aTaskRegOffset cWideMix.hwx cWideMix.info si regScalarBias
             let wSbi ← readU32LE cWideMix.hwx fSbi
-            if wSbi != 0 then
-              throw s!"{tgt.name}: mixed-biasShift slice {si} expected explicit 0x490c=0, got {toHex wSbi.toNat}",
+            if wSbi != 0x00010000 then
+              throw s!"{tgt.name}: mixed-biasShift SOK slice {si} expected shared 0x490c=0x00010000, got {toHex wSbi.toNat}"
+          let gMixSeq ← Vane.Graph.compileGraph {
+            target := tgt
+            inputs := #[{ name := "x", shape := { c := 32, h := 1, w := 16 } }]
+            nodes := #[
+              { id := "l0", inputs := #["x"], op := .conv1x1 32 32 ByteArray.empty (some (mkConstBiasBytes 32 1.5)) .none (some {
+                  format := .int4, codes := mkQuantCodes (32 * 32) 16 21, scales := Array.replicate 32 (ldexp 1.0 (-15))
+                }) },
+              { id := "l1", inputs := #["l0"], op := .conv1x1 32 32 ByteArray.empty (some (mkConstBiasBytes 32 1.5)) .none (some {
+                  format := .int4, codes := mkQuantCodes (32 * 32) 16 22, scales := mkQuantScales 32 0.0625
+                }) }
+            ]
+          }
+          matrixVerify tgt gMixSeq.hwx gMixSeq.sections { total := 2, neConv := 2, neAct := 0, peOp := 0 }
+          let fSb0 ← findM5aTaskRegOffset gMixSeq.hwx gMixSeq.info 0 regScalarBias
+          let wSb0 ← readU32LE gMixSeq.hwx fSb0
+          if wSb0 != 0x00010000 then
+            throw s!"{tgt.name}: mixed-biasShift layer 0 expected 0x490c=0x00010000, got {toHex wSb0.toNat}"
+          let fSb1 ← findM5aTaskRegOffset gMixSeq.hwx gMixSeq.info 1 regScalarBias
+          let wSb1 ← readU32LE gMixSeq.hwx fSb1
+          if wSb1 != 0 then
+            throw s!"{tgt.name}: mixed-biasShift layer 1 expected explicit 0x490c=0, got {toHex wSb1.toNat}",
         -- Check compression ratios on 256->256 linear (compile 4 formats in parallel)
         fun () => do
           let compTasks : Array (Task (Except String Nat)) := #[

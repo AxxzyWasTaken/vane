@@ -15,8 +15,6 @@ open Vane.Pe
 open Vane.Lut
 open Vane.Pool
 open Vane.Conv
-open Vane.Conv1x1
-open Vane.Conv3x3
 open Vane.View
 open Vane.Matmul
 open Vane.Frontend.SafeTensors
@@ -27,9 +25,9 @@ public def runTargetMatrixTests (parallel : Bool := true) : IO (Array TestResult
   let mut tasks : Array (Unit → TestResult) := #[]
 
   tasks := tasks.push (fun () => checkOk "matrix: Target.all is non-empty with distinct names and CPU subtypes" (do
-    if Target.all.isEmpty then
-      throw "Target.all is empty"
-    for t in Target.all do
+    if allTargets.isEmpty then
+      throw "allTargets is empty"
+    for t in allTargets do
       let p := t.profile
       if p.name != t.name then
         throw s!"profile.name mismatch for {t.name}"
@@ -57,8 +55,8 @@ public def runTargetMatrixTests (parallel : Bool := true) : IO (Array TestResult
         throw s!"neCfgValue bit 8 (sparse) must be 0 for {p.name}"
       if (p.taskHeader4Base &&& taskHeader4FirstBit) != 0 || (p.taskHeader4EdgeBits &&& taskHeader4FirstBit) != 0 then
         throw s!"taskHeader4 base/edge overlaps firstBit for {p.name}"
-    if (Target.all.map Target.name).eraseDups.length != Target.all.length then
-      throw "duplicate target names in Target.all"
+    if (allTargets.map Target.name).eraseDups.length != allTargets.length then
+      throw "duplicate target names in allTargets"
     -- Concrete H16 vs H17 profile helper checks
     let p16 := Target.h16.profile
     let p17 := Target.h17.profile
@@ -80,7 +78,7 @@ public def runTargetMatrixTests (parallel : Bool := true) : IO (Array TestResult
       throw "poolMultiStripMinW mismatch"
   ))
 
-  for tgt in Target.all do
+  for tgt in allTargets do
     tasks := tasks.push (fun () => checkOk s!"matrix ({tgt.name}): conv1x1 bias+relu compiles and verifies" (do
       let sh : Conv1x1Shape := { h := 8, w := 16, cin := 16, cout := 16 }
       let c ← compileConv1x1 tgt sh (mkTaggedWeights 16 16) (some (mkTaggedBias 16)) true

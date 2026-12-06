@@ -195,10 +195,6 @@ def sx (sh : ConvSpec) : Nat :=
 def is1x1 (sh : ConvSpec) : Bool :=
   sh.kh == 1 && sh.kw == 1 && sh.sy == 1 && sh.sx == 1
 
-/-- True iff either spatial stride exceeds `1`. -/
-def isStrided (sh : ConvSpec) : Bool :=
-  sh.sy > 1 || sh.sx > 1
-
 /-- Phase-rounded vertical kernel extent `rkH = alignUp kh sy`. -/
 def rkH (sh : ConvSpec) : Nat :=
   alignUp sh.kh sh.sy
@@ -276,10 +272,6 @@ def padLeft (sh : ConvSpec) : Nat :=
       if wo == 0 then 0 else ((wo - 1) * sh.sx + sh.kw - sh.w) / 2
     | .strip _ _ => 1
     | .explicit _ pl _ _ => pl
-
-/-- Phase-rounded kernel extent `rk` (`1` for `1x1 s=(1,1)`, `rkH = alignUp kh sy` otherwise). -/
-def rk (sh : ConvSpec) : Nat :=
-  if sh.is1x1 then 1 else sh.rkH
 
 /-- Cropped input width `cropW`. -/
 def cropW (sh : ConvSpec) : Nat :=
@@ -876,48 +868,21 @@ def chooseConvTiling
 -- Compatibility wrappers for Conv1x1Shape and Conv3x3Shape callers
 -- ============================================================================
 
-def srcPx (sh : Conv1x1Shape) (t : Tiling) : Nat := srcPxConv sh.toConvSpec t
-def chsBytes (sh : Conv1x1Shape) (t : Tiling) : Nat := chsBytesConv sh.toConvSpec t
-def dchsBytes (sh : Conv1x1Shape) (t : Tiling) : Nat := dchsBytesConv sh.toConvSpec t
-def srcRowStride (sh : Conv1x1Shape) (t : Tiling) : Nat := srcRowStrideConv sh.toConvSpec t
-def resRowStride (sh : Conv1x1Shape) (t : Tiling) : Nat := resRowStrideConv sh.toConvSpec t
-def isDirect (target : Target) (sh : Conv1x1Shape) (t : Tiling) : Bool := isDirectConv target sh.toConvSpec t
-def srcL2Bytes (sh : Conv1x1Shape) (t : Tiling) : Nat := srcL2BytesConv sh.toConvSpec t
-def resL2Bytes (target : Target) (sh : Conv1x1Shape) (t : Tiling) : Nat := resL2BytesConv target sh.toConvSpec t
 def l2UseBytes (target : Target) (sh : Conv1x1Shape) (t : Tiling) : Nat := l2UseBytesConv target sh.toConvSpec t
-def validateShape (sh : Conv1x1Shape) : Except String Unit := validateConvShape sh.toConvSpec
-def validateTiling (target : Target) (sh : Conv1x1Shape) (t : Tiling) : Except String Unit := validateConvTiling target sh.toConvSpec t
 def chooseTiling (target : Target) (sh : Conv1x1Shape) : Except String Tiling := chooseConvTiling target sh.toConvSpec
 
 namespace Conv3x3Shape
 def effMode (sh : Conv3x3Shape) : Conv3x3Mode := sh.toConvSpec.effMode
-def isSparse (sh : Conv3x3Shape) : Bool := sh.toConvSpec.isSparse
 def outH (sh : Conv3x3Shape) : Nat := sh.toConvSpec.outH
 def outW (sh : Conv3x3Shape) : Nat := sh.toConvSpec.outW
 def padTop (sh : Conv3x3Shape) : Nat := sh.toConvSpec.padTop
 def padLeft (sh : Conv3x3Shape) : Nat := sh.toConvSpec.padLeft
-def rk (sh : Conv3x3Shape) : Nat := sh.toConvSpec.rk
 def cropW (sh : Conv3x3Shape) : Nat := sh.toConvSpec.cropW
 def cropH (sh : Conv3x3Shape) : Nat := sh.toConvSpec.cropH
-def winReg (sh : Conv3x3Shape) : Nat := sh.toConvSpec.winReg
-def hinReg (sh : Conv3x3Shape) : Nat := sh.toConvSpec.hinReg
 end Conv3x3Shape
 
 def effOcg (sh : Conv3x3Shape) (t : Tiling) : Nat := effOcgConv sh.toConvSpec t
-def groupOutputBlocks3x3 (sh : Conv3x3Shape) (t : Tiling) (g : Nat) : Array (Nat × Nat) := groupOutputBlocksConv sh.toConvSpec t g
-def maxBlockSlots3x3 (sh : Conv3x3Shape) (t : Tiling) : Nat := maxBlockSlotsConv sh.toConvSpec t
-def srcPx3x3 (sh : Conv3x3Shape) (t : Tiling) : Nat := srcPxConv sh.toConvSpec t
-def chsBytes3x3 (sh : Conv3x3Shape) (t : Tiling) : Nat := chsBytesConv sh.toConvSpec t
-def srcRowStride3x3 (sh : Conv3x3Shape) (t : Tiling) : Nat := srcRowStrideConv sh.toConvSpec t
-def inRows3x3 (sh : Conv3x3Shape) (th : Nat) : Nat := inRowsConv sh.toConvSpec th
-def isDirect3x3 (target : Target) (sh : Conv3x3Shape) (t : Tiling) : Bool := isDirectConv target sh.toConvSpec t
-def dchsBytes3x3 (sh : Conv3x3Shape) (t : Tiling) : Nat := dchsBytesConv sh.toConvSpec t
-def resRowStride3x3 (sh : Conv3x3Shape) (t : Tiling) : Nat := resRowStrideConv sh.toConvSpec t
-def srcL2Bytes3x3 (sh : Conv3x3Shape) (t : Tiling) : Nat := srcL2BytesConv sh.toConvSpec t
-def resL2Bytes3x3 (target : Target) (sh : Conv3x3Shape) (t : Tiling) : Nat := resL2BytesConv target sh.toConvSpec t
 def l2UseBytes3x3 (target : Target) (sh : Conv3x3Shape) (t : Tiling) : Nat := l2UseBytesConv target sh.toConvSpec t
-def validateConv3x3Shape (sh : Conv3x3Shape) : Except String Unit := validateConvShape sh.toConvSpec
-def validateConv3x3Tiling (target : Target) (sh : Conv3x3Shape) (t : Tiling) : Except String Unit := validateConvTiling target sh.toConvSpec t
 def chooseConv3x3Tiling (target : Target) (sh : Conv3x3Shape) : Except String Tiling := chooseConvTiling target sh.toConvSpec
 
 end Vane.Tiling

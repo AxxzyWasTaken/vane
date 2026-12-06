@@ -89,10 +89,6 @@ def isPalette : QuantFormat → Bool
   | .pal _ => true
   | _ => false
 
-/-- 64-byte-padded decode/palette table byte size at offset 0 of each kernel chunk. -/
-def tableBytes (f : QuantFormat) : Nat :=
-  quantTableBytes f.wKind f.wWidth
-
 end QuantFormat
 
 /-- Return `true` iff native quantized/palettized weight format `fmt` supports fusing
@@ -226,23 +222,6 @@ def computePexp (scales : Array Float) : Nat := Id.run do
     if ldexp minScale (e : Int) >= threshold then
       return e
   return maxQuantScalePexp
-
-/-- Choose the smallest `s ∈ [0, 15]` such that `max_o(|bias[o] / scale[o]|) / 2^s < 32768`.
-    Returns `0` when `biases` or `scales` is empty. -/
-def computeBiasShift (scales : Array Float) (biases : Array Float) : Nat := Id.run do
-  if biases.isEmpty || scales.isEmpty then
-    return 0
-  let mut maxRatio : Float := 0.0
-  for o in [:biases.size] do
-    let s := if scales.size == 1 then scales[0]! else scales[o]!
-    if s > 0.0 then
-      let ratio := Float.abs (biases[o]! / s)
-      if ratio > maxRatio then
-        maxRatio := ratio
-  for shift in [:maxQuantBiasShift + 1] do
-    if ldexp maxRatio (-(shift : Int)) < 32768.0 then
-      return shift
-  return maxQuantBiasShift
 
 -- ============================================================================
 -- Pure Zero-`Float` Exact Bias Folding & Hardware Scale Materialization

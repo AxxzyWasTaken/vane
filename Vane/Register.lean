@@ -178,13 +178,9 @@ def taskHeader8ExtLayout : WordLayout := {
   ]
 }
 
-/-- Bit 1 (`0x2`) of task header word 8 indicating a 10-word extended task header. -/
-def taskHeader8ExtBit : UInt32 := 0x00000002
-
 /-- Named constants for 9-word task header words 2 and 4. -/
 def taskHeader2FirstFlags : UInt32 := 0x68
 def taskHeader4FirstBit : UInt32 := 0x00000008
-def taskHeaderWord2Const : UInt32 := ((1 : UInt32) <<< 26) ||| taskHeader2FirstFlags
 def taskHeaderWord4CopyConst : UInt32 := taskHeader2FirstFlags
 
 /-- Target- and position-specific `header[4]` word for multi-task streams. -/
@@ -259,31 +255,6 @@ def encodeTaskHeaderMulti
       ("ene", eneU32)
     ]
     pure #[w0, 0, w2, 0, w4, 0, 0, w7, w8, prodU32]
-
-/-- Encode a 9-word task header for single-task or multi-task streams.
-    Sets `header[2]`, `header[4]`, `header[7]` (live-L2 64 KiB block bitmask, forced 0 on `isLast`),
-    and `header[8]` (`active = 1`, `isLast`, `ene`). -/
-def encodeTaskHeader9Multi
-    (target : Target)
-    (taskId taskWords ene : Nat)
-    (isFirst isLast : Bool)
-    (liveL2Mask : UInt32 := 0)
-    (header4Override : Option UInt32 := none) : Except String (Array UInt32) :=
-  encodeTaskHeaderMulti target taskId taskWords ene isFirst isLast liveL2Mask header4Override none
-
-/-- Encode the 9-word task header with explicit `ene` (`0` for PE, `1..5` for NE) and
-    optional `header4` override (default `0x00fff868`). -/
-def encodeTaskHeader9Ex
-    (taskId taskWords ene : Nat)
-    (header4 : UInt32 := taskHeaderWord4Const) : Except String (Array UInt32) :=
-  encodeTaskHeader9Multi .h17 taskId taskWords ene true true 0 (some header4)
-
-/-- Encode the 9-word NE task header (`ene = logNE + 1`).
-    Checks `taskId < 65536`, `logNE <= 4`, and `9 <= taskWords <= 0x7ff`. -/
-def encodeTaskHeader9 (taskId taskWords logNE : Nat) : Except String (Array UInt32) := do
-  if logNE > 4 then
-    throw s!"task header: logNE {logNE} exceeds maximum 4"
-  encodeTaskHeader9Ex taskId taskWords (logNE + 1) taskHeaderWord4Const
 
 -- ============================================================================
 -- Machine register addresses (byte offsets in ANE register space)
@@ -914,7 +885,6 @@ def neMatmulCfgLayout (target : Target) : WordLayout := {
   ]
 }
 
-def kernelStageH17DynBit : UInt32 := (1 : UInt32) <<< 10
 def neOpMatmul : UInt32 := 0x00103c00
 
 def resDepCode (target : Target) : UInt32 :=
@@ -923,8 +893,6 @@ def resDepCode (target : Target) : UInt32 :=
 -- Named multi-task port config, dependency, and BAR constants
 def portModeL2 : UInt32 := 0
 def portModeDma : UInt32 := 2
-def cfgBitHandoffNe : UInt32 := (1 : UInt32) <<< 2
-def cfgBitHandoffPe : UInt32 := (1 : UInt32) <<< 3
 def cfgBitWaitNe4 : UInt32 := (1 : UInt32) <<< 4
 def cfgBitWaitNe5 : UInt32 := (1 : UInt32) <<< 5
 def cfgDmaFlag : UInt32 := (1 : UInt32) <<< 6
@@ -1088,12 +1056,6 @@ def packTaskRecordsSplit (plain : Array RegWrite) (barRecs : Array BarRegWrite) 
 
   let plainRecs ← packPlainWrites plain
   pure (plainRecs, barEncoded)
-
-/-- Pack plain writes followed by explicit BAR-tagged sequential records in caller order,
-    ensuring no byte address is written by both plain and BAR records. -/
-def packTaskRecords (plain : Array RegWrite) (barRecs : Array BarRegWrite) : Except String (Array RegRecord) := do
-  let (plainRecs, barEncoded) ← packTaskRecordsSplit plain barRecs
-  pure (plainRecs ++ barEncoded)
 
 /-- Count total 32-bit words consumed by an array of register records (header + payload). -/
 def recordWordsCount (recs : Array RegRecord) : Nat :=

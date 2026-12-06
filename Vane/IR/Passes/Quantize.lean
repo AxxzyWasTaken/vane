@@ -379,11 +379,12 @@ def quantizePass (g : SSAGraph CoreOp) (ptqFormat? : Option QuantFormat) :
                 let qId := nextId
                 let dqId := nextId + 1
                 nextId := nextId + 2
-                let qTy : TensorType := { shape := wTy.shape, dtype := DType.ofQuantFormat fmt }
+                let qPay : ConstPayload := .quant qSpec
+                let qTy : TensorType := { shape := wTy.shape, dtype := qPay.dtype }
                 let dqTy : TensorType := { shape := wTy.shape, dtype := .fp16 }
                 outNodes := outNodes.push {
                   name := s!"{nd.name}_qweight"
-                  op := .const (.quant qSpec)
+                  op := .const qPay
                   inputs := #[]
                   outputs := #[(qId, qTy)]
                 }

@@ -15,8 +15,6 @@ open Vane.Pe
 open Vane.Lut
 open Vane.Pool
 open Vane.Conv
-open Vane.Conv1x1
-open Vane.Conv3x3
 open Vane.View
 open Vane.Matmul
 open Vane.Frontend.SafeTensors
@@ -56,7 +54,7 @@ public def runOnnxFrontendTests (parallel : Bool := true) : IO (Array TestResult
     if i64v != #[-1, 0, 42] then throw s!"i64 mismatch: {i64v.toList}"
     let i32v ← sf.toInt64 "idx_i32"
     if i32v != #[-7, 13] then throw s!"i32 mismatch: {i32v.toList}"
-    let bv ← sf.toBool "mask_bool"
+    let bv ← safeTensorsToBool sf "mask_bool"
     if bv != #[false, true] then throw "bool mismatch"
     pure ()
   ))

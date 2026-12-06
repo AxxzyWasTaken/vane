@@ -15,14 +15,6 @@ def f16QNaN : UInt16 := 0x7e00
 def f16MinSubnormal : UInt16 := 0x0001
 def f16NegMinSubnormal : UInt16 := 0x8001
 
-/-- Return `true` iff `h` is an IEEE-754 binary16 NaN. -/
-def f16IsNaN (h : UInt16) : Bool :=
-  (h &&& 0x7c00) == 0x7c00 && (h &&& 0x03ff) != 0
-
-/-- Return `true` iff `h` is `+inf` or `-inf`. -/
-def f16IsInf (h : UInt16) : Bool :=
-  (h &&& 0x7fff) == 0x7c00
-
 /-- Return `true` iff `h` is finite (neither NaN nor Inf). -/
 def f16IsFinite (h : UInt16) : Bool :=
   (h &&& 0x7c00) != 0x7c00
@@ -244,28 +236,6 @@ def rna16 (f : Float) : UInt16 :=
   else
     let h := floatToF16Rounded f true
     if h == f16NegZero then f16PosZero else h
-
-/-- Next smaller IEEE-754 binary16 bit pattern strictly below `b` (saturating at `-inf`). -/
-def prevF16 (b : UInt16) : UInt16 :=
-  if (b &&& 0x7fff) == 0 then
-    f16NegMinSubnormal
-  else if (b &&& 0x8000) == 0 then
-    b - 1
-  else if b >= f16NegInf then
-    f16NegInf
-  else
-    b + 1
-
-/-- Next larger IEEE-754 binary16 bit pattern strictly above `b` (saturating at `+inf`). -/
-def nextF16 (b : UInt16) : UInt16 :=
-  if (b &&& 0x7fff) == 0 then
-    f16MinSubnormal
-  else if (b &&& 0x8000) != 0 then
-    b - 1
-  else if b >= f16PosInf then
-    f16PosInf
-  else
-    b + 1
 
 /-- Negate an IEEE-754 binary16 value, canonicalizing zero to `+0.0`. -/
 def negF16CanonicalZero (b : UInt16) : UInt16 :=

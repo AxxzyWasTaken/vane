@@ -55,11 +55,6 @@ inductive StripMode where
 
 namespace StripMode
 
-def name : StripMode → String
-  | .off => "off"
-  | .auto => "auto"
-  | .fixed h => toString h
-
 def parse? (s : String) : Option StripMode :=
   match s.toLower with
   | "off" => some .off
@@ -86,10 +81,6 @@ namespace WeightData
 def pretty : WeightData → String
   | .fp16 bs => s!"fp16({bs.size}B)"
   | .quant q => s!"quant({q.format.name},{q.codes.size}B)"
-
-def byteSize : WeightData → Nat
-  | .fp16 bs => bs.size
-  | .quant q => q.codes.size
 
 end WeightData
 
@@ -327,12 +318,6 @@ def pretty : AneOp → String
 def usesKernel : AneOp → Bool
   | .neConv .. => true
   | .neAct (.act (.lut _)) _ _ => true
-  | _ => false
-
-def isNeCompute : AneOp → Bool
-  | .neConv .. => true
-  | .neAct (.act (.lut _)) _ _ => true
-  | .neMatmul .. => true
   | _ => false
 
 def opKindLabel : AneOp → String

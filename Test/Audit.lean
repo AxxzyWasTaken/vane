@@ -2,6 +2,8 @@ module
 
 import Lean.Compiler.ExternAttr
 import Lean.Compiler.ImplementedByAttr
+import Lean.Meta.Instances
+import Lean.Meta.Match.MatcherInfo
 import Lean.Util.CollectAxioms
 
 /-!
@@ -796,6 +798,354 @@ def audit : CoreM Report := do
   r := { r with uniqueVaneClosureConsts := allClosureConsts.size }
   return r
 
+-- ============================================================================
+-- Option B Production-Reachability Dead-Code Checker
+-- ============================================================================
+
+def specModule : Name := `Vane.Spec
+
+def isSpecModule (m : Name) : Bool :=
+  m == specModule || specModule.isPrefixOf m
+
+/-- Pinned non-Spec modules listed in `spec-pins.sha256` whose pre-existing unused
+declarations cannot be deleted without churning `spec-pins.sha256`. -/
+def deadCodePinnedModules : List Name := [
+  `Vane.IR.Graph,
+  `Vane.IR.Semantics,
+  `Vane.IR.Validate,
+  `Vane.Lut
+]
+
+/-- Explicit fail-closed allowlist containing ONLY pre-existing unused declarations
+inside `spec-pins.sha256` files (`deadCodePinnedModules`). Zero non-pinned entries
+are permitted; every entry must exist in a pinned module and remain unreachable from
+`Main.main + Vane.Proofs.* + Vane.Spec.*`. -/
+def deadCodePinnedAllowlist : List Name := [
+  `Vane.IR.IRNode.primaryOutput?,
+  `Vane.IR.SSAGraph.replaceUses,
+  `Vane.IR.SSAGraph.producerOf?,
+  `Vane.IR.SemEquiv,
+  `Vane.IR.EnvTyped,
+  `Vane.IR.evalCore,
+  `Vane.Lut.compileNeAct,
+  `Vane.Lut.lowerNeActTask,
+  `Vane.Lut.chooseNeActTiling,
+  `Vane.Lut.evalLutTable,
+  `Vane.Lut.lerp33
+]
+
+/-- Collect all registered typeclass instances (global and scoped) from Lean's
+instance extension metadata across all imported modules. -/
+def collectRegisteredInstances (env : Environment) : NameHashSet := Id.run do
+  let mut insts : NameHashSet := {}
+  for modIdx in [:env.header.moduleNames.size] do
+    for e in Lean.Meta.instanceExtension.ext.getModuleEntries env modIdx do
+      let ie := match e with | .global ie | .scoped _ ie => ie
+      if let some nm := ie.globalName? then
+        insts := insts.insert nm
+  return insts
+
+def isDeadCodeCandidate (env : Environment) (insts : NameHashSet) (n : Name) (ci : ConstantInfo)
+    (findRanges : Name → CoreM (Option DeclarationRanges) := findDeclarationRanges?) :
+    CoreM Bool := do
+  match ci with
+  | .defnInfo _ | .opaqueInfo _ => pure ()
+  | _ => return false
+  let u := privateToUserName n
+  if u.isInternalOrNum then return false
+  if Lean.isAuxRecursor env n || Lean.isNoConfusion env n then return false
+  if Lean.Meta.isMatcherCore env n || Lean.Meta.isMatcherLikeCore env n then return false
+  if env.isProjectionFn n then return false
+  -- Exclude registered instances (derived + handwritten) by policy.
+  if insts.contains n || Lean.Meta.isInstanceCore env n then return false
+  let some dr ← findRanges n | return false
+  -- Exclude compiler-generated children sharing the exact source declaration range
+  -- of their actual parent registered instance, inductive type, or constructor
+  -- in the same module.
+  let childMod? := env.getModuleIdxFor? n
+  let parentActual := n.getPrefix
+  let parentUser := u.getPrefix
+  let mut parentOwners : List Name := []
+  if insts.contains parentActual || Lean.Meta.isInstanceCore env parentActual then
+    parentOwners := parentActual :: parentOwners
+  else if insts.contains parentUser || Lean.Meta.isInstanceCore env parentUser then
+    parentOwners := parentUser :: parentOwners
+  let constOwners (p : Name) : List Name :=
+    match env.find? p with
+    | some (.inductInfo _) => [p]
+    | some (.ctorInfo ctor) => [p, ctor.induct]
+    | _ => []
+  let actualConstOwners := constOwners parentActual
+  parentOwners := parentOwners ++
+    (if actualConstOwners.isEmpty then constOwners parentUser else actualConstOwners)
+  for own in parentOwners do
+    let sameMod := match childMod?, env.getModuleIdxFor? own with
+      | some cm, some om => cm == om
+      | _, _ => false
+    if sameMod then
+      if let some odr ← findRanges own then
+        if dr.range.pos == odr.range.pos && dr.range.endPos == odr.range.endPos then
+          return false
+  return true
+
+/-- Fast O(V+E) reachability over `Vane.*` and `Main` using Lean's pointer-cached
+`Expr.foldConsts`. -/
+def collectReachable (env : Environment) (roots : Array Name)
+    (initialVisited : NameHashSet := {}) : NameHashSet :=
+  let env := env.setExporting false
+  let modules := env.header.moduleNames
+  Id.run do
+    let mut visited : NameHashSet := initialVisited
+    let mut stack : Array Name := roots
+    while true do
+      let some c := stack.back? | break
+      stack := stack.pop
+      if visited.contains c then
+        continue
+      visited := visited.insert c
+      let some idx := env.getModuleIdxFor? c | continue
+      let some m := modules[idx.toNat]? | continue
+      if !(isVaneModule m || m == `Main) then
+        continue
+      let pushExpr (s : Array Name) (e : Expr) : Array Name :=
+        e.foldConsts s fun n acc => if visited.contains n then acc else acc.push n
+      match env.find? c with
+      | some (.defnInfo v) =>
+        stack := pushExpr (pushExpr stack v.type) v.value
+        for a in v.all do
+          if !visited.contains a then stack := stack.push a
+      | some (.opaqueInfo v) =>
+        stack := pushExpr (pushExpr stack v.type) v.value
+        for a in v.all do
+          if !visited.contains a then stack := stack.push a
+      | some (.thmInfo v) =>
+        stack := pushExpr (pushExpr stack v.type) v.value
+      | some (.inductInfo v) =>
+        stack := pushExpr stack v.type
+        for ctor in v.ctors do
+          if !visited.contains ctor then stack := stack.push ctor
+        for a in v.all do
+          if !visited.contains a then stack := stack.push a
+      | some (.ctorInfo v) =>
+        stack := pushExpr stack v.type
+        if !visited.contains v.induct then stack := stack.push v.induct
+      | some (.recInfo v) =>
+        stack := pushExpr stack v.type
+        for r in v.rules do
+          if !visited.contains r.ctor then stack := stack.push r.ctor
+          stack := pushExpr stack r.rhs
+      | some (.axiomInfo v) =>
+        stack := pushExpr stack v.type
+      | some (.quotInfo v) =>
+        stack := pushExpr stack v.type
+      | none => pure ()
+    return visited
+
+structure DeadCodeReport where
+  candidatesChecked : Nat := 0
+  reachableNodes : Nat := 0
+  allowlistedPinned : Nat := 0
+  elapsedMs : Nat := 0
+  errors : Array String := #[]
+
+def auditDeadCode : CoreM DeadCodeReport := do
+  let t0 ← IO.monoMsNow
+  let env ← getEnv
+  let envAll := env.setExporting false
+  let modules := envAll.header.moduleNames
+  let mut r : DeadCodeReport := {}
+  unless modules.contains `Main do
+    r := { r with errors := r.errors.push "module Main is not among the loaded modules" }
+    return r
+  let mainRoot? : Option Name :=
+    let check (cand : Name) : Option Name :=
+      match envAll.getModuleIdxFor? cand with
+      | some idx => if modules[idx.toNat]? == some `Main then some cand else none
+      | none => none
+    check `main <|> check `Main.main
+  let some mainRoot := mainRoot?
+    | do
+      r := { r with errors := r.errors.push "Main.main (or `main` in module Main) was not found" }
+      return r
+
+  -- Collect roots (`Main.main` + all constants in `Vane.Proofs.*` + all constants in `Vane.Spec.*`)
+  -- and index all declarations in `Vane.*` / `Main` by user-facing name for allowlist resolution.
+  let mut roots : Array Name := #[mainRoot]
+  let mut nonRootDecls : Array (Name × Name × ConstantInfo) := #[]
+  let mut byUserName : Std.HashMap Name (Array (Name × Name)) := {}
+  for (n, ci) in envAll.constants.map₁.toList do
+    let some idx := envAll.getModuleIdxFor? n | continue
+    let some m := modules[idx.toNat]? | continue
+    if isVaneModule m || m == `Main then
+      let u := privateToUserName n
+      byUserName := byUserName.insert u ((byUserName.getD u #[]).push (m, n))
+      if isProofsModule m || isSpecModule m then
+        roots := roots.push n
+      else
+        nonRootDecls := nonRootDecls.push (m, n, ci)
+
+  let prodReachable := collectReachable envAll roots
+
+  -- Validate every entry in `deadCodePinnedAllowlist` (fail closed on missing, non-pinned, or stale entries).
+  let mut allowSet : NameHashSet := {}
+  let mut allowActualNames : Array Name := #[]
+  let mut seenAllow : NameHashSet := {}
+  for entry in deadCodePinnedAllowlist do
+    if seenAllow.contains entry then
+      r := { r with errors := r.errors.push s!"duplicate entry {entry} in deadCodePinnedAllowlist" }
+      continue
+    seenAllow := seenAllow.insert entry
+    let matches_ := byUserName.getD entry #[]
+    if matches_.isEmpty then
+      r := { r with errors := r.errors.push s!"stale deadCodePinnedAllowlist entry {entry}: declaration does not exist" }
+      continue
+    for (m, actualName) in matches_ do
+      if !deadCodePinnedModules.contains m then
+        r := { r with errors := r.errors.push s!"forbidden non-pinned deadCodePinnedAllowlist entry {entry} in module {m}" }
+      else if prodReachable.contains actualName then
+        r := { r with errors := r.errors.push s!"stale deadCodePinnedAllowlist entry {entry} ({m}): declaration is now reachable from production/proofs/spec" }
+      else
+        allowSet := allowSet.insert actualName
+        allowActualNames := allowActualNames.push actualName
+
+  -- Expand reachability from validated pinned-file allowlist entries so non-pinned helpers
+  -- still required to compile pinned files (e.g. `Vane.Lut.evalLutTable` -> `Vane.Float16.{rna16,frexpPos}`)
+  -- are recognized as live without adding non-pinned entries to `deadCodePinnedAllowlist`.
+  let liveReachable := collectReachable envAll allowActualNames prodReachable
+
+  nonRootDecls := nonRootDecls.qsort fun a b =>
+    if a.1 != b.1 then a.1.toString < b.1.toString
+    else (privateToUserName a.2.1).toString < (privateToUserName b.2.1).toString
+
+  let insts := collectRegisteredInstances envAll
+  let mut candidatesChecked := 0
+  for (m, n, ci) in nonRootDecls do
+    if !(← isDeadCodeCandidate envAll insts n ci) then
+      continue
+    candidatesChecked := candidatesChecked + 1
+    if !liveReachable.contains n && !allowSet.contains n then
+      let u := privateToUserName n
+      let lineStr ← match ← findDeclarationRanges? n with
+        | some dr => pure s!":{dr.range.pos.line}"
+        | none => pure ""
+      r := { r with errors := r.errors.push s!"unreachable declaration {u} ({m}{lineStr})" }
+
+  let t1 ← IO.monoMsNow
+  return {
+    candidatesChecked := candidatesChecked
+    reachableNodes := liveReachable.size
+    allowlistedPinned := allowSet.size
+    elapsedMs := t1 - t0
+    errors := r.errors
+  }
+
+namespace DeadCodeSelfTest
+
+private def mk : Nat := 0
+private def noConfusion : Nat := 0
+private def eq_1 : Nat := 0
+private def match_1 : Nat := 0
+private def instBEqDummy : Nat := 0
+private def instBEqDummy.beq : Nat := 0
+
+private inductive Sample where
+  | a
+  | b
+  deriving BEq
+
+private def Sample.deadHelper : Nat := 0
+private def instBEqSample.deadHelper : Nat := 0
+
+private def _root_.Lean.Position.deadCodeSelfTestImportedParent : Nat := 0
+
+end DeadCodeSelfTest
+
+/-- Negative self-test for `isDeadCodeCandidate`: handwritten declarations whose
+names collide with Lean's auto-generated / derived naming patterns (including
+same-module children with distinct `DeclarationRange`s and prefixes naming an
+imported inductive from another module at identical `DeclarationRange`
+coordinates) must still be flagged as dead-code candidates, whereas genuine
+compiler-generated / derived declarations on `DeadCodeSelfTest.Sample` in the
+same module must be excluded. -/
+def deadCodeSelfTest : IO (Except String Unit) := do
+  let selfEnv ← importModules #[{ module := `Test.Audit, importAll := true }] {}
+  let envAll := selfEnv.setExporting false
+  let modules := envAll.header.moduleNames
+  let insts := collectRegisteredInstances envAll
+  let selfPrefix := "Vane.Audit.DeadCodeSelfTest."
+  let importedParent : Name := `Lean.Position
+  let importedFixtureUser : Name := `Lean.Position.deadCodeSelfTestImportedParent
+  let mut byUser : Std.HashMap Name (Name × ConstantInfo) := {}
+  let mut fixtureDecls : Array (Name × ConstantInfo) := #[]
+  let mut importedFixture? : Option (Name × ConstantInfo) := none
+  for (n, ci) in envAll.constants.map₁.toList do
+    let some idx := envAll.getModuleIdxFor? n | continue
+    let some m := modules[idx.toNat]? | continue
+    if m == `Test.Audit then
+      let u := privateToUserName n
+      if u.toString.startsWith selfPrefix then
+        byUser := byUser.insert u (n, ci)
+        fixtureDecls := fixtureDecls.push (n, ci)
+      else if u == importedFixtureUser then
+        importedFixture? := some (n, ci)
+  let (res, _) ← (show CoreM (Except String Unit) from do
+    let mustFlag : List Name := [
+      `Vane.Audit.DeadCodeSelfTest.mk,
+      `Vane.Audit.DeadCodeSelfTest.noConfusion,
+      `Vane.Audit.DeadCodeSelfTest.eq_1,
+      `Vane.Audit.DeadCodeSelfTest.match_1,
+      `Vane.Audit.DeadCodeSelfTest.instBEqDummy,
+      `Vane.Audit.DeadCodeSelfTest.instBEqDummy.beq,
+      `Vane.Audit.DeadCodeSelfTest.Sample.deadHelper,
+      `Vane.Audit.DeadCodeSelfTest.instBEqSample.deadHelper
+    ]
+    let mustExclude : List Name := [
+      `Vane.Audit.DeadCodeSelfTest.instBEqSample,
+      `Vane.Audit.DeadCodeSelfTest.instBEqSample.beq,
+      `Vane.Audit.DeadCodeSelfTest.Sample.noConfusion
+    ]
+    for u in mustFlag do
+      let some (actual, ci) := byUser[u]?
+        | return .error s!"self-test fixture {u} missing from Test.Audit"
+      if !(← isDeadCodeCandidate envAll insts actual ci) then
+        return .error s!"handwritten colliding declaration {u} was falsely excluded by isDeadCodeCandidate"
+    for u in mustExclude do
+      let some (actual, ci) := byUser[u]?
+        | return .error s!"derived/generated fixture {u} missing from Test.Audit"
+      if ← isDeadCodeCandidate envAll insts actual ci then
+        return .error s!"compiler-generated declaration {u} was falsely flagged by isDeadCodeCandidate"
+    let reachable := collectReachable envAll #[]
+    let mut flagged : Array Name := #[]
+    for (n, ci) in fixtureDecls do
+      if (← isDeadCodeCandidate envAll insts n ci) && !reachable.contains n then
+        flagged := flagged.push (privateToUserName n)
+    let flaggedSorted := flagged.qsort fun a b => a.toString < b.toString
+    let expectedSorted := mustFlag.toArray.qsort fun a b => a.toString < b.toString
+    if flaggedSorted != expectedSorted then
+      return .error s!"unexpected unreachable candidates in DeadCodeSelfTest: got {flaggedSorted.toList}, expected {expectedSorted.toList}"
+    let some (importedActual, importedCi) := importedFixture?
+      | return .error s!"self-test fixture {importedFixtureUser} missing from Test.Audit"
+    match envAll.find? importedParent with
+    | some (.inductInfo _) => pure ()
+    | _ => return .error s!"imported parent {importedParent} is not an inductive in Test.Audit environment"
+    let some parentModIdx := envAll.getModuleIdxFor? importedParent
+      | return .error s!"imported parent {importedParent} has no module index"
+    let some childModIdx := envAll.getModuleIdxFor? importedActual
+      | return .error s!"imported-parent fixture {importedFixtureUser} has no module index"
+    let some parentMod := modules[parentModIdx.toNat]?
+      | return .error s!"imported parent {importedParent} module index out of bounds"
+    if parentModIdx == childModIdx || parentMod == `Test.Audit then
+      return .error s!"imported parent {importedParent} unexpectedly shares module {parentMod} with Test.Audit"
+    let some odr ← findDeclarationRanges? importedParent
+      | return .error s!"imported parent {importedParent} has no DeclarationRanges"
+    let overrideRanges (nm : Name) : CoreM (Option DeclarationRanges) :=
+      if nm == importedActual then pure (some odr) else findDeclarationRanges? nm
+    if !(← isDeadCodeCandidate envAll insts importedActual importedCi overrideRanges) then
+      return .error s!"cross-module colliding declaration {importedFixtureUser} was falsely excluded despite different owning modules"
+    return .ok ()
+  ).toIO { fileName := "<dead-code-selftest>", fileMap := default } { env := selfEnv }
+  return res
+
 end Vane.Audit
 
 public def main : IO UInt32 := do
@@ -803,20 +1153,37 @@ public def main : IO UInt32 := do
     IO.eprintln s!"[FAIL] proof-audit: {e}"
     return 1
   initSearchPath (← findSysroot)
+  if let .error e := ← Vane.Audit.deadCodeSelfTest then
+    IO.eprintln s!"[FAIL] dead-code-selftest: {e}"
+    return 1
   -- `importModules` defaults to `level := .private` (already loading `.olean.private`
   -- across the transitive closure); `importAll := true` makes full private loading
   -- explicit even if a non-private level is passed later.
-  let env ← importModules #[{ module := `Vane, importAll := true }, { module := `Vane.Proofs, importAll := true }] {}
+  let env ← importModules #[
+    { module := `Vane, importAll := true },
+    { module := `Vane.Proofs, importAll := true },
+    { module := `Main, importAll := true }
+  ] {}
   let (r, _) ← (Vane.Audit.audit).toIO
     { fileName := "<vane-audit>", fileMap := default } { env }
   for e in r.errors do
     IO.eprintln s!"[FAIL] proof-audit: {e}"
+  let mut failed := false
   if r.errors.isEmpty then
     IO.println s!"[PASS] proof-audit: {r.proofsTheorems} theorems in Vane.Proofs ({r.vaneTheorems} total across Vane.*) verified axiom-clean"
     IO.println s!"       {r.requiredResults} required result(s) present as monomorphic theorems: {Vane.Audit.requiredClosureHashes.map (·.1)}"
     IO.println s!"       {r.requiredClosures} required result closure(s) SHA-256 verified ({r.uniqueVaneClosureConsts} unique Vane.* constants incl. auxiliaries; stopped only at {Vane.Audit.closureStopList.length} subjects under proof)"
     IO.println s!"       {r.constants} Vane.* constants checked (no custom axioms, unsafe, implemented_by, or extern); allowed axioms: {Vane.Audit.standardAxioms}"
-    return 0
   else
     IO.eprintln s!"[FAIL] proof-audit: {r.errors.size} problem(s) across {r.constants} Vane.* constants"
-    return 1
+    failed := true
+  let (dc, _) ← (Vane.Audit.auditDeadCode).toIO
+    { fileName := "<vane-audit>", fileMap := default } { env }
+  for e in dc.errors do
+    IO.eprintln s!"[FAIL] dead-code: {e}"
+  if dc.errors.isEmpty then
+    IO.println s!"[PASS] dead-code: {dc.candidatesChecked} candidate decl(s) checked across Vane.* + Main ({dc.reachableNodes} reachable, {dc.allowlistedPinned} pinned-allowlisted, dead-code-bfs {dc.elapsedMs}ms)"
+  else
+    IO.eprintln s!"[FAIL] dead-code: {dc.errors.size} problem(s) across {dc.candidatesChecked} candidate decl(s) (dead-code-bfs {dc.elapsedMs}ms)"
+    failed := true
+  return if failed then 1 else 0
