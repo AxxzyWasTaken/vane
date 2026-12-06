@@ -312,6 +312,8 @@ def validateDagNeConv (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurfac
   checkDagNeConvDw ws taskId cin cout kh kw sy sx ocg isDw
   let kern ← Machine.decodeNeConvKernel hwx info ws taskId (taskId + 1 == totalTasks)
     cin cout kh kw sy sx isDw f ocg fat wu
+  guardOk kern.quant?.isNone
+    s!"DAG validator (task {taskId}): expected fp16 NE conv kernel, got quantized/palettized kernel"
   guardOk (weightsMatch kern.weights weights)
     s!"DAG validator (task {taskId}): decoded NE conv weights mismatch"
   let effBias? ← requireSome (effectiveConvBias? cout bias? act)
@@ -337,6 +339,102 @@ def validateDagNeConv (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurfac
   let srcStage? ← Machine.decodeNeConvSrcStage ws src kh kw hin sy sx pt hout th "source port"
   let effOcg := if isDw then 0 else ocg
   let dstStage? ← Machine.decodeNeConvResStage ws dst f effOcg fat th "result port"
+  Machine.checkIntraTaskL2 (Machine.neConvL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
+  pure (dst, srcStage?.toList ++ dstStage?.toList)
+
+/-- Expected expanded fp16 weight array for a palette-encoded quantized NE conv. -/
+def expectedPalWeights (cout cin taps : Nat) (pal : Array UInt16) (codes : Array UInt8) :
+    Array UInt16 :=
+  Array.ofFn (n := cout * cin * taps) fun i =>
+    pal.getD (codes.getD i.val 0).toNat 0x0000
+
+/-- Check that a decoded quantized/palettized NE conv kernel matches `qWeights` and `bias?`. -/
+def checkNeConvQuantKernel (cout cin taps : Nat) (qWeights : QuantConvWeights)
+    (bias? : Option (Array UInt16)) (kern : Machine.DecodedNeConvKernel) (taskId : Nat) :
+    Except String Unit :=
+  match qWeights, kern.quant? with
+  | .pal wWidth pal codes, some (.pal dkWidth dkPal dkCodes) => do
+    guardOk (dkWidth == wWidth && dkPal == pal && dkCodes == codes)
+      s!"DAG validator (task {taskId}): decoded NE palette kernel mismatch"
+    guardOk (kern.weights == expectedPalWeights cout cin taps pal codes)
+      s!"DAG validator (task {taskId}): decoded NE palette expanded weights mismatch"
+    let expBias : Array UInt16 := match bias? with
+      | some b => b
+      | none => Array.replicate cout 0x0000
+    guardOk (kern.bias == expBias)
+      s!"DAG validator (task {taskId}): decoded NE palette bias mismatch"
+  | .int wKind codes storedScales scalePexp zeroPoints? forcedBiasShift?,
+    some (.int dkKind dkHasZP dkBiasInKernel dkCodes dkScales dkPexp dkZps dkBiasShift) => do
+    guardOk (dkKind == wKind && dkHasZP == zeroPoints?.isSome &&
+             dkBiasInKernel == bias?.isSome && dkCodes == codes && dkPexp == scalePexp)
+      s!"DAG validator (task {taskId}): decoded NE quant integer metadata/codes mismatch"
+    let expScales : Array UInt16 :=
+      if storedScales.size == 1 then Array.replicate cout (storedScales.getD 0 0x3c00)
+      else storedScales
+    guardOk (dkScales == expScales)
+      s!"DAG validator (task {taskId}): decoded NE quant scales mismatch"
+    let expZps : Array UInt8 := match zeroPoints? with
+      | some zps => zps
+      | none => Array.replicate cout 0
+    guardOk (dkZps == expZps)
+      s!"DAG validator (task {taskId}): decoded NE quant zero-points mismatch"
+    match bias? with
+    | none =>
+      guardOk (dkBiasShift == 0)
+        s!"DAG validator (task {taskId}): unbiased NE quant conv must have biasShift=0"
+    | some b => do
+      let (expBShift, expFolded) ← Vane.Quant.foldQuantBiasesExact storedScales scalePexp b forcedBiasShift?
+      guardOk (dkBiasShift == expBShift && kern.bias == expFolded)
+        s!"DAG validator (task {taskId}): decoded NE quant folded bias/shift mismatch"
+  | _, _ =>
+    .error s!"DAG validator (task {taskId}): NE quant conv kernel kind mismatch"
+
+/-- Validate a quantized/palettized dense stride-1 NE convolution task (`.neConvQuant`). -/
+def validateDagNeConvQuant (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
+    (totalTasks taskId : Nat) (ws : Array DecodedWrite)
+    (inDims outDims : TensorDims) (kh kw pt pl : Nat)
+    (qWeights : QuantConvWeights) (bias? : Option (Array UInt16)) (relu : Bool)
+    (expSrc : Machine.MemRegion) :
+    Except String (Machine.MemRegion × List Machine.L2Range) := do
+  requireNone (ws.find? (fun w => !Machine.neConvRegs.contains w.byteAddr)) fun w =>
+    s!"DAG validator (task {taskId}): register {toHex w.byteAddr} outside allowed NE conv register set"
+  let (cin, hin, win, cout, hout, wout) ← Machine.decodeNeConvDims ws
+  guardOk (cin == inDims.c && hin == inDims.h && win == inDims.w &&
+      cout == outDims.c && hout == outDims.h && wout == outDims.w)
+    s!"DAG validator (task {taskId}): NE quant conv dims mismatch"
+  let (dkh, dkw, dsy, dsx, dpt, dpl) ← Machine.decodeNeConvCfg ws hin win hout wout
+  guardOk (dkh == kh && dkw == kw && dsy == 1 && dsx == 1 && dpt == pt && dpl == pl)
+    s!"DAG validator (task {taskId}): NE quant convCfg mismatch"
+  let th ← Machine.decodeTh ws hout
+  checkDisabledSrc2 ws
+  let neComWord ← Machine.reg ws regNeCommon "neCommon"
+  let kind ← decodeFieldChecked neCommonLayout neComWord "kind"
+  let wide3x3 ← decodeFieldChecked neCommonLayout neComWord "wide3x3"
+  guardOk (kind == 0 && wide3x3 == 0)
+    s!"DAG validator (task {taskId}): NE quant conv expected neCommon kind=0, wide3x3=0"
+  let f := (← decodeFieldChecked neCommonLayout neComWord "F").toNat
+  let neTileWord ← Machine.reg ws regNeTile "neTile"
+  let ocg := (← decodeFieldChecked neTileLayout neTileWord "ocg").toNat
+  let fat := (← decodeFieldChecked neTileLayout neTileWord "fat").toNat
+  let wu := (← decodeFieldChecked neTileLayout neTileWord "WU").toNat
+  checkDagNeConvDw ws taskId cin cout kh kw 1 1 ocg false
+  let kern ← Machine.decodeNeConvKernel hwx info ws taskId (taskId + 1 == totalTasks)
+    cin cout kh kw 1 1 false f ocg fat wu
+  guardOk (kern.relu == relu && kern.lut?.isNone)
+    s!"DAG validator (task {taskId}): NE quant conv post-op mismatch"
+  checkNeConvQuantKernel cout cin (kh * kw) qWeights bias? kern taskId
+  let src ← Machine.decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+    regSrc1Base regSrc1ChanStride regSrc1RowStride
+    regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+    cin hin win "source port"
+  guardOk (memRegionEquiv { c := cin, h := hin, w := win } src expSrc)
+    s!"DAG validator (task {taskId}): NE quant conv source port region mismatch"
+  let dst ← Machine.decodeResMemPort info ws cout hout wout "result port"
+  guardOk (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true)
+    s!"DAG validator (task {taskId}): NE quant conv result port targets unknown output surface"
+  Machine.checkSrcDstDisjoint src cin hin win dst cout hout wout "NE conv task"
+  let srcStage? ← Machine.decodeNeConvSrcStage ws src kh kw hin 1 1 pt hout th "source port"
+  let dstStage? ← Machine.decodeNeConvResStage ws dst f ocg fat th "result port"
   Machine.checkIntraTaskL2 (Machine.neConvL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
   pure (dst, srcStage?.toList ++ dstStage?.toList)
 
@@ -1050,6 +1148,15 @@ def validateDagNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurf
       s!"DAG validator (task {taskId}): expected NE conv task"
     validateDagNeConv hwx info out0 totalTasks taskId ws inDims outDims kh kw sy sx pt pl isDw
       weights bias? act srcReg
+  | .neConvQuant inId _ inDims outDims kh kw pt pl qWeights bias? relu =>
+    let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
+      s!"DAG validator (task {taskId}): input value {inId} is not live"
+    guardOk (decide (srcD = inDims))
+      s!"DAG validator (task {taskId}): NE quant conv input value {inId} dims mismatch"
+    guardOk (classifyTask task == .neConv)
+      s!"DAG validator (task {taskId}): expected NE conv task for neConvQuant"
+    validateDagNeConvQuant hwx info out0 totalTasks taskId ws inDims outDims kh kw pt pl
+      qWeights bias? relu srcReg
   | .pePool inId _ inDims outDims kh kw sy sx pt pl kind =>
     let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
       s!"DAG validator (task {taskId}): PE pool input value {inId} is not live"
@@ -1476,6 +1583,65 @@ def collectSokConvSlices (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSur
         (forbidOutputSurf := forbidOutputSurf)
 termination_by tasks.length
 
+/-- Slice a `QuantConvWeights` along output channels `[c0, c0 + dc)` for SOK validation,
+    pinning an explicit `forcedBShift?` for integer formats. -/
+def sliceQuantConvWeights (qWeights : QuantConvWeights) (c0 dc cin taps : Nat)
+    (forcedBShift? : Option Nat) : QuantConvWeights :=
+  match qWeights with
+  | .pal wWidth pal codes =>
+    .pal wWidth pal (codes.extract (c0 * cin * taps) ((c0 + dc) * cin * taps))
+  | .int wKind codes storedScales scalePexp zeroPoints? _ =>
+    let scSlice := if storedScales.size > 1 then storedScales.extract c0 (c0 + dc) else storedScales
+    let zpSlice := zeroPoints?.map fun zps => zps.extract c0 (c0 + dc)
+    .int wKind (codes.extract (c0 * cin * taps) ((c0 + dc) * cin * taps))
+      scSlice scalePexp zpSlice forcedBShift?
+
+/-- Collect `k ≥ 2` consecutive quantized `.neConvQuant` tasks contiguously partitioning
+    `[0, outDims.c)` with exact sliced codes/scales/zero-points/folded-biases. -/
+def collectSokQuantConvSlices (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSurface)
+    (totalTasks : Nat) (inDims outDims : TensorDims)
+    (kh kw pt pl : Nat) (qWeights : QuantConvWeights) (bias? : Option (Array UInt16))
+    (forcedBShift? : Option Nat) (relu : Bool)
+    (srcReg : Machine.MemRegion) (baseLoc : LiveLocMap)
+    (cOff taskId : Nat) (tasks : List DecodedTask)
+    (acc : List (Machine.MemRegion × TensorDims × Nat)) (sliceLoc : LiveLocMap)
+    (forbidOutputSurf : Bool := false) :
+    Except String (List (Machine.MemRegion × TensorDims × Nat) × Nat × List DecodedTask) :=
+  if cOff >= outDims.c then
+    if cOff == outDims.c && acc.length >= 2 then
+      .ok (acc.reverse, taskId, tasks)
+    else
+      .error s!"DAG validator (task {taskId}): SOK quant conv channel partition mismatch ({cOff} != {outDims.c}, slices={acc.length})"
+  else match tasks with
+    | [] =>
+      .error s!"DAG validator (task {taskId}): ran out of tasks mid-SOK quant conv (cOff={cOff}/{outDims.c})"
+    | task :: rest => do
+      guardOk (decide (task.writes.map (·.byteAddr)).toList.Nodup)
+        s!"DAG validator (task {taskId}): duplicate register write in SOK quant conv slice"
+      guardOk (classifyTask task == .neConv)
+        s!"DAG validator (task {taskId}): expected NE conv task for SOK quant slice"
+      let (_, _, _, dc, _, _) ← Machine.decodeNeConvDims task.writes
+      guardOk (dc > 0 && cOff + dc <= outDims.c)
+        s!"DAG validator (task {taskId}): SOK quant conv slice Cout={dc} out of bounds at cOff={cOff}/{outDims.c}"
+      let sliceOutDims : TensorDims := { outDims with c := dc }
+      let taps := kh * kw
+      let qSlice := sliceQuantConvWeights qWeights cOff dc inDims.c taps forcedBShift?
+      let bSlice? := bias?.map fun b => b.extract cOff (cOff + dc)
+      let (dst, stages) ← validateDagNeConvQuant hwx info out0 totalTasks taskId task.writes
+        inDims sliceOutDims kh kw pt pl qSlice bSlice? relu srcReg
+      if forbidOutputSurf then
+        guardOk (match dst.target with | .outputSurf _ _ => false | _ => true)
+          s!"DAG validator (task {taskId}): SOK quant conv slice output surface destination forbidden in this context"
+      let allLive := sliceLoc ++ baseLoc
+      checkDisjointAll dst sliceOutDims taskId allLive
+      checkStageDisjointAll stages taskId allLive
+      let nextSliceLoc := (0, dst, sliceOutDims, true) :: sliceLoc
+      collectSokQuantConvSlices hwx info out0 totalTasks inDims outDims kh kw pt pl
+        qWeights bias? forcedBShift? relu srcReg baseLoc
+        (cOff + dc) (taskId + 1) rest ((dst, sliceOutDims, cOff) :: acc) nextSliceLoc
+        (forbidOutputSurf := forbidOutputSurf)
+termination_by tasks.length
+
 /-- Validate Pattern 1A (zero-copy SOK): all `k ≥ 2` slice convs wrote contiguously into `.chw`
     `parentReg` (`target ≠ .l2`, `base = parentBase + c0 * surfPlane outDims`), consuming 0 join tasks. -/
 def checkSokZeroCopy (outDims : TensorDims) (taskId : Nat)
@@ -1801,6 +1967,48 @@ def validateDagStepsWithCont {α : Type} (hwx : ByteArray) (info : HwxInfo) (out
             validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
               (nodeIdx + 1) afterJoinId restNds afterJoinTasks ((outId, parentReg, outDims, true) :: pruned)
               (forbidOutputSurf := forbidOutputSurf)
+    | .neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
+      match tasks with
+      | [] => .error s!"DAG validator (task {taskId}): ran out of decoded tasks at node {nodeIdx}"
+      | task0 :: rest0 => do
+        guardOk (classifyTask task0 == .neConv)
+          s!"DAG validator (task {taskId}): expected NE conv task for neConvQuant"
+        let (_, _, _, dc0, _, _) ← Machine.decodeNeConvDims task0.writes
+        if dc0 == outDims.c then
+          let loc' ← validateDagStep hwx info out0 totalTasks lastUse nodeIdx taskId nd task0 loc
+            (forbidOutputSurf := forbidOutputSurf)
+          validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+            (nodeIdx + 1) (taskId + 1) restNds rest0 loc'
+            (forbidOutputSurf := forbidOutputSurf)
+        else
+          let (srcReg, srcD, _) ← requireSome (lookupLoc loc inId)
+            s!"DAG validator (task {taskId}): SOK quant conv input value {inId} is not live"
+          guardOk (decide (srcD = inDims))
+            s!"DAG validator (task {taskId}): SOK quant conv input value {inId} dims mismatch"
+          let forcedBShift? ← match qWeights, bias? with
+            | .int _ _ storedScales scalePexp _ fbs?, some b =>
+              let (bShift, _) ← Vane.Quant.foldQuantBiasesExact storedScales scalePexp b fbs?
+              pure (some bShift)
+            | _, _ => pure none
+          let (slices, afterConvId, afterConvTasks) ←
+            collectSokQuantConvSlices hwx info out0 totalTasks inDims outDims kh kw pt pl
+              qWeights bias? forcedBShift? relu srcReg loc 0 taskId tasks [] []
+              (forbidOutputSurf := forbidOutputSurf)
+          let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+          let pat1ARes : Except String α := do
+            let parentReg ← checkSokZeroCopy outDims taskId slices
+            validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+              (nodeIdx + 1) afterConvId restNds afterConvTasks ((outId, parentReg, outDims, true) :: pruned)
+              (forbidOutputSurf := forbidOutputSurf)
+          match pat1ARes with
+          | .ok r => .ok r
+          | .error _ => do
+            let (parentReg, afterJoinId, afterJoinTasks) ←
+              validateSokMatCopies info out0 pruned outDims slices afterConvId afterConvTasks
+                (forbidOutputSurf := forbidOutputSurf)
+            validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+              (nodeIdx + 1) afterJoinId restNds afterJoinTasks ((outId, parentReg, outDims, true) :: pruned)
+              (forbidOutputSurf := forbidOutputSurf)
     | .neMatmul aId bId _ heads m k n m0 totalM scaleBits =>
       if m == totalM && m0 == 0 then
         match tasks with
@@ -1878,7 +2086,7 @@ def validateDagHwx (prog : AneProgram) (hwx : ByteArray) (info : HwxInfo)
     let tasks ← decodeTaskStream info.target text
     guardOk (tasks.size >= 1) "DAG validator: program has no tasks"
     let hasVarTaskNode := desc.nodes.any fun nd =>
-      match nd with | .cSlice .. | .cConcat .. | .hwConcat .. | .neConv .. | .matmulJoin .. => true | _ => false
+      match nd with | .cSlice .. | .cConcat .. | .hwConcat .. | .neConv .. | .neConvQuant .. | .matmulJoin .. => true | _ => false
     if !hasVarTaskNode then
       guardOk (tasks.size == desc.nodes.size)
         s!"DAG validator: expected {desc.nodes.size} tasks, got {tasks.size}"

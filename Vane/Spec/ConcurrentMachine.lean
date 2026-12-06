@@ -468,7 +468,7 @@ def S_e2e_core_to_hwx_concurrent : Prop :=
     compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm) →
     cm.verifySummary.total = aneProg.graph.nodes.size →
     (∀ (env : Env UInt16) (yCore : TensorVal UInt16),
-      evalGraphOutputs coreFp16Sem g0 env = some [yCore] →
+      evalCoreFp16Outputs g0 env = some [yCore] →
       ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
         coreInputSurfaces g2 hCore env = some inSurfs ∧
         Machine.runProgram cm.hwx cm.info inSurfs = .ok #[yHwx] ∧

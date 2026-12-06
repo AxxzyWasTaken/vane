@@ -522,9 +522,11 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
 
       let (wTy, weightData) ←
         match lookupDeq deqMap wId with
-        | some (_, _, qId) =>
+        | some (_, fmt, qId) =>
           let some (qTy, .quant qSpec) := lookupConst constMap qId
             | throw s!"{ctx}: dequantize input %{qId} must be a quantized constant"
+          if fmt != qSpec.format then
+            throw s!"{ctx}: dequantize format '{fmt.name}' does not match quantized constant format '{qSpec.format.name}'"
           if qTy.shape.size != 4 then
             throw s!"{ctx}: quantized weight must be 4D, got {qTy.shape.toList}"
           if qTy.shape[2]! != kh || qTy.shape[3]! != kw then

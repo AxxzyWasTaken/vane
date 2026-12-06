@@ -11,7 +11,6 @@ import Vane.Proofs.V2.ConcurrentSync.Core
 import Vane.Proofs.V2.CoreToHwx
 import Vane.Proofs.V2.DonatedConcurrent
 import Vane.Proofs.V2.MachineFootprint.Refinement
-import Vane.Proofs.ViewSimplify
 public import Vane.Backend.ValidateStripDag
 public import Vane.Backend.ValidateWStripDag
 
@@ -381,6 +380,93 @@ theorem strip_neConv_eval_eq
           exact h1 ⟨h1y.1, h1y.2, h2'.2.2.1, h2'.2.2.2⟩
         simp only [h1, h2, ↓reduceIte]
     rw [hEqX]
+
+/-- Exact quantized integer MAC equivalence between a locally-padded H-strip convolution (`1x1` or `3x3`,
+    `sy = sx = 1`, `inLo/inHi = haloInBand`, `stripPt = stripPadTop outLo`) and the global
+    full-frame convolution at output row `outLo + oy`. -/
+theorem strip_neConvQuantInt_eval_eq
+    {inDims : TensorDims} {hFull outLo outHi inLo inHi kh kw pt pl : Nat}
+    {wKind : UInt32} {hasZP biasInKernel : Bool} {scalePexp biasShift : Nat} {relu : Bool}
+    (t : Tensor UInt16 inDims)
+    {codeAt : Nat → Nat → Nat → UInt8} {zpAt : Nat → UInt8}
+    {scAt biasAt : Nat → UInt16}
+    (hInH : inDims.h = hFull)
+    (hOutBounds : outLo < outHi ∧ outHi ≤ hFull)
+    (hInHiLe : inHi ≤ inDims.h)
+    (hKernel : (kh = 1 ∧ kw = 1 ∧ pt = 0 ∧ pl = 0) ∨ (kh = 3 ∧ kw = 3 ∧ pt = 1 ∧ pl = 1))
+    (hHalo : (inLo, inHi) = haloInBand hFull (if kh == 3 then 1 else 0) outLo outHi)
+    (oc oy ox : Nat) (hoy : oy < outHi - outLo) :
+    let stripPt := if kh == 3 then stripPadTop outLo else 0
+    let tSlice := sliceTensor inDims t inLo inHi hInHiLe
+    let readLocal (ch y x : Nat) : UInt16 :=
+      if hc : ch < inDims.c ∧ y < inHi - inLo ∧ x < inDims.w then
+        tSlice ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+      else 0x0000
+    let readGlobal (ch y x : Nat) : UInt16 :=
+      if hc : ch < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+        t ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+      else 0x0000
+    evalNeConvQuantIntPixel (inHi - inLo) inDims.w inDims.c kh kw stripPt pl
+      wKind hasZP biasInKernel scalePexp biasShift relu readLocal codeAt zpAt scAt biasAt oc oy ox =
+    evalNeConvQuantIntPixel inDims.h inDims.w inDims.c kh kw pt pl
+      wKind hasZP biasInKernel scalePexp biasShift relu readGlobal codeAt zpAt scAt biasAt oc (outLo + oy) ox := by
+  intro stripPt tSlice readLocal readGlobal
+  have hRowBridge : ∀ ky < kh,
+      ((0 ≤ ((oy + ky : Nat) : Int) - (stripPt : Int) ∧
+        ((oy + ky : Nat) : Int) - (stripPt : Int) < ((inHi - inLo : Nat) : Int)) ↔
+       (0 ≤ (((outLo + oy) + ky : Nat) : Int) - (pt : Int) ∧
+        (((outLo + oy) + ky : Nat) : Int) - (pt : Int) < (inDims.h : Int))) ∧
+      (0 ≤ ((oy + ky : Nat) : Int) - (stripPt : Int) →
+        ((oy + ky : Nat) : Int) - (stripPt : Int) < ((inHi - inLo : Nat) : Int) →
+        inLo + (((oy + ky : Nat) : Int) - (stripPt : Int)).toNat =
+        ((((outLo + oy) + ky : Nat) : Int) - (pt : Int)).toNat) := by
+    intro ky hky
+    rcases hKernel with ⟨rfl, rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl, rfl⟩
+    · simp only [show ((1 : Nat) == 3) = false from rfl, Bool.false_eq_true, ↓reduceIte,
+        haloInBand, Nat.sub_zero, Nat.add_zero, Prod.mk.injEq] at hHalo
+      have hMinEq : min hFull outHi = outHi := Nat.min_eq_right hOutBounds.2
+      rcases hHalo with ⟨rfl, hInHiEq⟩
+      rw [hMinEq] at hInHiEq; subst hInHiEq
+      have hstrip0 : stripPt = 0 := rfl
+      rw [hstrip0]
+      constructor <;> omega
+    · simp only [show ((3 : Nat) == 3) = true from rfl, ↓reduceIte, haloInBand, Prod.mk.injEq] at hHalo
+      rcases hHalo with ⟨hInLoEq, hInHiEq⟩
+      have hstrip : stripPt = stripPadTop outLo := rfl
+      rw [hstrip]
+      unfold stripPadTop
+      by_cases h0 : outLo = 0
+      · subst h0
+        simp only [beq_self_eq_true, ↓reduceIte, show ¬(0 ≥ 1) by omega] at hInLoEq ⊢
+        subst hInLoEq; subst hInHiEq
+        constructor <;> omega
+      · have hne : (outLo == 0) = false := beq_eq_false_iff_ne.mpr h0
+        have hge1 : outLo ≥ 1 := by omega
+        simp only [hne, Bool.false_eq_true, ↓reduceIte, hge1] at hInLoEq ⊢
+        subst hInLoEq; subst hInHiEq
+        constructor <;> omega
+  apply evalNeConvQuantIntPixel_congr
+  · intro _; rfl
+  · rfl
+  · intro ky hky kx hkx
+    have hb := (hRowBridge ky hky).1
+    constructor
+    · intro h1; have hy := hb.mp ⟨h1.1, h1.2.1⟩; exact ⟨hy.1, hy.2, h1.2.2.1, h1.2.2.2⟩
+    · intro h2; have hy := hb.mpr ⟨h2.1, h2.2.1⟩; exact ⟨hy.1, hy.2, h2.2.2.1, h2.2.2.2⟩
+  · intro ci hci ky hky kx hkx h1 h2
+    have hIdxEq := (hRowBridge ky hky).2 h1.1 h1.2.1
+    have hyL : (((oy + ky : Nat) : Int) - (stripPt : Int)).toNat < inHi - inLo := by omega
+    have hyG : ((((outLo + oy) + ky : Nat) : Int) - (pt : Int)).toNat < inDims.h := by omega
+    have hxG : (((ox + kx : Nat) : Int) - (pl : Int)).toNat < inDims.w := by omega
+    have hReadEq : readLocal ci (((oy + ky : Nat) : Int) - (stripPt : Int)).toNat (((ox + kx : Nat) : Int) - (pl : Int)).toNat =
+        readGlobal ci ((((outLo + oy) + ky : Nat) : Int) - (pt : Int)).toNat (((ox + kx : Nat) : Int) - (pl : Int)).toNat := by
+      dsimp only [readLocal, readGlobal, tSlice, sliceTensor]
+      simp only [hci, hyL, hyG, hxG, and_self, ↓reduceDIte]
+      have hFin : (⟨inLo + (((oy + ky : Nat) : Int) - (stripPt : Int)).toNat, by omega⟩ : Fin inDims.h) =
+          ⟨((((outLo + oy) + ky : Nat) : Int) - (pt : Int)).toNat, hyG⟩ :=
+        Fin.ext hIdxEq
+      rw [hFin]
+    rw [hReadEq]
 
 -- ============================================================================
 -- 3. Single-Strip Invariant & Step Soundness
@@ -1003,6 +1089,93 @@ private theorem validateStripNodeTask_sound
     have hNormOut : TensorNormed { outDims with h := outHi - outLo } (sliceTensor outDims outT outLo outHi hOutHiDim) :=
       fun ch oy col => neNorm_convActDesc hActV (neNorm_q15ToFp16 _)
     refine ⟨outT, st', hOutLoHi, hOutHiLe, hOutH, hEval, ?_, hDstV, hOuts', hDstM', hNormOut, hOutPres, hFrame⟩
+    unfold Machine.stepTask
+    simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    exact hStep
+  | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
+    rcases hNdV with ⟨hc0, hh0, hw0, _, _, _, _, _, _, _, _, _, hBiasOk⟩
+    obtain ⟨_, hSpat, hBody1⟩ := ex_bind_sd hBody
+    have hSpat := guardOk_sd hSpat; simp only [Bool.and_eq_true, beq_iff_eq] at hSpat
+    rcases hSpat with ⟨⟨⟨hInH, hInW⟩, hOutH⟩, hOutW⟩
+    obtain ⟨_, hKOk, hBody2⟩ := ex_bind_sd hBody1
+    have hKOk := guardOk_sd hKOk
+    simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hKOk
+    have hKernel : (kh = 1 ∧ kw = 1 ∧ pt = 0 ∧ pl = 0) ∨ (kh = 3 ∧ kw = 3 ∧ pt = 1 ∧ pl = 1) := by
+      rcases hKOk with ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ | ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩
+      · exact Or.inl ⟨h1, h2, h3, h4⟩
+      · exact Or.inr ⟨h1, h2, h3, h4⟩
+    have hIs3x3Eq : (kh == 3 && kw == 3 && pt == 1 && pl == 1) = (kh == 3) := by
+      rcases hKernel with ⟨rfl, rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl, rfl⟩ <;> rfl
+    obtain ⟨_, hHaloB, hBody3⟩ := ex_bind_sd hBody2
+    have hHalo : (inLo, inHi) = haloInBand hFull (if kh == 3 then 1 else 0) outLo outHi := by
+      have h := of_decide_eq_true (guardOk_sd hHaloB)
+      simpa [hIs3x3Eq] using h
+    obtain ⟨srcReg, hResIn, hBody4⟩ := ex_bind_sd hBody3
+    obtain ⟨_, hCls, hConv⟩ := ex_bind_sd hBody4
+    have hCls := taskKind_eq_of_beq (guardOk_sd hCls)
+    have hInHiDim : inHi ≤ inDims.h := by omega
+    have hOutHiDim : outHi ≤ outDims.h := by omega
+    obtain ⟨t, htLookup, hSrcM⟩ := resolveStripInput_sound hInv hInH hInHiDim hResIn
+    have hConv' : validateDagNeConvQuant hwx info out0 totalTasks taskId task.writes
+        { inDims with h := inHi - inLo } { outDims with h := outHi - outLo }
+        kh kw (if kh == 3 then stripPadTop outLo else 0) pl qWeights bias? relu srcReg =
+        .ok (dst, stages) := by
+      simpa [hIs3x3Eq] using hConv
+    have hOutStripPos : 0 < ({ outDims with h := outHi - outLo } : TensorDims).c ∧
+        0 < ({ outDims with h := outHi - outLo } : TensorDims).h ∧
+        0 < ({ outDims with h := outHi - outLo } : TensorDims).w := ⟨hc0, by dsimp only; omega, hw0⟩
+    obtain ⟨outT, hEvalQ⟩ := evalNeConvQuantTensor_isSome (inDims := inDims) (outDims := outDims)
+      (kh := kh) (kw := kw) (pt := pt) (pl := pl) (relu := relu) hBiasOk t
+    have hEval : evalDagNode vEnv (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu) =
+        some ((outId, ⟨outDims, outT⟩) :: vEnv) := by
+      simp only [evalDagNode, htLookup, hEvalQ, ↓reduceDIte]
+    have hStripEval : evalNeConvQuantTensor { inDims with h := inHi - inLo } { outDims with h := outHi - outLo }
+        kh kw (if kh == 3 then stripPadTop outLo else 0) pl qWeights bias? relu
+        (sliceTensor inDims t inLo inHi hInHiDim) =
+        some (sliceTensor outDims outT outLo outHi hOutHiDim) := by
+      unfold evalNeConvQuantTensor at hEvalQ ⊢
+      cases hQW : qWeights with
+      | pal wWidth pal codes =>
+        simp only [hQW, Option.some.injEq] at hEvalQ ⊢
+        rw [← hEvalQ]
+        funext oc oy ox
+        dsimp only [sliceTensor]
+        have hPix := strip_neConv_eval_eq (isDw := false) (cinW := inDims.c)
+          (weightAt := fun o ci tp => pal.getD (codes.getD ((o * inDims.c + ci) * (kh * kw) + tp) 0).toNat 0x0000)
+          (biasAt := fun o => match (generalizing := false) bias? with | none => 0x0000 | some b => b.getD o 0x0000)
+          t hInH ⟨hOutLoHi, hOutHiLe⟩ hInHiDim hKernel hHalo oc.val oy.val ox.val oy.isLt
+        cases relu with
+        | false => exact hPix
+        | true => exact congrArg neRelu hPix
+      | int wKind codes storedScales scalePexp zeroPoints? fbs? =>
+        simp only [hQW] at hEvalQ ⊢
+        cases hbi : bias? with
+        | none =>
+          simp only [hbi, Option.some.injEq] at hEvalQ ⊢
+          rw [← hEvalQ]
+          funext oc oy ox
+          dsimp only [sliceTensor]
+          exact strip_neConvQuantInt_eval_eq t hInH ⟨hOutLoHi, hOutHiLe⟩ hInHiDim hKernel hHalo
+            oc.val oy.val ox.val oy.isLt
+        | some b =>
+          simp only [hbi] at hEvalQ ⊢
+          cases hf : Vane.Quant.foldQuantBiasesExact storedScales scalePexp b fbs? with
+          | error _ => simp [hf] at hEvalQ
+          | ok p =>
+            simp only [hf, Option.some.injEq] at hEvalQ ⊢
+            rw [← hEvalQ]
+            funext oc oy ox
+            dsimp only [sliceTensor]
+            exact strip_neConvQuantInt_eval_eq t hInH ⟨hOutLoHi, hOutHiLe⟩ hInHiDim hKernel hHalo
+              oc.val oy.val ox.val oy.isLt
+    obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
+      validateDagNeConvQuant_sound (inDims := { inDims with h := inHi - inLo })
+        (outDims := { outDims with h := outHi - outLo })
+        hOutStripPos hStripEval hInv.1 hSrcM hConv'
+    have hNormOut : TensorNormed { outDims with h := outHi - outLo }
+        (sliceTensor outDims outT outLo outHi hOutHiDim) :=
+      neNorm_evalNeConvQuantTensor hStripEval
+    refine ⟨outT, st', hOutLoHi, hOutHiLe, hOutH, hEval, ?_, hDstV, hOuts', hDstM, hNormOut, hOutPres, hFrame⟩
     unfold Machine.stepTask
     simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     exact hStep
@@ -3302,7 +3475,7 @@ private theorem e2e_core_to_hwx_strip_donated_aux
     (hFp : verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps))
     (hDon : aneProg.donations.isEmpty = false)
     (env : Env UInt16) (yCore : TensorVal UInt16)
-    (hev2 : evalGraphOutputs coreFp16Sem g2 env = some [yCore]) :
+    (hev2 : evalCoreFp16Outputs g2 env = some [yCore]) :
     ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
       coreInputSurfaces g2 hCore env = some inSurfs ∧
       (∀ (tr : List MicroOp) (stEnd : ConcState),
@@ -3412,12 +3585,10 @@ theorem e2e_core_to_hwx_strip_concurrent_sound : Vane.Spec.S_e2e_core_to_hwx_str
   intro env yCore hEval0
   let g_dce := dce g0
   have hwf_dce : WellFormed g_dce := wellFormed_dce g0 hwf0
-  have hev_dce : evalGraphOutputs coreFp16Sem g_dce env = some [yCore] :=
-    evalGraph_dce coreFp16Sem g0 hwf0 env [yCore] hEval0
-  let g1 := viewSimplify g_dce fuel
-  have hvs := evalGraph_viewSimplify coreFp16Sem coreFp16Sem_viewLaw fuel
-  have hev2 : evalGraphOutputs coreFp16Sem g2 env = some [yCore] :=
-    hvs.2 g_dce hwf_dce env [yCore] hev_dce
+  have hev_dce : evalCoreFp16Outputs g_dce env = some [yCore] :=
+    evalCoreFp16Outputs_dce g0 hwf0 env [yCore] hEval0
+  have hev2 : evalCoreFp16Outputs g2 env = some [yCore] :=
+    evalCoreFp16Outputs_viewSimplify g_dce hwf_dce fuel env [yCore] hev_dce
   cases hDon : aneProg.donations.isEmpty with
   | true =>
     obtain ⟨hDag, hDim, hLow⟩ := lowerCoreToAne_sound g2 opts aneProg hCore hLower hDon
@@ -3461,7 +3632,7 @@ theorem s_e2e_core_to_hwx_strip_concurrent_unfolded :
         verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
         fps.size = cm.verifySummary.total ∧
         ∀ (env : Env UInt16) (yCore : TensorVal UInt16),
-          evalGraphOutputs coreFp16Sem g0 env = some [yCore] →
+          evalCoreFp16Outputs g0 env = some [yCore] →
           ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
             coreInputSurfaces g2 hCore env = some inSurfs ∧
             (∀ (tr : List MicroOp) (stEnd : ConcState),
@@ -3531,14 +3702,13 @@ private theorem strict_donated_cellNone
 private theorem e2e_strict_core_pipeline
     {g0 : SSAGraph CoreOp} {fuel : Nat} {env : Env UInt16} {ysCore : List (TensorVal UInt16)}
     (hwf0 : WellFormed g0)
-    (hEval0 : evalGraphOutputs coreFp16Sem g0 env = some ysCore) :
-    evalGraphOutputs coreFp16Sem (viewSimplify (dce g0) fuel) env = some ysCore := by
+    (hEval0 : evalCoreFp16Outputs g0 env = some ysCore) :
+    evalCoreFp16Outputs (viewSimplify (dce g0) fuel) env = some ysCore := by
   let g_dce := dce g0
   have hwf_dce : WellFormed g_dce := wellFormed_dce g0 hwf0
-  have hev_dce : evalGraphOutputs coreFp16Sem g_dce env = some ysCore :=
-    evalGraph_dce coreFp16Sem g0 hwf0 env ysCore hEval0
-  have hvs := evalGraph_viewSimplify coreFp16Sem coreFp16Sem_viewLaw fuel
-  exact hvs.2 g_dce hwf_dce env ysCore hev_dce
+  have hev_dce : evalCoreFp16Outputs g_dce env = some ysCore :=
+    evalCoreFp16Outputs_dce g0 hwf0 env ysCore hEval0
+  exact evalCoreFp16Outputs_viewSimplify g_dce hwf_dce fuel env ysCore hev_dce
 
 private theorem e2e_strict_map_outputs
     {g2 : SSAGraph CoreOp} {aneProg : AneProgram}
@@ -3656,7 +3826,7 @@ private theorem e2e_strict_verified_concurrent_aux
       cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneProg.donations ∧
       ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
         (aneOut.stripAxis = 3 → EnvNonNaN env) →
-        evalGraphOutputs coreFp16Sem g0 env = some ysCore →
+        evalCoreFp16Outputs g0 env = some ysCore →
         ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
           multiCoreInputSurfaces g2 hCore env = some inSurfs ∧
           (∀ (tr : List MicroOp) (stEnd : ConcState),
@@ -3686,7 +3856,7 @@ private theorem e2e_strict_verified_concurrent_aux
     · rcases hSingle with ⟨_, _, _, hEq, _⟩; exact hEq
   refine ⟨hCore, summary, fps, hFp, hSz, hScratchFresh, hDonEq, ?_⟩
   intro env ysCore hNonNaN hEval0
-  have hev2 : evalGraphOutputs coreFp16Sem g2 env = some ysCore := by
+  have hev2 : evalCoreFp16Outputs g2 env = some ysCore := by
     rw [hg2]; exact e2e_strict_core_pipeline hwf0 hEval0
   obtain ⟨hDag, hOutSz, hDims, hLow⟩ := lowerCoreToAne_multi_sound g2 opts aneProg hCore hLower
   obtain ⟨xs, hLen, hSurfs, hNonNaNxs, hOutAll⟩ := hLow env ysCore hev2
@@ -3730,7 +3900,7 @@ theorem s_e2e_strict_verified_concurrent_unfolded :
         cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneProg.donations ∧
         ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
           (aneOut.stripAxis = 3 → EnvNonNaN env) →
-          evalGraphOutputs coreFp16Sem g0 env = some ysCore →
+          evalCoreFp16Outputs g0 env = some ysCore →
           ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
             multiCoreInputSurfaces g2 hCore env = some inSurfs ∧
             (∀ (tr : List MicroOp) (stEnd : ConcState),
@@ -3862,7 +4032,7 @@ theorem s_e2e_strict_verified_core_direct_concurrent_unfolded :
         cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneProg.donations ∧
         ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
           (aneOut.stripAxis = 3 → EnvNonNaN env) →
-          evalGraphOutputs coreFp16Sem g env = some ysCore →
+          evalCoreFp16Outputs g env = some ysCore →
           ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
             multiCoreInputSurfaces g hCore env = some inSurfs ∧
             (∀ (tr : List MicroOp) (stEnd : ConcState),

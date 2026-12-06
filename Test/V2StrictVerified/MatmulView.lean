@@ -3,7 +3,6 @@ module
 public import Test.Harness
 import Test.V2StrictVerified.Common
 import Vane.IR.Passes.Decompose
-import Vane.Spec.CoreFp16Sem
 import Vane.Backend.ValidateDag
 
 open Vane.Binary

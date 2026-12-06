@@ -710,6 +710,57 @@ public def runC1Tests (parallel : Bool := true) : IO (Array TestResult) := do
       throw s!"DequantizeLinear Conv+Gelu expected qCnt=1, neConv=1, neAct=1, got qCnt={coGelu.lowered.summary.quantizedConvCount} s={repr sGelu}"
   ))
 
+  -- PR #41 review regression: wide-dynamic-range ONNX DequantizeLinear ([2^-46, 1]) feeding
+  -- stride-2 3x3 VALID Conv succeeds via software fp16 fallback (finite fp16 weights 0x0000 & 0x3c00)
+  tasks := tasks.push (fun () => checkOk "c1 reg: wide-range ONNX DequantizeLinear [2^-46, 1] -> stride-2 3x3 VALID Conv software fp16 fallback" (do
+    let wOnes := ByteArray.mk (Array.replicate (2 * 1 * 3 * 3) (1 : UInt8))
+    let wideScales : Array Float := #[ldexp 1.0 (-46), 1.0]
+    let qSpec : QuantWeightSpec := {
+      format := .int8
+      codes := wOnes
+      scales := wideScales
+      zeroPoints := none
+      palette := #[]
+    }
+    -- Direct dequantizeSpecToFp16 check: channel 0 -> 0x0000 (9 taps), channel 1 -> 0x3c00 (9 taps)
+    let dqBytes ← dequantizeSpecToFp16 qSpec 2 9
+    if dqBytes.size != 36 then
+      throw s!"dequantizeSpecToFp16 wide-range expected 36 bytes, got {dqBytes.size}"
+    for i in [:18] do
+      let w ← readU16LE dqBytes (2 * i)
+      let exp : UInt16 := if i < 9 then 0x0000 else 0x3c00
+      if w != exp then
+        throw s!"dequantizeSpecToFp16 wide-range word[{i}] = {toHex w.toNat} != expected {toHex exp.toNat}"
+
+    -- Full ONNX compileOnnx check on H16 & H17 (non-strict)
+    let gWide := pbGraph "dq_wide_s2_valid" #[pbVI "x" #[1, 1, 5, 5]] #[pbVI "y" #[1, 2, 2, 2]]
+      #[pbByteTensor "wq" onnxInt8 #[2, 1, 3, 3] wOnes, pbF32Tensor "sc" #[2] wideScales]
+      #[pbNode "DequantizeLinear" "dq" #["wq", "sc"] #["w"] #[pbAttrInt "axis" 0],
+        pbNode "Conv" "conv" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[0, 0, 0, 0]]]
+    let modelBytes := pbWrapModel 18 gWide
+    for tgt in #[Target.h16, Target.h17] do
+      let co ← compileOnnxBytes modelBytes { target := tgt }
+      let s ← verifyCompiledOnnx co
+      if co.lowered.summary.quantizedConvCount != 0 || s.neConv != 1 then
+        throw s!"{tgt.name} wide-range ONNX fallback expected qCnt=0, neConv=1, got qCnt={co.lowered.summary.quantizedConvCount} s={repr s}"
+      -- Verify the lowered AneProgram Conv carries exact fp16 weights 0x0000 (ch 0) and 0x3c00 (ch 1)
+      let mut checkedConv := false
+      for nd in co.lowered.aneProgram.graph.nodes do
+        match nd.op with
+        | .neConv 3 3 2 2 .valid .dense 1 2 (.fp16 bs) _ _ _ _ _ =>
+          if bs.size != 36 then
+            throw s!"{tgt.name} wide-range ONNX fallback weight bytes {bs.size} != 36"
+          for i in [:18] do
+            let w ← readU16LE bs (2 * i)
+            let exp : UInt16 := if i < 9 then 0x0000 else 0x3c00
+            if w != exp then
+              throw s!"{tgt.name} wide-range ONNX fallback weight[{i}] = {toHex w.toNat} != {toHex exp.toNat}"
+          checkedConv := true
+        | _ => pure ()
+      if !checkedConv then
+        throw s!"{tgt.name} wide-range ONNX fallback did not produce expected fp16 stride-2 3x3 valid neConv"
+  ))
+
   -- (b) Multi-consumer non-fusion in HighFuse & CoreFuse + --quantize PTQ with Conv + BatchNorm
   tasks := tasks.push (fun () => checkOk "c1 reg: multi-consumer Conv non-fusion in HighFuse/CoreFuse + PTQ on Conv+BatchNorm" (do
     let w1 := mkDetF32 (16 * 16) 0.05

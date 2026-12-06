@@ -84,6 +84,11 @@ def checkWStripNodeEligible (wFull : Nat) (nd : DagAneNode) : Except String Unit
              outDims.h == 1 && outDims.w == wFull &&
              kh == 1 && kw == 1 && sy == 1 && sx == 1 && pt == 0 && pl == 0 && !isDw)
       s!"W-strip DAG validator: neConv must be dense 1x1 s=(1,1) pad=(0,0) on 1x{wFull}"
+  | .neConvQuant _ _ inDims outDims kh kw pt pl _ _ _ =>
+    guardOk (inDims.h == 1 && inDims.w == wFull &&
+             outDims.h == 1 && outDims.w == wFull &&
+             kh == 1 && kw == 1 && pt == 0 && pl == 0)
+      s!"W-strip DAG validator: neConvQuant must be 1x1 pad=(0,0) on 1x{wFull}"
   | .pePool .. => .error "W-strip DAG validator: pePool is not eligible for W-strip"
   | .nePool .. => .error "W-strip DAG validator: nePool is not eligible for W-strip"
   | .cSlice .. => .error "W-strip DAG validator: cSlice is not eligible for W-strip"
@@ -107,6 +112,8 @@ def stripNodeW (curW : Nat) : DagAneNode → DagAneNode
     .binary xId zId outId { xDims with w := curW } { zDims with w := curW } { outDims with w := curW } op rev
   | .neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
     .neConv inId outId { inDims with w := curW } { outDims with w := curW } kh kw sy sx pt pl isDw weights bias? act
+  | .neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
+    .neConvQuant inId outId { inDims with w := curW } { outDims with w := curW } kh kw pt pl qWeights bias? relu
   | other => other
 
 /-- Validate the `#inputs` `w_slice` `.neView` copy tasks at the start of strip `s` (`[w0, w0 + curW)`),

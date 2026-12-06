@@ -2,7 +2,6 @@ module
 
 public import Vane.Proofs.V2.CoreToHwx.ConstBinary
 import all Vane.Pool
-import Vane.Proofs.CoreIR
 import Vane.Proofs.V2.BackendDag.Conv
 
 public section
@@ -17,6 +16,7 @@ under `coreFp16Sem`.
 namespace Vane.Proofs.V2
 
 open Vane.Float16
+open Vane.Register
 open Vane.Pe
 open Vane.Lut
 open Vane.Tiling
@@ -112,7 +112,8 @@ private theorem extractCoreElemUnary_step
       simp only [houtList, hOp] at hext
       have hOutLt : outId < synthBase :=
         Nat.lt_of_le_of_lt (maxGraphNodeValueId_ge_out (by rw [houtList]; exact List.mem_cons_self ..)) hNdLt
-      by_cases hfresh : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome) = true
+      by_cases hfresh : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome ||
+          (lookupCoreQuant mat.qEnv outId).isSome) = true
       · rw [ite_eq_left_of_eq_true (h := eq_true hfresh)] at hext; cases hext
       · rw [ite_eq_right_of_eq_false (h := eq_false hfresh)] at hext
         simp only [Bool.or_eq_true, not_or] at hfresh
@@ -455,7 +456,8 @@ private theorem extractCoreRtm_step
       simp only [houtList] at hext
       have hOutLt : outId < synthBase :=
         Nat.lt_of_le_of_lt (maxGraphNodeValueId_ge_out (by rw [houtList]; exact List.mem_cons_self ..)) hNdLt
-      by_cases hfresh : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome) = true
+      by_cases hfresh : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome ||
+          (lookupCoreQuant mat.qEnv outId).isSome) = true
       · rw [ite_eq_left_of_eq_true (h := eq_true hfresh)] at hext; cases hext
       · rw [ite_eq_right_of_eq_false (h := eq_false hfresh)] at hext
         simp only [Bool.or_eq_true, not_or] at hfresh
@@ -1191,7 +1193,8 @@ private theorem extractCoreSlice_step
       simp only [houtList] at hext
       have hOutLt : outId < synthBase :=
         Nat.lt_of_le_of_lt (maxGraphNodeValueId_ge_out (by rw [houtList]; exact List.mem_cons_self ..)) hNdLt
-      by_cases hfresh : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome) = true
+      by_cases hfresh : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome ||
+          (lookupCoreQuant mat.qEnv outId).isSome) = true
       · rw [ite_eq_left_of_eq_true (h := eq_true hfresh)] at hext; cases hext
       · rw [ite_eq_right_of_eq_false (h := eq_false hfresh)] at hext
         simp only [Bool.or_eq_true, not_or] at hfresh
@@ -1892,7 +1895,8 @@ private theorem extractCoreConcat_step
       simp only [houtList] at hext
       have hOutLt : outId < synthBase :=
         Nat.lt_of_le_of_lt (maxGraphNodeValueId_ge_out (by rw [houtList]; exact List.mem_cons_self ..)) hNdLt
-      by_cases hfresh : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome) = true
+      by_cases hfresh : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome ||
+          (lookupCoreQuant mat.qEnv outId).isSome) = true
       · rw [ite_eq_left_of_eq_true (h := eq_true hfresh)] at hext; cases hext
       · rw [ite_eq_right_of_eq_false (h := eq_false hfresh)] at hext
         simp only [Bool.or_eq_true, not_or] at hfresh
@@ -2528,7 +2532,8 @@ private theorem extractCoreReduce_step
       simp only [houtList] at hext
       have hOutLt : outId < synthBase :=
         Nat.lt_of_le_of_lt (maxGraphNodeValueId_ge_out (by rw [houtList]; exact List.mem_cons_self ..)) hNdLt
-      by_cases hfresh : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome) = true
+      by_cases hfresh : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome ||
+          (lookupCoreQuant mat.qEnv outId).isSome) = true
       · rw [ite_eq_left_of_eq_true (h := eq_true hfresh)] at hext; cases hext
       · rw [ite_eq_right_of_eq_false (h := eq_false hfresh)] at hext
         simp only [Bool.or_eq_true, not_or] at hfresh
@@ -3281,6 +3286,12 @@ private theorem extractCoreDagNode_step
     (hAliasValid : CoreAliasEnvValid sEnv aEnv cEnv)
     (hMatValid : CoreMatStateValid synthBase nextSynthId sEnv constEnv cEnvExt mat)
     (hExtAgree : ∀ v < synthBase, cEnvExt v = cEnv v)
+    (hNotQConst : ∀ q, nd.op ≠ .const (.quant q))
+    (hNotDeq : ∀ fmt, nd.op ≠ .dequantize fmt)
+    (hNotQConv : ∀ kh kw sh sw pads groups hasBias act,
+      nd.op = .conv kh kw sh sw pads groups hasBias act →
+      ∀ xId wId r, nd.inputs.toList = xId :: wId :: r →
+        (lookupCoreConst constEnv wId).isSome = true)
     (hext : extractCoreDagNode allowLogical sEnv constEnv aEnv mat nextSynthId nd = some (cNodes1, sEnv', constEnv', aEnv', mat', nextSynthId'))
     (hev : evalNode coreFp16Sem cEnv nd = some cEnv') :
     ∃ cEnvExt' : Env UInt16,
@@ -3331,7 +3342,8 @@ private theorem extractCoreDagNode_step
       simp only [houtList] at hext
       have hOutLt : outId < synthBase :=
         Nat.lt_of_le_of_lt (maxGraphNodeValueId_ge_out (by rw [houtList]; exact List.mem_cons_self ..)) hNdLt
-      by_cases hfresh : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome) = true
+      by_cases hfresh : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome ||
+          (lookupCoreQuant mat.qEnv outId).isSome) = true
       · rw [ite_eq_left_of_eq_true (h := eq_true hfresh)] at hext; cases hext
       · rw [ite_eq_right_of_eq_false (h := eq_false hfresh)] at hext
         simp only [Bool.or_eq_true, not_or] at hfresh
@@ -3522,9 +3534,20 @@ private theorem extractCoreDagNode_step
                       hExtAgree1, hPresS, hPresSynth1, hPresShape outDims, fun _ hm => by cases hm⟩
                   cases hOp : nd.op with
                   | const payload =>
-                    simp only [hOp] at hext hopEval
-                    split at hext
-                    · cases hext
+                    have hNotQ : ∀ q, payload ≠ .quant q := fun q hq =>
+                      hNotQConst q (hOp.trans (congrArg CoreOp.const hq))
+                    have hExtC :
+                        (if (!nd.inputs.isEmpty || !outTy.hasPositiveDims) = true then none
+                         else match constPayloadToF16Words? payload outTy.dtype (shapeProd outTy.shape.toList) with
+                           | some words => some ([], sEnv, (outId, outTy.shape.toList, words) :: constEnv, aEnv, mat, nextSynthId)
+                           | none => none) =
+                        some (cNodes1, sEnv', constEnv', aEnv', mat', nextSynthId') := by
+                      cases payload with
+                      | quant q => exact absurd rfl (hNotQ q)
+                      | fp16 _ | f32 _ => simp only [hOp] at hext; exact hext
+                    simp only [hOp] at hopEval
+                    split at hExtC
+                    · cases hExtC
                     · rename_i hci
                       simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at hci
                       rcases hci with ⟨hInEmpty, hPosDims⟩
@@ -3538,10 +3561,10 @@ private theorem extractCoreDagNode_step
                       simp only [hInNil, lookupAll, Option.some.injEq] at hlu
                       subst hlu
                       cases hcw : constPayloadToF16Words? payload outTy.dtype (shapeProd outTy.shape.toList) with
-                      | none => simp [hcw] at hext
+                      | none => simp [hcw] at hExtC
                       | some words =>
-                        simp only [hcw, Option.some.injEq, Prod.mk.injEq] at hext
-                        rcases hext with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+                        simp only [hcw, Option.some.injEq, Prod.mk.injEq] at hExtC
+                        rcases hExtC with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
                         change coreFp16EvalCompute (.const payload) [] [outTy] = some [tyVal] at hopEval
                         simp only [coreFp16EvalCompute, hPosDims, Bool.not_true, Bool.false_eq_true,
                           ↓reduceIte, hcw, Option.some.injEq, List.cons.injEq, and_true] at hopEval
@@ -3931,31 +3954,33 @@ private theorem extractCoreDagNode_step
                           outDims?_to_logicalToDims hdims
                         have houtPos := logicalToDims_pos hOutLog
                         have htyLog : logicalToDims? tyVal.shape = some outDims := htyShRaw ▸ hOutLog
-                        cases hact : extractConvAct? act with
-                        | none => simp [hact] at hext
-                        | some actDesc =>
-                          simp only [hact] at hext
-                          cases hInList : nd.inputs.toList with
+                        cases hInList : nd.inputs.toList with
+                        | nil => simp [hInList] at hext
+                        | cons xId r1 =>
+                          cases r1 with
                           | nil => simp [hInList] at hext
-                          | cons xId r1 =>
-                            cases r1 with
-                            | nil => simp [hInList] at hext
-                            | cons wId r2 =>
-                              cases r2 with
-                              | nil =>
-                                cases hasBias with
-                                | true => simp [hInList] at hext
-                                | false =>
-                                  simp only [hInList, Bool.not_false, ↓reduceIte] at hext hlu
-                                  cases hxSh : lookupLogicalShape sEnv xId with
-                                  | none => simp [hxSh] at hext
-                                  | some inEntry =>
-                                    rcases inEntry with ⟨inLog, inDims⟩
-                                    cases hwLu : lookupCoreConst constEnv wId with
-                                    | none => simp [hxSh, hwLu] at hext
-                                    | some wPair =>
-                                      rcases wPair with ⟨wShape, wWords⟩
-                                      simp only [hxSh, hwLu] at hext
+                          | cons wId r2 =>
+                            cases r2 with
+                            | nil =>
+                              cases hasBias with
+                              | true => simp [hInList] at hext
+                              | false =>
+                                simp only [hInList, Bool.not_false, ↓reduceIte] at hext hlu
+                                cases hxSh : lookupLogicalShape sEnv xId with
+                                | none => simp [hxSh] at hext
+                                | some inEntry =>
+                                  rcases inEntry with ⟨inLog, inDims⟩
+                                  cases hwLu : lookupCoreConst constEnv wId with
+                                  | none =>
+                                    have hIs := hNotQConv kh kw sh sw pads groups false act hOp xId wId [] hInList
+                                    simp [hwLu] at hIs
+                                  | some wPair =>
+                                    rcases wPair with ⟨wShape, wWords⟩
+                                    simp only [hxSh, hwLu] at hext
+                                    cases hact : extractConvAct? act with
+                                    | none => simp [hact] at hext
+                                    | some actDesc =>
+                                      simp only [hact] at hext
                                       by_cases hPairOk : convShapePairOk inLog outTy.shape.toList kh kw sh sw pads groups = true
                                       · simp only [hPairOk, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hext
                                         cases hGeom : checkCoreConvGeom? inDims outDims kh kw sh sw pads groups with
@@ -4026,23 +4051,29 @@ private theorem extractCoreDagNode_step
                                               simp [bne, hwShEq]
                                             simp [hwBneT] at hext
                                       · simp [hPairOk] at hext
-                              | cons bId r3 =>
-                                cases r3 with
-                                | cons _ _ => simp [hInList] at hext
-                                | nil =>
-                                  cases hasBias with
-                                  | false => simp [hInList] at hext
-                                  | true =>
-                                    simp only [hInList, ↓reduceIte] at hext hlu
-                                    cases hxSh : lookupLogicalShape sEnv xId with
-                                    | none => simp [hxSh] at hext
-                                    | some inEntry =>
-                                      rcases inEntry with ⟨inLog, inDims⟩
-                                      cases hwLu : lookupCoreConst constEnv wId with
-                                      | none => simp [hxSh, hwLu] at hext
-                                      | some wPair =>
-                                        rcases wPair with ⟨wShape, wWords⟩
-                                        simp only [hxSh, hwLu] at hext
+                            | cons bId r3 =>
+                              cases r3 with
+                              | cons _ _ => simp [hInList] at hext
+                              | nil =>
+                                cases hasBias with
+                                | false => simp [hInList] at hext
+                                | true =>
+                                  simp only [hInList, ↓reduceIte] at hext hlu
+                                  cases hxSh : lookupLogicalShape sEnv xId with
+                                  | none => simp [hxSh] at hext
+                                  | some inEntry =>
+                                    rcases inEntry with ⟨inLog, inDims⟩
+                                    cases hwLu : lookupCoreConst constEnv wId with
+                                    | none =>
+                                      have hIs := hNotQConv kh kw sh sw pads groups true act hOp xId wId [bId] hInList
+                                      simp [hwLu] at hIs
+                                    | some wPair =>
+                                      rcases wPair with ⟨wShape, wWords⟩
+                                      simp only [hxSh, hwLu] at hext
+                                      cases hact : extractConvAct? act with
+                                      | none => simp [hact] at hext
+                                      | some actDesc =>
+                                        simp only [hact] at hext
                                         by_cases hPairOk : convShapePairOk inLog outTy.shape.toList kh kw sh sw pads groups = true
                                         · simp only [hPairOk, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hext
                                           cases hGeom : checkCoreConvGeom? inDims outDims kh kw sh sw pads groups with
@@ -4324,47 +4355,1761 @@ private theorem extractCoreDagNode_step
                     exact absurd (Or.inr (Or.inl ⟨perm, hOp⟩)) hEarlyRtm
                   | matmul trA trB scaleBits =>
                     exact absurd (Or.inr (Or.inr ⟨trA, trB, scaleBits, hOp⟩)) hEarlyRtm
-                  | dequantize _ =>
-                    simp only [hOp] at hext
-                    split at hext
-                    · cases hext
-                    · split at hext <;> cases hext
+                  | dequantize fmt =>
+                    exact absurd hOp (hNotDeq fmt)
             · cases hev
 
-theorem evalCoreNodes_satisfies :
+private theorem extractCoreConstBinary?_qEnv_eq
+    {bop : ElemBinaryOp} {outId xId cId : ValueId} {outLog xLog : List Nat}
+    {outDims xDims : TensorDims} {cSh : List Nat} {cWords : Array UInt16}
+    {constOnLeft : Bool} {mat mat' : CoreMatState} {nextSynthId nextSynthId' : ValueId}
+    {nds : List DagAneNode}
+    (h : extractCoreConstBinary? bop outId outLog outDims xId xLog xDims cId cSh cWords
+        constOnLeft mat nextSynthId = some (nds, mat', nextSynthId')) :
+    mat'.qEnv = mat.qEnv := by
+  unfold extractCoreConstBinary? at h
+  have hRet : ∀ {n : List DagAneNode} {m : CoreMatState} {nid : ValueId},
+      some (n, m, nid) = some (nds, mat', nextSynthId') → m.qEnv = mat.qEnv → mat'.qEnv = mat.qEnv := by
+    intro _ _ _ hEq hm; cases hEq; exact hm
+  by_cases h1 : (max xLog.length cSh.length != outLog.length) = true
+  · rw [ite_eq_left_of_eq_true (h := eq_true h1)] at h; cases h
+  · rw [ite_eq_right_of_eq_false (h := eq_false h1)] at h
+    by_cases h2 : (!(xDims == { c := 1, h := 1, w := 1 } || xLog.length == outLog.length)) = true
+    · rw [ite_eq_left_of_eq_true (h := eq_true h2)] at h; cases h
+    · rw [ite_eq_right_of_eq_false (h := eq_false h2)] at h
+      cases hax : alignToLogical? xLog outLog with
+      | none => simp [hax] at h
+      | some xAlDims =>
+        cases hac : alignToLogical? cSh outLog with
+        | none => simp [hax, hac] at h
+        | some cDims =>
+          simp only [hax, hac] at h
+          by_cases h3 : (xAlDims != xDims) = true
+          · rw [ite_eq_left_of_eq_true (h := eq_true h3)] at h; cases h
+          · rw [ite_eq_right_of_eq_false (h := eq_false h3)] at h
+            by_cases h4 : (cWords.size != cDims.c * (cDims.h * cDims.w) ||
+                !bcastCompatible (if constOnLeft then cDims else xDims) (if constOnLeft then xDims else cDims) outDims) = true
+            · rw [ite_eq_left_of_eq_true (h := eq_true h4)] at h; cases h
+            · rw [ite_eq_right_of_eq_false (h := eq_false h4)] at h
+              cases hu : (if (outDims == xDims && (bop == .add || bop == .sub || bop == .mul || bop == .div)) = true then
+                  uniformFiniteF16? cWords else none) with
+              | some scBits =>
+                simp only [hu] at h
+                cases bop <;> dsimp only at h
+                · split at h
+                  · exact hRet h rfl
+                  · cases h
+                · cases constOnLeft <;> simp only [Bool.false_eq_true, ↓reduceIte] at h <;> (split at h; exact hRet h rfl; cases h)
+                · split at h
+                  · exact hRet h rfl
+                  · cases h
+                · cases hInv : extractNeActOp? (.lut .inverse) with
+                  | none => simp [hInv] at h
+                  | some invAct =>
+                    simp only [hInv] at h
+                    cases constOnLeft <;> simp only [Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h <;>
+                      (split at h; exact hRet h rfl; cases h)
+                · cases h
+                · cases h
+              | none =>
+                simp only [hu] at h
+                by_cases h5 : (!q15BiasRoundtripOk cWords) = true
+                · rw [ite_eq_left_of_eq_true (h := eq_true h5)] at h; cases h
+                · rw [ite_eq_right_of_eq_false (h := eq_false h5)] at h
+                  cases hbin : coreBinaryToPeBinOp? bop with
+                  | some peBin =>
+                    simp only [hbin] at h
+                    cases hlm : lookupMatConst mat.matCache cId cDims with
+                    | some _ =>
+                      simp only [hlm, List.nil_append] at h
+                      cases constOnLeft <;> simp only [Bool.false_eq_true, ↓reduceIte] at h <;> exact hRet h rfl
+                    | none =>
+                      simp only [hlm] at h
+                      cases hAnc : mat.anchor? with
+                      | some _ =>
+                        simp only [hAnc, List.nil_append] at h
+                        cases constOnLeft <;> simp only [Bool.false_eq_true, ↓reduceIte] at h <;> exact hRet h rfl
+                      | none =>
+                        simp only [hAnc, List.singleton_append] at h
+                        cases constOnLeft <;> simp only [Bool.false_eq_true, ↓reduceIte] at h <;> exact hRet h rfl
+                  | none =>
+                    simp only [hbin] at h
+                    cases hInv : extractNeActOp? (.lut .inverse) with
+                    | none => simp [hInv] at h
+                    | some _ =>
+                      simp only [hInv] at h
+                      cases hlm : lookupMatConst mat.matCache cId cDims with
+                      | some _ =>
+                        simp only [hlm, List.nil_append] at h
+                        cases constOnLeft <;> simp only [Bool.false_eq_true, ↓reduceIte] at h <;> exact hRet h rfl
+                      | none =>
+                        simp only [hlm] at h
+                        cases hAnc : mat.anchor? with
+                        | some _ =>
+                          simp only [hAnc, List.nil_append] at h
+                          cases constOnLeft <;> simp only [Bool.false_eq_true, ↓reduceIte] at h <;> exact hRet h rfl
+                        | none =>
+                          simp only [hAnc, List.singleton_append] at h
+                          cases constOnLeft <;> simp only [Bool.false_eq_true, ↓reduceIte] at h <;> exact hRet h rfl
+
+private theorem extractCoreDagNode_qEnv_eq
+    {allowLogical : Bool} {sEnv sEnv' : CoreShapeEnv} {constEnv constEnv' : CoreConstEnv}
+    {aEnv aEnv' : CoreAliasEnv} {mat mat' : CoreMatState}
+    {nextSynthId nextSynthId' : ValueId} {nd : IRNode CoreOp} {cNodes1 : List DagAneNode}
+    (hNotQConst : ∀ q, nd.op ≠ .const (.quant q))
+    (hNotDeq : ∀ fmt, nd.op ≠ .dequantize fmt)
+    (hext : extractCoreDagNode allowLogical sEnv constEnv aEnv mat nextSynthId nd =
+      some (cNodes1, sEnv', constEnv', aEnv', mat', nextSynthId')) :
+    mat'.qEnv = mat.qEnv := by
+  have hRet : ∀ {n : List DagAneNode} {e : CoreShapeEnv} {ce : CoreConstEnv} {ae : CoreAliasEnv} {nid : ValueId},
+      some (n, e, ce, ae, mat, nid) = some (cNodes1, sEnv', constEnv', aEnv', mat', nextSynthId') →
+      mat'.qEnv = mat.qEnv := fun hEq => by cases hEq; rfl
+  unfold extractCoreDagNode at hext
+  cases hOut : nd.outputs.toList with
+  | nil => simp [hOut] at hext
+  | cons o0 orest =>
+    cases orest with
+    | cons _ _ => simp [hOut] at hext
+    | nil =>
+      rcases o0 with ⟨outId, outTy⟩
+      simp only [hOut] at hext
+      cases hFr : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome || (lookupCoreQuant mat.qEnv outId).isSome) with
+      | true => simp [hFr] at hext
+      | false =>
+        simp only [hFr, Bool.false_eq_true, ↓reduceIte] at hext
+        cases hOp : nd.op with
+        | const payload =>
+          cases payload with
+          | quant q => exact absurd hOp (hNotQConst q)
+          | fp16 _ | f32 _ =>
+            simp only [hOp] at hext
+            split at hext
+            · cases hext
+            · split at hext
+              · exact hRet hext
+              · cases hext
+        | dequantize fmt => exact absurd hOp (hNotDeq fmt)
+        | elemBinary bop =>
+          simp only [hOp] at hext
+          cases hDt : (outTy.dtype != .fp16) with
+          | true => simp [hDt] at hext
+          | false =>
+            simp only [hDt, Bool.false_eq_true, ↓reduceIte] at hext
+            cases hOD : (if allowLogical then logicalToDims? outTy.shape.toList else parseDims4D? outTy.shape) with
+            | none => simp [hOD] at hext
+            | some outDims =>
+              simp only [hOD] at hext
+              cases hIn : nd.inputs.toList with
+              | nil => simp [hIn] at hext
+              | cons xId r1 =>
+                cases r1 with
+                | nil => simp [hIn] at hext
+                | cons zId r2 =>
+                  cases r2 with
+                  | cons _ _ => simp [hIn] at hext
+                  | nil =>
+                    simp only [hIn] at hext
+                    cases hx : lookupLogicalShape sEnv xId with
+                    | some xP =>
+                      cases hz : lookupLogicalShape sEnv zId with
+                      | some zP =>
+                        simp only [hx, hz] at hext
+                        split at hext
+                        · cases hext
+                        · split at hext
+                          · exact hRet hext
+                          · split at hext
+                            · cases hext
+                            · exact hRet hext
+                      | none =>
+                        simp only [hx, hz] at hext
+                        cases hc : lookupCoreConst constEnv zId with
+                        | none => simp [hc] at hext
+                        | some cP =>
+                          simp only [hc] at hext
+                          cases hcb : extractCoreConstBinary? bop outId outTy.shape.toList outDims
+                              (resolveAlias aEnv xId) xP.1 xP.2 zId cP.1 cP.2 false mat nextSynthId with
+                          | none => simp [hcb] at hext
+                          | some tup =>
+                            simp only [hcb, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hext
+                            rcases hext with ⟨_, _, _, _, rfl, _⟩
+                            exact extractCoreConstBinary?_qEnv_eq hcb
+                    | none =>
+                      cases hz : lookupLogicalShape sEnv zId with
+                      | none => simp [hx, hz] at hext
+                      | some zP =>
+                        simp only [hx, hz] at hext
+                        cases hc : lookupCoreConst constEnv xId with
+                        | none => simp [hc] at hext
+                        | some cP =>
+                          simp only [hc] at hext
+                          cases hcb : extractCoreConstBinary? bop outId outTy.shape.toList outDims
+                              (resolveAlias aEnv zId) zP.1 zP.2 xId cP.1 cP.2 true mat nextSynthId with
+                          | none => simp [hcb] at hext
+                          | some tup =>
+                            simp only [hcb, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hext
+                            rcases hext with ⟨_, _, _, _, rfl, _⟩
+                            exact extractCoreConstBinary?_qEnv_eq hcb
+        | reduce op axes keepDims eps =>
+          simp only [hOp] at hext
+          cases hDt : (outTy.dtype != .fp16) with
+          | true => simp [hDt] at hext
+          | false =>
+            simp only [hDt, Bool.false_eq_true, ↓reduceIte] at hext
+            cases hOD : (if allowLogical then logicalToDims? outTy.shape.toList else parseDims4D? outTy.shape) with
+            | none => simp [hOD] at hext
+            | some outDims =>
+              simp only [hOD] at hext
+              cases keepDims with
+              | false => simp at hext
+              | true =>
+                simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hext
+                cases hIn : nd.inputs.toList with
+                | nil => simp [hIn] at hext
+                | cons inId rIn =>
+                  cases rIn with
+                  | cons _ _ => simp [hIn] at hext
+                  | nil =>
+                    simp only [hIn] at hext
+                    cases hl : lookupLogicalShape sEnv inId with
+                    | none => simp [hl] at hext
+                    | some inP =>
+                      simp only [hl] at hext
+                      cases ha : parseCoreReduceAxesLogical? inP.1.length axes with
+                      | none => simp [ha] at hext
+                      | some axT =>
+                        simp only [ha] at hext
+                        rcases axT with ⟨rc, rh, rw⟩
+                        cases h1 : (expectedReduceLogicalShape? inP.1 rc rh rw != some outTy.shape.toList) with
+                        | true => simp [h1] at hext
+                        | false =>
+                          simp only [h1, Bool.false_eq_true, ↓reduceIte] at hext
+                          cases h2 : (outDims.c != (if rc then 1 else inP.2.c) ||
+                              outDims.h != (if rh then 1 else inP.2.h) ||
+                              outDims.w != (if rw then 1 else inP.2.w)) with
+                          | true => simp [h2] at hext
+                          | false =>
+                            simp only [h2, Bool.false_eq_true, ↓reduceIte] at hext
+                            cases h3 : (rw || inP.2.w == 1) with
+                            | true =>
+                              simp only [h3, ↓reduceIte] at hext
+                              split at hext
+                              · exact hRet hext
+                              · cases hext
+                            | false =>
+                              simp only [h3, Bool.false_eq_true, ↓reduceIte] at hext
+                              cases h4 : (rc && !rh && !rw && inP.2.w > 1) with
+                              | false => simp [h4] at hext
+                              | true =>
+                                simp only [h4, ↓reduceIte] at hext
+                                cases h5 : op.isNeChannelSupported with
+                                | true =>
+                                  simp only [h5, ↓reduceIte] at hext
+                                  cases op <;> (repeat (first | exact hRet hext | cases hext | split at hext))
+                                | false =>
+                                  simp only [h5, Bool.false_eq_true, ↓reduceIte] at hext
+                                  by_cases h6 : inP.2.c ≤ 65535
+                                  · simp only [h6, ↓reduceIte] at hext
+                                    cases op <;> (repeat (first | exact hRet hext | cases hext | split at hext))
+                                  · simp [h6] at hext
+        | conv _ _ _ _ _ _ hasBias _ =>
+          simp only [hOp] at hext
+          cases hDt : (outTy.dtype != .fp16) with
+          | true => simp [hDt] at hext
+          | false =>
+            simp only [hDt, Bool.false_eq_true, ↓reduceIte] at hext
+            cases hOD : (if allowLogical then logicalToDims? outTy.shape.toList else parseDims4D? outTy.shape) with
+            | none => simp [hOD] at hext
+            | some outDims =>
+              simp only [hOD] at hext
+              cases hIn : nd.inputs.toList with
+              | nil => simp [hIn] at hext
+              | cons xId r1 =>
+                cases r1 with
+                | nil => simp [hIn] at hext
+                | cons wId r2 =>
+                  cases r2 with
+                  | nil =>
+                    simp only [hIn] at hext
+                    cases hasBias with
+                    | true => simp at hext
+                    | false =>
+                      simp only [Bool.not_false, ↓reduceIte] at hext
+                      cases hx : lookupLogicalShape sEnv xId with
+                      | none => simp [hx] at hext
+                      | some _ =>
+                        cases hw : lookupCoreConst constEnv wId with
+                        | some _ =>
+                          simp only [hx, hw] at hext
+                          repeat (first | exact hRet hext | cases hext | split at hext)
+                        | none =>
+                          simp only [hx, hw] at hext
+                          cases hq : lookupCoreQuant mat.qEnv wId with
+                          | none => simp [hq] at hext
+                          | some qE =>
+                            simp only [hq] at hext
+                            repeat (first | exact hRet hext | cases hext | split at hext)
+                  | cons bId r3 =>
+                    cases r3 with
+                    | cons _ _ => simp [hIn] at hext
+                    | nil =>
+                      simp only [hIn] at hext
+                      cases hasBias with
+                      | false => simp at hext
+                      | true =>
+                        simp only [↓reduceIte] at hext
+                        cases hx : lookupLogicalShape sEnv xId with
+                        | none => simp [hx] at hext
+                        | some _ =>
+                          cases hw : lookupCoreConst constEnv wId with
+                          | some _ =>
+                            simp only [hx, hw] at hext
+                            repeat (first | exact hRet hext | cases hext | split at hext)
+                          | none =>
+                            simp only [hx, hw] at hext
+                            cases hq : lookupCoreQuant mat.qEnv wId with
+                            | none => simp [hq] at hext
+                            | some qE =>
+                              simp only [hq] at hext
+                              repeat (first | exact hRet hext | cases hext | split at hext)
+        | elemUnary _ | lut _ | pool _ _ _ _ _ _ _
+        | slice _ _ _ | concat _ | reshape _ | transpose _ | matmul _ _ _ =>
+          simp only [hOp] at hext
+          cases hDt : (outTy.dtype != .fp16) with
+          | true => simp [hDt] at hext
+          | false =>
+            simp only [hDt, Bool.false_eq_true, ↓reduceIte] at hext
+            cases hOD : (if allowLogical then logicalToDims? outTy.shape.toList else parseDims4D? outTy.shape) with
+            | none => simp [hOD] at hext
+            | some outDims =>
+              simp only [hOD] at hext
+              repeat (first | exact hRet hext | cases hext | split at hext)
+
+private theorem lookupLogicalShapeList_mem {sEnv : CoreShapeEnv} :
+    ∀ {vs : List ValueId} {pairs : List (List Nat × TensorDims)},
+      lookupLogicalShapeList sEnv vs = some pairs →
+      ∀ v ∈ vs, (lookupLogicalShape sEnv v).isSome = true
+  | [], _, _, _, hv => by cases hv
+  | u :: rest, _, h, v, hv => by
+    unfold lookupLogicalShapeList at h
+    cases hu : lookupLogicalShape sEnv u with
+    | none => simp [hu] at h
+    | some p =>
+      cases hr : lookupLogicalShapeList sEnv rest with
+      | none => simp [hu, hr] at h
+      | some ps =>
+        rcases List.mem_cons.mp hv with rfl | hv'
+        · simp [hu]
+        · exact lookupLogicalShapeList_mem hr v hv'
+
+private theorem extractCoreDagNode_inputs_fp16
+    {allowLogical : Bool} {sEnv sEnv' : CoreShapeEnv} {constEnv constEnv' : CoreConstEnv}
+    {aEnv aEnv' : CoreAliasEnv} {mat mat' : CoreMatState}
+    {nextSynthId nextSynthId' : ValueId} {nd : IRNode CoreOp} {cNodes1 : List DagAneNode}
+    (hNotQConst : ∀ q, nd.op ≠ .const (.quant q))
+    (hNotDeq : ∀ fmt, nd.op ≠ .dequantize fmt)
+    (hNotQConv : ∀ kh kw sh sw pads groups hasBias act,
+      nd.op = .conv kh kw sh sw pads groups hasBias act →
+      ∀ xId wId r, nd.inputs.toList = xId :: wId :: r →
+        (lookupCoreConst constEnv wId).isSome = true)
+    (hext : extractCoreDagNode allowLogical sEnv constEnv aEnv mat nextSynthId nd =
+      some (cNodes1, sEnv', constEnv', aEnv', mat', nextSynthId')) :
+    ∀ v ∈ nd.inputs.toList, (lookupLogicalShape sEnv v).isSome = true ∨ (lookupCoreConst constEnv v).isSome = true := by
+  unfold extractCoreDagNode at hext
+  cases hOut : nd.outputs.toList with
+  | nil => simp [hOut] at hext
+  | cons o0 orest =>
+    cases orest with
+    | cons _ _ => simp [hOut] at hext
+    | nil =>
+      rcases o0 with ⟨outId, outTy⟩
+      simp only [hOut] at hext
+      cases hFr : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome || (lookupCoreQuant mat.qEnv outId).isSome) with
+      | true => simp [hFr] at hext
+      | false =>
+        simp only [hFr, Bool.false_eq_true, ↓reduceIte] at hext
+        cases hOp : nd.op with
+        | const payload =>
+          cases payload with
+          | quant q => exact absurd hOp (hNotQConst q)
+          | fp16 _ | f32 _ =>
+            simp only [hOp] at hext
+            split at hext
+            · cases hext
+            · rename_i hci
+              simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at hci
+              have hsz0 : nd.inputs.size = 0 := by simpa [Array.isEmpty] using hci.1
+              intro v hv
+              have : nd.inputs.toList.length = 0 := by rw [Array.length_toList, hsz0]
+              cases hL : nd.inputs.toList with
+              | nil => rw [hL] at hv; cases hv
+              | cons _ _ => rw [hL] at this; simp at this
+        | dequantize fmt => exact absurd hOp (hNotDeq fmt)
+        | concat axis =>
+          simp only [hOp] at hext
+          split at hext
+          · cases hext
+          · split at hext
+            · cases hext
+            · split at hext
+              · cases hext
+              · cases hll : lookupLogicalShapeList sEnv nd.inputs.toList with
+                | none => simp [hll] at hext
+                | some pairs => intro v hv; exact Or.inl (lookupLogicalShapeList_mem hll v hv)
+        | conv kh kw sh sw pads groups hasBias act =>
+          simp only [hOp] at hext
+          split at hext
+          · cases hext
+          · split at hext
+            · cases hext
+            · cases hIn : nd.inputs.toList with
+              | nil => simp [hIn] at hext
+              | cons xId r1 =>
+                cases r1 with
+                | nil => simp [hIn] at hext
+                | cons wId r2 =>
+                  cases r2 with
+                  | nil =>
+                    simp only [hIn] at hext
+                    cases hasBias with
+                    | true => simp at hext
+                    | false =>
+                      simp only [Bool.not_false, ↓reduceIte] at hext
+                      cases hx : lookupLogicalShape sEnv xId with
+                      | none => simp [hx] at hext
+                      | some _ =>
+                        have hw := hNotQConv kh kw sh sw pads groups false act hOp xId wId [] hIn
+                        intro v hv
+                        simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
+                        rcases hv with rfl | rfl
+                        · exact Or.inl (by simp [hx])
+                        · exact Or.inr hw
+                  | cons bId r3 =>
+                    cases r3 with
+                    | cons _ _ => simp [hIn] at hext
+                    | nil =>
+                      simp only [hIn] at hext
+                      cases hasBias with
+                      | false => simp at hext
+                      | true =>
+                        simp only [↓reduceIte] at hext
+                        cases hx : lookupLogicalShape sEnv xId with
+                        | none => simp [hx] at hext
+                        | some _ =>
+                          have hw := hNotQConv kh kw sh sw pads groups true act hOp xId wId [bId] hIn
+                          cases hwLu : lookupCoreConst constEnv wId with
+                          | none => simp [hwLu] at hw
+                          | some _ =>
+                            simp only [hx, hwLu] at hext
+                            have hb : (lookupCoreConst constEnv bId).isSome = true := by
+                              cases hbLu : lookupCoreConst constEnv bId with
+                              | some _ => rfl
+                              | none =>
+                                exfalso
+                                simp only [hbLu] at hext
+                                cases ha : extractConvAct? act with
+                                | none => simp [ha] at hext
+                                | some _ =>
+                                  simp only [ha] at hext
+                                  split at hext
+                                  · cases hext
+                                  · split at hext
+                                    · cases hext
+                                    · rename_i pt pl isDw _
+                                      cases isDw <;> simp at hext
+                            intro v hv
+                            simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
+                            rcases hv with rfl | rfl | rfl
+                            · exact Or.inl (by simp [hx])
+                            · exact Or.inr hw
+                            · exact Or.inr hb
+        | elemBinary bop =>
+          simp only [hOp] at hext
+          split at hext
+          · cases hext
+          · split at hext
+            · cases hext
+            · cases hIn : nd.inputs.toList with
+              | nil => simp [hIn] at hext
+              | cons xId r1 =>
+                cases r1 with
+                | nil => simp [hIn] at hext
+                | cons zId r2 =>
+                  cases r2 with
+                  | cons _ _ => simp [hIn] at hext
+                  | nil =>
+                    simp only [hIn] at hext
+                    cases hx : lookupLogicalShape sEnv xId with
+                    | some _ =>
+                      cases hz : lookupLogicalShape sEnv zId with
+                      | some _ =>
+                        intro v hv; simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
+                        rcases hv with rfl | rfl <;> exact Or.inl (by simp [hx, hz])
+                      | none =>
+                        simp only [hx, hz] at hext
+                        cases hcz : lookupCoreConst constEnv zId with
+                        | none => simp [hcz] at hext
+                        | some _ =>
+                          intro v hv; simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
+                          rcases hv with rfl | rfl
+                          · exact Or.inl (by simp [hx])
+                          · exact Or.inr (by simp [hcz])
+                    | none =>
+                      cases hz : lookupLogicalShape sEnv zId with
+                      | none => simp [hx, hz] at hext
+                      | some _ =>
+                        simp only [hx, hz] at hext
+                        cases hcx : lookupCoreConst constEnv xId with
+                        | none => simp [hcx] at hext
+                        | some _ =>
+                          intro v hv; simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
+                          rcases hv with rfl | rfl
+                          · exact Or.inr (by simp [hcx])
+                          · exact Or.inl (by simp [hz])
+        | matmul _ _ _ =>
+          simp only [hOp] at hext
+          split at hext
+          · cases hext
+          · split at hext
+            · cases hext
+            · cases hIn : nd.inputs.toList with
+              | nil => simp [hIn] at hext
+              | cons aId r1 =>
+                cases r1 with
+                | nil => simp [hIn] at hext
+                | cons bId r2 =>
+                  cases r2 with
+                  | cons _ _ => simp [hIn] at hext
+                  | nil =>
+                    simp only [hIn] at hext
+                    cases ha : lookupLogicalShape sEnv aId with
+                    | none => simp [ha] at hext
+                    | some _ =>
+                      cases hb : lookupLogicalShape sEnv bId with
+                      | none => simp [ha, hb] at hext
+                      | some _ =>
+                        intro v hv; simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
+                        rcases hv with rfl | rfl <;> exact Or.inl (by simp [ha, hb])
+        | elemUnary _ | lut _ | pool _ _ _ _ _ _ _ | reduce _ _ _ _ | slice _ _ _ | reshape _ | transpose _ =>
+          simp only [hOp] at hext
+          cases hDt : (outTy.dtype != .fp16) with
+          | true => simp [hDt] at hext
+          | false =>
+            simp only [hDt, Bool.false_eq_true, ↓reduceIte] at hext
+            cases hOD : (if allowLogical then logicalToDims? outTy.shape.toList else parseDims4D? outTy.shape) with
+            | none => simp [hOD] at hext
+            | some outDims =>
+              simp only [hOD] at hext
+              have hSingle : ∃ inId, nd.inputs.toList = [inId] ∧ (lookupLogicalShape sEnv inId).isSome = true := by
+                cases hIn : nd.inputs.toList with
+                | nil =>
+                  exfalso; simp only [hIn] at hext
+                  repeat (first | cases hext | split at hext)
+                | cons inId r1 =>
+                  cases r1 with
+                  | cons _ _ =>
+                    exfalso; simp only [hIn] at hext
+                    repeat (first | cases hext | split at hext)
+                  | nil =>
+                    cases hl : lookupLogicalShape sEnv inId with
+                    | some _ => exact ⟨inId, rfl, by simp [hl]⟩
+                    | none =>
+                      exfalso; simp only [hIn, hl] at hext
+                      repeat (first | cases hext | split at hext)
+              rcases hSingle with ⟨inId, hIn, hLu⟩
+              intro v hv; rw [hIn] at hv; simp only [List.mem_singleton] at hv; subst hv
+              exact Or.inl hLu
+
+private theorem foldQuantBiasesExact_of_scales_eq
+    {s1 s2 biasWords : Array UInt16} {scalePexp : Nat} {forcedShift? : Option Nat}
+    (hPos : 0 < biasWords.size)
+    (hSz1 : s1.size = 1 ∨ s1.size = biasWords.size)
+    (hSz2 : s2.size = 1 ∨ s2.size = biasWords.size)
+    (hEq : ∀ i < biasWords.size,
+      (if s1.size == 1 then s1.getD 0 0x3c00 else s1.getD i 0x3c00) =
+      (if s2.size == 1 then s2.getD 0 0x3c00 else s2.getD i 0x3c00)) :
+    Vane.Quant.foldQuantBiasesExact s1 scalePexp biasWords forcedShift? =
+      Vane.Quant.foldQuantBiasesExact s2 scalePexp biasWords forcedShift? := by
+  have hSzOk1 : (s1.size != 1 && s1.size != biasWords.size) = false := by
+    simp only [Bool.and_eq_false_iff, bne_eq_false_iff_eq]; exact hSz1
+  have hSzOk2 : (s2.size != 1 && s2.size != biasWords.size) = false := by
+    simp only [Bool.and_eq_false_iff, bne_eq_false_iff_eq]; exact hSz2
+  have hAllEq : ∀ (pred : UInt16 → Bool), s1.all pred = s2.all pred := by
+    intro pred
+    apply Bool.eq_iff_iff.mpr
+    simp only [Array.all_eq_true]
+    constructor
+    · intro h i hi
+      have hiLt : i < biasWords.size := by rcases hSz2 with h1 | hE <;> omega
+      have hElem2 : s2[i] = (if s2.size == 1 then s2.getD 0 0x3c00 else s2.getD i 0x3c00) := by
+        rcases hSz2 with h1 | hE
+        · have hi0 : i = 0 := by omega
+          subst hi0; simp [Array.getD, h1]
+        · by_cases h1 : s2.size = 1
+          · have hi0 : i = 0 := by omega
+            subst hi0; simp [Array.getD, h1]
+          · have hn1 : (s2.size == 1) = false := beq_false_of_ne h1
+            simp [hn1, Array.getD, hi]
+      rw [hElem2, ← hEq i hiLt]
+      rcases hSz1 with h1 | hE
+      · simp [h1, Array.getD]; exact h 0 (by omega)
+      · by_cases h1 : s1.size = 1
+        · simp [h1, Array.getD]; exact h 0 (by omega)
+        · have hn1 : (s1.size == 1) = false := beq_false_of_ne h1
+          simp [hn1, Array.getD, show i < s1.size by omega]; exact h i (by omega)
+    · intro h i hi
+      have hiLt : i < biasWords.size := by rcases hSz1 with h1 | hE <;> omega
+      have hElem1 : s1[i] = (if s1.size == 1 then s1.getD 0 0x3c00 else s1.getD i 0x3c00) := by
+        rcases hSz1 with h1 | hE
+        · have hi0 : i = 0 := by omega
+          subst hi0; simp [Array.getD, h1]
+        · by_cases h1 : s1.size = 1
+          · have hi0 : i = 0 := by omega
+            subst hi0; simp [Array.getD, h1]
+          · have hn1 : (s1.size == 1) = false := beq_false_of_ne h1
+            simp [hn1, Array.getD, hi]
+      rw [hElem1, hEq i hiLt]
+      rcases hSz2 with h1 | hE
+      · simp [h1, Array.getD]; exact h 0 (by omega)
+      · by_cases h1 : s2.size = 1
+        · simp [h1, Array.getD]; exact h 0 (by omega)
+        · have hn1 : (s2.size == 1) = false := beq_false_of_ne h1
+          simp [hn1, Array.getD, show i < s2.size by omega]; exact h i (by omega)
+  have hOfFnEq : ∀ sh : Nat,
+      (Array.ofFn (n := biasWords.size) fun o =>
+        let s := if s1.size == 1 then s1.getD 0 0x3c00 else s1.getD o.val 0x3c00
+        Vane.Quant.divExactToF16Rne biasWords[o] s scalePexp sh) =
+      (Array.ofFn (n := biasWords.size) fun o =>
+        let s := if s2.size == 1 then s2.getD 0 0x3c00 else s2.getD o.val 0x3c00
+        Vane.Quant.divExactToF16Rne biasWords[o] s scalePexp sh) := by
+    intro sh
+    apply Array.ext
+    · simp
+    · intro i hi1 hi2
+      simp only [Array.size_ofFn] at hi1
+      simp only [Array.getElem_ofFn, hEq i hi1]
+  have hBelowEq : ∀ sh : Nat,
+      Vane.Quant.biasShiftAllBelow32768 s1 scalePexp sh biasWords =
+      Vane.Quant.biasShiftAllBelow32768 s2 scalePexp sh biasWords := by
+    intro sh
+    unfold Vane.Quant.biasShiftAllBelow32768
+    have hArr :
+        (Array.ofFn (n := biasWords.size) fun o =>
+          let s := if s1.size == 1 then s1.getD 0 0x3c00 else s1.getD o.val 0x3c00
+          Vane.Quant.biasRatioBelow32768 biasWords[o] s scalePexp sh) =
+        (Array.ofFn (n := biasWords.size) fun o =>
+          let s := if s2.size == 1 then s2.getD 0 0x3c00 else s2.getD o.val 0x3c00
+          Vane.Quant.biasRatioBelow32768 biasWords[o] s scalePexp sh) := by
+      apply Array.ext
+      · simp
+      · intro i hi1 _
+        simp only [Array.size_ofFn] at hi1
+        simp only [Array.getElem_ofFn, hEq i hi1]
+    rw [hArr]
+  have hAuxEq : ∀ n cur : Nat, maxQuantBiasShift - cur ≤ n →
+      Vane.Quant.computeBiasShiftExactAux s1 scalePexp biasWords cur =
+      Vane.Quant.computeBiasShiftExactAux s2 scalePexp biasWords cur := by
+    intro n
+    induction n with
+    | zero =>
+      intro cur hle
+      have hge : cur ≥ maxQuantBiasShift := by omega
+      unfold Vane.Quant.computeBiasShiftExactAux
+      simp [hge]
+    | succ k ih =>
+      intro cur hle
+      by_cases hge : cur ≥ maxQuantBiasShift
+      · unfold Vane.Quant.computeBiasShiftExactAux; simp [hge]
+      · conv => lhs; unfold Vane.Quant.computeBiasShiftExactAux
+        conv => rhs; unfold Vane.Quant.computeBiasShiftExactAux
+        rw [← hBelowEq cur]
+        by_cases hAll : Vane.Quant.biasShiftAllBelow32768 s1 scalePexp cur biasWords = true
+        · simp [hge, hAll]
+        · simp only [hge, hAll, ↓reduceIte]
+          exact ih (cur + 1) (by omega)
+  have hCompEq :
+      Vane.Quant.computeBiasShiftExact s1 scalePexp biasWords =
+      Vane.Quant.computeBiasShiftExact s2 scalePexp biasWords := by
+    have hbEmpty : biasWords.isEmpty = false := by
+      cases hb : biasWords.isEmpty with
+      | false => rfl
+      | true => rw [Array.isEmpty_iff] at hb; subst hb; simp at hPos
+    have hs1Empty : s1.isEmpty = false := by
+      cases hs : s1.isEmpty with
+      | false => rfl
+      | true =>
+        rw [Array.isEmpty_iff] at hs; subst hs
+        rcases hSz1 with h1 | hE
+        · simp at h1
+        · rw [← hE] at hPos; simp at hPos
+    have hs2Empty : s2.isEmpty = false := by
+      cases hs : s2.isEmpty with
+      | false => rfl
+      | true =>
+        rw [Array.isEmpty_iff] at hs; subst hs
+        rcases hSz2 with h1 | hE
+        · simp at h1
+        · rw [← hE] at hPos; simp at hPos
+    unfold Vane.Quant.computeBiasShiftExact
+    simp only [hbEmpty, hs1Empty, hs2Empty, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+    exact hAuxEq maxQuantBiasShift 0 (by omega)
+  unfold Vane.Quant.foldQuantBiasesExact
+  simp only [hSzOk1, hSzOk2, Bool.false_eq_true, ↓reduceIte, hAllEq, hCompEq]
+  split
+  · rfl
+  · split
+    · rfl
+    · cases forcedShift? with
+      | some fs =>
+        by_cases hgt : fs > maxQuantBiasShift
+        · simp [hgt]
+        · simp only [hgt, ↓reduceIte, hOfFnEq]
+      | none =>
+        dsimp only
+        simp only [hOfFnEq]
+
+private theorem evalCoreConvQuantOutTensor_eq_evalNeConvQuantTensor
+    {kh kw pt pl : Nat} {relu : Bool} {inD outD : TensorDims}
+    {tx : Tensor UInt16 inD} {w : TensorVal CoreQuantScalar}
+    {qWeights : QuantConvWeights} {bWords? : Option (Array UInt16)}
+    (hPos : 0 < outD.c ∧ 0 < inD.c ∧ 0 < kh ∧ 0 < kw)
+    (hQW : qWeights.Valid outD.c inD.c (kh * kw))
+    (hWSh : w.shape = [outD.c, inD.c, kh, kw])
+    (hWData : ∀ (i : Fin (shapeProd w.shape)),
+      w.data i =
+        match (generalizing := false) qWeights with
+        | .pal wWidth pal codes =>
+          let code := codes.getD i.val 0
+          .deqPal wWidth code (pal.getD code.toNat 0x0000)
+        | .int wKind codes storedScales scalePexp zeroPoints? forcedBiasShift? =>
+          let stride := inD.c * kh * kw
+          let oc := if stride == 0 then 0 else i.val / stride
+          let sc := if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD oc 0x3c00
+          let zp? := zeroPoints?.map fun zps => zps.getD oc 0
+          .deqInt wKind (codes.getD i.val 0) zp? sc scalePexp forcedBiasShift?)
+    (hBiasOk : neConvQuantBiasOk qWeights outD.c bWords? = true) :
+    evalCoreConvQuantOutTensor? kh kw pt pl relu inD outD tx w bWords? =
+      evalNeConvQuantTensor inD outD kh kw pt pl qWeights bWords? relu tx := by
+  have hNW : shapeProd w.shape = outD.c * inD.c * (kh * kw) := by
+    rw [hWSh]; simp only [shapeProd, Nat.mul_one, Nat.mul_assoc]
+  have hTapsPos : 0 < kh * kw := Nat.mul_pos hPos.2.2.1 hPos.2.2.2
+  have hInnerPos : 0 < inD.c * (kh * kw) := Nat.mul_pos hPos.2.1 hTapsPos
+  have hNWPos : 0 < shapeProd w.shape := by rw [hNW]; exact Nat.mul_pos (Nat.mul_pos hPos.1 hPos.2.1) hTapsPos
+  have hIfNotTrue : ∀ {b : Bool} {α : Type} {x y : α}, b = true → (if !b then x else y) = y :=
+    fun hb => by simp [hb]
+  unfold evalCoreConvQuantOutTensor?
+  dsimp only
+  rw [hIfNotTrue (by
+    cases hb : bWords? with
+    | none => rfl
+    | some bs =>
+      rw [hb] at hBiasOk
+      unfold neConvQuantBiasOk at hBiasOk
+      simp only [Bool.and_eq_true] at hBiasOk
+      exact hBiasOk.1.2)]
+  simp only [hNWPos, ↓reduceDIte]
+  cases qWeights with
+  | pal wWidth pal codes =>
+    unfold evalNeConvQuantTensor
+    dsimp only
+    rcases hQW with ⟨hWW, hPalSz, hPalFin, hCodesSz, hCodesLt⟩
+    have h0 : w.data ⟨0, hNWPos⟩ = .deqPal wWidth (codes.getD 0 0) (pal.getD (codes.getD 0 0).toNat 0x0000) :=
+      hWData ⟨0, hNWPos⟩
+    rw [h0]
+    dsimp only
+    have hFmtV : (Vane.Quant.QuantFormat.pal wWidth).isValid = true := by
+      rcases hWW with rfl | rfl | rfl | rfl | rfl <;> rfl
+    rw [hIfNotTrue (by
+      rw [hFmtV, Bool.true_and, List.all_eq_true]
+      intro i hi
+      rw [List.mem_range] at hi
+      simp only [hi, ↓reduceDIte, hWData ⟨i, hi⟩, beq_self_eq_true, Bool.true_and]
+      have hiC : i < codes.size := by omega
+      rw [Array.all_eq_true] at hCodesLt hPalFin
+      have hLt : (codes[i]'hiC).toNat < pal.size := of_decide_eq_true (hCodesLt i hiC)
+      have hGetC : codes.getD i 0 = codes[i]'hiC := by simp [Array.getD, hiC]
+      rw [hGetC]
+      have hGetP : pal.getD (codes[i]'hiC).toNat 0x0000 = pal[(codes[i]'hiC).toNat]'hLt := by
+        simp [Array.getD, hLt]
+      rw [hGetP]
+      exact hPalFin _ hLt)]
+    simp only [Option.some.injEq]
+    funext ch r col
+    have hPix :
+        evalNeConvPixel inD.h inD.w inD.c kh kw 1 1 pt pl false
+          (fun ch y x => if hc : ch < inD.c ∧ y < inD.h ∧ x < inD.w then tx ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
+          (fun oc ci tp =>
+            if hi : (oc * inD.c + ci) * (kh * kw) + tp < shapeProd w.shape then
+              match w.data ⟨(oc * inD.c + ci) * (kh * kw) + tp, hi⟩ with | .deqPal _ _ v => v | _ => 0x0000
+            else 0x0000)
+          (fun oc => match (generalizing := false) bWords? with | none => 0x0000 | some bs => bs.getD oc 0x0000)
+          ch.val r.val col.val =
+        evalNeConvPixel inD.h inD.w inD.c kh kw 1 1 pt pl false
+          (fun ch y x => if hc : ch < inD.c ∧ y < inD.h ∧ x < inD.w then tx ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
+          (fun oc ci tp => pal.getD (codes.getD ((oc * inD.c + ci) * (kh * kw) + tp) 0).toNat 0x0000)
+          (fun oc => match (generalizing := false) bWords? with | none => 0x0000 | some bs => bs.getD oc 0x0000)
+          ch.val r.val col.val := by
+      apply evalNeConvPixel_congr
+      · rfl
+      · intro ci hci tp htp _
+        have hlt : (ch.val * inD.c + ci) * (kh * kw) + tp < shapeProd w.shape := by
+          rw [hNW]
+          have h1 : ch.val * inD.c + ci < outD.c * inD.c := by
+            have h2 : (ch.val + 1) * inD.c ≤ outD.c * inD.c := Nat.mul_le_mul_right _ ch.isLt
+            rw [Nat.add_mul, Nat.one_mul] at h2; omega
+          have h3 : (ch.val * inD.c + ci + 1) * (kh * kw) ≤ outD.c * inD.c * (kh * kw) :=
+            Nat.mul_le_mul_right _ h1
+          rw [Nat.add_mul, Nat.one_mul] at h3; omega
+        simp only [hlt, ↓reduceDIte, hWData ⟨_, hlt⟩]
+      · intro _ _; exact Iff.rfl
+      · intro _ _; exact Iff.rfl
+      · intro _ _ _ _ _ _; rfl
+    cases relu with
+    | true => simp only [↓reduceIte]; exact congrArg neRelu hPix
+    | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact hPix
+  | int wKind codes storedScales scalePexp zeroPoints? forcedBiasShift? =>
+    rcases hQW with ⟨hWK, hCodesSz, hScSz, hScFin, hPexpLe, hZpSz, hFbsLe⟩
+    have hStrideEq : inD.c * kh * kw = inD.c * (kh * kw) := Nat.mul_assoc _ _ _
+    have hStrideNe0 : (inD.c * kh * kw == 0) = false := beq_false_of_ne (by rw [hStrideEq]; omega)
+    have hDivEq : ∀ oc j, j < inD.c * (kh * kw) → (oc * (inD.c * (kh * kw)) + j) / (inD.c * kh * kw) = oc := by
+      intro oc j hj
+      rw [hStrideEq, Nat.mul_comm oc (inD.c * (kh * kw)), Nat.add_comm,
+        Nat.add_mul_div_left _ _ hInnerPos, Nat.div_eq_of_lt hj, Nat.zero_add]
+    have hBaseDiv : ∀ oc, (oc * (inD.c * (kh * kw))) / (inD.c * kh * kw) = oc := fun oc => by
+      simpa using hDivEq oc 0 hInnerPos
+    have h0 := hWData ⟨0, hNWPos⟩
+    simp only [hStrideNe0, Bool.false_eq_true, ↓reduceIte, Nat.zero_div] at h0
+    rw [h0]
+    dsimp only
+    have hHasZPEq : (Option.map (fun zps => zps.getD 0 0) zeroPoints?).isSome = zeroPoints?.isSome := by
+      cases zeroPoints? <;> rfl
+    have hScAtFin : ∀ oc < outD.c,
+        let s := if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD oc 0x3c00
+        (f16IsFinite s && s != 0 && (s &&& 0x8000) == 0) = true := by
+      intro oc hoc
+      rw [Array.all_eq_true] at hScFin
+      rcases hScSz with h1 | hEq
+      · simp only [h1, beq_self_eq_true, ↓reduceIte, Array.getD, show 0 < 1 by omega, ↓reduceDIte]
+        exact hScFin 0 (by omega)
+      · by_cases h1 : storedScales.size = 1
+        · simp only [h1, beq_self_eq_true, ↓reduceIte, Array.getD, show 0 < 1 by omega, ↓reduceDIte]
+          exact hScFin 0 (by omega)
+        · have hn1 : (storedScales.size == 1) = false := beq_false_of_ne h1
+          have hocS : oc < storedScales.size := by omega
+          simp only [hn1, Bool.false_eq_true, ↓reduceIte, Array.getD, hocS, ↓reduceDIte]
+          exact hScFin oc hocS
+    rw [hIfNotTrue (by
+      simp only [hWK, hPexpLe, decide_true, Bool.true_and, Bool.and_eq_true]
+      refine ⟨by cases forcedBiasShift? with | none => rfl | some fbs => simp [hFbsLe fbs rfl], ?_⟩
+      rw [List.all_eq_true]
+      intro oc hoc
+      rw [List.mem_range] at hoc
+      have hBaseLt : oc * (inD.c * (kh * kw)) < shapeProd w.shape := by
+        rw [hNW, Nat.mul_assoc]; exact Nat.mul_lt_mul_of_pos_right hoc hInnerPos
+      simp only [hBaseLt, ↓reduceDIte, hWData ⟨_, hBaseLt⟩, hStrideNe0, Bool.false_eq_true, ↓reduceIte, hBaseDiv]
+      have hZpSome : (Option.map (fun zps => zps.getD oc 0) zeroPoints?).isSome =
+          (Option.map (fun zps => zps.getD 0 0) zeroPoints?).isSome := by cases zeroPoints? <;> rfl
+      have hFinOc := hScAtFin oc hoc
+      dsimp only at hFinOc
+      simp only [beq_self_eq_true, hZpSome, Bool.true_and]
+      simp only [Bool.and_eq_true] at hFinOc ⊢
+      refine ⟨⟨⟨hFinOc.1.1, hFinOc.1.2⟩, hFinOc.2⟩, ?_⟩
+      rw [List.all_eq_true]
+      intro j hj
+      rw [List.mem_range] at hj
+      have hAddLt : oc * (inD.c * (kh * kw)) + j < shapeProd w.shape := by
+        rw [hNW, Nat.mul_assoc]
+        have h1 : (oc + 1) * (inD.c * (kh * kw)) ≤ outD.c * (inD.c * (kh * kw)) :=
+          Nat.mul_le_mul_right _ hoc
+        rw [Nat.add_mul, Nat.one_mul] at h1; omega
+      simp only [hAddLt, ↓reduceDIte, hWData ⟨_, hAddLt⟩, hStrideNe0, Bool.false_eq_true, ↓reduceIte,
+        hDivEq oc j hj, beq_self_eq_true, Bool.and_self])]
+    have hCodesRec :
+        (Array.ofFn (n := outD.c * inD.c * (kh * kw)) fun i =>
+          if hi : i.val < shapeProd w.shape then
+            match w.data ⟨i.val, hi⟩ with | .deqInt _ c _ _ _ _ => c | _ => 0
+          else 0) = codes := by
+      apply Array.ext
+      · simp [hCodesSz]
+      · intro i hi1 hi2
+        simp only [Array.size_ofFn] at hi1
+        have hiW : i < shapeProd w.shape := by omega
+        simp only [Array.getElem_ofFn, hiW, ↓reduceDIte, hWData ⟨i, hiW⟩, Array.getD, hi2]
+        rfl
+    have hZpRec :
+        (if (Option.map (fun zps => zps.getD 0 0) zeroPoints?).isSome = true then
+          some (Array.ofFn (n := outD.c) fun oc =>
+            let baseIdx := oc.val * (inD.c * (kh * kw))
+            if hi : baseIdx < shapeProd w.shape then
+              match w.data ⟨baseIdx, hi⟩ with | .deqInt _ _ (some z) _ _ _ => z | _ => 0
+            else 0)
+        else none) = zeroPoints? := by
+      cases hzp : zeroPoints? with
+      | none => rfl
+      | some zps =>
+        simp only [Option.map_some, Option.isSome_some, ↓reduceIte, Option.some.injEq]
+        have hZLen : zps.size = outD.c := hZpSz zps hzp
+        apply Array.ext
+        · simp [hZLen]
+        · intro oc hoc1 hoc2
+          simp only [Array.size_ofFn] at hoc1
+          have hBaseLt : oc * (inD.c * (kh * kw)) < shapeProd w.shape := by
+            rw [hNW, Nat.mul_assoc]; exact Nat.mul_lt_mul_of_pos_right hoc1 hInnerPos
+          simp only [Array.getElem_ofFn, hBaseLt, ↓reduceDIte, hWData ⟨_, hBaseLt⟩,
+            hStrideNe0, Bool.false_eq_true, ↓reduceIte, hBaseDiv, hzp, Option.map_some, Array.getD, hoc2]
+          rfl
+    let scalesRec : Array UInt16 := Array.ofFn (n := outD.c) fun oc =>
+      let baseIdx := oc.val * (inD.c * (kh * kw))
+      if hi : baseIdx < shapeProd w.shape then
+        match w.data ⟨baseIdx, hi⟩ with | .deqInt _ _ _ sc _ _ => sc | _ => 0x3c00
+      else 0x3c00
+    have hScRecEq : ∀ oc < outD.c,
+        (if scalesRec.size == 1 then scalesRec.getD 0 0x3c00 else scalesRec.getD oc 0x3c00) =
+        (if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD oc 0x3c00) := by
+      intro oc hoc
+      have hBaseLt : oc * (inD.c * (kh * kw)) < shapeProd w.shape := by
+        rw [hNW, Nat.mul_assoc]; exact Nat.mul_lt_mul_of_pos_right hoc hInnerPos
+      have hAt : scalesRec.getD oc 0x3c00 =
+          (if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD oc 0x3c00) := by
+        have hSzR : oc < scalesRec.size := by simp [scalesRec, hoc]
+        simp only [Array.getD, hSzR, ↓reduceDIte]
+        change scalesRec[oc]'hSzR = _
+        dsimp only [scalesRec]
+        simp only [Array.getElem_ofFn, hBaseLt, ↓reduceDIte, hWData ⟨_, hBaseLt⟩,
+          hStrideNe0, Bool.false_eq_true, ↓reduceIte, hBaseDiv]
+      by_cases h1 : outD.c = 1
+      · have hoc0 : oc = 0 := by omega
+        subst hoc0
+        have hSz1 : scalesRec.size = 1 := by simp [scalesRec, h1]
+        rw [hSz1]; simp only [beq_self_eq_true, ↓reduceIte]; exact hAt
+      · have hNot1 : (scalesRec.size == 1) = false := beq_false_of_ne (by simp [scalesRec, h1])
+        rw [hNot1]; simp only [Bool.false_eq_true, ↓reduceIte]; exact hAt
+    have hEqInt : ∀ (c1 : Array UInt8) (s1 : Array UInt16) (z1 : Option (Array UInt8)),
+        c1 = codes → z1 = zeroPoints? → s1.size = outD.c →
+        (∀ oc < outD.c,
+          (if s1.size == 1 then s1.getD 0 0x3c00 else s1.getD oc 0x3c00) =
+          (if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD oc 0x3c00)) →
+        evalNeConvQuantTensor inD outD kh kw pt pl (.int wKind c1 s1 scalePexp z1 forcedBiasShift?) bWords? relu tx =
+        evalNeConvQuantTensor inD outD kh kw pt pl (.int wKind codes storedScales scalePexp zeroPoints? forcedBiasShift?) bWords? relu tx := by
+      intro c1 s1 z1 hc1 hz1 hs1Sz hs1Eq
+      subst hc1 hz1
+      unfold evalNeConvQuantTensor
+      dsimp only
+      cases hbi : bWords? with
+      | none =>
+        simp only [Option.some.injEq]
+        funext ch r col
+        apply evalNeConvQuantIntPixel_congr
+        · intro hc; cases hc
+        · exact hs1Eq ch.val ch.isLt
+        · intro _ _ _ _; exact Iff.rfl
+        · intro _ _ _ _ _ _ _ _; rfl
+      | some bWords =>
+        have hbLen : bWords.size = outD.c := by
+          rw [hbi] at hBiasOk; unfold neConvQuantBiasOk at hBiasOk
+          simp only [Bool.and_eq_true, beq_iff_eq] at hBiasOk; exact hBiasOk.1.1
+        have hFoldEq := foldQuantBiasesExact_of_scales_eq (s1 := s1) (s2 := storedScales)
+          (biasWords := bWords) (scalePexp := scalePexp) (forcedShift? := forcedBiasShift?)
+          (by omega) (Or.inr (by omega))
+          (by rcases hScSz with h1 | hE; exact Or.inl h1; exact Or.inr (by omega))
+          (fun i hi => hs1Eq i (by omega))
+        dsimp only
+        rw [hFoldEq]
+        cases Vane.Quant.foldQuantBiasesExact storedScales scalePexp bWords forcedBiasShift? with
+        | error _ => rfl
+        | ok bf =>
+          rcases bf with ⟨bShift, folded⟩
+          simp only [Option.some.injEq]
+          funext ch r col
+          apply evalNeConvQuantIntPixel_congr
+          · intro _; rfl
+          · exact hs1Eq ch.val ch.isLt
+          · intro _ _ _ _; exact Iff.rfl
+          · intro _ _ _ _ _ _ _ _; rfl
+    exact hEqInt _ _ _ hCodesRec hZpRec (by simp) hScRecEq
+
+private theorem coreAliasEnvValid_of_agree {sEnv : CoreShapeEnv} {aEnv : CoreAliasEnv}
+    {cEnv1 cEnv2 : Env UInt16}
+    (hVal : CoreAliasEnvValid sEnv aEnv cEnv1)
+    (hPres : ∀ v lsh d, lookupLogicalShape sEnv v = some (lsh, d) → cEnv2 v = cEnv1 v) :
+    CoreAliasEnvValid sEnv aEnv cEnv2 :=
+  ⟨hVal.1, fun v lsh d hlu => by
+    obtain ⟨rLog, hrLu, hrFn⟩ := hVal.2 v lsh d hlu
+    exact ⟨rLog, hrLu, fun t hsh ht => by
+      rw [hPres v lsh d hlu] at ht
+      obtain ⟨rt, hrtSh, hrtEnv, hPix⟩ := hrFn t hsh ht
+      exact ⟨rt, hrtSh, by rw [hPres _ rLog d hrLu]; exact hrtEnv, hPix⟩⟩⟩
+
+private theorem extractQuantConvWeights?_valid {q : Vane.Quant.QuantWeightSpec}
+    {cout cin taps : Nat} {qw : QuantConvWeights}
+    (h : extractQuantConvWeights? q cout cin taps = some qw) :
+    qw.Valid cout cin taps := by
+  unfold extractQuantConvWeights? at h
+  split at h
+  · cases h
+  · rename_i hV
+    simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at hV
+    have hFmtV : q.format.isValid = true := hV.1
+    have hSz : q.codes.size = cout * cin * taps :=
+      Classical.byContradiction fun hne => hV.2 (bne_iff_ne.mpr hne)
+    split at h
+    · rename_i hPal
+      dsimp only at h
+      split at h
+      · rename_i hCond
+        simp only [Option.some.injEq] at h; subst h
+        simp only [Bool.and_eq_true, beq_iff_eq] at hCond
+        rcases hCond with ⟨⟨⟨⟨_, _⟩, hPalSz⟩, hPalFin⟩, hCodesLt⟩
+        have hWW : q.format.wWidth = 1 ∨ q.format.wWidth = 2 ∨ q.format.wWidth = 4 ∨
+            q.format.wWidth = 6 ∨ q.format.wWidth = 8 := by
+          cases hf : q.format with
+          | int8 | uint8 | int4 | uint4 => simp [hf, Vane.Quant.QuantFormat.isPalette] at hPal
+          | pal b =>
+            simp only [hf, Vane.Quant.QuantFormat.isValid, Bool.or_eq_true, beq_iff_eq] at hFmtV
+            simp only [Vane.Quant.QuantFormat.wWidth]
+            rcases hFmtV with (((h1 | h2) | h4) | h6) | h8
+            · exact Or.inl h1
+            · exact Or.inr (Or.inl h2)
+            · exact Or.inr (Or.inr (Or.inl h4))
+            · exact Or.inr (Or.inr (Or.inr (Or.inl h6)))
+            · exact Or.inr (Or.inr (Or.inr (Or.inr h8)))
+        refine ⟨hWW, hPalSz, hPalFin, ?_, ?_⟩
+        · exact hSz
+        · rw [Array.all_eq_true] at hCodesLt ⊢
+          intro i hi; rw [hPalSz]; exact hCodesLt i hi
+      · cases h
+    · split at h
+      · rename_i hInt
+        split at h
+        · rename_i hCond
+          simp only [Option.some.injEq] at h; subst h
+          unfold quantIntValidCond at hCond
+          simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
+          rcases hCond with ⟨⟨⟨⟨⟨⟨_, hPexp⟩, hScSz⟩, hScFin⟩, hFbs⟩, hZp⟩, _⟩
+          have hWK : isIntegerWeightKind q.format.wKind = true := by
+            cases hf : q.format with
+            | int8 | uint8 | int4 | uint4 => rfl
+            | pal _ => simp [hf, Vane.Quant.QuantFormat.isInteger] at hInt
+          have hNormSz : (match q.format with
+              | .int4 | .uint4 => q.codes.data.map (· &&& 0x0f)
+              | _ => q.codes.data).size = cout * cin * taps := by
+            have hD : q.codes.data.size = cout * cin * taps := hSz
+            cases q.format <;> simp only [Array.size_map] <;> exact hD
+          refine ⟨hWK, hNormSz, hScSz, hScFin, hPexp, ?_, ?_⟩
+          · intro zps hz; rw [hz] at hZp; simp only [Bool.and_eq_true, beq_iff_eq] at hZp; exact hZp.1
+          · intro fbs hf; rw [hf] at hFbs; exact of_decide_eq_true hFbs
+        · cases h
+      · cases h
+
+private theorem extractCoreDagNode_quant_step
+    {allowLogical : Bool}
+    {synthBase nextSynthId nextSynthId' : ValueId}
+    {sEnv sEnv' : CoreShapeEnv} {constEnv constEnv' : CoreConstEnv}
+    {aEnv aEnv' : CoreAliasEnv} {mat mat' : CoreMatState}
+    {nd : IRNode CoreOp} {cNodes1 : List DagAneNode}
+    {qEnv qEnv' : Env CoreQuantScalar} {cEnvExt : Env UInt16}
+    (hBaseLe : synthBase ≤ nextSynthId)
+    (hNdLt : maxGraphNodeValueId nd < synthBase)
+    (hShapeLt : ∀ p ∈ sEnv, p.1 < synthBase)
+    (hall : ∀ p ∈ sEnv, 0 < p.2.2.c ∧ 0 < p.2.2.h ∧ 0 < p.2.2.w)
+    (htyped : CoreEnvTyped sEnv (unliftFp16Env qEnv))
+    (hctyped : CoreConstEnvTyped constEnv (unliftFp16Env qEnv))
+    (hqtyped : CoreQuantEnvTyped mat.qEnv qEnv)
+    (hAliasValid : CoreAliasEnvValid sEnv aEnv (unliftFp16Env qEnv))
+    (hMatValid : CoreMatStateValid synthBase nextSynthId sEnv constEnv cEnvExt mat)
+    (hExtAgree : ∀ v < synthBase, cEnvExt v = unliftFp16Env qEnv v)
+    (hext : extractCoreDagNode allowLogical sEnv constEnv aEnv mat nextSynthId nd =
+      some (cNodes1, sEnv', constEnv', aEnv', mat', nextSynthId'))
+    (hev : evalNode coreFp16QuantSem qEnv nd = some qEnv') :
+    ∃ cEnvExt' : Env UInt16,
+      nextSynthId ≤ nextSynthId' ∧
+      (∀ p ∈ sEnv', p.1 < synthBase) ∧
+      (∀ p ∈ sEnv', 0 < p.2.2.c ∧ 0 < p.2.2.h ∧ 0 < p.2.2.w) ∧
+      CoreEnvTyped sEnv' (unliftFp16Env qEnv') ∧
+      CoreConstEnvTyped constEnv' (unliftFp16Env qEnv') ∧
+      CoreQuantEnvTyped mat'.qEnv qEnv' ∧
+      CoreAliasEnvValid sEnv' aEnv' (unliftFp16Env qEnv') ∧
+      CoreMatStateValid synthBase nextSynthId' sEnv' constEnv' cEnvExt' mat' ∧
+      (∀ v < synthBase, cEnvExt' v = unliftFp16Env qEnv' v) ∧
+      (∀ v logSh d, lookupLogicalShape sEnv v = some (logSh, d) → unliftFp16Env qEnv' v = unliftFp16Env qEnv v) ∧
+      (∀ v, synthBase ≤ v → v < nextSynthId → cEnvExt' v = cEnvExt v) ∧
+      (∀ v logSh d, lookupLogicalShape sEnv v = some (logSh, d) → lookupLogicalShape sEnv' v = some (logSh, d)) ∧
+      (∀ cn ∈ cNodes1,
+        CoreNodeSatisfied cEnvExt' cn ∧
+        cn.outId < nextSynthId' ∧
+        (cn.outId < synthBase → (lookupLogicalShape sEnv' cn.outId).isSome = true) ∧
+        (∀ v ∈ cn.inIds, v < nextSynthId' ∧ (v < synthBase → (lookupLogicalShape sEnv' v).isSome = true))) := by
+  have hOutSingle : ∃ outId outTy, nd.outputs.toList = [(outId, outTy)] ∧
+      lookupLogicalShape sEnv outId = none ∧
+      lookupCoreConst constEnv outId = none ∧
+      lookupCoreQuant mat.qEnv outId = none ∧
+      outId < synthBase := by
+    have hE := hext
+    unfold extractCoreDagNode at hE
+    cases hOut : nd.outputs.toList with
+    | nil => simp [hOut] at hE
+    | cons o0 orest =>
+      cases orest with
+      | cons _ _ => simp [hOut] at hE
+      | nil =>
+        rcases o0 with ⟨outId, outTy⟩
+        simp only [hOut] at hE
+        by_cases hf : ((lookupLogicalShape sEnv outId).isSome || (lookupCoreConst constEnv outId).isSome ||
+            (lookupCoreQuant mat.qEnv outId).isSome) = true
+        · rw [ite_eq_left_of_eq_true (h := eq_true hf)] at hE; cases hE
+        · simp only [Bool.or_eq_true, not_or] at hf
+          refine ⟨outId, outTy, rfl, ?_, ?_, ?_,
+            Nat.lt_of_le_of_lt (maxGraphNodeValueId_ge_out (by rw [hOut]; exact List.mem_cons_self ..)) hNdLt⟩
+          · cases hl : lookupLogicalShape sEnv outId with | none => rfl | some _ => simp [hl] at hf
+          · cases hl : lookupCoreConst constEnv outId with | none => rfl | some _ => simp [hl] at hf
+          · cases hl : lookupCoreQuant mat.qEnv outId with | none => rfl | some _ => simp [hl] at hf
+  rcases hOutSingle with ⟨outId, outTy, hOutList, hfreshS, hfreshC, hfreshQ, hOutLt⟩
+  by_cases hQConst : ∃ q, nd.op = .const (.quant q)
+  · rcases hQConst with ⟨q, hOp⟩
+    unfold extractCoreDagNode at hext
+    simp only [hOutList, hfreshS, hfreshC, hfreshQ, Option.isSome_none, Bool.or_self,
+      Bool.false_eq_true, ↓reduceIte, hOp] at hext
+    split at hext
+    · cases hext
+    · rename_i hCond
+      simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at hCond
+      rcases hCond with ⟨⟨hInEmpty, hPosDims⟩, hDtNotNe⟩
+      have hInNil : nd.inputs.toList = [] := by
+        cases hl : nd.inputs.toList with
+        | nil => rfl
+        | cons a t =>
+          have : nd.inputs.size = (a :: t).length := by rw [← Array.length_toList, hl]
+          have hsz0 : nd.inputs.size = 0 := by simpa [Array.isEmpty] using hInEmpty
+          simp [hsz0] at this
+      cases hSh : outTy.shape.toList with
+      | nil => simp [hSh] at hext
+      | cons cout r1 =>
+        cases r1 with
+        | nil => simp [hSh] at hext
+        | cons cin r2 =>
+          cases r2 with
+          | nil => simp [hSh] at hext
+          | cons kh r3 =>
+            cases r3 with
+            | nil => simp [hSh] at hext
+            | cons kw r4 =>
+              cases r4 with
+              | cons _ _ => simp [hSh] at hext
+              | nil =>
+                simp only [hSh] at hext
+                cases hQW : extractQuantConvWeights? q cout cin (kh * kw) with
+                | none => simp [hQW] at hext
+                | some qWeights =>
+                  simp only [hQW, Option.some.injEq, Prod.mk.injEq] at hext
+                  rcases hext with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+                  unfold evalNode at hev
+                  simp only [hInNil, lookupAll, hOutList, List.map_cons, List.map_nil, hOp] at hev
+                  unfold coreFp16QuantSem mkCoreSemantics at hev
+                  dsimp only at hev
+                  have hDtF : (outTy.dtype != DType.ofQuantFormat q.format) = false := by
+                    cases hb : (outTy.dtype != DType.ofQuantFormat q.format) with | false => rfl | true => exact absurd hb hDtNotNe
+                  let qVal := quantWeightsToTensorVal cout cin kh kw qWeights
+                  have hQValSh : (quantWeightsToTensorVal cout cin kh kw qWeights).shape = [cout, cin, kh, kw] := rfl
+                  simp only [coreFp16QuantEvalCompute, hPosDims, Bool.not_true, hDtF, Bool.or_self,
+                    Bool.false_eq_true, ↓reduceIte, hSh, hQW, shapesMatch, hQValSh,
+                    beq_self_eq_true, Bool.and_self, bindOutputs, Option.some.injEq] at hev
+                  have hQEnv'Eq : qEnv' = Env.set qEnv outId qVal := hev.symm
+                  rw [hQEnv'Eq]
+                  have hPos4 : 0 < cout ∧ 0 < cin ∧ 0 < kh ∧ 0 < kw := by
+                    unfold TensorType.hasPositiveDims at hPosDims
+                    rw [Array.all_eq_true] at hPosDims
+                    have hLen4 : outTy.shape.size = 4 := by rw [← Array.length_toList, hSh]; rfl
+                    have hGet : ∀ i (hi : i < 4), outTy.shape[i]'(by omega) = [cout, cin, kh, kw][i] := fun i hi => by
+                      rw [← Array.getElem_toList]; simp [hSh]
+                    refine ⟨?_, ?_, ?_, ?_⟩
+                    · have := of_decide_eq_true (hPosDims 0 (by omega)); rw [hGet 0 (by omega)] at this; exact this
+                    · have := of_decide_eq_true (hPosDims 1 (by omega)); rw [hGet 1 (by omega)] at this; exact this
+                    · have := of_decide_eq_true (hPosDims 2 (by omega)); rw [hGet 2 (by omega)] at this; exact this
+                    · have := of_decide_eq_true (hPosDims 3 (by omega)); rw [hGet 3 (by omega)] at this; exact this
+                  have hQEnvEq : ∀ v, v ≠ outId → Env.set qEnv outId qVal v = qEnv v := fun v hne => by
+                    unfold Env.set; simp [beq_false_of_ne hne]
+                  have hUnlEq : ∀ v, v ≠ outId → unliftFp16Env (Env.set qEnv outId qVal) v = unliftFp16Env qEnv v :=
+                    fun v hne => by unfold unliftFp16Env; rw [hQEnvEq v hne]
+                  have hPresS : ∀ v lsh d, lookupLogicalShape sEnv v = some (lsh, d) →
+                      unliftFp16Env (Env.set qEnv outId qVal) v = unliftFp16Env qEnv v := fun v lsh d hlv =>
+                    hUnlEq v (fun hEq => by subst hEq; rw [hfreshS] at hlv; cases hlv)
+                  have hPresC : ∀ v sh ws, lookupCoreConst constEnv v = some (sh, ws) →
+                      unliftFp16Env (Env.set qEnv outId qVal) v = unliftFp16Env qEnv v := fun v sh ws hlv =>
+                    hUnlEq v (fun hEq => by subst hEq; rw [hfreshC] at hlv; cases hlv)
+                  let cEnvExt' : Env UInt16 := fun v =>
+                    if v == outId then unliftFp16Env (Env.set qEnv outId qVal) outId
+                    else cEnvExt v
+                  have hAgree' : ∀ v < synthBase, cEnvExt' v = unliftFp16Env (Env.set qEnv outId qVal) v := by
+                    intro v hv; dsimp only [cEnvExt']
+                    by_cases hveq : v = outId
+                    · subst hveq; simp
+                    · simp only [beq_false_of_ne hveq, Bool.false_eq_true, ↓reduceIte]
+                      rw [hExtAgree v hv, hUnlEq v hveq]
+                  have hPresSynth : ∀ v, synthBase ≤ v → v < nextSynthId → cEnvExt' v = cEnvExt v := by
+                    intro v hlo _; dsimp only [cEnvExt']
+                    simp [beq_false_of_ne (Nat.ne_of_gt (Nat.lt_of_lt_of_le hOutLt hlo))]
+                  have hQTyped' : CoreQuantEnvTyped ((outId, false, [cout, cin, kh, kw], qWeights) :: mat.qEnv)
+                      (Env.set qEnv outId qVal) := by
+                    intro v isDeq qSh qW' hlu
+                    unfold lookupCoreQuant at hlu
+                    by_cases heq : outId == v
+                    · simp only [heq, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hlu
+                      rcases hlu with ⟨rfl, rfl, rfl⟩
+                      have hvEq : v = outId := (beq_iff_eq.mp heq).symm; subst hvEq
+                      refine ⟨cout, cin, kh, kw, rfl, hPos4.1, hPos4.2.1, hPos4.2.2.1, hPos4.2.2.2,
+                        extractQuantConvWeights?_valid hQW, ?_⟩
+                      simp [Env.set, qVal]
+                    · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlu
+                      have hne : v ≠ outId := fun hEq => by subst hEq; simp at heq
+                      obtain ⟨co, ci, kh', kw', h1, h2, h3, h4, h5, h6, h7⟩ := hqtyped v isDeq qSh qW' hlu
+                      refine ⟨co, ci, kh', kw', h1, h2, h3, h4, h5, h6, ?_⟩
+                      cases isDeq with
+                      | false => dsimp only at h7 ⊢; rw [hQEnvEq v hne]; exact h7
+                      | true =>
+                        rcases h7 with ⟨t, ht, hShT, hDataT⟩
+                        exact ⟨t, by rw [hQEnvEq v hne]; exact ht, hShT, hDataT⟩
+                  refine ⟨cEnvExt', Nat.le_refl _, hShapeLt, hall,
+                    (fun v lsh d hlv => by rw [hPresS v lsh d hlv]; exact htyped v lsh d hlv),
+                    (fun v sh ws hlv => by rw [hPresC v sh ws hlv]; exact hctyped v sh ws hlv),
+                    hQTyped', coreAliasEnvValid_of_agree hAliasValid hPresS,
+                    coreMatStateValid_mono (Nat.le_refl _) (fun _ _ _ h => h) (fun _ _ _ h => h) hPresSynth hMatValid,
+                    hAgree', hPresS, hPresSynth, fun _ _ _ h => h, fun _ hm => by cases hm⟩
+  by_cases hDeq : ∃ fmt, nd.op = .dequantize fmt
+  · rcases hDeq with ⟨fmt, hOp⟩
+    unfold extractCoreDagNode at hext
+    simp only [hOutList, hfreshS, hfreshC, hfreshQ, Option.isSome_none, Bool.or_self,
+      Bool.false_eq_true, ↓reduceIte, hOp] at hext
+    split at hext
+    · cases hext
+    · rename_i hDtNotNe
+      cases hIn : nd.inputs.toList with
+      | nil => simp [hIn] at hext
+      | cons qId rIn =>
+        cases rIn with
+        | cons _ _ => simp [hIn] at hext
+        | nil =>
+          simp only [hIn] at hext
+          cases hQLu : lookupCoreQuant mat.qEnv qId with
+          | none => simp [hQLu] at hext
+          | some qEntry =>
+            rcases qEntry with ⟨isDeqQ, qShape, qWeights⟩
+            cases isDeqQ with
+            | true => simp [hQLu] at hext
+            | false =>
+              simp only [hQLu] at hext
+              split at hext
+              · rename_i hCond
+                simp only [Option.some.injEq, Prod.mk.injEq] at hext
+                rcases hext with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+                simp only [Bool.and_eq_true, beq_iff_eq] at hCond
+                rcases hCond with ⟨⟨hShEq, hFmtV⟩, hMatchFmt⟩
+                obtain ⟨cout, cin, kh, kw, hQSh, hco, hci, hkh, hkw, hQWV, hQInEnv⟩ :=
+                  hqtyped qId false qShape qWeights hQLu
+                dsimp only at hQInEnv
+                unfold evalNode at hev
+                simp only [hIn, lookupAll, hOutList, List.map_cons, List.map_nil, hOp] at hev
+                rw [hQInEnv] at hev
+                unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hev
+                dsimp only at hev
+                have hDtF : (outTy.dtype != .fp16) = false := by
+                  cases hb : (outTy.dtype != .fp16) with | false => rfl | true => exact absurd hb hDtNotNe
+                have hShBneF : (outTy.shape.toList != [cout, cin, kh, kw]) = false := by
+                  simp [bne, ← hShEq, hQSh]
+                have hIsQ : isQuantTensorOfFormat fmt (quantWeightsToTensorVal cout cin kh kw qWeights) = true := by
+                  unfold isQuantTensorOfFormat
+                  rw [hFmtV, Bool.true_and, List.all_eq_true]
+                  intro i hi; rw [List.mem_range] at hi
+                  simp only [hi, ↓reduceDIte]
+                  dsimp only [quantWeightsToTensorVal]
+                  cases qWeights with
+                  | pal wWidth pal codes =>
+                    dsimp only [QuantConvWeights.matchesFormat] at hMatchFmt
+                    have hFmtEq : fmt = .pal wWidth := by
+                      cases fmt with
+                      | int8 | uint8 | int4 | uint4 => cases hMatchFmt
+                      | pal b =>
+                        have hB : b = wWidth := beq_iff_eq.mp (by simpa [BEq.beq, Vane.Quant.instBEqQuantFormat.beq] using hMatchFmt)
+                        subst hB; rfl
+                    simp [hFmtEq, BEq.beq, Vane.Quant.instBEqQuantFormat.beq]
+                  | int wKind codes storedScales scalePexp zeroPoints? forcedBiasShift? =>
+                    unfold QuantConvWeights.matchesFormat at hMatchFmt
+                    simp only [Bool.and_eq_true, beq_iff_eq] at hMatchFmt
+                    simp [hMatchFmt.1, hMatchFmt.2]
+                let deqVal : TensorVal CoreQuantScalar := {
+                  shape := [cout, cin, kh, kw]
+                  data := fun idx =>
+                    match (quantWeightsToTensorVal cout cin kh kw qWeights).data idx with
+                    | .quantPal wWidth c v => .deqPal wWidth c v
+                    | .quantInt wKind c zp? sc pexp fbs? => .deqInt wKind c zp? sc pexp fbs?
+                    | other => other
+                }
+                unfold evalCoreDeqVal at hev
+                rw [hIsQ] at hev
+                have hQShEq : (quantWeightsToTensorVal cout cin kh kw qWeights).shape = [cout, cin, kh, kw] := rfl
+                simp only [hDtF, hQShEq, bne_self_eq_false, Bool.not_true, Bool.or_self,
+                  Bool.false_eq_true, ↓reduceIte, shapesMatch, ← hShEq, hQSh, beq_self_eq_true,
+                  Bool.and_self, bindOutputs, Option.some.injEq] at hev
+                have hQEnv'Eq : qEnv' = Env.set qEnv outId deqVal := hev.symm
+                rw [hQEnv'Eq]
+                have hQEnvEq : ∀ v, v ≠ outId → Env.set qEnv outId deqVal v = qEnv v := fun v hne => by
+                  unfold Env.set; simp [beq_false_of_ne hne]
+                have hUnlEq : ∀ v, v ≠ outId → unliftFp16Env (Env.set qEnv outId deqVal) v = unliftFp16Env qEnv v :=
+                  fun v hne => by unfold unliftFp16Env; rw [hQEnvEq v hne]
+                have hPresS : ∀ v lsh d, lookupLogicalShape sEnv v = some (lsh, d) →
+                    unliftFp16Env (Env.set qEnv outId deqVal) v = unliftFp16Env qEnv v := fun v lsh d hlv =>
+                  hUnlEq v (fun hEq => by subst hEq; rw [hfreshS] at hlv; cases hlv)
+                have hPresC : ∀ v sh ws, lookupCoreConst constEnv v = some (sh, ws) →
+                    unliftFp16Env (Env.set qEnv outId deqVal) v = unliftFp16Env qEnv v := fun v sh ws hlv =>
+                  hUnlEq v (fun hEq => by subst hEq; rw [hfreshC] at hlv; cases hlv)
+                let cEnvExt' : Env UInt16 := fun v =>
+                  if v == outId then unliftFp16Env (Env.set qEnv outId deqVal) outId else cEnvExt v
+                have hAgree' : ∀ v < synthBase, cEnvExt' v = unliftFp16Env (Env.set qEnv outId deqVal) v := by
+                  intro v hv; dsimp only [cEnvExt']
+                  by_cases hveq : v = outId
+                  · subst hveq; simp
+                  · simp only [beq_false_of_ne hveq, Bool.false_eq_true, ↓reduceIte]
+                    rw [hExtAgree v hv, hUnlEq v hveq]
+                have hPresSynth : ∀ v, synthBase ≤ v → v < nextSynthId → cEnvExt' v = cEnvExt v := by
+                  intro v hlo _; dsimp only [cEnvExt']
+                  simp [beq_false_of_ne (Nat.ne_of_gt (Nat.lt_of_lt_of_le hOutLt hlo))]
+                have hQTyped' : CoreQuantEnvTyped ((outId, true, qShape, qWeights) :: mat.qEnv)
+                    (Env.set qEnv outId deqVal) := by
+                  intro v isDeq qSh qW' hlu
+                  unfold lookupCoreQuant at hlu
+                  by_cases heq : outId == v
+                  · simp only [heq, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hlu
+                    rcases hlu with ⟨rfl, rfl, rfl⟩
+                    have hvEq : v = outId := (beq_iff_eq.mp heq).symm; subst hvEq
+                    refine ⟨cout, cin, kh, kw, hQSh, hco, hci, hkh, hkw, hQWV, deqVal, by simp [Env.set], rfl, fun i => ?_⟩
+                    dsimp only [deqVal, quantWeightsToTensorVal]
+                    cases qWeights with
+                    | pal _ _ _ => rfl
+                    | int _ _ _ _ _ _ =>
+                      have hStr : cin * (kh * kw) = cin * kh * kw := (Nat.mul_assoc _ _ _).symm
+                      simp only [hStr]
+                  · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlu
+                    have hne : v ≠ outId := fun hEq => by subst hEq; simp at heq
+                    obtain ⟨co, ci, kh', kw', h1, h2, h3, h4, h5, h6, h7⟩ := hqtyped v isDeq qSh qW' hlu
+                    refine ⟨co, ci, kh', kw', h1, h2, h3, h4, h5, h6, ?_⟩
+                    cases isDeq with
+                    | false => dsimp only at h7 ⊢; rw [hQEnvEq v hne]; exact h7
+                    | true =>
+                      rcases h7 with ⟨t, ht, hShT, hDataT⟩
+                      exact ⟨t, by rw [hQEnvEq v hne]; exact ht, hShT, hDataT⟩
+                refine ⟨cEnvExt', Nat.le_refl _, hShapeLt, hall,
+                  (fun v lsh d hlv => by rw [hPresS v lsh d hlv]; exact htyped v lsh d hlv),
+                  (fun v sh ws hlv => by rw [hPresC v sh ws hlv]; exact hctyped v sh ws hlv),
+                  hQTyped', coreAliasEnvValid_of_agree hAliasValid hPresS,
+                  coreMatStateValid_mono (Nat.le_refl _) (fun _ _ _ h => h) (fun _ _ _ h => h) hPresSynth hMatValid,
+                  hAgree', hPresS, hPresSynth, fun _ _ _ h => h, fun _ hm => by cases hm⟩
+              · cases hext
+  by_cases hQConv : ∃ kh kw sh sw pads groups hasBias act xId wId r,
+      nd.op = .conv kh kw sh sw pads groups hasBias act ∧
+      nd.inputs.toList = xId :: wId :: r ∧
+      lookupCoreConst constEnv wId = none
+  · rcases hQConv with ⟨kh, kw, sh, sw, pads, groups, hasBias, act, xId, wId, rIn, hOp, hInList, hwConstNone⟩
+    unfold extractCoreDagNode at hext
+    simp only [hOutList, hfreshS, hfreshC, hfreshQ, Option.isSome_none, Bool.or_self,
+      Bool.false_eq_true, ↓reduceIte, hOp] at hext
+    split at hext
+    · cases hext
+    · rename_i hDtNotNe
+      have hDtF : (outTy.dtype != .fp16) = false := by
+        cases hb : (outTy.dtype != .fp16) with | false => rfl | true => exact absurd hb hDtNotNe
+      cases hdims : (if allowLogical then logicalToDims? outTy.shape.toList else parseDims4D? outTy.shape) with
+      | none => simp [hdims] at hext
+      | some outDims =>
+        simp only [hdims] at hext
+        have hOutLog : logicalToDims? outTy.shape.toList = some outDims := outDims?_to_logicalToDims hdims
+        have houtPos := logicalToDims_pos hOutLog
+        rw [hInList] at hext
+        have hParseRes : ∃ bId? : Option ValueId,
+            (match bId? with
+             | none => rIn = [] ∧ hasBias = false
+             | some bId => rIn = [bId] ∧ hasBias = true) ∧
+            (match lookupLogicalShape sEnv xId with
+             | none => none
+             | some (inLog, inDims) =>
+               match lookupCoreConst constEnv wId with
+               | some _ => none
+               | none =>
+                 match lookupCoreQuant mat.qEnv wId with
+                 | some (true, wShape, qWeights) =>
+                   if groups != 1 || sh != 1 || sw != 1 ||
+                      !((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) ||
+                      !(act == .none || act == .relu) ||
+                      !convShapePairOk inLog outTy.shape.toList kh kw 1 1 pads 1 ||
+                      wShape != [outDims.c, inDims.c, kh, kw] then none
+                   else match checkCoreConvGeom? inDims outDims kh kw 1 1 pads 1 with
+                     | some (pt, pl, false) =>
+                       let rX := resolveAlias aEnv xId
+                       match bId? with
+                       | none =>
+                         some ([.neConvQuant rX outId inDims outDims kh kw pt pl qWeights none (act == .relu)],
+                           (outId, outTy.shape.toList, outDims) :: sEnv, constEnv, aEnv, mat, nextSynthId)
+                       | some bId =>
+                         match lookupCoreConst constEnv bId with
+                         | some (bShape, bWords) =>
+                           if bShape == [outDims.c] && neConvQuantBiasOk qWeights outDims.c (some bWords) then
+                             some ([.neConvQuant rX outId inDims outDims kh kw pt pl qWeights (some bWords) (act == .relu)],
+                               (outId, outTy.shape.toList, outDims) :: sEnv, constEnv, aEnv, mat, nextSynthId)
+                           else none
+                         | none => none
+                     | _ => none
+                 | _ => none) =
+              some (cNodes1, sEnv', constEnv', aEnv', mat', nextSynthId') := by
+          cases rIn with
+          | nil =>
+            cases hasBias with
+            | true => simp at hext
+            | false =>
+              simp only [Bool.not_false, ↓reduceIte] at hext
+              exact ⟨none, ⟨rfl, rfl⟩, by rw [hwConstNone] at hext ⊢; exact hext⟩
+          | cons bId rr =>
+            cases rr with
+            | cons _ _ => simp at hext
+            | nil =>
+              cases hasBias with
+              | false => simp at hext
+              | true =>
+                simp only [↓reduceIte] at hext
+                exact ⟨some bId, ⟨rfl, rfl⟩, by rw [hwConstNone] at hext ⊢; exact hext⟩
+        rcases hParseRes with ⟨bId?, hInSplit, hextQ⟩
+        cases hxSh : lookupLogicalShape sEnv xId with
+        | none => simp [hxSh] at hextQ
+        | some inEntry =>
+          rcases inEntry with ⟨inLog, inDims⟩
+          simp only [hxSh, hwConstNone] at hextQ
+          cases hQLu : lookupCoreQuant mat.qEnv wId with
+          | none => simp [hQLu] at hextQ
+          | some qEntry =>
+            rcases qEntry with ⟨isDeqW, wShape, qWeights⟩
+            cases isDeqW with
+            | false => simp [hQLu] at hextQ
+            | true =>
+              simp only [hQLu] at hextQ
+              split at hextQ
+              · cases hextQ
+              · rename_i hCond
+                simp only [Bool.or_eq_true, not_or, Bool.not_eq_true] at hCond
+                rcases hCond with ⟨⟨⟨⟨⟨⟨hGrp, hSh1⟩, hSw1⟩, hKwKh⟩, hActOk⟩, hPairOk⟩, hWShOk⟩
+                have hGrp1 : groups = 1 := Classical.byContradiction fun hne => by rw [bne_iff_ne.mpr hne] at hGrp; cases hGrp
+                have hShEq1 : sh = 1 := Classical.byContradiction fun hne => by rw [bne_iff_ne.mpr hne] at hSh1; cases hSh1
+                have hSwEq1 : sw = 1 := Classical.byContradiction fun hne => by rw [bne_iff_ne.mpr hne] at hSw1; cases hSw1
+                have hWShEq : wShape = [outDims.c, inDims.c, kh, kw] :=
+                  Classical.byContradiction fun hne => by rw [bne_iff_ne.mpr hne] at hWShOk; cases hWShOk
+                cases hGeom : checkCoreConvGeom? inDims outDims kh kw 1 1 pads 1 with
+                | none => simp [hGeom] at hextQ
+                | some geom =>
+                  rcases geom with ⟨pt, pl, isDw⟩
+                  cases isDw with
+                  | true => simp [hGeom] at hextQ
+                  | false =>
+                    simp only [hGeom] at hextQ
+                    obtain ⟨coutW, cinW, khW, kwW, hQShW, hcoW, hciW, hkhW, hkwW, hQWV, twVal, htwEnv, htwSh, htwData⟩ :=
+                      hqtyped wId true wShape qWeights hQLu
+                    have hDimEq4 : [coutW, cinW, khW, kwW] = [outDims.c, inDims.c, kh, kw] := hQShW.symm.trans hWShEq
+                    injection hDimEq4 with hCeq hTail1
+                    injection hTail1 with hCieq hTail2
+                    injection hTail2 with hKheq hTail3
+                    injection hTail3 with hKweq _
+                    subst coutW cinW khW kwW
+                    obtain ⟨txVal, htxEnv, htxSh, htxLog⟩ := htyped xId inLog inDims hxSh
+                    obtain ⟨rxLog, hRXSh, hRXFn⟩ := hAliasValid.2 xId inLog inDims hxSh
+                    obtain ⟨rxVal, hrxLog, hrxEnv, hRXPix⟩ := hRXFn txVal htxLog htxEnv
+                    have htxQ : qEnv xId = some (liftFp16Tensor txVal) := by
+                      unfold unliftFp16Env at htxEnv
+                      cases hqx : qEnv xId with
+                      | none => simp [hqx] at htxEnv
+                      | some qx =>
+                        simp only [hqx, Option.bind_some] at htxEnv
+                        exact congrArg some (liftFp16Tensor_of_unlift htxEnv)
+                    have htwUnlNone : unliftFp16Tensor? twVal = none := by
+                      have hNWPos : 0 < shapeProd twVal.shape := by
+                        rw [htwSh]; simp only [shapeProd, Nat.mul_one]
+                        exact Nat.mul_pos hcoW (Nat.mul_pos hciW (Nat.mul_pos hkhW hkwW))
+                      unfold unliftFp16Tensor?
+                      have hNotAll : isAllFp16Tensor twVal = false := by
+                        unfold isAllFp16Tensor
+                        rw [List.all_eq_false]
+                        refine ⟨0, List.mem_range.mpr hNWPos, ?_⟩
+                        simp only [hNWPos, ↓reduceDIte, htwData ⟨0, hNWPos⟩]
+                        cases qWeights <;> simp
+                      simp [hNotAll]
+                    have hBiasAndOut : ∃ (bWords? : Option (Array UInt16)),
+                        neConvQuantBiasOk qWeights outDims.c bWords? = true ∧
+                        cNodes1 = [.neConvQuant (resolveAlias aEnv xId) outId inDims outDims kh kw pt pl qWeights bWords? (act == .relu)] ∧
+                        sEnv' = (outId, outTy.shape.toList, outDims) :: sEnv ∧
+                        constEnv' = constEnv ∧ aEnv' = aEnv ∧ mat' = mat ∧ nextSynthId' = nextSynthId ∧
+                        ∃ outT : Tensor UInt16 outDims,
+                          evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bWords? (act == .relu)
+                            (tensorValToTensorLogical inDims txVal htxLog) = some outT ∧
+                          qEnv' = Env.set qEnv outId (liftFp16Tensor (tensorToTensorValLogical outTy.shape.toList outDims hOutLog outT)) := by
+                      cases bId? with
+                      | none =>
+                        rcases hInSplit with ⟨rfl, rfl⟩
+                        simp only [Option.some.injEq, Prod.mk.injEq] at hextQ
+                        rcases hextQ with ⟨hCN, hSE, hCE, hAE, hME, hNE⟩
+                        unfold evalNode at hev
+                        simp only [hInList, lookupAll, htxQ, htwEnv, hOutList, List.map_cons, List.map_nil, hOp] at hev
+                        unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hev
+                        dsimp only at hev
+                        simp only [unliftFp16Tensor_lift, htwUnlNone, Bool.false_eq_true, ↓reduceIte] at hev
+                        have hEvQ : evalCoreConvQuantVal kh kw sh sw pads groups act txVal twVal none outTy =
+                            (evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights none (act == .relu)
+                              (tensorValToTensorLogical inDims txVal htxLog)).map
+                              fun outT => [liftFp16Tensor (tensorToTensorValLogical outTy.shape.toList outDims hOutLog outT)] := by
+                          unfold evalCoreConvQuantVal
+                          have hPairTx : (!convShapePairOk txVal.shape outTy.shape.toList kh kw 1 1 pads 1) = false := by
+                            rw [htxSh]; exact hPairOk
+                          simp only [hDtF, hGrp1, hShEq1, hSwEq1, bne_self_eq_false, hKwKh, hActOk, hPairTx,
+                            Bool.or_false, Bool.false_eq_true, ↓reduceIte]
+                          split
+                          · rename_i inD2 outD2 hxD2 hoD2
+                            rcases Option.some.inj (htxLog.symm.trans hxD2) with rfl
+                            rcases Option.some.inj (hOutLog.symm.trans hoD2) with rfl
+                            simp only [hGeom, htwSh, beq_self_eq_true, Bool.and_self, ↓reduceIte, Option.map_none]
+                            rw [evalCoreConvQuantOutTensor_eq_evalNeConvQuantTensor
+                              ⟨hcoW, hciW, hkhW, hkwW⟩ hQWV htwSh htwData rfl]
+                          · rename_i hN; exact False.elim (hN inDims outDims htxLog hOutLog)
+                        rw [hEvQ] at hev
+                        cases hET : evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights none (act == .relu)
+                            (tensorValToTensorLogical inDims txVal htxLog) with
+                        | none => simp [hET] at hev
+                        | some outT =>
+                          simp only [hET, Option.map_some, shapesMatch, liftFp16Tensor, tensorToTensorValLogical,
+                            beq_self_eq_true, Bool.and_self, ↓reduceIte, bindOutputs, Option.some.injEq] at hev
+                          exact ⟨none, rfl, hCN.symm, hSE.symm, hCE.symm, hAE.symm, hME.symm, hNE.symm, outT, hET, hev.symm⟩
+                      | some bId =>
+                        rcases hInSplit with ⟨rfl, rfl⟩
+                        cases hbLu : lookupCoreConst constEnv bId with
+                        | none => simp [hbLu] at hextQ
+                        | some bPair =>
+                          rcases bPair with ⟨bShape, bWords⟩
+                          simp only [hbLu] at hextQ
+                          split at hextQ
+                          · rename_i hbCond
+                            simp only [Option.some.injEq, Prod.mk.injEq] at hextQ
+                            rcases hextQ with ⟨hCN, hSE, hCE, hAE, hME, hNE⟩
+                            simp only [Bool.and_eq_true, beq_iff_eq] at hbCond
+                            rcases hbCond with ⟨hbShEq, hbOk⟩
+                            obtain ⟨hbSz, tbVal, htbEnv, htbSh, htbData⟩ := hctyped bId bShape bWords hbLu
+                            have htbQ : qEnv bId = some (liftFp16Tensor tbVal) := by
+                              unfold unliftFp16Env at htbEnv
+                              cases hqb : qEnv bId with
+                              | none => simp [hqb] at htbEnv
+                              | some qb =>
+                                simp only [hqb, Option.bind_some] at htbEnv
+                                exact congrArg some (liftFp16Tensor_of_unlift htbEnv)
+                            have htbSh' : tbVal.shape = [outDims.c] := htbSh.trans hbShEq
+                            have hbSz' : bWords.size = outDims.c := by rw [hbSz, hbShEq, shapeProd_1d_eq]
+                            have hBWordsEq : (Array.ofFn (n := outDims.c) fun i =>
+                                if hi : i.val < shapeProd tbVal.shape then tbVal.data ⟨i.val, hi⟩ else 0x0000) = bWords := by
+                              apply Array.ext
+                              · simp [hbSz']
+                              · intro i hi1 hi2
+                                simp only [Array.size_ofFn] at hi1
+                                have hiSh : i < shapeProd tbVal.shape := by rw [htbSh', shapeProd_1d_eq]; exact hi1
+                                simp only [Array.getElem_ofFn, hiSh, ↓reduceDIte]
+                                rw [htbData ⟨i, hiSh⟩]
+                                simp [Array.getD, hi2]
+                            unfold evalNode at hev
+                            simp only [hInList, lookupAll, htxQ, htwEnv, htbQ, hOutList, List.map_cons, List.map_nil, hOp] at hev
+                            unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hev
+                            dsimp only at hev
+                            simp only [unliftFp16Tensor_lift, htwUnlNone, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hev
+                            have hEvQ : evalCoreConvQuantVal kh kw sh sw pads groups act txVal twVal (some tbVal) outTy =
+                                (evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights (some bWords) (act == .relu)
+                                  (tensorValToTensorLogical inDims txVal htxLog)).map
+                                  fun outT => [liftFp16Tensor (tensorToTensorValLogical outTy.shape.toList outDims hOutLog outT)] := by
+                              unfold evalCoreConvQuantVal
+                              have hPairTx : (!convShapePairOk txVal.shape outTy.shape.toList kh kw 1 1 pads 1) = false := by
+                                rw [htxSh]; exact hPairOk
+                              simp only [hDtF, hGrp1, hShEq1, hSwEq1, bne_self_eq_false, hKwKh, hActOk, hPairTx,
+                                Bool.or_false, Bool.false_eq_true, ↓reduceIte]
+                              split
+                              · rename_i inD2 outD2 hxD2 hoD2
+                                rcases Option.some.inj (htxLog.symm.trans hxD2) with rfl
+                                rcases Option.some.inj (hOutLog.symm.trans hoD2) with rfl
+                                have hBShOk : (tbVal.shape == [outDims.c]) = true := beq_iff_eq.mpr htbSh'
+                                simp only [hGeom, htwSh, hBShOk, beq_self_eq_true, Bool.and_self, ↓reduceIte,
+                                  Option.map_some]
+                                rw [hBWordsEq]
+                                rw [evalCoreConvQuantOutTensor_eq_evalNeConvQuantTensor
+                                  ⟨hcoW, hciW, hkhW, hkwW⟩ hQWV htwSh htwData hbOk]
+                              · rename_i hN; exact False.elim (hN inDims outDims htxLog hOutLog)
+                            rw [hEvQ] at hev
+                            cases hET : evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights (some bWords) (act == .relu)
+                                (tensorValToTensorLogical inDims txVal htxLog) with
+                            | none => simp [hET] at hev
+                            | some outT =>
+                              simp only [hET, Option.map_some, shapesMatch, liftFp16Tensor, tensorToTensorValLogical,
+                                beq_self_eq_true, Bool.and_self, ↓reduceIte, bindOutputs, Option.some.injEq] at hev
+                              exact ⟨some bWords, hbOk, hCN.symm, hSE.symm, hCE.symm, hAE.symm, hME.symm, hNE.symm, outT, hET, hev.symm⟩
+                          · cases hextQ
+                    rcases hBiasAndOut with ⟨bWords?, hbOk, hCN, hSE, hCE, hAE, hME, hNE, outT, hEvalOutT, hQEnv'Eq⟩
+                    subst cNodes1 sEnv' constEnv' aEnv' mat' nextSynthId'
+                    let tyVal : TensorVal UInt16 := tensorToTensorValLogical outTy.shape.toList outDims hOutLog outT
+                    have hUnl' : unliftFp16Env qEnv' = Env.set (unliftFp16Env qEnv) outId tyVal := by
+                      rw [hQEnv'Eq]; exact unliftFp16Env_set_lift qEnv outId tyVal
+                    have hPresS : ∀ v lsh d, lookupLogicalShape sEnv v = some (lsh, d) →
+                        unliftFp16Env qEnv' v = unliftFp16Env qEnv v := by
+                      intro v lsh d hlv; rw [hUnl']; unfold Env.set
+                      have hne : v ≠ outId := fun hEq => by subst hEq; rw [hfreshS] at hlv; cases hlv
+                      simp [beq_false_of_ne hne]
+                    have hPresC : ∀ v sh ws, lookupCoreConst constEnv v = some (sh, ws) →
+                        unliftFp16Env qEnv' v = unliftFp16Env qEnv v := by
+                      intro v sh ws hlv; rw [hUnl']; unfold Env.set
+                      have hne : v ≠ outId := fun hEq => by subst hEq; rw [hfreshC] at hlv; cases hlv
+                      simp [beq_false_of_ne hne]
+                    have hPresShape : ∀ v lsh d, lookupLogicalShape sEnv v = some (lsh, d) →
+                        lookupLogicalShape ((outId, outTy.shape.toList, outDims) :: sEnv) v = some (lsh, d) := by
+                      intro v lsh d hlv; unfold lookupLogicalShape
+                      have hne : outId ≠ v := fun hEq => by subst hEq; rw [hfreshS] at hlv; cases hlv
+                      simp [beq_false_of_ne hne, hlv]
+                    have hShapeLt' : ∀ p ∈ (outId, outTy.shape.toList, outDims) :: sEnv, p.1 < synthBase := by
+                      intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                      · exact hOutLt
+                      · exact hShapeLt p hm'
+                    have hall' : ∀ p ∈ (outId, outTy.shape.toList, outDims) :: sEnv,
+                        0 < p.2.2.c ∧ 0 < p.2.2.h ∧ 0 < p.2.2.w := by
+                      intro p hm; rcases List.mem_cons.mp hm with rfl | hm'
+                      · exact houtPos
+                      · exact hall p hm'
+                    have hTyped' : CoreEnvTyped ((outId, outTy.shape.toList, outDims) :: sEnv) (unliftFp16Env qEnv') := by
+                      intro v lsh d hlv; unfold lookupLogicalShape at hlv
+                      by_cases heq : outId == v
+                      · simp only [heq, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hlv
+                        rcases hlv with ⟨rfl, rfl⟩
+                        have hvEq : v = outId := (beq_iff_eq.mp heq).symm; subst hvEq
+                        exact ⟨tyVal, by rw [hUnl']; simp [Env.set], rfl, hOutLog⟩
+                      · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+                        rw [hPresS v lsh d hlv]; exact htyped v lsh d hlv
+                    have hQTyped' : CoreQuantEnvTyped mat.qEnv qEnv' := by
+                      intro v isDeq qSh qW' hlu
+                      have hne : v ≠ outId := fun hEq => by subst hEq; rw [hfreshQ] at hlu; cases hlu
+                      have hEqV : qEnv' v = qEnv v := by rw [hQEnv'Eq]; unfold Env.set; simp [beq_false_of_ne hne]
+                      obtain ⟨co, ci, kh', kw', h1, h2, h3, h4, h5, h6, h7⟩ := hqtyped v isDeq qSh qW' hlu
+                      refine ⟨co, ci, kh', kw', h1, h2, h3, h4, h5, h6, ?_⟩
+                      cases isDeq with
+                      | false => dsimp only at h7 ⊢; rw [hEqV]; exact h7
+                      | true =>
+                        rcases h7 with ⟨t, ht, hShT, hDataT⟩
+                        exact ⟨t, by rw [hEqV]; exact ht, hShT, hDataT⟩
+                    have hAgree' : ∀ v < synthBase, Env.set cEnvExt outId tyVal v = unliftFp16Env qEnv' v := by
+                      intro v hv; rw [hUnl']; unfold Env.set
+                      by_cases hveq : v = outId
+                      · subst hveq; simp
+                      · simp [beq_false_of_ne hveq, hExtAgree v hv]
+                    have hPresSynth : ∀ v, synthBase ≤ v → v < nextSynthId → Env.set cEnvExt outId tyVal v = cEnvExt v := by
+                      intro v hlo _; unfold Env.set
+                      simp [beq_false_of_ne (Nat.ne_of_gt (Nat.lt_of_lt_of_le hOutLt hlo))]
+                    have hRxTensorEq : tensorValToTensorLogical inDims rxVal hrxLog =
+                        tensorValToTensorLogical inDims txVal htxLog := by
+                      funext ch r col; exact hRXPix ch r col
+                    have hAlias' : CoreAliasEnvValid ((outId, outTy.shape.toList, outDims) :: sEnv) aEnv (unliftFp16Env qEnv') := by
+                      rw [hUnl']
+                      exact coreAliasEnvValid_step hAliasValid hfreshS (by intro v lsh d hlv; rw [← hUnl']; exact hPresS v lsh d hlv) hPresShape
+                    refine ⟨Env.set cEnvExt outId tyVal, Nat.le_refl _, hShapeLt', hall', hTyped',
+                      (fun v sh ws hlv => by rw [hPresC v sh ws hlv]; exact hctyped v sh ws hlv),
+                      hQTyped', hAlias',
+                      coreMatStateValid_mono (Nat.le_refl _) hPresShape (fun _ _ _ h => h) hPresSynth hMatValid,
+                      hAgree', hPresS, hPresSynth, hPresShape, fun cn hcn => ?_⟩
+                    simp only [List.mem_singleton] at hcn; subst hcn
+                    obtain ⟨pRx, hpRx, hRxIdEq⟩ := lookupLogicalShape_mem_id hRXSh
+                    have hRxLt : resolveAlias aEnv xId < synthBase := hRxIdEq ▸ hShapeLt pRx hpRx
+                    refine ⟨?_, Nat.lt_of_lt_of_le hOutLt hBaseLe,
+                      fun _ => by simp [DagAneNode.outId, lookupLogicalShape], fun v hv => ?_⟩
+                    · refine ⟨rxVal, tyVal, hrxLog, hOutLog, ?_, ?_, ?_⟩
+                      · rw [hAgree' _ hRxLt, hPresS _ rxLog inDims hRXSh]; exact hrxEnv
+                      · simp [Env.set]
+                      · rw [hRxTensorEq, hEvalOutT]
+                        congr 1
+                        exact (tensorValToTensorLogical_tensorToTensorValLogical outTy.shape.toList outDims hOutLog outT).symm
+                    · simp only [DagAneNode.inIds, List.mem_singleton] at hv; subst hv
+                      exact ⟨Nat.lt_of_lt_of_le hRxLt hBaseLe, fun _ => by rw [hPresShape _ rxLog inDims hRXSh]; rfl⟩
+  -- Non-quant, non-dequantize, non-quant-conv: delegate to fp16 `extractCoreDagNode_step`!
+  have hNotQConst : ∀ q, nd.op ≠ .const (.quant q) := fun q h => hQConst ⟨q, h⟩
+  have hNotDeq : ∀ fmt, nd.op ≠ .dequantize fmt := fun fmt h => hDeq ⟨fmt, h⟩
+  have hNotQConv : ∀ kh kw sh sw pads groups hasBias act,
+      nd.op = .conv kh kw sh sw pads groups hasBias act →
+      ∀ xId wId r, nd.inputs.toList = xId :: wId :: r →
+        (lookupCoreConst constEnv wId).isSome = true := by
+    intro kh kw sh sw pads groups hasBias act hOp xId wId r hIn
+    cases hw : lookupCoreConst constEnv wId with
+    | some _ => rfl
+    | none => exact absurd ⟨kh, kw, sh, sw, pads, groups, hasBias, act, xId, wId, r, hOp, hIn, hw⟩ hQConv
+  have hInsFp16 : ∀ v ∈ nd.inputs.toList, (unliftFp16Env qEnv v).isSome = true := by
+    intro v hv
+    rcases extractCoreDagNode_inputs_fp16 hNotQConst hNotDeq hNotQConv hext v hv with hS | hC
+    · cases hl : lookupLogicalShape sEnv v with
+      | none => simp [hl] at hS
+      | some p =>
+        obtain ⟨tv, htv, _, _⟩ := htyped v p.1 p.2 hl
+        simp [htv]
+    · cases hl : lookupCoreConst constEnv v with
+      | none => simp [hl] at hC
+      | some p =>
+        obtain ⟨_, tv, htv, _, _⟩ := hctyped v p.1 p.2 hl
+        simp [htv]
+  have ⟨hevF16, hPresQEnv⟩ := evalNode_quant_to_fp16 hNotQConst hNotDeq hInsFp16 hev
+  obtain ⟨cEnvExt', hNextLe, hShapeLt', hall', hTyped', hCTyped', hAlias', hMat', hAgree', hPresS, hPresSyn, hPresShape, hSat⟩ :=
+    extractCoreDagNode_step hBaseLe hNdLt hShapeLt hall htyped hctyped hAliasValid hMatValid hExtAgree
+      hNotQConst hNotDeq hNotQConv hext hevF16
+  have hQEnvEq : mat'.qEnv = mat.qEnv := extractCoreDagNode_qEnv_eq hNotQConst hNotDeq hext
+  have hQTyped' : CoreQuantEnvTyped mat'.qEnv qEnv' := by
+    rw [hQEnvEq]
+    intro v isDeq qSh qW' hlu
+    have hNotOut : v ∉ nd.outputIds := by
+      simp only [IRNode.outputIds, hOutList, List.map_cons, List.map_nil, List.mem_singleton]
+      intro hEq; subst hEq; rw [hfreshQ] at hlu; cases hlu
+    have hEqV : qEnv' v = qEnv v := hPresQEnv v hNotOut
+    obtain ⟨co, ci, kh', kw', h1, h2, h3, h4, h5, h6, h7⟩ := hqtyped v isDeq qSh qW' hlu
+    refine ⟨co, ci, kh', kw', h1, h2, h3, h4, h5, h6, ?_⟩
+    cases isDeq with
+    | false => dsimp only at h7 ⊢; rw [hEqV]; exact h7
+    | true =>
+      rcases h7 with ⟨t, ht, hShT, hDataT⟩
+      exact ⟨t, by rw [hEqV]; exact ht, hShT, hDataT⟩
+  exact ⟨cEnvExt', hNextLe, hShapeLt', hall', hTyped', hCTyped', hQTyped', hAlias', hMat',
+    hAgree', hPresS, hPresSyn, hPresShape, hSat⟩
+
+theorem evalCoreNodes_quant_satisfies :
     ∀ {allowLogical : Bool} {synthBase nextSynthId nextSynthIdFinal : ValueId}
       {sEnv sEnvFinal : CoreShapeEnv} {constEnv constEnvFinal : CoreConstEnv}
       {aEnv aEnvFinal : CoreAliasEnv} {mat matFinal : CoreMatState}
       {rawNodes : List (IRNode CoreOp)}
-      {cNodes : List DagAneNode} {cEnv cEnvFinal cEnvExt : Env UInt16},
+      {cNodes : List DagAneNode} {qEnv qEnvFinal : Env CoreQuantScalar} {cEnvExt : Env UInt16},
       synthBase ≤ nextSynthId →
       (∀ nd ∈ rawNodes, maxGraphNodeValueId nd < synthBase) →
       (∀ p ∈ sEnv, p.1 < synthBase) →
       (∀ p ∈ sEnv, 0 < p.2.2.c ∧ 0 < p.2.2.h ∧ 0 < p.2.2.w) →
-      CoreEnvTyped sEnv cEnv →
-      CoreConstEnvTyped constEnv cEnv →
-      CoreAliasEnvValid sEnv aEnv cEnv →
+      CoreEnvTyped sEnv (unliftFp16Env qEnv) →
+      CoreConstEnvTyped constEnv (unliftFp16Env qEnv) →
+      CoreQuantEnvTyped mat.qEnv qEnv →
+      CoreAliasEnvValid sEnv aEnv (unliftFp16Env qEnv) →
       CoreMatStateValid synthBase nextSynthId sEnv constEnv cEnvExt mat →
-      (∀ v < synthBase, cEnvExt v = cEnv v) →
+      (∀ v < synthBase, cEnvExt v = unliftFp16Env qEnv v) →
       extractCoreDagNodes allowLogical sEnv constEnv aEnv mat nextSynthId rawNodes =
         some (cNodes, sEnvFinal, constEnvFinal, aEnvFinal, matFinal, nextSynthIdFinal) →
-      evalNodes coreFp16Sem cEnv rawNodes = some cEnvFinal →
+      evalNodes coreFp16QuantSem qEnv rawNodes = some qEnvFinal →
       ∃ cEnvExtFinal : Env UInt16,
         nextSynthId ≤ nextSynthIdFinal ∧
         (∀ p ∈ sEnvFinal, p.1 < synthBase) ∧
-        CoreEnvTyped sEnvFinal cEnvFinal ∧
-        CoreAliasEnvValid sEnvFinal aEnvFinal cEnvFinal ∧
-        (∀ v < synthBase, cEnvExtFinal v = cEnvFinal v) ∧
-        (∀ v logSh d, lookupLogicalShape sEnv v = some (logSh, d) → cEnvFinal v = cEnv v) ∧
+        CoreEnvTyped sEnvFinal (unliftFp16Env qEnvFinal) ∧
+        CoreAliasEnvValid sEnvFinal aEnvFinal (unliftFp16Env qEnvFinal) ∧
+        (∀ v < synthBase, cEnvExtFinal v = unliftFp16Env qEnvFinal v) ∧
+        (∀ v logSh d, lookupLogicalShape sEnv v = some (logSh, d) →
+          unliftFp16Env qEnvFinal v = unliftFp16Env qEnv v) ∧
         (∀ v, synthBase ≤ v → v < nextSynthId → cEnvExtFinal v = cEnvExt v) ∧
         (∀ cn ∈ cNodes, CoreNodeSatisfied cEnvExtFinal cn ∧ cn.outId < nextSynthIdFinal ∧
           ∀ v ∈ cn.inIds, v < nextSynthIdFinal)
-  | _, _, _, _, _, _, _, _, _, _, _, _, [], _, _, _, cEnvExt, _, _, hShapeLt, _, htyped, _, hAliasValid, _, hExtAgree, hext, hev => by
+  | _, _, _, _, _, _, _, _, _, _, _, _, [], _, _, _, cEnvExt, _, _, hShapeLt, _, htyped, _, _, hAliasValid, _, hExtAgree, hext, hev => by
     cases hext; cases hev
     exact ⟨cEnvExt, Nat.le_refl _, hShapeLt, htyped, hAliasValid, hExtAgree, (fun _ _ _ _ => rfl), (fun _ _ _ => rfl),
       (fun _ hm => by cases hm)⟩
   | allowLogical, synthBase, nextSynthId, nextSynthIdFinal, sEnv, sEnvFinal, constEnv, constEnvFinal, aEnv, aEnvFinal, mat, matFinal,
-    nd :: rest, cNodes, cEnv, cEnvFinal, cEnvExt, hBaseLe, hNdsLt, hShapeLt, hall, htyped, hctyped, hAliasValid, hMatValid, hExtAgree, hext, hev => by
+    nd :: rest, cNodes, qEnv, qEnvFinal, cEnvExt, hBaseLe, hNdsLt, hShapeLt, hall, htyped, hctyped, hqtyped, hAliasValid, hMatValid, hExtAgree, hext, hev => by
     unfold extractCoreDagNodes at hext
     cases h1 : extractCoreDagNode allowLogical sEnv constEnv aEnv mat nextSynthId nd with
     | none => simp [h1] at hext
@@ -4378,19 +6123,20 @@ theorem evalCoreNodes_satisfies :
         simp only [h2, Option.some.injEq, Prod.mk.injEq] at hext
         rcases hext with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
         unfold evalNodes at hev
-        cases hev1 : evalNode coreFp16Sem cEnv nd with
+        cases hev1 : evalNode coreFp16QuantSem qEnv nd with
         | none => simp [hev1] at hev
-        | some cEnv' =>
+        | some qEnv' =>
           simp only [hev1] at hev
-          obtain ⟨cEnvExt', hNextLe1, hShapeLt', hall', htyped', hctyped', hAliasValid', hMatValid', hAgree', hPresS1, hPresSynth1,
+          obtain ⟨cEnvExt', hNextLe1, hShapeLt', hall', htyped', hctyped', hqtyped', hAliasValid', hMatValid', hAgree', hPresS1, hPresSynth1,
             hPresShape1, hSat1⟩ :=
-            extractCoreDagNode_step hBaseLe (hNdsLt nd (List.mem_cons_self ..)) hShapeLt hall htyped hctyped
+            extractCoreDagNode_quant_step hBaseLe (hNdsLt nd (List.mem_cons_self ..)) hShapeLt hall htyped hctyped hqtyped
               hAliasValid hMatValid hExtAgree h1 hev1
           obtain ⟨cEnvExtFinal, hNextLe2, hShapeLtF, htypedF, hAliasF, hAgreeFinal, hPresS2, hPresSynth2, hSatRest⟩ :=
-            evalCoreNodes_satisfies (Nat.le_trans hBaseLe hNextLe1)
+            evalCoreNodes_quant_satisfies (Nat.le_trans hBaseLe hNextLe1)
               (fun m hm => hNdsLt m (List.mem_cons_of_mem _ hm))
-              hShapeLt' hall' htyped' hctyped' hAliasValid' hMatValid' hAgree' h2 hev
-          have hPresAll : ∀ v logSh d, lookupLogicalShape sEnv v = some (logSh, d) → cEnvFinal v = cEnv v := fun v logSh d hlv =>
+              hShapeLt' hall' htyped' hctyped' hqtyped' hAliasValid' hMatValid' hAgree' h2 hev
+          have hPresAll : ∀ v logSh d, lookupLogicalShape sEnv v = some (logSh, d) →
+              unliftFp16Env qEnvFinal v = unliftFp16Env qEnv v := fun v logSh d hlv =>
             (hPresS2 v logSh d (hPresShape1 v logSh d hlv)).trans (hPresS1 v logSh d hlv)
           have hPresSynthAll : ∀ v, synthBase ≤ v → v < nextSynthId → cEnvExtFinal v = cEnvExt v := fun v hlo hhi =>
             (hPresSynth2 v hlo (Nat.lt_of_lt_of_le hhi hNextLe1)).trans (hPresSynth1 v hlo hhi)

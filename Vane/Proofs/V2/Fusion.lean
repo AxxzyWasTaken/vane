@@ -1,11 +1,13 @@
 module
 
 public import Vane.Spec.FrozenFusion
+import all Vane.Conv
 import all Vane.IR.Passes.CoreFuse
 import all Vane.IR.Passes.HighFuse
 import Vane.Proofs.CoreIR
 import Vane.Proofs.ViewSimplify
 import Vane.Proofs.V2.CoreFuse
+import Vane.Proofs.V2.CoreToHwx.Common
 import Vane.Proofs.V2.BackendStripDag
 
 public section
@@ -5957,8 +5959,8 @@ theorem fuseConvActCore_bitExact_coreFp16Sem : S_fuseConvActCore_bitExact_coreFp
 
 -- 6d. `matmulTranspose4D_bitExact_coreFp16Sem`
 
-private theorem evalTranspose_0132_data {h r c : Nat} (hh : 0 < h) (hr : 0 < r) (hc : 0 < c)
-    {orig tT : TensorVal UInt16} (hSh : orig.shape = [1, h, r, c])
+private theorem evalTranspose_0132_data {α : Type} {h r c : Nat} (hh : 0 < h) (hr : 0 < r) (hc : 0 < c)
+    {orig tT : TensorVal α} (hSh : orig.shape = [1, h, r, c])
     (hTr : evalTranspose #[0, 1, 3, 2] orig = some tT) :
     ∃ hTSh : tT.shape = [1, h, c, r],
       ∀ (bi : Fin h) (ci : Fin c) (ri : Fin r),
@@ -6814,23 +6816,1375 @@ private theorem fuseMatmulTransposeLoop_bitExact_coreFp16Sem (fuel : Nat) (g g' 
 theorem fuseMatmulTranspose4D_bitExact_coreFp16Sem : S_fuseMatmulTranspose4D_bitExact_coreFp16Sem :=
   fun g g' cnt hwf hBit h => fuseMatmulTransposeLoop_bitExact_coreFp16Sem _ g g' 0 cnt hwf hBit h
 
+-- ============================================================================
+-- 7b. Quantized/Palettized Bit-Exact Fusion (`coreFp16QuantSem`) & E2E Theorem
+-- ============================================================================
+
+private def isFp16Scalar : CoreQuantScalar → Bool
+  | .fp16 _ => true
+  | _ => false
+
+private theorem isFp16Scalar_lift (t : TensorVal UInt16) (i : Fin (shapeProd (liftFp16Tensor t).shape)) :
+    isFp16Scalar ((liftFp16Tensor t).data i) = true := rfl
+
+private theorem eq_liftFp16Tensor_of_all_fp16 {t : TensorVal CoreQuantScalar}
+    (h : ∀ i, isFp16Scalar (t.data i) = true) :
+    ∃ tF : TensorVal UInt16, t = liftFp16Tensor tF := by
+  refine ⟨{ shape := t.shape, data := fun i => match t.data i with | .fp16 u => u | _ => 0x0000 }, ?_⟩
+  cases t with | mk sh d =>
+  unfold liftFp16Tensor; congr 1; funext i
+  specialize h i; cases hd : d i <;> simp [isFp16Scalar, hd] at h ⊢
+
+private theorem findProducerNode?_of_nodup {Op : Type} :
+    ∀ {nds : List (IRNode Op)} {nd : IRNode Op} {v : ValueId},
+      (nds.flatMap IRNode.outputIds).Nodup →
+      nd ∈ nds → v ∈ nd.outputIds →
+      findProducerNode? nds v = some nd
+  | [], _, _, _, hmem, _ => by cases hmem
+  | a :: rest, nd, v, hnd, hmem, hv => by
+    simp only [List.flatMap_cons] at hnd
+    have ⟨_, hRestNd, hDisj⟩ := List.nodup_append.mp hnd
+    unfold findProducerNode?
+    rcases List.mem_cons.mp hmem with rfl | hInRest
+    · have hany : nd.outputs.any (fun o => o.1 == v) = true := by
+        rw [← Array.any_toList, List.any_eq_true]
+        unfold IRNode.outputIds at hv
+        obtain ⟨o, ho, rfl⟩ := List.mem_map.mp hv
+        exact ⟨o, ho, beq_self_eq_true _⟩
+      simp [hany]
+    · have hvRest : v ∈ rest.flatMap IRNode.outputIds :=
+        List.mem_flatMap.mpr ⟨nd, hInRest, hv⟩
+      have hvNotA : v ∉ a.outputIds := fun hvA => hDisj v hvA v hvRest rfl
+      have hany : a.outputs.any (fun o => o.1 == v) = false := by
+        cases h : a.outputs.any (fun o => o.1 == v) with
+        | false => rfl
+        | true =>
+          rw [← Array.any_toList, List.any_eq_true] at h
+          obtain ⟨o, ho, heq⟩ := h
+          exact absurd (List.mem_map.mpr ⟨o, ho, beq_iff_eq.mp heq⟩) hvNotA
+      simp [hany, findProducerNode?_of_nodup hRestNd hInRest hv]
+
+private theorem bindOutputs_mem_or_prev {α : Type} :
+    ∀ {envP : Env α} {ps : List (ValueId × TensorType)} {vs : List (TensorVal α)}
+      {v : ValueId} {qv : TensorVal α},
+      ps.length = vs.length →
+      bindOutputs envP ps vs v = some qv →
+      (v ∉ ps.map Prod.fst ∧ envP v = some qv) ∨ (v ∈ ps.map Prod.fst ∧ qv ∈ vs)
+  | _, [], [], _, _, _, h => Or.inl ⟨by simp, h⟩
+  | _, [], _ :: _, _, _, hlen, _ => by simp at hlen
+  | _, _ :: _, [], _, _, hlen, _ => by simp at hlen
+  | envP, (pId, _) :: ps, val :: vs, v, qv, hlen, h => by
+    unfold bindOutputs at h
+    rcases bindOutputs_mem_or_prev (by simpa using hlen) h with ⟨hNot, hSet⟩ | ⟨hIn, hMem⟩
+    · by_cases hvp : v = pId
+      · subst hvp
+        simp only [Env.set, beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hSet
+        subst hSet
+        exact Or.inr ⟨by simp, List.mem_cons_self ..⟩
+      · simp [Env.set, hvp] at hSet
+        exact Or.inl ⟨by simp [hvp, hNot], hSet⟩
+    · exact Or.inr ⟨List.mem_cons_of_mem _ hIn, List.mem_cons_of_mem _ hMem⟩
+
+private theorem shapesMatch_len {α : Type} :
+    ∀ {ps : List (ValueId × TensorType)} {vs : List (TensorVal α)},
+      shapesMatch ps vs = true → ps.length = vs.length
+  | [], [], _ => rfl
+  | [], _ :: _, h => by simp [shapesMatch] at h
+  | _ :: _, [], h => by simp [shapesMatch] at h
+  | _ :: ps, _ :: vs, h => by
+    unfold shapesMatch at h
+    simp only [Bool.and_eq_true] at h
+    exact congrArg Nat.succ (shapesMatch_len h.2)
+
+private theorem lookupAll_forall_mem {α : Type} {P : TensorVal α → Prop} {env : Env α} :
+    ∀ {ids : List ValueId} {vals : List (TensorVal α)},
+      lookupAll env ids = some vals →
+      (∀ id ∈ ids, ∀ t, env id = some t → P t) →
+      ∀ t ∈ vals, P t
+  | [], vals, h, _ => by
+    cases h; intro _ ht; cases ht
+  | id :: rest, vals, h, hP => by
+    unfold lookupAll at h
+    cases h1 : env id with
+    | none => simp [h1] at h
+    | some t =>
+      cases h2 : lookupAll env rest with
+      | none => simp [h1, h2] at h
+      | some ts =>
+        simp only [h1, h2, Option.some.injEq] at h; subst h
+        intro x hx
+        rcases List.mem_cons.mp hx with rfl | hxRest
+        · exact hP id (List.mem_cons_self ..) x h1
+        · exact lookupAll_forall_mem h2 (fun u hu => hP u (List.mem_cons_of_mem _ hu)) x hxRest
+
+private theorem concatLookup_mem {α : Type} (axis : Nat) :
+    ∀ {ts : List (TensorVal α)} {coord : Nat} {src : TensorVal α} {loc : Nat},
+      concatLookup axis ts coord = some (src, loc) → src ∈ ts
+  | [], _, _, _, h => by cases h
+  | t :: rest, coord, src, loc, h => by
+    unfold concatLookup at h
+    dsimp only at h
+    split at h
+    · cases h; exact List.mem_cons_self ..
+    · exact List.mem_cons_of_mem _ (concatLookup_mem axis h)
+
+private theorem evalReshape_all_fp16 {sh : Array Nat} {t out : TensorVal CoreQuantScalar}
+    (ht : ∀ i, isFp16Scalar (t.data i) = true) (h : evalReshape sh t = some out) :
+    ∀ i, isFp16Scalar (out.data i) = true := by
+  unfold evalReshape at h
+  split at h
+  · split at h
+    · cases h; intro i; exact ht _
+    · cases h
+  · cases h
+
+private theorem evalTranspose_all_fp16 {perm : Array Nat} {t out : TensorVal CoreQuantScalar}
+    (ht : ∀ i, isFp16Scalar (t.data i) = true) (h : evalTranspose perm t = some out) :
+    ∀ i, isFp16Scalar (out.data i) = true := by
+  unfold evalTranspose at h
+  split at h
+  · dsimp only at h
+    split at h
+    · cases h; intro i; dsimp only; split <;> exact ht _
+    · cases h
+  · cases h
+
+private theorem evalSlice_all_fp16 {b e s : Array Nat} {t out : TensorVal CoreQuantScalar}
+    (ht : ∀ i, isFp16Scalar (t.data i) = true) (h : evalSlice b e s t = some out) :
+    ∀ i, isFp16Scalar (out.data i) = true := by
+  unfold evalSlice at h
+  split at h
+  · dsimp only at h
+    split at h
+    · cases h; intro i; dsimp only; split <;> exact ht _
+    · cases h
+  · cases h
+
+private theorem evalConcat_all_fp16 {axis : Nat} {ts : List (TensorVal CoreQuantScalar)}
+    {out : TensorVal CoreQuantScalar}
+    (hts : ∀ t ∈ ts, ∀ i, isFp16Scalar (t.data i) = true) (h : evalConcat axis ts = some out) :
+    ∀ i, isFp16Scalar (out.data i) = true := by
+  unfold evalConcat at h
+  cases ts with
+  | nil => cases h
+  | cons t0 rest =>
+    dsimp only at h
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · split at h
+        · cases h
+          intro i; dsimp only
+          cases hlu : concatLookup axis (t0 :: rest) _ with
+          | none => exact hts t0 (List.mem_cons_self ..) _
+          | some p =>
+            rcases p with ⟨src, loc⟩
+            dsimp only
+            split
+            · exact hts src (concatLookup_mem axis hlu) _
+            · exact hts t0 (List.mem_cons_self ..) _
+        · cases h
+
+private theorem evalNodes_nonQuantCarrier_fp16 {g : SSAGraph CoreOp} (hwf : WellFormed g)
+    (env : Env UInt16) :
+    ∀ (idx : Nat) (_hidx : idx ≤ g.nodes.size) (envIdx : Env CoreQuantScalar),
+      evalNodes coreFp16QuantSem (liftFp16Env env) (g.nodes.toList.take idx) = some envIdx →
+      ∀ (v : ValueId) (qv : TensorVal CoreQuantScalar) (fuel : Nat),
+        idx + 1 ≤ fuel →
+        v ∈ g.allDefinedIdsBefore idx →
+        envIdx v = some qv →
+        isQuantWeightCarrierCore fuel g v = false →
+        ∃ tF16 : TensorVal UInt16, qv = liftFp16Tensor tF16 := by
+  intro idx
+  induction idx with
+  | zero =>
+    intro _ envIdx hev v qv _ _ _ hEnv _
+    simp only [List.take_zero, evalNodes, Option.some.injEq] at hev
+    subst hev
+    unfold liftFp16Env at hEnv
+    cases h0 : env v with
+    | none => simp [h0] at hEnv
+    | some tF =>
+      simp only [h0, Option.map_some, Option.some.injEq] at hEnv
+      exact ⟨tF, hEnv.symm⟩
+  | succ k ih =>
+    intro hkLe envNext hev v qv fuel hFuel hvDef hEnv hNotQ
+    have hkLt : k < g.nodes.size := Nat.lt_of_succ_le hkLe
+    have htake : g.nodes.toList.take (k + 1) = g.nodes.toList.take k ++ [g.nodes[k]] := by
+      have hkL : k < g.nodes.toList.length := by simpa using hkLt
+      rw [List.take_succ_eq_append_getElem hkL]; rfl
+    rw [htake, evalNodes_append] at hev
+    cases hevPre : evalNodes coreFp16QuantSem (liftFp16Env env) (g.nodes.toList.take k) with
+    | none => simp [hevPre] at hev
+    | some envPre =>
+      simp only [hevPre, evalNodes] at hev
+      cases hevK : evalNode coreFp16QuantSem envPre g.nodes[k] with
+      | none => simp [hevK] at hev
+      | some envAfter =>
+        simp only [hevK, Option.some.injEq] at hev; subst hev
+        let nd := g.nodes[k]
+        change evalNode coreFp16QuantSem envPre nd = some envAfter at hevK
+        unfold evalNode at hevK
+        cases hlu : lookupAll envPre nd.inputs.toList with
+        | none => simp [hlu] at hevK
+        | some ins =>
+          simp only [hlu] at hevK
+          cases hop : coreFp16QuantSem.evalOp nd.op ins (nd.outputs.toList.map Prod.snd) with
+          | none => simp [hop] at hevK
+          | some outs =>
+            simp only [hop] at hevK
+            split at hevK
+            · rename_i hSm
+              simp only [Option.some.injEq] at hevK; subst hevK
+              rcases bindOutputs_mem_or_prev (shapesMatch_len hSm) hEnv with ⟨hNotOut, hPre⟩ | ⟨hIsOut, hMemOut⟩
+              · have hvPre : v ∈ g.allDefinedIdsBefore k := by
+                  unfold SSAGraph.allDefinedIdsBefore at hvDef ⊢
+                  rw [htake, List.flatMap_append, List.flatMap_singleton] at hvDef
+                  rcases List.mem_append.mp hvDef with hIn | hNds
+                  · exact List.mem_append_left _ hIn
+                  · rcases List.mem_append.mp hNds with hPrev | hCur
+                    · exact List.mem_append_right _ hPrev
+                    · exact absurd hCur hNotOut
+                exact ih (Nat.le_of_lt hkLt) envPre hevPre v qv fuel (by omega) hvPre hPre hNotQ
+              · have hNdFlat : (g.nodes.toList.flatMap IRNode.outputIds).Nodup := by
+                  have hu := hwf.uniqueIds
+                  unfold SSAGraph.allDefinedIds at hu
+                  exact (List.nodup_append.mp hu).2.1
+                have hNdMem : nd ∈ g.nodes.toList := by
+                  show g.nodes[k] ∈ g.nodes.toList
+                  exact List.getElem_mem (l := g.nodes.toList) (by simpa using hkLt)
+                have hProd : findProducerNode? g.nodes.toList v = some nd :=
+                  findProducerNode?_of_nodup hNdFlat hNdMem hIsOut
+                cases fuel with
+                | zero => omega
+                | succ fuel' =>
+                  unfold isQuantWeightCarrierCore at hNotQ
+                  rw [hProd] at hNotQ
+                  have hInsFp16 :
+                      (nd.inputs.any (isQuantWeightCarrierCore fuel' g) = false) →
+                      ∀ t ∈ ins, ∀ i, isFp16Scalar (t.data i) = true := by
+                    intro hAny t ht
+                    have hAllF : ∀ u ∈ nd.inputs.toList, isQuantWeightCarrierCore fuel' g u = false := by
+                      intro u hu
+                      cases hq : isQuantWeightCarrierCore fuel' g u with
+                      | false => rfl
+                      | true =>
+                        have hTrue : nd.inputs.any (isQuantWeightCarrierCore fuel' g) = true := by
+                          rw [← Array.any_toList, List.any_eq_true]; exact ⟨u, hu, hq⟩
+                        rw [hTrue] at hAny; cases hAny
+                    have hLift : ∃ tF, t = liftFp16Tensor tF :=
+                      lookupAll_forall_mem hlu (fun u hu x hx =>
+                        ih (Nat.le_of_lt hkLt) envPre hevPre u x fuel' (by omega)
+                          (hwf.defBeforeUse k hkLt u hu) hx (hAllF u hu)) t ht
+                    rcases hLift with ⟨tF, rfl⟩
+                    exact isFp16Scalar_lift tF
+                  cases hOp : nd.op with
+                  | const payload =>
+                    cases payload with
+                    | quant _ => simp [hOp] at hNotQ
+                    | f32 _ | fp16 _ =>
+                      rw [hOp] at hop
+                      unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hop
+                      dsimp only at hop
+                      cases hUnl : unliftFp16Tensors? ins with
+                      | none => simp [hUnl] at hop
+                      | some insF =>
+                        simp only [hUnl, Option.map_eq_some_iff] at hop
+                        rcases hop with ⟨outsF, _, rfl⟩
+                        obtain ⟨tF, _, rfl⟩ := List.mem_map.mp hMemOut
+                        exact ⟨tF, rfl⟩
+                  | dequantize _ => simp [hOp] at hNotQ
+                  | reshape targetShape =>
+                    simp only [hOp] at hNotQ hop
+                    unfold coreFp16QuantSem mkCoreSemantics at hop
+                    cases hOT : nd.outputs.toList.map Prod.snd with
+                    | nil =>
+                      rw [hOT] at hop; dsimp only at hop
+                      cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
+                    | cons outTy restTy =>
+                      cases restTy with
+                      | cons _ _ =>
+                        rw [hOT] at hop; dsimp only at hop
+                        cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
+                      | nil =>
+                        rw [hOT] at hop
+                        cases ins with
+                        | nil =>
+                          dsimp only at hop
+                          cases hUnl : unliftFp16Tensors? [] <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
+                        | cons t rest =>
+                          cases rest with
+                          | cons t2 r2 =>
+                            dsimp only at hop
+                            cases hUnl : unliftFp16Tensors? (t :: t2 :: r2) <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
+                          | nil =>
+                            dsimp only at hop
+                            cases hR : evalReshape targetShape t with
+                            | none => simp [hR] at hop
+                            | some out =>
+                              simp only [hR, Option.map_some, Option.some.injEq] at hop; subst hop
+                              rcases List.mem_singleton.mp hMemOut with rfl
+                              exact eq_liftFp16Tensor_of_all_fp16
+                                (evalReshape_all_fp16 (hInsFp16 hNotQ t (List.mem_cons_self ..)) hR)
+                  | transpose perm =>
+                    simp only [hOp] at hNotQ hop
+                    unfold coreFp16QuantSem mkCoreSemantics at hop
+                    cases hOT : nd.outputs.toList.map Prod.snd with
+                    | nil =>
+                      rw [hOT] at hop; dsimp only at hop
+                      cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
+                    | cons outTy restTy =>
+                      cases restTy with
+                      | cons _ _ =>
+                        rw [hOT] at hop; dsimp only at hop
+                        cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
+                      | nil =>
+                        rw [hOT] at hop
+                        cases ins with
+                        | nil =>
+                          dsimp only at hop
+                          cases hUnl : unliftFp16Tensors? [] <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
+                        | cons t rest =>
+                          cases rest with
+                          | cons t2 r2 =>
+                            dsimp only at hop
+                            cases hUnl : unliftFp16Tensors? (t :: t2 :: r2) <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
+                          | nil =>
+                            dsimp only at hop
+                            cases hT : evalTranspose perm t with
+                            | none => simp [hT] at hop
+                            | some out =>
+                              simp only [hT, Option.map_some, Option.some.injEq] at hop; subst hop
+                              rcases List.mem_singleton.mp hMemOut with rfl
+                              exact eq_liftFp16Tensor_of_all_fp16
+                                (evalTranspose_all_fp16 (hInsFp16 hNotQ t (List.mem_cons_self ..)) hT)
+                  | slice b e s =>
+                    simp only [hOp] at hNotQ hop
+                    unfold coreFp16QuantSem mkCoreSemantics at hop
+                    cases hOT : nd.outputs.toList.map Prod.snd with
+                    | nil =>
+                      rw [hOT] at hop; dsimp only at hop
+                      cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
+                    | cons outTy restTy =>
+                      cases restTy with
+                      | cons _ _ =>
+                        rw [hOT] at hop; dsimp only at hop
+                        cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
+                      | nil =>
+                        rw [hOT] at hop
+                        cases ins with
+                        | nil =>
+                          dsimp only at hop
+                          cases hUnl : unliftFp16Tensors? [] <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
+                        | cons t rest =>
+                          cases rest with
+                          | cons t2 r2 =>
+                            dsimp only at hop
+                            cases hUnl : unliftFp16Tensors? (t :: t2 :: r2) <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
+                          | nil =>
+                            dsimp only at hop
+                            cases hS : evalSlice b e s t with
+                            | none => simp [hS] at hop
+                            | some out =>
+                              simp only [hS, Option.map_some, Option.some.injEq] at hop; subst hop
+                              rcases List.mem_singleton.mp hMemOut with rfl
+                              exact eq_liftFp16Tensor_of_all_fp16
+                                (evalSlice_all_fp16 (hInsFp16 hNotQ t (List.mem_cons_self ..)) hS)
+                  | concat axis =>
+                    simp only [hOp] at hNotQ hop
+                    unfold coreFp16QuantSem mkCoreSemantics at hop
+                    cases hOT : nd.outputs.toList.map Prod.snd with
+                    | nil =>
+                      rw [hOT] at hop; dsimp only at hop
+                      cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
+                    | cons outTy restTy =>
+                      cases restTy with
+                      | cons _ _ =>
+                        rw [hOT] at hop; dsimp only at hop
+                        cases hUnl : unliftFp16Tensors? ins <;> simp [coreFp16QuantEvalCompute, hUnl, coreFp16EvalCompute] at hop
+                      | nil =>
+                        rw [hOT] at hop
+                        dsimp only at hop
+                        cases hC : evalConcat axis ins with
+                        | none => simp [hC] at hop
+                        | some out =>
+                          simp only [hC, Option.map_some, Option.some.injEq] at hop; subst hop
+                          rcases List.mem_singleton.mp hMemOut with rfl
+                          exact eq_liftFp16Tensor_of_all_fp16
+                            (evalConcat_all_fp16 (hInsFp16 hNotQ) hC)
+                  | conv kh kw sh sw pads groups hasBias act =>
+                    rw [hOp] at hop
+                    unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hop
+                    dsimp only at hop
+                    cases hOT : nd.outputs.toList.map Prod.snd with
+                    | nil =>
+                      rw [hOT] at hop
+                      cases hUnl : unliftFp16Tensors? ins <;> simp [hUnl, coreFp16EvalCompute] at hop
+                    | cons outTy restTy =>
+                      cases restTy with
+                      | cons _ _ =>
+                        rw [hOT] at hop
+                        cases hUnl : unliftFp16Tensors? ins <;> simp [hUnl, coreFp16EvalCompute] at hop
+                      | nil =>
+                        rw [hOT] at hop
+                        have hConvQOut : ∀ {xF w b?},
+                            evalCoreConvQuantVal kh kw sh sw pads groups act xF w b? outTy = some outs →
+                            ∃ tF, qv = liftFp16Tensor tF := by
+                          intro xF w b? hQ
+                          unfold evalCoreConvQuantVal at hQ
+                          split at hQ
+                          · cases hQ
+                          · split at hQ
+                            · split at hQ
+                              · cases b? <;> (
+                                  dsimp only at hQ
+                                  split at hQ
+                                  · simp only [Option.map_eq_some_iff] at hQ
+                                    rcases hQ with ⟨outT, _, rfl⟩
+                                    rcases List.mem_singleton.mp hMemOut with rfl
+                                    exact ⟨_, rfl⟩
+                                  · cases hQ)
+                              · cases hQ
+                            · cases hQ
+                        match ins, hop with
+                        | [x, w], hop =>
+                          dsimp only at hop
+                          split at hop
+                          · cases hop
+                          · cases hx : unliftFp16Tensor? x with
+                            | none => simp [hx] at hop
+                            | some xF =>
+                              simp only [hx] at hop
+                              cases hw : unliftFp16Tensor? w with
+                              | some wF =>
+                                simp only [hw, Option.map_eq_some_iff] at hop
+                                rcases hop with ⟨outsF, _, rfl⟩
+                                obtain ⟨tF, _, rfl⟩ := List.mem_map.mp hMemOut
+                                exact ⟨tF, rfl⟩
+                              | none => simp only [hw] at hop; exact hConvQOut hop
+                        | [x, w, b], hop =>
+                          dsimp only at hop
+                          split at hop
+                          · cases hop
+                          · cases hx : unliftFp16Tensor? x with
+                            | none => simp [hx] at hop
+                            | some xF =>
+                              cases hb : unliftFp16Tensor? b with
+                              | none => simp [hx, hb] at hop
+                              | some bF =>
+                                simp only [hx, hb] at hop
+                                cases hw : unliftFp16Tensor? w with
+                                | some wF =>
+                                  simp only [hw, Option.map_eq_some_iff] at hop
+                                  rcases hop with ⟨outsF, _, rfl⟩
+                                  obtain ⟨tF, _, rfl⟩ := List.mem_map.mp hMemOut
+                                  exact ⟨tF, rfl⟩
+                                | none => simp only [hw] at hop; exact hConvQOut hop
+                        | [], hop | [_], hop | _ :: _ :: _ :: _ :: _, hop => cases hop
+                  | elemUnary _ | elemBinary _ | lut _ | pool _ _ _ _ _ _ _
+                  | reduce _ _ _ _ | matmul _ _ _ =>
+                    rw [hOp] at hop
+                    unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hop
+                    dsimp only at hop
+                    cases hUnl : unliftFp16Tensors? ins with
+                    | none => simp [hUnl] at hop
+                    | some insF =>
+                      simp only [hUnl, Option.map_eq_some_iff] at hop
+                      rcases hop with ⟨outsF, _, rfl⟩
+                      obtain ⟨tF, _, rfl⟩ := List.mem_map.mp hMemOut
+                      exact ⟨tF, rfl⟩
+            · cases hevK
+
+private theorem eq_some_of_ite_none {α : Type} {c : Bool} {x : Option α} {y : α}
+    (h : (if c then none else x) = some y) : c = false ∧ x = some y := by
+  cases c with | true => cases h | false => exact ⟨rfl, h⟩
+
+private theorem eq_some_of_ite_some {α : Type} {c : Bool} {x : Option α} {y : α}
+    (h : (if c then x else none) = some y) : c = true ∧ x = some y := by
+  cases c with | false => cases h | true => exact ⟨rfl, h⟩
+
+private theorem evalNeConvQuantTensor_relu {inD outD : Vane.Pe.TensorDims} {kh kw pt pl : Nat}
+    {qW : QuantConvWeights} {bWords? : Option (Array UInt16)} {tx : Tensor UInt16 inD}
+    {outT : Tensor UInt16 outD}
+    (h : evalNeConvQuantTensor inD outD kh kw pt pl qW bWords? false tx = some outT) :
+    evalNeConvQuantTensor inD outD kh kw pt pl qW bWords? true tx =
+      some (fun ch r col => neRelu (outT ch r col)) := by
+  unfold evalNeConvQuantTensor at h ⊢
+  cases qW with
+  | pal _ _ _ => cases h; rfl
+  | int _ _ storedScales scalePexp _ fbs? =>
+    cases bWords? with
+    | none => cases h; rfl
+    | some bWords =>
+      cases hFold : Vane.Quant.foldQuantBiasesExact storedScales scalePexp bWords fbs? with
+      | error _ => simp [hFold] at h
+      | ok bf => rcases bf with ⟨bShift, folded⟩; simp only [hFold] at h ⊢; cases h; rfl
+
+private theorem evalCoreConvQuantOutTensor_relu {kh kw pt pl : Nat} {inD outD : Vane.Pe.TensorDims}
+    {tx : Tensor UInt16 inD} {w : TensorVal CoreQuantScalar} {bWords? : Option (Array UInt16)}
+    {outT : Tensor UInt16 outD}
+    (h : evalCoreConvQuantOutTensor? kh kw pt pl false inD outD tx w bWords? = some outT) :
+    evalCoreConvQuantOutTensor? kh kw pt pl true inD outD tx w bWords? =
+      some (fun ch r col => neRelu (outT ch r col)) := by
+  unfold evalCoreConvQuantOutTensor? at h ⊢
+  dsimp only at h ⊢
+  obtain ⟨hFin, h⟩ := eq_some_of_ite_none h
+  rw [hFin]; simp only [Bool.false_eq_true, ↓reduceIte]
+  split at h
+  · rename_i hPos
+    simp only [hPos, ↓reduceDIte]
+    cases hw0 : w.data ⟨0, hPos⟩ with
+    | deqPal wWidth c0 v0 =>
+      simp only [hw0] at h ⊢
+      obtain ⟨hPal, h⟩ := eq_some_of_ite_none h
+      rw [hPal]; simp only [Bool.false_eq_true, ↓reduceIte]
+      simp only [Option.some.injEq] at h
+      subst h; simp only [Option.some.injEq]; funext ch r col; rfl
+    | deqInt wKind c0 zp0? sc0 scalePexp fbs? =>
+      simp only [hw0] at h ⊢
+      obtain ⟨hMeta, h⟩ := eq_some_of_ite_none h
+      rw [hMeta]; simp only [Bool.false_eq_true, ↓reduceIte]
+      exact evalNeConvQuantTensor_relu h
+    | fp16 _ | quantPal _ _ _ | quantInt _ _ _ _ _ _ => simp [hw0] at h
+  · cases h
+
+private theorem evalCoreConvQuantVal_bitExact_relu
+    (kh kw sh sw : Nat) (pads : Array Nat) (groups : Nat)
+    (xF16 : TensorVal UInt16) (w : TensorVal CoreQuantScalar)
+    (b? : Option (TensorVal UInt16)) (c y : TensorVal CoreQuantScalar)
+    (convOutTy actOutTy : TensorType)
+    (hTyEq : convOutTy = actOutTy)
+    (hConv : evalCoreConvQuantVal kh kw sh sw pads groups .none xF16 w b? convOutTy = some [c])
+    (hAct : coreFp16QuantSem.evalOp (.lut .relu) [c] [actOutTy] = some [y]) :
+    evalCoreConvQuantVal kh kw sh sw pads groups .relu xF16 w b? actOutTy = some [y] := by
+  subst hTyEq
+  unfold evalCoreConvQuantVal at hConv ⊢
+  split at hConv
+  · cases hConv
+  · rename_i hPre
+    simp only [Bool.or_eq_true, Bool.not_eq_true', not_or] at hPre
+    rcases hPre with ⟨⟨⟨⟨⟨⟨h1p, h2p⟩, h3p⟩, h4p⟩, h5p⟩, _⟩, h7p⟩
+    have hPreR : (convOutTy.dtype != .fp16 || groups != 1 || sh != 1 || sw != 1 ||
+        !((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) ||
+        !(ConvActivation.relu == .none || ConvActivation.relu == .relu) ||
+        !convShapePairOk xF16.shape convOutTy.shape.toList kh kw 1 1 pads 1) = false := by
+      have h1 : (convOutTy.dtype != .fp16) = false := by
+        cases h : (convOutTy.dtype != .fp16) with | false => rfl | true => exact absurd h h1p
+      have h2 : (groups != 1) = false := by
+        cases h : (groups != 1) with | false => rfl | true => exact absurd h h2p
+      have h3 : (sh != 1) = false := by
+        cases h : (sh != 1) with | false => rfl | true => exact absurd h h3p
+      have h4 : (sw != 1) = false := by
+        cases h : (sw != 1) with | false => rfl | true => exact absurd h h4p
+      have h5 : ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) = true := by
+        cases h : ((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) with | true => rfl | false => exact absurd h h5p
+      have h7 : convShapePairOk xF16.shape convOutTy.shape.toList kh kw 1 1 pads 1 = true := by
+        cases h : convShapePairOk xF16.shape convOutTy.shape.toList kh kw 1 1 pads 1 with
+        | true => rfl | false => exact absurd h h7p
+      have hReluEq : (ConvActivation.relu == ConvActivation.relu) = true := rfl
+      simp [h1, h2, h3, h4, h5, h7, hReluEq]
+    simp only [hPreR, Bool.false_eq_true, ↓reduceIte]
+    split at hConv
+    · rename_i inD outD hIn hOut
+      split at hConv
+      · rename_i pt pl hGeom
+        obtain ⟨hShOk, hConv⟩ := eq_some_of_ite_some hConv
+        rw [hShOk]; simp only [↓reduceIte]
+        simp only [Option.map_eq_some_iff] at hConv
+        rcases hConv with ⟨outT, hOutT, hCEq⟩
+        have hC : c = liftFp16Tensor (tensorToTensorValLogical convOutTy.shape.toList outD hOut outT) :=
+          (List.cons.inj hCEq).1.symm
+        subst hC
+        have hDtFp16 : convOutTy.dtype = .fp16 := by
+          have h1 : (convOutTy.dtype != .fp16) = false := by
+            cases h : (convOutTy.dtype != .fp16) with | false => rfl | true => exact absurd h h1p
+          exact dtype_eq_of_beq_f (by simpa [bne] using h1)
+        unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hAct
+        dsimp only at hAct
+        rw [unliftFp16Tensors?_cons, unliftFp16Tensor_lift] at hAct
+        simp only [unliftFp16Tensors?, Option.map_eq_some_iff] at hAct
+        rcases hAct with ⟨ysF, hActF, hYEq⟩
+        unfold coreFp16EvalCompute at hActF
+        dsimp only at hActF
+        rw [hDtFp16, show (DType.fp16 != DType.fp16) = false from rfl] at hActF
+        simp only [Bool.false_eq_true, ↓reduceIte] at hActF
+        split at hActF
+        · rename_i actOp outD1 hActOp hOut1
+          have hActRelu : actOp = .relu := by
+            change some .relu = some actOp at hActOp; exact (Option.some.inj hActOp).symm
+          have hD1Eq : outD1 = outD := Option.some.inj (hOut1.symm.trans hOut)
+          subst hActRelu; subst hD1Eq
+          have hShSelf : (tensorToTensorValLogical convOutTy.shape.toList outD1 hOut outT).shape = convOutTy.shape.toList := rfl
+          simp only [hShSelf, ↓reduceDIte] at hActF
+          cases hActF
+          simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hYEq
+          subst hYEq
+          rw [show (ConvActivation.relu == .relu) = true from rfl]
+          rw [show (ConvActivation.none == .relu) = false from rfl] at hOutT
+          rw [evalCoreConvQuantOutTensor_relu hOutT]
+          simp only [Option.map_some, Option.some.injEq, List.cons.injEq, and_true]
+          congr 2
+          funext ch r col
+          dsimp only [NeActOpDesc.eval]
+          rw [tensorValToTensorLogical_tensorToTensorValLogical]
+        · cases hActF
+      · cases hConv
+    · cases hConv
+where
+  unliftFp16Tensors?_cons (t : TensorVal CoreQuantScalar) (ts : List (TensorVal CoreQuantScalar)) :
+      unliftFp16Tensors? (t :: ts) =
+        match unliftFp16Tensor? t, unliftFp16Tensors? ts with
+        | some u, some us => some (u :: us)
+        | _, _ => none := rfl
+
+private theorem rewriteNodeInPlace_preservesSem_at {Op α : Type} (sem : OpSemantics Op α)
+    {g : SSAGraph Op} {idx : Nat} (hidx : idx < g.nodes.size)
+    (newOp : Op) (newInputs : Array ValueId) (newName? : Option String := none)
+    (env : Env α)
+    (hstep : ∀ (envIdx envAfter : Env α),
+      inputShapesMatch env g.inputs.toList = true →
+      evalNodes sem env (g.nodes.toList.take idx) = some envIdx →
+      evalNode sem envIdx g.nodes[idx] = some envAfter →
+      evalNode sem envIdx { g.nodes[idx] with
+        name := newName?.getD g.nodes[idx].name
+        op := newOp
+        inputs := newInputs } = some envAfter)
+    (outs : List (TensorVal α))
+    (hout : evalGraphOutputs sem g env = some outs) :
+    evalGraphOutputs sem (rewriteNodeInPlace g idx newOp newInputs newName?) env = some outs := by
+  unfold evalGraphOutputs evalGraph at hout ⊢
+  cases hInMatch : inputShapesMatch env g.inputs.toList with
+  | false => simp [hInMatch] at hout
+  | true =>
+    simp only [hInMatch, ↓reduceIte] at hout
+    simp only [rewriteNodeInPlace, hInMatch, ↓reduceIte]
+    cases hev : evalNodes sem env g.nodes.toList with
+    | none => simp [hev] at hout
+    | some envFinal =>
+      simp only [hev] at hout
+      have hsplit : g.nodes.toList =
+          g.nodes.toList.take idx ++ [g.nodes[idx]] ++ g.nodes.toList.drop (idx + 1) := by
+        have hdrop : g.nodes.toList.drop idx = g.nodes[idx] :: g.nodes.toList.drop (idx + 1) := by
+          rw [List.drop_eq_getElem_cons (by simpa using hidx)]; rfl
+        calc g.nodes.toList
+            = g.nodes.toList.take idx ++ g.nodes.toList.drop idx := (List.take_append_drop idx _).symm
+          _ = g.nodes.toList.take idx ++ (g.nodes[idx] :: g.nodes.toList.drop (idx + 1)) := by rw [hdrop]
+          _ = g.nodes.toList.take idx ++ [g.nodes[idx]] ++ g.nodes.toList.drop (idx + 1) := by simp [List.append_assoc]
+      let newNd : IRNode Op := { g.nodes[idx] with
+        name := newName?.getD g.nodes[idx].name, op := newOp, inputs := newInputs }
+      have hmod : (g.nodes.modify idx fun nd =>
+            { nd with name := newName?.getD nd.name, op := newOp, inputs := newInputs }).toList =
+          g.nodes.toList.take idx ++ [newNd] ++ g.nodes.toList.drop (idx + 1) := by
+        apply List.ext_getElem
+        · simp [Nat.min_eq_left (Nat.le_of_lt hidx)]; omega
+        · intro k hk1 _
+          have hkSz : k < g.nodes.size := by simpa using hk1
+          simp only [Array.getElem_toList, Array.getElem_modify]
+          by_cases hlt : k < idx
+          · have hne : idx ≠ k := by omega
+            simp only [hne, ↓reduceIte]
+            rw [List.getElem_append_left (by simp [Nat.min_eq_left (Nat.le_of_lt hidx)]; omega),
+                List.getElem_append_left (by simp; omega), List.getElem_take]; rfl
+          · by_cases heq : idx = k
+            · subst heq; simp only [↓reduceIte]
+              rw [List.getElem_append_left (by simp [Nat.min_eq_left (Nat.le_of_lt hidx)]),
+                  List.getElem_append_right (by simp; omega)]
+              simp [Nat.min_eq_left (Nat.le_of_lt hidx), newNd]
+            · simp only [heq, ↓reduceIte]
+              rw [List.getElem_append_right (by simp [Nat.min_eq_left (Nat.le_of_lt hidx)]; omega)]
+              have hlenPre : (g.nodes.toList.take idx ++ [newNd]).length = idx + 1 := by
+                simp [Nat.min_eq_left (Nat.le_of_lt hidx)]
+              simp only [hlenPre, List.getElem_drop, Nat.add_sub_cancel' (by omega : idx + 1 ≤ k)]; rfl
+      rw [hsplit, evalNodes_append, evalNodes_append] at hev
+      rw [hmod, evalNodes_append, evalNodes_append]
+      cases hevPre : evalNodes sem env (g.nodes.toList.take idx) with
+      | none => simp [hevPre] at hev
+      | some envIdx =>
+        simp only [hevPre] at hev ⊢
+        cases hevNd : evalNode sem envIdx g.nodes[idx] with
+        | none => simp [evalNodes, hevNd] at hev
+        | some envAfter =>
+          simp only [evalNodes, hevNd] at hev
+          have hevNew := hstep envIdx envAfter hInMatch hevPre hevNd
+          simp only [evalNodes, newNd, hevNew, hev]
+          exact hout
+
+private def cF16Of (t : TensorVal CoreQuantScalar) : TensorVal UInt16 :=
+  { shape := t.shape, data := fun i => match t.data i with | .fp16 u => u | _ => 0x0000 }
+
+private theorem cF16Of_lift (t : TensorVal UInt16) : cF16Of (liftFp16Tensor t) = t := by
+  cases t; rfl
+
+private theorem lookupAll_cons_some {α : Type} {env : Env α} {id : ValueId} {rest : List ValueId}
+    {vals : List (TensorVal α)} (h : lookupAll env (id :: rest) = some vals) :
+    ∃ v vs, env id = some v ∧ lookupAll env rest = some vs ∧ vals = v :: vs := by
+  unfold lookupAll at h
+  cases h1 : env id with
+  | none => simp [h1] at h
+  | some v =>
+    cases h2 : lookupAll env rest with
+    | none => simp [h1, h2] at h
+    | some vs =>
+      simp only [h1, h2, Option.some.injEq] at h
+      exact ⟨v, vs, rfl, rfl, h.symm⟩
+
+private theorem lookupAll_eq_pair {α : Type} {env : Env α} {ids : List ValueId} {x w : TensorVal α}
+    (h : lookupAll env ids = some [x, w]) :
+    ∃ xId wId, ids = [xId, wId] ∧ env wId = some w := by
+  cases ids with
+  | nil => cases h
+  | cons xId r1 =>
+    obtain ⟨v1, vs1, _, h1, heq1⟩ := lookupAll_cons_some h
+    cases r1 with
+    | nil => cases h1; cases heq1
+    | cons wId r2 =>
+      obtain ⟨v2, vs2, hw2, h2, heq2⟩ := lookupAll_cons_some h1
+      cases r2 with
+      | nil =>
+        cases h2; subst heq2; cases heq1
+        exact ⟨xId, wId, rfl, hw2⟩
+      | cons _ _ =>
+        obtain ⟨_, _, _, _, heq3⟩ := lookupAll_cons_some h2
+        subst heq3; subst heq2; cases heq1
+
+private theorem lookupAll_eq_triple {α : Type} {env : Env α} {ids : List ValueId}
+    {x w b : TensorVal α} (h : lookupAll env ids = some [x, w, b]) :
+    ∃ xId wId bId, ids = [xId, wId, bId] ∧ env wId = some w := by
+  cases ids with
+  | nil => cases h
+  | cons xId r1 =>
+    obtain ⟨v1, vs1, _, h1, heq1⟩ := lookupAll_cons_some h
+    cases r1 with
+    | nil => cases h1; cases heq1
+    | cons wId r2 =>
+      obtain ⟨v2, vs2, hw2, h2, heq2⟩ := lookupAll_cons_some h1
+      cases r2 with
+      | nil => cases h2; subst heq2; cases heq1
+      | cons bId r3 =>
+        obtain ⟨v3, vs3, _, h3, heq3⟩ := lookupAll_cons_some h2
+        cases r3 with
+        | nil =>
+          cases h3; subst heq3; subst heq2; cases heq1
+          exact ⟨xId, wId, bId, rfl, hw2⟩
+        | cons _ _ =>
+          obtain ⟨_, _, _, _, heq4⟩ := lookupAll_cons_some h3
+          subst heq4; subst heq3; subst heq2; cases heq1
+
+private theorem ruleFuseConvAct_bitExact_quant_sem {g g' : SSAGraph CoreOp}
+    (hwf : WellFormed g) (hBit : GraphBitExactConvActs g)
+    (happ : ruleFuseConvAct.apply g = some g') :
+    ∀ (env : Env UInt16) (qOuts : List (TensorVal CoreQuantScalar)),
+      evalGraphOutputs coreFp16QuantSem g (liftFp16Env env) = some qOuts →
+      evalGraphOutputs coreFp16QuantSem g' (liftFp16Env env) = some qOuts := by
+  unfold ruleFuseConvAct at happ
+  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
+  have hidx' : idx < g.nodes.size := by simpa using hidx
+  simp only [Nat.zero_add] at hmatch
+  rw [show g.nodes.toList[idx] = g.nodes[idx] from rfl] at hmatch
+  split at hmatch
+  · rename_i neAct inId actOutId actOutTy hIOp hIIn hIOut
+    cases hna : neActToConvAct neAct with
+    | none => simp [hna] at hmatch
+    | some convAct =>
+      simp only [hna] at hmatch
+      split at hmatch
+      · cases hfp : findSoleProducerBefore g.nodes.toList idx inId with
+        | none => simp [hfp] at hmatch
+        | some convNd =>
+          simp only [hfp] at hmatch
+          obtain ⟨j, hjLt, hjLen, midTy, hgetJ, hJOut0⟩ := findSoleProducerBefore_some hfp
+          have hjSz : j < g.nodes.size := by simpa using hjLen
+          have hgetJ' : g.nodes[j]'hjSz = convNd := hgetJ
+          split at hmatch
+          · rename_i kh kw sh sw pads groups hasBias convOutId convOutTy hJOp hJOut1
+            split at hmatch
+            · rename_i hcond
+              simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hcond
+              have hTyEq : convOutTy = actOutTy := tensorType_eq_of_beq_f hcond.1
+              have hMidEq : midTy = convOutTy := by
+                rw [hJOut0] at hJOut1; exact congrArg Prod.snd (List.cons.inj hJOut1).1
+              have hBitAct : isBitExactConvAct neAct = true :=
+                hBit idx hidx' neAct inId convNd kh kw sh sw pads groups hasBias
+                  hIOp hIIn (by rw [hna]; simp) hfp hJOp
+              simp only [Option.some.injEq] at hmatch; subst hmatch
+              intro env qOuts hqOuts
+              apply rewriteNodeInPlace_preservesSem_at coreFp16QuantSem hidx'
+                (.conv kh kw sh sw pads groups hasBias convAct) convNd.inputs (some convNd.name)
+                (liftFp16Env env) _ qOuts hqOuts
+              intro envIdx envAfter _ hevPre hevI
+              obtain ⟨convIns, c, hluJ, hEnvIn, hopJ⟩ :=
+                evalNodes_take_node_at_j coreFp16QuantSem hwf hjLt hidx' (hgetJ'.symm ▸ hJOut0) hevPre
+              rw [hgetJ'] at hluJ hopJ; rw [hJOp, hMidEq] at hopJ
+              unfold evalNode at hevI ⊢
+              rw [hIOp, hIIn, hIOut] at hevI; rw [hIOut]
+              simp only [lookupAll, hEnvIn, List.map_cons, List.map_nil] at hevI
+              cases hopI : coreFp16QuantSem.evalOp (.lut neAct) [c] [actOutTy] with
+              | none => simp [hopI] at hevI
+              | some outI =>
+                simp only [hopI] at hevI
+                match outI, hevI with
+                | [y], hevI =>
+                  split at hevI
+                  · rename_i hsmI; simp only [Option.some.injEq] at hevI; subst hevI
+                    have hFused :
+                        coreFp16QuantSem.evalOp (.conv kh kw sh sw pads groups hasBias convAct)
+                          convIns [actOutTy] = some [y] := by
+                      have hFromFp16 : ∀ (convInsF : List (TensorVal UInt16)),
+                          convIns = convInsF.map liftFp16Tensor →
+                          coreFp16Sem.evalOp (.conv kh kw sh sw pads groups hasBias .none)
+                            convInsF [convOutTy] = some [cF16Of c] →
+                          c = liftFp16Tensor (cF16Of c) →
+                          coreFp16QuantSem.evalOp (.conv kh kw sh sw pads groups hasBias convAct)
+                            convIns [actOutTy] = some [y] := by
+                        intro convInsF hInsEq hConvF hCEq
+                        have hActF : ∃ yF, y = liftFp16Tensor yF ∧
+                            coreFp16Sem.evalOp (.lut neAct) [cF16Of c] [actOutTy] = some [yF] := by
+                          rw [hCEq] at hopI
+                          unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hopI
+                          dsimp only at hopI
+                          rw [show unliftFp16Tensors? [liftFp16Tensor (cF16Of c)] = some [cF16Of c] from
+                            by simp [unliftFp16Tensors?, unliftFp16Tensor_lift]] at hopI
+                          simp only [Option.map_eq_some_iff] at hopI
+                          rcases hopI with ⟨ysF, hysF, hmap⟩
+                          cases ysF with
+                          | nil => cases hmap
+                          | cons yF rest =>
+                            cases rest with
+                            | cons _ _ => cases hmap
+                            | nil =>
+                              simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hmap
+                              exact ⟨yF, hmap.symm, hysF⟩
+                        rcases hActF with ⟨yF, rfl, hActF⟩
+                        have hf := convAct_bitExact_coreFp16Sem kh kw sh sw pads groups hasBias
+                          neAct convAct convInsF (cF16Of c) yF convOutTy actOutTy hna hBitAct hTyEq hConvF hActF
+                        rw [hInsEq]
+                        unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute
+                        dsimp only
+                        unfold coreFp16Sem mkCoreSemantics coreFp16EvalCompute at hf
+                        dsimp only at hf
+                        match convInsF, hf with
+                        | [xF, wF], hf =>
+                          simp only [List.map_cons, List.map_nil, unliftFp16Tensor_lift]
+                          cases hasBias with
+                          | true => simp at hf
+                          | false => simp only [Bool.false_eq_true, ↓reduceIte] at hf ⊢; rw [hf]; rfl
+                        | [xF, wF, bF], hf =>
+                          simp only [List.map_cons, List.map_nil, unliftFp16Tensor_lift]
+                          cases hasBias with
+                          | false => simp at hf
+                          | true => simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hf ⊢; rw [hf]; rfl
+                        | [], hf | [_], hf | _ :: _ :: _ :: _ :: _, hf => cases hf
+                      have hWNonQuant : ∀ (w : TensorVal CoreQuantScalar) (wId : ValueId),
+                          convNd.inputs[1]? = some wId → envIdx wId = some w →
+                          unliftFp16Tensor? w = none → convAct = .relu := by
+                        intro w wId hwId hEnvW hwNone
+                        rcases hcond.2 with hNotQ | hRelu
+                        · unfold isConvQuantWeightCore at hNotQ
+                          rw [hwId] at hNotQ
+                          have hwDefJ : wId ∈ g.allDefinedIdsBefore j := by
+                            apply hwf.defBeforeUse j hjSz wId
+                            rw [hgetJ']
+                            have h1Lt : 1 < convNd.inputs.size := by
+                              cases h1 : convNd.inputs[1]? with
+                              | none => rw [h1] at hwId; cases hwId
+                              | some _ =>
+                                simp only [Array.getElem?_eq_some_iff] at h1; exact h1.1
+                            have hEqW : convNd.inputs[1] = wId := by
+                              simp only [Array.getElem?_eq_some_iff] at hwId
+                              exact hwId.2
+                            rw [← hEqW]
+                            exact List.getElem_mem (l := convNd.inputs.toList) (by simpa using h1Lt)
+                          have hwDefIdx : wId ∈ g.allDefinedIdsBefore idx :=
+                            allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt) hwDefJ
+                          have ⟨wF, hwLift⟩ := evalNodes_nonQuantCarrier_fp16 hwf env idx
+                            (Nat.le_of_lt hidx') envIdx hevPre wId w (g.nodes.size + 1)
+                            (by omega) hwDefIdx hEnvW hNotQ
+                          rw [hwLift, unliftFp16Tensor_lift] at hwNone; cases hwNone
+                        · cases convAct with
+                          | relu => rfl
+                          | none => simp [isReluConvAct] at hRelu
+                          | lut _ => simp [isReluConvAct] at hRelu
+                      unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hopJ
+                      dsimp only at hopJ
+                      rcases convIns with _ | ⟨x, _ | ⟨w, _ | ⟨b, _ | _⟩⟩⟩
+                      · cases hopJ
+                      · cases hopJ
+                      · dsimp only at hopJ
+                        cases hasBias with
+                        | true => simp at hopJ
+                        | false =>
+                          simp only [Bool.false_eq_true, ↓reduceIte] at hopJ
+                          cases hx : unliftFp16Tensor? x with
+                          | none => simp [hx] at hopJ
+                          | some xF =>
+                            simp only [hx] at hopJ
+                            cases hw : unliftFp16Tensor? w with
+                            | some wF =>
+                              simp only [hw, Option.map_eq_some_iff] at hopJ
+                              rcases hopJ with ⟨csF, hcsF, hmap⟩
+                              cases csF with
+                              | nil => cases hmap
+                              | cons cF rest =>
+                                cases rest with
+                                | cons _ _ => cases hmap
+                                | nil =>
+                                  simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hmap
+                                  have hCEq : c = liftFp16Tensor cF := hmap.symm
+                                  have hCF : cF16Of c = cF := by rw [hCEq, cF16Of_lift]
+                                  apply hFromFp16 [xF, wF]
+                                  · rw [liftFp16Tensor_of_unlift hx, liftFp16Tensor_of_unlift hw]; rfl
+                                  · rw [hCF]
+                                    unfold coreFp16Sem mkCoreSemantics coreFp16EvalCompute
+                                    dsimp only; simp only [Bool.false_eq_true, ↓reduceIte]; exact hcsF
+                                  · rw [hCF]; exact hCEq
+                            | none =>
+                              simp only [hw] at hopJ
+                              obtain ⟨xId, wId, hInL, hEnvW⟩ := lookupAll_eq_pair hluJ
+                              have hwId : convNd.inputs[1]? = some wId := by
+                                rw [← Array.getElem?_toList, hInL]; rfl
+                              have hActRelu : convAct = .relu := hWNonQuant w wId hwId hEnvW hw
+                              have hNeRelu : neAct = .relu := by
+                                cases neAct <;> simp [neActToConvAct, hActRelu] at hna ⊢
+                              subst hActRelu; subst hNeRelu
+                              unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute
+                              dsimp only; simp only [Bool.false_eq_true, ↓reduceIte, hx, hw]
+                              exact evalCoreConvQuantVal_bitExact_relu kh kw sh sw pads groups
+                                xF w none c y convOutTy actOutTy hTyEq hopJ hopI
+                      · dsimp only at hopJ
+                        cases hasBias with
+                        | false => simp at hopJ
+                        | true =>
+                          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hopJ
+                          cases hx : unliftFp16Tensor? x with
+                          | none => simp [hx] at hopJ
+                          | some xF =>
+                            cases hb : unliftFp16Tensor? b with
+                            | none => simp [hx, hb] at hopJ
+                            | some bF =>
+                              simp only [hx, hb] at hopJ
+                              cases hw : unliftFp16Tensor? w with
+                              | some wF =>
+                                simp only [hw, Option.map_eq_some_iff] at hopJ
+                                rcases hopJ with ⟨csF, hcsF, hmap⟩
+                                cases csF with
+                                | nil => cases hmap
+                                | cons cF rest =>
+                                  cases rest with
+                                  | cons _ _ => cases hmap
+                                  | nil =>
+                                    simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hmap
+                                    have hCEq : c = liftFp16Tensor cF := hmap.symm
+                                    have hCF : cF16Of c = cF := by rw [hCEq, cF16Of_lift]
+                                    apply hFromFp16 [xF, wF, bF]
+                                    · rw [liftFp16Tensor_of_unlift hx, liftFp16Tensor_of_unlift hw,
+                                          liftFp16Tensor_of_unlift hb]; rfl
+                                    · rw [hCF]
+                                      unfold coreFp16Sem mkCoreSemantics coreFp16EvalCompute
+                                      dsimp only; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]; exact hcsF
+                                    · rw [hCF]; exact hCEq
+                              | none =>
+                                simp only [hw] at hopJ
+                                obtain ⟨xId, wId, bId, hInL, hEnvW⟩ := lookupAll_eq_triple hluJ
+                                have hwId : convNd.inputs[1]? = some wId := by
+                                  rw [← Array.getElem?_toList, hInL]; rfl
+                                have hActRelu : convAct = .relu := hWNonQuant w wId hwId hEnvW hw
+                                have hNeRelu : neAct = .relu := by
+                                  cases neAct <;> simp [neActToConvAct, hActRelu] at hna ⊢
+                                subst hActRelu; subst hNeRelu
+                                unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute
+                                dsimp only; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hx, hb, hw]
+                                exact evalCoreConvQuantVal_bitExact_relu kh kw sh sw pads groups
+                                  xF w (some bF) c y convOutTy actOutTy hTyEq hopJ hopI
+                      · cases hopJ
+                    simp only [hluJ, List.map_cons, List.map_nil, hFused, hsmI, ↓reduceIte]
+                  · cases hevI
+                | [], hevI | _ :: _ :: _, hevI => simp [shapesMatch] at hevI
+            · cases hmatch
+          · cases hmatch
+      · cases hmatch
+  · cases hmatch
+
+private theorem applyRewrites_convAct_bitExact_quant (fuel : Nat) (g : SSAGraph CoreOp)
+    (hwf : WellFormed g) (hBit : GraphBitExactConvActs g) :
+    WellFormed (applyRewrites fuel [ruleFuseConvAct] g) ∧
+    (∀ (env : Env UInt16) (qOuts : List (TensorVal CoreQuantScalar)),
+      evalGraphOutputs coreFp16QuantSem g (liftFp16Env env) = some qOuts →
+      evalGraphOutputs coreFp16QuantSem (applyRewrites fuel [ruleFuseConvAct] g) (liftFp16Env env) = some qOuts) := by
+  induction fuel generalizing g with
+  | zero => exact ⟨hwf, fun _ _ h => h⟩
+  | succ f ih =>
+    unfold applyRewrites applyFirstRule
+    cases happ : ruleFuseConvAct.apply g with
+    | none => exact ⟨hwf, fun _ _ h => h⟩
+    | some g1 =>
+      have hwf1 := ruleFuseConvAct_preservesWF g g1 hwf happ
+      have hBit1 := ruleFuseConvAct_preserves_bitExact hwf hBit happ
+      have hsem1 := ruleFuseConvAct_bitExact_quant_sem hwf hBit happ
+      have ⟨hwf2, hsem2⟩ := ih g1 hwf1 hBit1
+      exact ⟨hwf2, fun env outs hout => hsem2 env outs (hsem1 env outs hout)⟩
+
+private theorem fuseConvActCore_bitExact_coreFp16QuantSem (g : SSAGraph CoreOp)
+    (hwf : WellFormed g) (hBit : GraphBitExactConvActs g) :
+    ∀ (env : Env UInt16) (qOuts : List (TensorVal CoreQuantScalar)),
+      evalGraphOutputs coreFp16QuantSem g (liftFp16Env env) = some qOuts →
+      evalGraphOutputs coreFp16QuantSem (fuseConvActCore g).1 (liftFp16Env env) = some qOuts := by
+  rw [show (fuseConvActCore g).1 = dce (applyRewrites (g.nodes.size + 1) [ruleFuseConvAct] g) by
+    unfold fuseConvActCore; dsimp only; rw [applyRewritesCounted_fst]]
+  have ⟨hwf1, hsem1⟩ := applyRewrites_convAct_bitExact_quant (g.nodes.size + 1) g hwf hBit
+  intro env outs hout
+  exact evalGraph_dce coreFp16QuantSem _ hwf1 (liftFp16Env env) outs (hsem1 env outs hout)
+
+private theorem evalTranspose_0132_unlift {h r c : Nat} (hh : 0 < h) (hr : 0 < r) (hc : 0 < c)
+    {orig tT : TensorVal CoreQuantScalar} {tTF : TensorVal UInt16}
+    (hSh : orig.shape = [1, h, r, c])
+    (hTr : evalTranspose #[0, 1, 3, 2] orig = some tT)
+    (hUnl : unliftFp16Tensor? tT = some tTF) :
+    ∃ origF : TensorVal UInt16,
+      orig = liftFp16Tensor origF ∧ evalTranspose #[0, 1, 3, 2] origF = some tTF := by
+  have hTlift : tT = liftFp16Tensor tTF := liftFp16Tensor_of_unlift hUnl
+  subst hTlift
+  obtain ⟨hTSh, hData⟩ := evalTranspose_0132_data hh hr hc hSh hTr
+  have hOrigFp16 : ∀ i : Fin (shapeProd orig.shape), isFp16Scalar (orig.data i) = true := by
+    intro i
+    have hProd : shapeProd orig.shape = h * (r * c) := by
+      rw [hSh]; simp [shapeProd, Nat.one_mul, Nat.mul_one]
+    have hi : i.val < h * (r * c) := hProd ▸ i.isLt
+    have hrcPos : 0 < r * c := Nat.mul_pos hr hc
+    let bi : Fin h := ⟨i.val / (r * c), Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])⟩
+    let rem := i.val % (r * c)
+    have hRem : rem < r * c := Nat.mod_lt _ hrcPos
+    let ri : Fin r := ⟨rem / c, Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])⟩
+    let ci : Fin c := ⟨rem % c, Nat.mod_lt _ hc⟩
+    have hIdxEq : flatIdx4D { c := h, h := r, w := c } bi.val ri.val ci.val = i.val := by
+      dsimp only [flatIdx4D, bi, ri, ci, rem]
+      have h1 : (i.val % (r * c)) / c * c + (i.val % (r * c)) % c = i.val % (r * c) := by
+        rw [Nat.mul_comm]; exact Nat.div_add_mod _ _
+      have h2 : i.val / (r * c) * (r * c) + i.val % (r * c) = i.val := by
+        rw [Nat.mul_comm]; exact Nat.div_add_mod _ _
+      omega
+    have hEq := hData bi ci ri
+    have hFinEq : (⟨flatIdx4D { c := h, h := r, w := c } bi.val ri.val ci.val,
+        hSh ▸ flatIdx4D_lt { c := h, h := r, w := c } bi ri ci⟩ : Fin (shapeProd orig.shape)) = i :=
+      Fin.ext hIdxEq
+    rw [hFinEq] at hEq
+    rw [← hEq]; rfl
+  obtain ⟨origF, rfl⟩ := eq_liftFp16Tensor_of_all_fp16 hOrigFp16
+  refine ⟨origF, rfl, ?_⟩
+  have hTrF : evalTranspose #[0, 1, 3, 2] origF =
+      some { shape := tTF.shape, data := tTF.data } := by
+    have hShF : origF.shape = [1, h, r, c] := hSh
+    unfold evalTranspose at hTr ⊢
+    have hPermValid : isValidPerm #[0, 1, 3, 2] = true := by
+      unfold isValidPerm; rw [← Array.all_toList]; decide
+    have hAllPos : ([1, h, r, c].all (· > 0)) = true := by simp [hh, hr, hc]
+    have hLen4 : (#[0, 1, 3, 2].size == [1, h, r, c].length) = true := rfl
+    have hnPos : 0 < shapeProd [1, h, r, c] := by
+      rw [shapeProd_dimsToShape4D { c := h, h := r, w := c }]
+      exact Nat.mul_pos hh (Nat.mul_pos hr hc)
+    cases origF with | mk oSh oData =>
+    dsimp only at hShF; subst hShF
+    simp only [liftFp16Tensor, hPermValid, hLen4, hAllPos, Bool.and_self, ↓reduceIte, hnPos, ↓reduceDIte,
+      Option.some.injEq] at hTr ⊢
+    have hEqT : liftFp16Tensor tTF =
+        { shape := transposeShape [1, h, r, c] #[0, 1, 3, 2],
+          data := fun outIdx =>
+            let outCoords := unflatten (transposeShape [1, h, r, c] #[0, 1, 3, 2]) outIdx.val
+            let inCoords := (List.range [1, h, r, c].length).map fun a =>
+              outCoords.getD (invPerm #[0, 1, 3, 2] |>.getD a 0) 0
+            let fIdx := flatIndex [1, h, r, c] inCoords
+            if hlt : fIdx < shapeProd [1, h, r, c] then
+              .fp16 (oData ⟨fIdx, hlt⟩)
+            else
+              .fp16 (oData ⟨0, hnPos⟩) } := hTr.symm
+    cases tTF with | mk tSh tData =>
+    have hShEq : tSh = transposeShape [1, h, r, c] #[0, 1, 3, 2] :=
+      congrArg TensorVal.shape hEqT
+    subst hShEq
+    congr 1; funext outIdx
+    have hD := congrFun (eq_of_heq (TensorVal.mk.inj hEqT).2) outIdx
+    dsimp only [liftFp16Tensor] at hD ⊢
+    by_cases hlt :
+        flatIndex [1, h, r, c]
+          ((List.range [1, h, r, c].length).map fun a =>
+            (unflatten (transposeShape [1, h, r, c] #[0, 1, 3, 2]) outIdx.val).getD
+              ((invPerm #[0, 1, 3, 2]).getD a 0) 0) < shapeProd [1, h, r, c]
+    · simp only [hlt, ↓reduceDIte] at hD ⊢; exact (CoreQuantScalar.fp16.inj hD).symm
+    · simp only [hlt, ↓reduceDIte] at hD ⊢; exact (CoreQuantScalar.fp16.inj hD).symm
+  cases tTF; exact hTrF
+
+private theorem fuseMatmulTransposeStep_bitExact_coreFp16QuantSem {g g' : SSAGraph CoreOp}
+    (hwf : WellFormed g) (hBit : GraphBitExactMatmul4D g)
+    (h : fuseMatmulTransposeStep g = .ok (some g')) : SemRefines coreFp16QuantSem g g' := by
+  unfold fuseMatmulTransposeStep at h
+  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatchExcept_some h
+  have hidx' : idx < g.nodes.size := by simpa using hidx
+  simp only [Nat.zero_add] at hmatch
+  rw [show g.nodes.toList[idx] = g.nodes[idx] from rfl] at hmatch
+  split at hmatch
+  · rename_i trA trB scaleBits aId bId outId outTy hIOp hIIn hIOut
+    split at hmatch
+    · rename_i aTy bTy haTy hbTy
+      obtain ⟨optA, hchkA, hrestA⟩ := except_bind_ok_f hmatch
+      cases optA with
+      | some newA =>
+        cases hrestA
+        obtain ⟨hTrAF, j, hjLt, hjSz, perm, trOutTy, hJOp, hJIn, hJOut, _⟩ :=
+          matmulCheckTransposeSide_elim hchkA
+        subst hTrAF
+        have hTrTyEq : trOutTy = aTy := valueType_eq_of_soleProducer hwf hjSz hJOut haTy
+        subst hTrTyEq
+        have hNewADefJ : newA ∈ g.allDefinedIdsBefore j :=
+          hwf.defBeforeUse j hjSz newA (by rw [hJIn]; exact List.mem_cons_self ..)
+        have hNewADefIdx : newA ∈ g.allDefinedIdsBefore idx :=
+          allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt) hNewADefJ
+        have hNewASome := valueType?_isSome_of_mem_allDefinedIds (allDefinedIdsBefore_sub_all hNewADefIdx)
+        cases hOrigATy : g.valueType? newA with
+        | none => simp [hOrigATy] at hNewASome
+        | some origATy =>
+          have hfpJ : findSoleProducerBefore g.nodes.toList idx aId = some (g.nodes[j]'hjSz) :=
+            findSoleProducerBefore_of_unique hwf hjLt hjSz hJOut
+          obtain ⟨rfl, hH, m, k, n, hmGt1, hkLe128, hOrigASh, haTySh, hbTySh, houtSh⟩ :=
+            (hBit idx hidx' false trB scaleBits aId bId outId outTy trOutTy bTy
+              hIOp hIIn hIOut haTy hbTy).1 (g.nodes[j]'hjSz) perm newA origATy rfl hfpJ hJOp hJIn hOrigATy
+          have hwfR : WellFormed (rewriteNodeInPlace g idx (.matmul true trB scaleBits) #[newA, bId]) := by
+            apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul true trB scaleBits) #[newA, bId]
+            intro v hv
+            simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
+            rcases hv with rfl | rfl
+            · exact hNewADefIdx
+            · exact hwf.defBeforeUse idx hidx' v (by rw [hIIn]; simp)
+          have hsemR : SemRefines coreFp16QuantSem g (rewriteNodeInPlace g idx (.matmul true trB scaleBits) #[newA, bId]) := by
+            apply rewriteNodeInPlace_preservesSem coreFp16QuantSem hidx' (.matmul true trB scaleBits) #[newA, bId]
+            intro env envIdx envAfter hInMatch hevPre hevI
+            obtain ⟨trIns, aT, hluJ, hEnvA, hopJ⟩ :=
+              evalNodes_take_node_at_j coreFp16QuantSem hwf hjLt hidx' hJOut hevPre
+            rw [hJIn] at hluJ; rw [hJOp] at hopJ
+            cases hEnvOrig : envIdx newA with
+            | none => simp [lookupAll, hEnvOrig] at hluJ
+            | some origA =>
+              simp only [lookupAll, hEnvOrig, Option.some.injEq] at hluJ; subst hluJ
+              unfold evalNode at hevI ⊢
+              rw [hIOp, hIIn, hIOut] at hevI; rw [hIOut]
+              simp only [lookupAll, hEnvA, List.map_cons, List.map_nil] at hevI
+              cases hEnvB : envIdx bId with
+              | none => simp [hEnvB] at hevI
+              | some bVal =>
+                simp only [hEnvB] at hevI
+                have hbDef : bId ∈ g.allDefinedIdsBefore idx := hwf.defBeforeUse idx hidx' bId (by rw [hIIn]; simp)
+                have hOrigShVal : origA.shape = [1, hH, k, m] := by
+                  rw [evalNodes_take_typed coreFp16QuantSem hwf (Nat.le_of_lt hidx') hInMatch hevPre hNewADefIdx hOrigATy hEnvOrig, hOrigASh]
+                have hbShVal : bVal.shape = (if trB then [1, hH, n, k] else [1, hH, k, n]) := by
+                  rw [evalNodes_take_typed coreFp16QuantSem hwf (Nat.le_of_lt hidx') hInMatch hevPre hbDef hbTy hEnvB, hbTySh]
+                  cases trB <;> rfl
+                have hTrPos : 0 < hH ∧ 0 < k ∧ 0 < m := by
+                  have hPos := evalTranspose_0132_pos hOrigShVal hopJ
+                  exact hPos
+                cases hMm : coreFp16QuantSem.evalOp (.matmul false trB scaleBits) [aT, bVal] [outTy] with
+                | none => simp [hMm] at hevI
+                | some mmOuts =>
+                  simp only [hMm] at hevI
+                  unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hMm
+                  dsimp only at hMm
+                  cases huA : unliftFp16Tensor? aT with
+                  | none => simp [unliftFp16Tensors?, huA] at hMm
+                  | some aTF =>
+                    cases huB : unliftFp16Tensor? bVal with
+                    | none => simp [unliftFp16Tensors?, huA, huB] at hMm
+                    | some bF =>
+                      simp only [unliftFp16Tensors?, huA, huB] at hMm
+                      have hTrRaw : evalTranspose #[0, 1, 3, 2] origA = some aT := by
+                        unfold coreFp16QuantSem mkCoreSemantics at hopJ
+                        dsimp only at hopJ
+                        cases h1 : evalTranspose #[0, 1, 3, 2] origA with
+                        | none => simp [h1] at hopJ
+                        | some t1 =>
+                          simp only [h1, Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hopJ
+                          rw [← hopJ]
+                      obtain ⟨origAF, hOrigLift, hTrF⟩ :=
+                        evalTranspose_0132_unlift hTrPos.1 hTrPos.2.1 hTrPos.2.2 hOrigShVal hTrRaw huA
+                      have hOrigFSh : origAF.shape = [1, hH, k, m] := by
+                        rw [hOrigLift] at hOrigShVal; exact hOrigShVal
+                      have hbFSh : bF.shape = (if trB then [1, hH, n, k] else [1, hH, k, n]) := by
+                        rw [liftFp16Tensor_of_unlift huB] at hbShVal; exact hbShVal
+                      have hopJ' : coreFp16Sem.evalOp (.transpose #[0, 1, 3, 2]) [origAF]
+                          [{ shape := #[1, hH, m, k], dtype := .fp16 }] = some [aTF] := by
+                        unfold coreFp16Sem mkCoreSemantics; dsimp only; rw [hTrF]; rfl
+                      have hEqMm := matmulTranspose4D_bitExact_coreFp16Sem.2 trB scaleBits hH m k n
+                        origAF aTF bF outTy hmGt1 hkLe128 hOrigFSh hbFSh houtSh hopJ'
+                      have hMmNew : coreFp16QuantSem.evalOp (.matmul true trB scaleBits) [origA, bVal] [outTy] = some mmOuts := by
+                        unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute
+                        dsimp only
+                        rw [hOrigLift, liftFp16Tensor_of_unlift huB]
+                        simp only [unliftFp16Tensors?, unliftFp16Tensor_lift]
+                        change (coreFp16Sem.evalOp (.matmul true trB scaleBits) [origAF, bF] [outTy]).map
+                          (·.map liftFp16Tensor) = some mmOuts
+                        rw [← hEqMm]; exact hMm
+                      simp only [lookupAll, hEnvOrig, hEnvB, List.map_cons, List.map_nil, hMmNew]
+                      exact hevI
+          intro env outs hout
+          exact evalGraph_dce coreFp16QuantSem _ hwfR env outs (hsemR env outs hout)
+      | none =>
+        obtain ⟨optB, hchkB, hrestB⟩ := except_bind_ok_f hrestA
+        cases optB with
+        | none => cases hrestB
+        | some newB =>
+          cases hrestB
+          obtain ⟨hTrBF, j, hjLt, hjSz, perm, trOutTy, hJOp, hJIn, hJOut, _⟩ :=
+            matmulCheckTransposeSide_elim hchkB
+          subst hTrBF
+          have hTrTyEq : trOutTy = bTy := valueType_eq_of_soleProducer hwf hjSz hJOut hbTy
+          subst hTrTyEq
+          have hNewBDefJ : newB ∈ g.allDefinedIdsBefore j :=
+            hwf.defBeforeUse j hjSz newB (by rw [hJIn]; exact List.mem_cons_self ..)
+          have hNewBDefIdx : newB ∈ g.allDefinedIdsBefore idx :=
+            allDefinedIdsBefore_mono_f (Nat.le_of_lt hjLt) hNewBDefJ
+          have hNewBSome := valueType?_isSome_of_mem_allDefinedIds (allDefinedIdsBefore_sub_all hNewBDefIdx)
+          cases hOrigBTy : g.valueType? newB with
+          | none => simp [hOrigBTy] at hNewBSome
+          | some origBTy =>
+            have hfpJ : findSoleProducerBefore g.nodes.toList idx bId = some (g.nodes[j]'hjSz) :=
+              findSoleProducerBefore_of_unique hwf hjLt hjSz hJOut
+            obtain ⟨rfl, hH, m, k, n, hkGt1, hnLe128, haTySh, hOrigBSh, hbTySh, houtSh⟩ :=
+              (hBit idx hidx' trA false scaleBits aId bId outId outTy aTy trOutTy
+                hIOp hIIn hIOut haTy hbTy).2 (g.nodes[j]'hjSz) perm newB origBTy rfl hfpJ hJOp hJIn hOrigBTy
+            have hwfR : WellFormed (rewriteNodeInPlace g idx (.matmul trA true scaleBits) #[aId, newB]) := by
+              apply rewriteNodeInPlace_preservesWF hwf hidx' (.matmul trA true scaleBits) #[aId, newB]
+              intro v hv
+              simp only [List.mem_cons, List.not_mem_nil, or_false] at hv
+              rcases hv with rfl | rfl
+              · exact hwf.defBeforeUse idx hidx' v (by rw [hIIn]; simp)
+              · exact hNewBDefIdx
+            have hsemR : SemRefines coreFp16QuantSem g (rewriteNodeInPlace g idx (.matmul trA true scaleBits) #[aId, newB]) := by
+              apply rewriteNodeInPlace_preservesSem coreFp16QuantSem hidx' (.matmul trA true scaleBits) #[aId, newB]
+              intro env envIdx envAfter hInMatch hevPre hevI
+              obtain ⟨trIns, bT, hluJ, hEnvB, hopJ⟩ :=
+                evalNodes_take_node_at_j coreFp16QuantSem hwf hjLt hidx' hJOut hevPre
+              rw [hJIn] at hluJ; rw [hJOp] at hopJ
+              cases hEnvOrig : envIdx newB with
+              | none => simp [lookupAll, hEnvOrig] at hluJ
+              | some origB =>
+                simp only [lookupAll, hEnvOrig, Option.some.injEq] at hluJ; subst hluJ
+                unfold evalNode at hevI ⊢
+                rw [hIOp, hIIn, hIOut] at hevI; rw [hIOut]
+                simp only [lookupAll, hEnvB, List.map_cons, List.map_nil] at hevI
+                cases hEnvA : envIdx aId with
+                | none => simp [hEnvA] at hevI
+                | some aVal =>
+                  simp only [hEnvA] at hevI
+                  have haDef : aId ∈ g.allDefinedIdsBefore idx := hwf.defBeforeUse idx hidx' aId (by rw [hIIn]; simp)
+                  have haShVal : aVal.shape = (if trA then [1, hH, k, m] else [1, hH, m, k]) := by
+                    rw [evalNodes_take_typed coreFp16QuantSem hwf (Nat.le_of_lt hidx') hInMatch hevPre haDef haTy hEnvA, haTySh]
+                    cases trA <;> rfl
+                  have hOrigShVal : origB.shape = [1, hH, n, k] := by
+                    rw [evalNodes_take_typed coreFp16QuantSem hwf (Nat.le_of_lt hidx') hInMatch hevPre hNewBDefIdx hOrigBTy hEnvOrig, hOrigBSh]
+                  have hTrPos : 0 < hH ∧ 0 < n ∧ 0 < k := evalTranspose_0132_pos hOrigShVal hopJ
+                  cases hMm : coreFp16QuantSem.evalOp (.matmul trA false scaleBits) [aVal, bT] [outTy] with
+                  | none => simp [hMm] at hevI
+                  | some mmOuts =>
+                    simp only [hMm] at hevI
+                    unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute at hMm
+                    dsimp only at hMm
+                    cases huA : unliftFp16Tensor? aVal with
+                    | none => simp [unliftFp16Tensors?, huA] at hMm
+                    | some aF =>
+                      cases huB : unliftFp16Tensor? bT with
+                      | none => simp [unliftFp16Tensors?, huA, huB] at hMm
+                      | some bTF =>
+                        simp only [unliftFp16Tensors?, huA, huB] at hMm
+                        have hTrRaw : evalTranspose #[0, 1, 3, 2] origB = some bT := by
+                          unfold coreFp16QuantSem mkCoreSemantics at hopJ
+                          dsimp only at hopJ
+                          cases h1 : evalTranspose #[0, 1, 3, 2] origB with
+                          | none => simp [h1] at hopJ
+                          | some t1 =>
+                            simp only [h1, Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hopJ
+                            rw [← hopJ]
+                        obtain ⟨origBF, hOrigLift, hTrF⟩ :=
+                          evalTranspose_0132_unlift hTrPos.1 hTrPos.2.1 hTrPos.2.2 hOrigShVal hTrRaw huB
+                        have hOrigFSh : origBF.shape = [1, hH, n, k] := by
+                          rw [hOrigLift] at hOrigShVal; exact hOrigShVal
+                        have haFSh : aF.shape = (if trA then [1, hH, k, m] else [1, hH, m, k]) := by
+                          rw [liftFp16Tensor_of_unlift huA] at haShVal; exact haShVal
+                        have hopJ' : coreFp16Sem.evalOp (.transpose #[0, 1, 3, 2]) [origBF]
+                            [{ shape := #[1, hH, k, n], dtype := .fp16 }] = some [bTF] := by
+                          unfold coreFp16Sem mkCoreSemantics; dsimp only; rw [hTrF]; rfl
+                        have hEqMm := matmulTranspose4D_bitExact_coreFp16Sem.1 trA scaleBits hH m k n
+                          aF origBF bTF outTy hkGt1 hnLe128 haFSh hOrigFSh houtSh hopJ'
+                        have hMmNew : coreFp16QuantSem.evalOp (.matmul trA true scaleBits) [aVal, origB] [outTy] = some mmOuts := by
+                          unfold coreFp16QuantSem mkCoreSemantics coreFp16QuantEvalCompute
+                          dsimp only
+                          rw [liftFp16Tensor_of_unlift huA, hOrigLift]
+                          simp only [unliftFp16Tensors?, unliftFp16Tensor_lift]
+                          change (coreFp16Sem.evalOp (.matmul trA true scaleBits) [aF, origBF] [outTy]).map
+                            (·.map liftFp16Tensor) = some mmOuts
+                          rw [← hEqMm]; exact hMm
+                        simp only [lookupAll, hEnvA, hEnvOrig, List.map_cons, List.map_nil, hMmNew]
+                        exact hevI
+            intro env outs hout
+            exact evalGraph_dce coreFp16QuantSem _ hwfR env outs (hsemR env outs hout)
+    · cases hmatch
+  · cases hmatch
+where
+  evalTranspose_0132_pos {h r c : Nat} {orig tT : TensorVal CoreQuantScalar} {ty : TensorType}
+      (hSh : orig.shape = [1, h, r, c])
+      (hOp : coreFp16QuantSem.evalOp (.transpose #[0, 1, 3, 2]) [orig] [ty] = some [tT]) :
+      0 < h ∧ 0 < r ∧ 0 < c := by
+    unfold coreFp16QuantSem mkCoreSemantics at hOp
+    dsimp only at hOp
+    cases hTr : evalTranspose #[0, 1, 3, 2] orig with
+    | none => simp [hTr] at hOp
+    | some _ =>
+      unfold evalTranspose at hTr
+      split at hTr
+      · rename_i hc
+        simp only [Bool.and_eq_true, hSh, List.all_cons, List.all_nil, Bool.and_true,
+          decide_eq_true_eq] at hc
+        exact ⟨hc.2.2.1, hc.2.2.2.1, hc.2.2.2.2⟩
+      · cases hTr
+
+private theorem fuseMatmulTransposeLoop_bitExact_coreFp16QuantSem (fuel : Nat) (g g' : SSAGraph CoreOp)
+    (acc cnt : Nat) (hwf : WellFormed g) (hBit : GraphBitExactMatmul4D g)
+    (h : fuseMatmulTransposeLoop fuel g acc = .ok (g', cnt)) :
+    SemRefines coreFp16QuantSem g g' := by
+  induction fuel generalizing g acc with
+  | zero => cases h; intro env outs hout; exact hout
+  | succ f ih =>
+    unfold fuseMatmulTransposeLoop at h
+    obtain ⟨opt, hstep, hrest⟩ := except_bind_ok_f h
+    cases opt with
+    | none => cases hrest; intro env outs hout; exact hout
+    | some g1 =>
+      have hwf1 := fuseMatmulTransposeStep_wf hwf hstep
+      have hBit1 := fuseMatmulTransposeStep_preserves_bitExactMatmul4D hwf hBit hstep
+      have hsem1 := fuseMatmulTransposeStep_bitExact_coreFp16QuantSem hwf hBit hstep
+      have hsem2 := ih g1 (acc + 1) hwf1 hBit1 hrest
+      intro env outs hout; exact hsem2 env outs (hsem1 env outs hout)
+
 theorem e2e_strict_verified_fused_concurrent_sound : S_e2e_strict_verified_fused_concurrent := by
   intro g0 g1 mmTrCnt fuel opts stripMode allowW aneProg aneOut cm
     hwf0 hBitConv0 hBitMm0 hStrict gConv hMmTr g2 hLower hComp
   have hwfConv : WellFormed gConv := wellFormed_fuseConvActCore g0 hwf0
-  have hsemConv : SemRefines coreFp16Sem g0 gConv :=
-    fuseConvActCore_bitExact_coreFp16Sem g0 hwf0 hBitConv0
+  have hsemConv := fuseConvActCore_bitExact_coreFp16QuantSem g0 hwf0 hBitConv0
   have hBitMmConv : GraphBitExactMatmul4D gConv :=
     fuseConvActCore_preserves_bitExactMatmul4D g0 hwf0 hBitMm0
   have hwf1 : WellFormed g1 := fuseMatmulTransposeLoop_wf _ gConv g1 0 mmTrCnt hwfConv hMmTr
-  have hsem1 : SemRefines coreFp16Sem gConv g1 :=
-    fuseMatmulTranspose4D_bitExact_coreFp16Sem gConv g1 mmTrCnt hwfConv hBitMmConv hMmTr
+  have hsem1 : SemRefines coreFp16QuantSem gConv g1 :=
+    fuseMatmulTransposeLoop_bitExact_coreFp16QuantSem _ gConv g1 0 mmTrCnt hwfConv hBitMmConv hMmTr
   obtain ⟨hCore, summary, fps, hFp, hSz, hFresh, hDon, hEval1⟩ :=
     e2e_strict_verified_concurrent_sound g1 fuel opts stripMode allowW
       aneProg aneOut cm hwf1 hStrict hLower hComp
   refine ⟨hCore, summary, fps, hFp, hSz, hFresh, hDon, ?_⟩
   intro env ysCore hNonNaN hEval0
-  exact hEval1 env ysCore hNonNaN (hsem1 env ysCore (hsemConv env ysCore hEval0))
+  have hEval1' : evalCoreFp16Outputs g1 env = some ysCore := by
+    unfold evalCoreFp16Outputs at hEval0 ⊢
+    cases hev0 : evalGraphOutputs coreFp16QuantSem g0 (liftFp16Env env) with
+    | none => simp [hev0] at hEval0
+    | some qOuts =>
+      simp only [hev0, Option.bind_some] at hEval0
+      rw [hsem1 (liftFp16Env env) qOuts (hsemConv env qOuts hev0)]
+      exact hEval0
+  exact hEval1 env ysCore hNonNaN hEval1'
 
 -- ============================================================================
 -- 8. Concrete Kernel-Checked Firing Witnesses (`S_fusion_concrete_firing_witnesses`)
@@ -7317,19 +8671,9 @@ private def witnessConvReluStep1 : SSAGraph CoreOp := {
   outputs := #[3]
 }
 
-private theorem witnessConvRelu_prod1 :
-    witnessConvReluGraph.producerOf? 1 = some (0, witnessConvReluGraph.nodes[0], 0) := by
-  unfold SSAGraph.producerOf?
-  rw [Std.Legacy.Range.forIn'_eq_forIn'_range']
-  simp [witnessConvReluGraph, List.range', Std.Legacy.Range.forIn'_eq_forIn'_range']
-
 private theorem witnessConvRelu_notQuant :
     isConvQuantWeightCore witnessConvReluGraph witnessConvReluGraph.nodes[1] = false := by
-  unfold isConvQuantWeightCore isDequantProducerCore
-  change (match witnessConvReluGraph.producerOf? 1 with
-    | some (_, nd, _) => match nd.op with | .dequantize _ => true | _ => false
-    | none => false) = false
-  rw [witnessConvRelu_prod1]; rfl
+  simp [isConvQuantWeightCore, isQuantWeightCarrierCore, findProducerNode?, witnessConvReluGraph]
 
 private theorem witnessConvRelu_rule1 :
     ruleFuseConvAct.apply witnessConvReluGraph = some witnessConvReluStep1 := by

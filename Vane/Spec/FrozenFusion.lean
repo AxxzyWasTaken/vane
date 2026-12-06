@@ -920,7 +920,7 @@ def S_e2e_strict_verified_fused_concurrent : Prop :=
       cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneProg.donations ∧
       ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
         (aneOut.stripAxis = 3 → EnvNonNaN env) →
-        evalGraphOutputs coreFp16Sem g0 env = some ysCore →
+        evalCoreFp16Outputs g0 env = some ysCore →
         ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
           multiCoreInputSurfaces g2 hCore env = some inSurfs ∧
           (∀ (tr : List MicroOp) (stEnd : ConcState),

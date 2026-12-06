@@ -369,6 +369,31 @@ private theorem validateDagStep_sound
       unfold Machine.stepTask
       simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
       exact hStep
+  | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
+    rcases hNdV with ⟨hc0, hh0, hw0, hFreshS, _, _, _, _, _, _, _, hQWValid, hBiasOk⟩
+    have hFreshV := lookupDagVal_none_of_shape_none hDom hFreshS
+    obtain ⟨⟨srcReg, srcD, srcNorm⟩, hLocIn, hBody1⟩ := except_bind_ok_dag hBody
+    have hLocIn := requireSome_ok_dag hLocIn; dsimp only at hBody1
+    obtain ⟨_, hDimsEq, hBody2⟩ := except_bind_ok_dag hBody1
+    have hDimsEq : srcD = inDims := of_decide_eq_true (guardOk_ok_dag hDimsEq)
+    rcases hDimsEq.symm with rfl
+    obtain ⟨_, hCls, hConv⟩ := except_bind_ok_dag hBody2
+    have hCls := taskKind_eq_of_beq (guardOk_ok_dag hCls)
+    have ⟨_, t, htLookup, hSrcM, _⟩ := hInv.2 inId srcReg inDims srcNorm (lookupLoc_mem hLocIn)
+    obtain ⟨outT, hEvalQ⟩ := evalNeConvQuantTensor_isSome (inDims := inDims) (outDims := outDims)
+      (kh := kh) (kw := kw) (pt := pt) (pl := pl) (relu := relu) hBiasOk t
+    obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
+      validateDagNeConvQuant_sound ⟨hc0, hh0, hw0⟩ hEvalQ hInv.1 hSrcM hConv
+    have hEval : evalDagNode vEnv (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu) =
+        some ((outId, ⟨outDims, outT⟩) :: vEnv) := by
+      simp only [evalDagNode, htLookup, hEvalQ, ↓reduceDIte]
+    refine ⟨_, st', hEval, ?_, hDomExt outId outDims _,
+      liveStateMatch_after_step hInv hFreshV hOuts' hDstV hDstM
+        (fun _ => neNorm_evalNeConvQuantTensor hEvalQ) hFrame hDisjAll hStageAll,
+      hOutPres.1, fun hF => hOutPres.2.1 (hNoOutF hF)⟩
+    unfold Machine.stepTask
+    simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    exact hStep
   | pePool inId outId inDims outDims kh kw sy sx pt pl kind =>
     rcases hNdV with ⟨hc0, hh0, hw0, hFreshS, _, _, _, _, hCC, _, _, _, _, _, _, hPt, hPl⟩
     have hFreshV := lookupDagVal_none_of_shape_none hDom hFreshS
@@ -1867,11 +1892,11 @@ private theorem collectSokConvSlices_sound
       -- Recover `RegionMatches st srcReg inDims t` from `hSrcInBase` and `hInv`
       rcases hSrcInBase with ⟨inId, srcNorm, hSrcMem, hSrcLu⟩
       have ⟨_, t', ht'Lu, hSrcM', _⟩ := hInv.2 inId srcReg inDims srcNorm hSrcMem
-      have htEq : t' = t := by
+      have htEq : t = t' := by
         rw [hSrcLu] at ht'Lu
         have hInj := Option.some.inj ht'Lu
-        exact eq_of_heq (Sigma.mk.inj hInj).2.symm
-      subst htEq
+        exact eq_of_heq (Sigma.mk.inj hInj).2
+      rcases htEq with rfl
       -- Apply `validateDagNeConv_sound` to this SOK slice
       obtain ⟨sliceEffBias?, hSliceEff, hSliceChEq⟩ :=
         effectiveConvBias?_slice hEff hBSz hDcBound
@@ -1950,6 +1975,416 @@ private theorem collectSokConvSlices_sound
           hFrame1 rk dk tk hrv hrm (checkDisjointAll_elim hDisjAll vk rk dk nk hInAll)
             (checkStageDisjointAll_elim hStageAll vk rk dk nk hInAll), hrn⟩
       -- Preserve `SokSlicesMatch` on `(dst, sliceOutDims, cOff) :: acc`
+      have hAccM1 : SokSlicesMatch st1 outDims fullOutT ((dst, sliceOutDims, cOff) :: acc) := by
+        intro r sd c0 hm
+        rcases List.mem_cons.mp hm with heq | hm'
+        · cases heq
+          exact ⟨rfl, rfl, hDcPos, hDcBound, hDstV, hDstM1⟩
+        · obtain ⟨hsh, hsw, hsc, hsb, hrv, hrm⟩ := hAccM r sd c0 hm'
+          have hInAll : (0, r, sd, true) ∈ sliceLoc ++ baseLoc :=
+            List.mem_append_left _ (hSliceLoc r sd c0 hm')
+          exact ⟨hsh, hsw, hsc, hsb, hrv,
+            hFrame1 r sd _ hrv hrm (checkDisjointAll_elim hDisjAll 0 r sd true hInAll)
+              (checkStageDisjointAll_elim hStageAll 0 r sd true hInAll)⟩
+      have hPart1 : SokPartition 0 (cOff + dc) ((dst, sliceOutDims, cOff) :: acc).reverse := by
+        rw [List.reverse_cons]
+        exact sokPartition_snoc hPart hDcPos rfl
+      have hSliceLoc1 : ∀ r sd c0, (r, sd, c0) ∈ (dst, sliceOutDims, cOff) :: acc →
+          (0, r, sd, true) ∈ (0, dst, sliceOutDims, true) :: sliceLoc := by
+        intro r sd c0 hm
+        rcases List.mem_cons.mp hm with heq | hm'
+        · cases heq; exact List.mem_cons_self ..
+        · exact List.mem_cons_of_mem _ (hSliceLoc r sd c0 hm')
+      obtain ⟨tsRest, stFinal, hTasksRest, hNextId, hRunRest, hInvF, hSlicesF, hPartF, hInF, hOutF⟩ :=
+        ih hInv1 hAccM1 hPart1 hSliceLoc1 hRecVal
+      refine ⟨task :: tsRest, stFinal, by simp [hTasksRest], by simp [hNextId]; omega,
+        by simp only [Machine.runTasksFrom, hStep1, bind, Except.bind]; exact hRunRest,
+        hInvF, hSlicesF, hPartF, hInF.trans hOutPres1.1,
+        fun hF => (hOutF hF).trans (hOutPres1.2.1 (hNoOutF hF))⟩
+
+private theorem foldQuantBiasesExact_size
+    {storedScales biasWords : Array UInt16} {scalePexp bShift : Nat}
+    {forcedShift? : Option Nat} {folded : Array UInt16}
+    (hFold : Vane.Quant.foldQuantBiasesExact storedScales scalePexp biasWords forcedShift? =
+      .ok (bShift, folded)) :
+    folded.size = biasWords.size := by
+  unfold Vane.Quant.foldQuantBiasesExact at hFold
+  dsimp only at hFold
+  cases h1 : (storedScales.size != 1 && storedScales.size != biasWords.size) with
+  | true => simp [h1] at hFold
+  | false =>
+    simp only [h1, Bool.false_eq_true, ↓reduceIte] at hFold
+    by_cases h2 : scalePexp > maxQuantScalePexp
+    · simp [h2] at hFold
+    · simp only [h2, ↓reduceIte] at hFold
+      cases h3 : storedScales.all (fun s => f16IsFinite s && s != 0 && (s &&& 0x8000) == 0) with
+      | false => simp [h3] at hFold
+      | true =>
+        cases h4 : biasWords.all f16IsFinite with
+        | false => simp [h3, h4] at hFold
+        | true =>
+          simp only [h3, h4, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hFold
+          cases forcedShift? with
+          | some fs =>
+            by_cases hgt : fs > maxQuantBiasShift
+            · simp [hgt] at hFold
+            · simp only [hgt, ↓reduceIte] at hFold
+              by_cases hAll :
+                  (Array.ofFn (n := biasWords.size) fun o =>
+                    let s := if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD o.val 0x3c00
+                    Vane.Quant.divExactToF16Rne biasWords[o] s scalePexp fs).all Option.isSome = true
+              · simp only [hAll, ↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hFold
+                rcases hFold with ⟨_, rfl⟩; simp
+              · simp only [hAll] at hFold; cases hFold
+          | none =>
+            dsimp only at hFold
+            by_cases hAll :
+                (Array.ofFn (n := biasWords.size) fun o =>
+                  let s := if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD o.val 0x3c00
+                  Vane.Quant.divExactToF16Rne biasWords[o] s scalePexp
+                    (Vane.Quant.computeBiasShiftExact storedScales scalePexp biasWords)).all Option.isSome = true
+            · simp only [hAll, ↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hFold
+              rcases hFold with ⟨_, rfl⟩; simp
+            · simp only [hAll] at hFold; cases hFold
+
+private theorem collectSokQuantConvSlices_sound
+    {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface} {totalTasks : Nat}
+    {inDims outDims : TensorDims} {kh kw pt pl : Nat}
+    {qWeights : QuantConvWeights} {bias? : Option (Array UInt16)}
+    {forcedBShift? : Option Nat} {relu : Bool}
+    {srcReg : MemRegion} {vEnv : DagEnv} {baseLoc : LiveLocMap} {forbidOutputSurf : Bool}
+    {t : Tensor UInt16 inDims} {fullOutT : Tensor UInt16 outDims}
+    (hOutPos : 0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w)
+    (hQWValid : qWeights.Valid outDims.c inDims.c (kh * kw))
+    (hBSz : ∀ b, bias? = some b → b.size = outDims.c)
+    (hEvalQ : evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? relu t = some fullOutT)
+    (hForced : match (generalizing := false) qWeights, bias? with
+      | .int _ _ storedScales scalePexp _ fbs?, some b =>
+        ∃ bShift folded,
+          Vane.Quant.foldQuantBiasesExact storedScales scalePexp b fbs? = .ok (bShift, folded) ∧
+          forcedBShift? = some bShift
+      | _, _ => forcedBShift? = none)
+    (hSrcInBase : ∃ inId srcNorm, (inId, srcReg, inDims, srcNorm) ∈ baseLoc ∧
+      lookupDagVal vEnv inId = some ⟨inDims, t⟩) :
+    ∀ (tasks : List DecodedTask) {cOff taskId nextTaskId : Nat}
+      {acc slices : List (MemRegion × TensorDims × Nat)}
+      {sliceLoc : LiveLocMap} {remTasks : List DecodedTask} {st : ProgState},
+      LiveStateMatch out0 vEnv baseLoc st →
+      SokSlicesMatch st outDims fullOutT acc →
+      SokPartition 0 cOff acc.reverse →
+      (∀ r sd c0, (r, sd, c0) ∈ acc → (0, r, sd, true) ∈ sliceLoc) →
+      collectSokQuantConvSlices hwx info out0 totalTasks inDims outDims kh kw pt pl
+        qWeights bias? forcedBShift? relu srcReg baseLoc cOff taskId tasks acc sliceLoc forbidOutputSurf =
+        .ok (slices, nextTaskId, remTasks) →
+      ∃ tsConsumed stFinal,
+        tasks = tsConsumed ++ remTasks ∧
+        nextTaskId = taskId + tsConsumed.length ∧
+        Machine.runTasksFrom hwx info totalTasks taskId tsConsumed st = .ok stFinal ∧
+        LiveStateMatch out0 vEnv baseLoc stFinal ∧
+        SokSlicesMatch stFinal outDims fullOutT slices ∧
+        SokPartition 0 outDims.c slices ∧
+        stFinal.inputs = st.inputs ∧
+        (forbidOutputSurf = true → stFinal.outputs = st.outputs) := by
+  intro tasks
+  induction tasks with
+  | nil =>
+    intro cOff taskId nextTaskId acc slices sliceLoc remTasks st hInv hAccM hPart _ hVal
+    unfold collectSokQuantConvSlices at hVal
+    by_cases hGe : cOff ≥ outDims.c
+    · simp only [hGe, ↓reduceIte] at hVal
+      split at hVal
+      · rename_i hDone
+        simp only [Except.ok.injEq, Prod.mk.injEq] at hVal
+        rcases hVal with ⟨rfl, rfl, rfl⟩
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hDone
+        refine ⟨[], st, rfl, rfl, rfl, hInv, ?_, hDone.1 ▸ hPart, rfl, fun _ => rfl⟩
+        intro r sd c0 hm
+        exact hAccM r sd c0 (List.mem_reverse.mp hm)
+      · cases hVal
+    · simp only [hGe, ↓reduceIte] at hVal; cases hVal
+  | cons task rest ih =>
+    intro cOff taskId nextTaskId acc slices sliceLoc remTasks st hInv hAccM hPart hSliceLoc hVal
+    unfold collectSokQuantConvSlices at hVal
+    by_cases hGe : cOff ≥ outDims.c
+    · simp only [hGe, ↓reduceIte] at hVal
+      split at hVal
+      · rename_i hDone
+        simp only [Except.ok.injEq, Prod.mk.injEq] at hVal
+        rcases hVal with ⟨rfl, rfl, rfl⟩
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hDone
+        refine ⟨[], st, rfl, rfl, rfl, hInv, ?_, hDone.1 ▸ hPart, rfl, fun _ => rfl⟩
+        intro r sd c0 hm
+        exact hAccM r sd c0 (List.mem_reverse.mp hm)
+      · cases hVal
+    · simp only [hGe, ↓reduceIte] at hVal
+      obtain ⟨_, hNodupB, hVal1⟩ := except_bind_ok_dag hVal; have hNodupB := guardOk_ok_dag hNodupB
+      obtain ⟨_, hCls, hVal2⟩ := except_bind_ok_dag hVal1; have hCls := taskKind_eq_of_beq (guardOk_ok_dag hCls)
+      obtain ⟨⟨_, _, _, dc, _, _⟩, _, hVal3⟩ := except_bind_ok_dag hVal2; dsimp only at hVal3
+      obtain ⟨_, hDcOk, hVal4⟩ := except_bind_ok_dag hVal3
+      have hDcOk := guardOk_ok_dag hDcOk
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hDcOk
+      rcases hDcOk with ⟨hDcPos, hDcBound⟩
+      obtain ⟨⟨dst, stages⟩, hConv, hVal5⟩ := except_bind_ok_dag hVal4; dsimp only at hVal5
+      let sliceOutDims : TensorDims := { outDims with c := dc }
+      obtain ⟨hNoOutF, hVal6⟩ := guardForbidOutputSurf_ok hVal5
+      obtain ⟨_, hDisjAll, hVal7⟩ := except_bind_ok_dag hVal6
+      obtain ⟨_, hStageAll, hRecVal⟩ := except_bind_ok_dag hVal7
+      rcases hSrcInBase with ⟨inId, srcNorm, hSrcMem, hSrcLu⟩
+      have ⟨_, t', ht'Lu, hSrcM', _⟩ := hInv.2 inId srcReg inDims srcNorm hSrcMem
+      have htEq : t = t' := by
+        rw [hSrcLu] at ht'Lu
+        have hInj := Option.some.inj ht'Lu
+        exact eq_of_heq (Sigma.mk.inj hInj).2
+      rcases htEq with rfl
+      let taps := kh * kw
+      let qSlice := sliceQuantConvWeights qWeights cOff dc inDims.c taps forcedBShift?
+      let bSlice? := bias?.map fun b => b.extract cOff (cOff + dc)
+      let sliceOutT : Tensor UInt16 sliceOutDims := fun ch row col =>
+        fullOutT ⟨cOff + ch.val, by have hChLt : ch.val < dc := ch.isLt; omega⟩
+          ⟨row.val, row.isLt⟩ ⟨col.val, col.isLt⟩
+      have hSliceEval : evalNeConvQuantTensor inDims sliceOutDims kh kw pt pl qSlice bSlice? relu t =
+          some sliceOutT := by
+        cases hQW : qWeights with
+        | pal wWidth pal codes =>
+          rw [hQW] at hEvalQ hQWValid
+          rcases hQWValid with ⟨_, _, _, hCSz, _⟩
+          unfold evalNeConvQuantTensor at hEvalQ ⊢
+          simp only [qSlice, sliceQuantConvWeights, bSlice?, hQW, Option.some.injEq] at hEvalQ ⊢
+          funext ch row col
+          dsimp only [sliceOutT]
+          rw [← hEvalQ]
+          dsimp only
+          have hChLt : ch.val < dc := ch.isLt
+          have hCodeShift : ∀ ci < inDims.c, ∀ tp < taps,
+              (codes.extract (cOff * inDims.c * taps) ((cOff + dc) * inDims.c * taps)).getD
+                ((ch.val * inDims.c + ci) * taps + tp) 0 =
+              codes.getD (((cOff + ch.val) * inDims.c + ci) * taps + tp) 0 := by
+            intro ci hci tp htp
+            have hHi : (cOff + dc) * inDims.c * taps ≤ codes.size := by
+              rw [hCSz]; exact Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ hDcBound)
+            have hSub : (cOff + dc) * inDims.c * taps - cOff * inDims.c * taps = dc * inDims.c * taps := by
+              have h1 : (cOff + dc) * inDims.c * taps = cOff * inDims.c * taps + dc * inDims.c * taps := by
+                rw [Nat.add_mul, Nat.add_mul]
+              omega
+            have hIdxLt : (ch.val * inDims.c + ci) * taps + tp < dc * inDims.c * taps := by
+              have h1 : ch.val * inDims.c + ci < dc * inDims.c := by
+                have h2 : (ch.val + 1) * inDims.c ≤ dc * inDims.c := Nat.mul_le_mul_right _ (by omega)
+                rw [Nat.add_mul, Nat.one_mul] at h2; omega
+              have h3 : (ch.val * inDims.c + ci + 1) * taps ≤ dc * inDims.c * taps := Nat.mul_le_mul_right _ h1
+              rw [Nat.add_mul, Nat.one_mul] at h3; omega
+            have hOffEq : cOff * inDims.c * taps + ((ch.val * inDims.c + ci) * taps + tp) =
+                ((cOff + ch.val) * inDims.c + ci) * taps + tp := by
+              simp only [Nat.add_mul]; omega
+            rw [array_extract_getD codes (cOff * inDims.c * taps) ((cOff + dc) * inDims.c * taps)
+              ((ch.val * inDims.c + ci) * taps + tp) 0 hHi (by omega), hOffEq]
+          have hBiasShift :
+              (match Option.map (fun b => b.extract cOff (cOff + dc)) bias? with
+               | none => (0x0000 : UInt16)
+               | some b => b.getD ch.val 0x0000) =
+              (match (generalizing := false) bias? with
+               | none => 0x0000
+               | some b => b.getD (cOff + ch.val) 0x0000) := by
+            cases hbi : bias? with
+            | none => rfl
+            | some b =>
+              have hbLen : b.size = outDims.c := hBSz b hbi
+              simpa [Option.map_some] using
+                array_extract_getD b cOff (cOff + dc) ch.val 0x0000 (by omega) (by omega)
+          have hPix :
+              evalNeConvPixel inDims.h inDims.w inDims.c kh kw 1 1 pt pl false
+                (fun c y x => if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
+                (fun oc ci tp => pal.getD ((codes.extract (cOff * inDims.c * taps) ((cOff + dc) * inDims.c * taps)).getD ((oc * inDims.c + ci) * (kh * kw) + tp) 0).toNat 0x0000)
+                (fun oc => match Option.map (fun b => b.extract cOff (cOff + dc)) bias? with | none => 0x0000 | some b => b.getD oc 0x0000)
+                ch.val row.val col.val =
+              evalNeConvPixel inDims.h inDims.w inDims.c kh kw 1 1 pt pl false
+                (fun c y x => if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
+                (fun oc ci tp => pal.getD (codes.getD ((oc * inDims.c + ci) * (kh * kw) + tp) 0).toNat 0x0000)
+                (fun oc => match (generalizing := false) bias? with | none => 0x0000 | some b => b.getD oc 0x0000)
+                (cOff + ch.val) row.val col.val := by
+            have hSh :
+                evalNeConvPixel inDims.h inDims.w inDims.c kh kw 1 1 pt pl false
+                  (fun c y x => if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
+                  (fun oc ci tp => pal.getD (codes.getD (((cOff + oc) * inDims.c + ci) * (kh * kw) + tp) 0).toNat 0x0000)
+                  (fun oc => match (generalizing := false) bias? with | none => 0x0000 | some b => b.getD (cOff + oc) 0x0000)
+                  ch.val row.val col.val =
+                evalNeConvPixel inDims.h inDims.w inDims.c kh kw 1 1 pt pl false
+                  (fun c y x => if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
+                  (fun oc ci tp => pal.getD (codes.getD ((oc * inDims.c + ci) * (kh * kw) + tp) 0).toNat 0x0000)
+                  (fun oc => match (generalizing := false) bias? with | none => 0x0000 | some b => b.getD oc 0x0000)
+                  (cOff + ch.val) row.val col.val := rfl
+            refine Eq.trans ?_ hSh
+            apply evalNeConvPixel_congr
+            · exact hBiasShift
+            · intro ci hci tp htp x; rw [hCodeShift ci hci tp htp]
+            · intro _ _; exact Iff.rfl
+            · intro _ _; exact Iff.rfl
+            · intro _ _ _ _ _ _; rfl
+          cases relu with
+          | true => simp only [↓reduceIte]; exact congrArg neRelu hPix
+          | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact hPix
+        | int wKind codes storedScales scalePexp zeroPoints? fbs? =>
+          rw [hQW] at hEvalQ hQWValid hForced
+          rcases hQWValid with ⟨_, hCSz, hScSz, _, _, hZpSz, _⟩
+          have hCodeShift : ∀ (ch : Fin sliceOutDims.c), ∀ ci < inDims.c, ∀ tp < taps,
+              (codes.extract (cOff * inDims.c * taps) ((cOff + dc) * inDims.c * taps)).getD
+                ((ch.val * inDims.c + ci) * taps + tp) 0 =
+              codes.getD (((cOff + ch.val) * inDims.c + ci) * taps + tp) 0 := by
+            intro ch ci hci tp htp
+            have hChLt : ch.val < dc := ch.isLt
+            have hHi : (cOff + dc) * inDims.c * taps ≤ codes.size := by
+              rw [hCSz]; exact Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ hDcBound)
+            have hSub : (cOff + dc) * inDims.c * taps - cOff * inDims.c * taps = dc * inDims.c * taps := by
+              have h1 : (cOff + dc) * inDims.c * taps = cOff * inDims.c * taps + dc * inDims.c * taps := by
+                rw [Nat.add_mul, Nat.add_mul]
+              omega
+            have hIdxLt : (ch.val * inDims.c + ci) * taps + tp < dc * inDims.c * taps := by
+              have h1 : ch.val * inDims.c + ci < dc * inDims.c := by
+                have h2 : (ch.val + 1) * inDims.c ≤ dc * inDims.c := Nat.mul_le_mul_right _ (by omega)
+                rw [Nat.add_mul, Nat.one_mul] at h2; omega
+              have h3 : (ch.val * inDims.c + ci + 1) * taps ≤ dc * inDims.c * taps := Nat.mul_le_mul_right _ h1
+              rw [Nat.add_mul, Nat.one_mul] at h3; omega
+            have hOffEq : cOff * inDims.c * taps + ((ch.val * inDims.c + ci) * taps + tp) =
+                ((cOff + ch.val) * inDims.c + ci) * taps + tp := by
+              simp only [Nat.add_mul]; omega
+            rw [array_extract_getD codes (cOff * inDims.c * taps) ((cOff + dc) * inDims.c * taps)
+              ((ch.val * inDims.c + ci) * taps + tp) 0 hHi (by omega), hOffEq]
+          let scSlice := if storedScales.size > 1 then storedScales.extract cOff (cOff + dc) else storedScales
+          have hScAt : ∀ (ch : Fin sliceOutDims.c),
+              (if scSlice.size == 1 then scSlice.getD 0 0x3c00 else scSlice.getD ch.val 0x3c00) =
+              (if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD (cOff + ch.val) 0x3c00) := by
+            intro ch
+            have hChLt : ch.val < dc := ch.isLt
+            rcases hScSz with h1 | hEq
+            · have hEqS : scSlice = storedScales := by dsimp only [scSlice]; simp [h1]
+              rw [hEqS, h1]; rfl
+            · by_cases hgt : storedScales.size > 1
+              · have hEx : scSlice = storedScales.extract cOff (cOff + dc) := by dsimp only [scSlice]; simp [hgt]
+                have hExSz : scSlice.size = dc := by rw [hEx, Array.size_extract]; omega
+                have hNot1 : (storedScales.size == 1) = false := beq_false_of_ne (by omega)
+                simp only [hNot1, Bool.false_eq_true, ↓reduceIte]
+                by_cases hdc1 : dc = 1
+                · have hch0 : ch.val = 0 := by omega
+                  rw [hExSz]
+                  simp only [hdc1, beq_self_eq_true, ↓reduceIte, hEx, hch0, Nat.add_zero]
+                  exact array_extract_getD storedScales cOff (cOff + 1) 0 0x3c00 (by omega) (by omega)
+                · have hNot1' : (scSlice.size == 1) = false := beq_false_of_ne (by omega)
+                  rw [hNot1']
+                  simp only [Bool.false_eq_true, ↓reduceIte, hEx]
+                  exact array_extract_getD storedScales cOff (cOff + dc) ch.val 0x3c00 (by omega) (by omega)
+              · have h1 : storedScales.size = 1 := by omega
+                have hEqS : scSlice = storedScales := by dsimp only [scSlice]; simp [h1]
+                rw [hEqS, h1]; rfl
+          have hZpAt : ∀ (ch : Fin sliceOutDims.c),
+              (match Option.map (fun zps => zps.extract cOff (cOff + dc)) zeroPoints? with
+               | none => (0 : UInt8)
+               | some zps => zps.getD ch.val 0) =
+              (match (generalizing := false) zeroPoints? with
+               | none => 0
+               | some zps => zps.getD (cOff + ch.val) 0) := by
+            intro ch
+            have hChLt : ch.val < dc := ch.isLt
+            cases hzp : zeroPoints? with
+            | none => rfl
+            | some zps =>
+              have hLen : zps.size = outDims.c := hZpSz zps hzp
+              simpa [Option.map_some] using
+                array_extract_getD zps cOff (cOff + dc) ch.val 0 (by omega) (by omega)
+          have hHasZP : (zeroPoints?.map fun zps => zps.extract cOff (cOff + dc)).isSome = zeroPoints?.isSome := by
+            cases zeroPoints? <;> rfl
+          cases hbi : bias? with
+          | none =>
+            rw [hbi] at hEvalQ
+            unfold evalNeConvQuantTensor at hEvalQ ⊢
+            simp only [qSlice, sliceQuantConvWeights, bSlice?, hQW, hbi, Option.map_none, Option.some.injEq] at hEvalQ ⊢
+            funext ch row col
+            dsimp only [sliceOutT]
+            rw [← hEvalQ, hHasZP]
+            dsimp only
+            have hSh :
+                evalNeConvQuantIntPixel inDims.h inDims.w inDims.c kh kw pt pl wKind zeroPoints?.isSome false
+                  scalePexp 0 relu
+                  (fun c y x => if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
+                  (fun oc ci tp => codes.getD (((cOff + oc) * inDims.c + ci) * (kh * kw) + tp) 0)
+                  (fun oc => match (generalizing := false) zeroPoints? with | none => 0 | some zps => zps.getD (cOff + oc) 0)
+                  (fun oc => if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD (cOff + oc) 0x3c00)
+                  (fun _ => 0x0000) ch.val row.val col.val =
+                evalNeConvQuantIntPixel inDims.h inDims.w inDims.c kh kw pt pl wKind zeroPoints?.isSome false
+                  scalePexp 0 relu
+                  (fun c y x => if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
+                  (fun oc ci tp => codes.getD ((oc * inDims.c + ci) * (kh * kw) + tp) 0)
+                  (fun oc => match (generalizing := false) zeroPoints? with | none => 0 | some zps => zps.getD oc 0)
+                  (fun oc => if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD oc 0x3c00)
+                  (fun _ => 0x0000) (cOff + ch.val) row.val col.val := rfl
+            refine Eq.trans ?_ hSh
+            apply evalNeConvQuantIntPixel_congr
+            · intro hc; cases hc
+            · exact hScAt ch
+            · intro _ _ _ _; exact Iff.rfl
+            · intro ci hci ky hky kx hkx _ _
+              have htpLt : ky * kw + kx < taps := by
+                have h1 : (ky + 1) * kw ≤ kh * kw := Nat.mul_le_mul_right _ hky
+                rw [Nat.add_mul, Nat.one_mul] at h1; omega
+              congr 1; congr 1
+              · exact hCodeShift ch ci hci (ky * kw + kx) htpLt
+              · exact hZpAt ch
+          | some b =>
+            rw [hbi] at hEvalQ hForced
+            rcases hForced with ⟨bShift, folded, hFold, hFbsEq⟩
+            have hbLen : b.size = outDims.c := hBSz b hbi
+            have hFoldSl := foldQuantBiasesExact_slice hFold hDcPos (by omega : cOff + dc ≤ b.size)
+            have hFoldedSz : folded.size = outDims.c := by
+              rw [foldQuantBiasesExact_size hFold, hbLen]
+            unfold evalNeConvQuantTensor at hEvalQ ⊢
+            simp only [qSlice, sliceQuantConvWeights, bSlice?, hQW, hbi, Option.map_some, hFold, hFbsEq] at hEvalQ ⊢
+            rw [hFoldSl]
+            simp only [Option.some.injEq] at hEvalQ ⊢
+            funext ch row col
+            dsimp only [sliceOutT]
+            rw [← hEvalQ, hHasZP]
+            dsimp only
+            have hSh :
+                evalNeConvQuantIntPixel inDims.h inDims.w inDims.c kh kw pt pl wKind zeroPoints?.isSome true
+                  scalePexp bShift relu
+                  (fun c y x => if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
+                  (fun oc ci tp => codes.getD (((cOff + oc) * inDims.c + ci) * (kh * kw) + tp) 0)
+                  (fun oc => match (generalizing := false) zeroPoints? with | none => 0 | some zps => zps.getD (cOff + oc) 0)
+                  (fun oc => if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD (cOff + oc) 0x3c00)
+                  (fun oc => folded.getD (cOff + oc) 0x0000) ch.val row.val col.val =
+                evalNeConvQuantIntPixel inDims.h inDims.w inDims.c kh kw pt pl wKind zeroPoints?.isSome true
+                  scalePexp bShift relu
+                  (fun c y x => if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
+                  (fun oc ci tp => codes.getD ((oc * inDims.c + ci) * (kh * kw) + tp) 0)
+                  (fun oc => match (generalizing := false) zeroPoints? with | none => 0 | some zps => zps.getD oc 0)
+                  (fun oc => if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD oc 0x3c00)
+                  (fun oc => folded.getD oc 0x0000) (cOff + ch.val) row.val col.val := rfl
+            refine Eq.trans ?_ hSh
+            apply evalNeConvQuantIntPixel_congr
+            · intro _
+              have hChLt : ch.val < dc := ch.isLt
+              exact array_extract_getD folded cOff (cOff + dc) ch.val 0x0000 (by omega) (by omega)
+            · exact hScAt ch
+            · intro _ _ _ _; exact Iff.rfl
+            · intro ci hci ky hky kx hkx _ _
+              have htpLt : ky * kw + kx < taps := by
+                have h1 : (ky + 1) * kw ≤ kh * kw := Nat.mul_le_mul_right _ hky
+                rw [Nat.add_mul, Nat.one_mul] at h1; omega
+              congr 1; congr 1
+              · exact hCodeShift ch ci hci (ky * kw + kx) htpLt
+              · exact hZpAt ch
+      obtain ⟨hDstV, st1, hStepNeConv, hOuts1, hDstM1, hOutPres1, hFrame1⟩ :=
+        validateDagNeConvQuant_sound (outDims := sliceOutDims)
+          ⟨hDcPos, hOutPos.2.1, hOutPos.2.2⟩ hSliceEval hInv.1 hSrcM' hConv
+      have hStep1 : Machine.stepTask hwx info totalTasks taskId task st = .ok st1 := by
+        unfold Machine.stepTask
+        simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        exact hStepNeConv
+      have hInv1 : LiveStateMatch out0 vEnv baseLoc st1 := by
+        refine ⟨hOuts1, fun vk rk dk nk hmk => ?_⟩
+        have ⟨hrv, tk, htk, hrm, hrn⟩ := hInv.2 vk rk dk nk hmk
+        have hInAll : (vk, rk, dk, nk) ∈ sliceLoc ++ baseLoc := List.mem_append_right _ hmk
+        exact ⟨hrv, tk, htk,
+          hFrame1 rk dk tk hrv hrm (checkDisjointAll_elim hDisjAll vk rk dk nk hInAll)
+            (checkStageDisjointAll_elim hStageAll vk rk dk nk hInAll), hrn⟩
       have hAccM1 : SokSlicesMatch st1 outDims fullOutT ((dst, sliceOutDims, cOff) :: acc) := by
         intro r sd c0 hm
         rcases List.mem_cons.mp hm with heq | hm'
@@ -2825,6 +3260,141 @@ theorem validateDagStepsWithCont_sound {α : Type}
               simp only [bind, Except.bind]
               rw [← hAfterJoinId]
               exact hRunRest
+    | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu =>
+      unfold validateDagStepsWithCont at hVal; dsimp only at hVal
+      cases tasks with
+      | nil => cases hVal
+      | cons task0 rest0 =>
+        obtain ⟨_, _, hVal1⟩ := except_bind_ok_dag hVal
+        obtain ⟨⟨_, _, _, dc0, _, _⟩, _, hVal2⟩ := except_bind_ok_dag hVal1; dsimp only at hVal2
+        by_cases hDcEq : (dc0 == outDims.c) = true
+        · simp only [hDcEq, ↓reduceIte] at hVal2
+          obtain ⟨loc', hStepVal, hRestVal⟩ := except_bind_ok_dag hVal2
+          obtain ⟨vEnv', st', hEv1, hRun1, hDom', hInv', hIn1, hOut1⟩ :=
+            validateDagStep_sound hndV hDom hInv hStepVal
+          obtain ⟨vEnvF, stF, tsRest, remTasks, nextTaskId, locF, hTasksR, hNextId, hEvRest,
+              hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+            validateDagStepsWithCont_sound hrestV hDom' hInv' hRestVal
+          exact ⟨vEnvF, stF, task0 :: tsRest, remTasks, nextTaskId, locF,
+            by simp [hTasksR], by simp [hNextId]; omega,
+            by simp [evalDagNodes, hEv1, hEvRest],
+            by simp [Machine.runTasksFrom, hRun1, hRunRest, bind, Except.bind],
+            hInvF, hFin, hInF.trans hIn1, fun hF => (hOutF hF).trans (hOut1 hF)⟩
+        · simp only [hDcEq, Bool.false_eq_true, ↓reduceIte] at hVal2
+          rcases hndV with ⟨hc0, hh0, hw0, hFreshS, _, _, _, _, _, _, _, hQWValid, hBiasOk⟩
+          have hBSz : ∀ b, bias? = some b → b.size = outDims.c := by
+            intro b hb; subst hb; unfold neConvQuantBiasOk at hBiasOk
+            simp only [Bool.and_eq_true, beq_iff_eq] at hBiasOk; exact hBiasOk.1.1
+          have hFreshV := lookupDagVal_none_of_shape_none hDom hFreshS
+          obtain ⟨⟨srcReg, srcD, srcNorm⟩, hLocIn, hVal3⟩ := except_bind_ok_dag hVal2
+          have hLocIn := requireSome_ok_dag hLocIn; dsimp only at hVal3
+          obtain ⟨_, hDimsEq, hVal4⟩ := except_bind_ok_dag hVal3
+          have hDimsEq : srcD = inDims := of_decide_eq_true (guardOk_ok_dag hDimsEq)
+          rcases hDimsEq.symm with rfl
+          have hForcedAndRest : ∃ (forcedBShift? : Option Nat),
+              (match (generalizing := false) qWeights, bias? with
+                | .int _ _ storedScales scalePexp _ fbs?, some b =>
+                  ∃ bShift folded,
+                    Vane.Quant.foldQuantBiasesExact storedScales scalePexp b fbs? = .ok (bShift, folded) ∧
+                    forcedBShift? = some bShift
+                | _, _ => forcedBShift? = none) ∧
+              (do
+                let (slices, afterConvId, afterConvTasks) ←
+                  collectSokQuantConvSlices hwx info out0 totalTasks inDims outDims kh kw pt pl
+                    qWeights bias? forcedBShift? relu srcReg loc 0 taskId (task0 :: rest0) [] [] forbidOutputSurf
+                let pruned := loc.filter fun (e : ValueId × MemRegion × TensorDims × Bool) => lastUse e.1 > nodeIdx
+                match (do
+                  let parentReg ← checkSokZeroCopy outDims taskId slices
+                  validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+                    (nodeIdx + 1) afterConvId nds afterConvTasks ((outId, parentReg, outDims, true) :: pruned) forbidOutputSurf) with
+                | .ok r => .ok r
+                | .error _ =>
+                  let (parentReg, afterJoinId, afterJoinTasks) ←
+                    validateSokMatCopies info out0 pruned outDims slices afterConvId afterConvTasks forbidOutputSurf
+                  validateDagStepsWithCont hwx info out0 totalTasks lastUse finish
+                    (nodeIdx + 1) afterJoinId nds afterJoinTasks ((outId, parentReg, outDims, true) :: pruned) forbidOutputSurf) =
+                .ok res := by
+            cases hQW : qWeights <;> cases hbi : bias? <;> simp only [hQW, hbi] at hVal4 ⊢
+            · exact ⟨none, rfl, by simp only [pure, Except.pure, bind, Except.bind] at hVal4 ⊢; exact hVal4⟩
+            · exact ⟨none, rfl, by simp only [pure, Except.pure, bind, Except.bind] at hVal4 ⊢; exact hVal4⟩
+            · exact ⟨none, rfl, by simp only [pure, Except.pure, bind, Except.bind] at hVal4 ⊢; exact hVal4⟩
+            · obtain ⟨⟨bShift, folded⟩, hFold, hVal4'⟩ := except_bind_ok_dag hVal4
+              exact ⟨some bShift, ⟨bShift, folded, hFold, rfl⟩,
+                by simp only [pure, Except.pure, bind, Except.bind] at hVal4' ⊢; exact hVal4'⟩
+          rcases hForcedAndRest with ⟨forcedBShift?, hForcedProp, hVal4b⟩
+          obtain ⟨⟨slices, afterConvId, afterConvTasks⟩, hCollect, hVal5⟩ := except_bind_ok_dag hVal4b
+          dsimp only at hVal5
+          have ⟨_, t, htLookup, _, _⟩ := hInv.2 inId srcReg inDims srcNorm (lookupLoc_mem hLocIn)
+          obtain ⟨fullOutT, hEvalQ⟩ := evalNeConvQuantTensor_isSome (inDims := inDims) (outDims := outDims)
+            (kh := kh) (kw := kw) (pt := pt) (pl := pl) (relu := relu) hBiasOk t
+          have hEval1 : evalDagNode vEnv
+              (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? relu) =
+              some ((outId, ⟨outDims, fullOutT⟩) :: vEnv) := by
+            simp only [evalDagNode, htLookup, hEvalQ, ↓reduceDIte]
+          have hFullNorm : TensorNormed outDims fullOutT := neNorm_evalNeConvQuantTensor hEvalQ
+          obtain ⟨tsConv, stConv, hTasksConv, hAfterConvId, hRunConv, hInvConv, hSlicesM, hPart,
+              hInConv, hOutConv⟩ :=
+            collectSokQuantConvSlices_sound ⟨hc0, hh0, hw0⟩ hQWValid hBSz hEvalQ hForcedProp
+              ⟨inId, srcNorm, lookupLoc_mem hLocIn, htLookup⟩
+              (task0 :: rest0) (cOff := 0) (acc := []) hInv (fun _ _ _ hm => by cases hm) rfl
+              (fun _ _ _ hm => by cases hm) hCollect
+          let pruned := loc.filter fun e => lastUse e.1 > nodeIdx
+          have hInvPruned : LiveStateMatch out0 vEnv pruned stConv :=
+            ⟨hInvConv.1, fun v r d n hm => hInvConv.2 v r d n (List.mem_filter.mp hm).1⟩
+          split at hVal5
+          · rename_i r1A h1A
+            cases hVal5
+            obtain ⟨parentReg, hZc, hRestVal⟩ := except_bind_ok_dag h1A
+            obtain ⟨hParentV, hParentM⟩ := checkSokZeroCopy_sound ⟨hc0, hh0, hw0⟩ hSlicesM hPart hZc
+            have hInvNext : LiveStateMatch out0 ((outId, ⟨outDims, fullOutT⟩) :: vEnv)
+                ((outId, parentReg, outDims, true) :: pruned) stConv := by
+              refine ⟨hInvConv.1, fun v r d n hm => ?_⟩
+              rcases List.mem_cons.mp hm with heq | hm'
+              · cases heq; exact ⟨hParentV, fullOutT, by simp [lookupDagVal], hParentM, fun _ => hFullNorm⟩
+              · have hmLoc := (List.mem_filter.mp hm').1
+                have ⟨hrv, tv, htvLu, hrm, hrn⟩ := hInvConv.2 v r d n hmLoc
+                have hNe : outId ≠ v := fun hEq => by subst hEq; rw [hFreshV] at htvLu; cases htvLu
+                exact ⟨hrv, tv, by unfold lookupDagVal; simp [beq_eq_false_iff_ne.mpr hNe, htvLu], hrm, hrn⟩
+            obtain ⟨vEnvF, stF, tsAfter, remTasks, nextTaskIdF, locF, hTasksAfter, hNextIdF, hEvRest,
+                hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+              validateDagStepsWithCont_sound hrestV (hDomExt outId outDims fullOutT) hInvNext hRestVal
+            refine ⟨vEnvF, stF, tsConv ++ tsAfter, remTasks, nextTaskIdF, locF,
+              by rw [hTasksConv, hTasksAfter, List.append_assoc],
+              by simp [hNextIdF, hAfterConvId]; omega,
+              by simp [evalDagNodes, hEval1, hEvRest], ?_, hInvF, hFin,
+              hInF.trans hInConv, fun hF => (hOutF hF).trans (hOutConv hF)⟩
+            rw [runTasksFrom_append_dag, hRunConv]
+            simp only [bind, Except.bind]
+            rw [← hAfterConvId]
+            exact hRunRest
+          · obtain ⟨⟨parentReg, afterJoinId, afterJoinTasks⟩, hMatSok, hRestVal⟩ := except_bind_ok_dag hVal5
+            dsimp only at hRestVal
+            obtain ⟨hParentV, tsJoin, stJoin, hTasksJoin, hAfterJoinId, hRunJoin, hInvJoin,
+                hParentM, hInJoin, hOutJoin⟩ :=
+              validateSokMatCopies_sound ⟨hc0, hh0, hw0⟩ hFullNorm hInvPruned hSlicesM hPart hMatSok
+            have hInvNext : LiveStateMatch out0 ((outId, ⟨outDims, fullOutT⟩) :: vEnv)
+                ((outId, parentReg, outDims, true) :: pruned) stJoin := by
+              refine ⟨hInvJoin.1, fun v r d n hm => ?_⟩
+              rcases List.mem_cons.mp hm with heq | hm'
+              · cases heq; exact ⟨hParentV, fullOutT, by simp [lookupDagVal], hParentM, fun _ => hFullNorm⟩
+              · have ⟨hrv, tv, htvLu, hrm, hrn⟩ := hInvJoin.2 v r d n hm'
+                have hNe : outId ≠ v := fun hEq => by subst hEq; rw [hFreshV] at htvLu; cases htvLu
+                exact ⟨hrv, tv, by unfold lookupDagVal; simp [beq_eq_false_iff_ne.mpr hNe, htvLu], hrm, hrn⟩
+            obtain ⟨vEnvF, stF, tsAfter, remTasks, nextTaskIdF, locF, hTasksAfter, hNextIdF, hEvRest,
+                hRunRest, hInvF, hFin, hInF, hOutF⟩ :=
+              validateDagStepsWithCont_sound hrestV (hDomExt outId outDims fullOutT) hInvNext hRestVal
+            refine ⟨vEnvF, stF, tsConv ++ (tsJoin ++ tsAfter), remTasks, nextTaskIdF, locF,
+              by rw [hTasksConv, hTasksJoin, hTasksAfter, List.append_assoc, List.append_assoc],
+              by simp [hNextIdF, hAfterJoinId, hAfterConvId]; omega,
+              by simp [evalDagNodes, hEval1, hEvRest], ?_, hInvF, hFin,
+              hInF.trans (hInJoin.trans hInConv),
+              fun hF => (hOutF hF).trans ((hOutJoin hF).trans (hOutConv hF))⟩
+            rw [runTasksFrom_append_dag, hRunConv]
+            simp only [bind, Except.bind]
+            rw [← hAfterConvId, runTasksFrom_append_dag, hRunJoin]
+            simp only [bind, Except.bind]
+            rw [← hAfterJoinId]
+            exact hRunRest
     | unary _ _ _ _ =>
       unfold validateDagStepsWithCont at hVal; dsimp only at hVal
       cases tasks with

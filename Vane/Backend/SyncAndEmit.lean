@@ -1146,7 +1146,7 @@ private def emitNeConvTask
   let (bit27Val, wNeCfg, wNeOp, wNeScale, scalarBiasReg?, chunkSlots) ←
     match pt.packedQuantKernel? with
     | some pq =>
-      let wide3x3 := computeWide3x3Conv target sh cp.tiling
+      let wide3x3 := false
       let b27 := neCommonQuantBit27 wide3x3 pq.hasZeroPoint pq.format.wKind
       let wCfg ← encodeNeConvQuantCfgWord target pq.format.wKind pq.format.wWidth pq.hasZeroPoint
       let wOp ← encodeNeConvQuantOpWord pq.biasInKernel pq.format.isPalette pq.perLaneScale act.isRelu

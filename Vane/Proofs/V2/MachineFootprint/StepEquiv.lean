@@ -445,6 +445,51 @@ private theorem stepTwoSrc_eq_decode_and_micro
       rw [← poisonRanges_append, ← poisonRanges_append, ← hl2Eq]
       simp only [List.append_assoc]
 
+private theorem list_foldl_congr_se {α β : Type} {f g : β → α → β} {xs : List α} {init : β}
+    (h : ∀ acc x, x ∈ xs → f acc x = g acc x) :
+    xs.foldl f init = xs.foldl g init := by
+  induction xs generalizing init with
+  | nil => rfl
+  | cons a rest ih =>
+    simp only [List.foldl_cons, h init a (List.mem_cons_self ..)]
+    exact ih fun acc x hx => h acc x (List.mem_cons_of_mem _ hx)
+
+private theorem evalNeConvQuantIntPixel_read_congr
+    {cin hin win cinW kh kw pt pl scalePexp biasShift oc oy ox : Nat}
+    {wKind : UInt32} {hasZP biasInKernel relu : Bool}
+    {r1 r2 : Nat → Nat → Nat → UInt16}
+    {codeAt : Nat → Nat → Nat → UInt8} {zpAt : Nat → UInt8}
+    {scaleAt biasAt : Nat → UInt16}
+    (hCinW : cinW ≤ cin)
+    (heq : ∀ ch < cin, ∀ y < hin, ∀ x < win, r1 ch y x = r2 ch y x) :
+    evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
+      scalePexp biasShift relu r1 codeAt zpAt scaleAt biasAt oc oy ox =
+    evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
+      scalePexp biasShift relu r2 codeAt zpAt scaleAt biasAt oc oy ox := by
+  unfold evalNeConvQuantIntPixel
+  dsimp only
+  cases relu <;> simp only [↓reduceIte, Bool.false_eq_true] <;>
+    (try apply congrArg neRelu) <;>
+    apply congrArg extToF16 <;>
+    apply congrArg (fun a => extMul (q15QuantToExtF16 a) (scaleToExt (scaleAt oc) scalePexp)) <;>
+    apply list_foldl_congr_se
+  all_goals
+    intro accCi ci hci
+    rw [List.mem_range] at hci
+    rw [← Array.foldl_toList, ← Array.foldl_toList]
+    apply list_foldl_congr_se
+    intro accTp tpOpt _
+    cases tpOpt with
+    | none => rfl
+    | some tp =>
+      dsimp only
+      split
+      · rename_i hB
+        have hY : (((oy + tp / kw : Nat) : Int) - (pt : Int)).toNat < hin := by omega
+        have hX : (((ox + tp % kw : Nat) : Int) - (pl : Int)).toNat < win := by omega
+        rw [heq ci (Nat.lt_of_lt_of_le hci hCinW) _ hY _ hX]
+      · rfl
+
 private theorem stepNeConv_eq_decode_and_micro
     {hwx : ByteArray} {info : HwxInfo} {totalTasks taskId : Nat}
     {ws : Array DecodedWrite} {st st' : ProgState}
@@ -513,11 +558,25 @@ private theorem stepNeConv_eq_decode_and_micro
           let cinW := if isDw then 1 else cin
           let taps := kh * kw
           let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
-          let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
           let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
-          let st' ← st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
-            some (neConvPostOp kern.relu kern.lut? kern.neScale
-              (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
+          let st' ← match kern.quant? with
+            | none =>
+              let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
+              st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+                some (neConvPostOp kern.relu kern.lut? kern.neScale
+                  (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
+            | some (.pal _ _ _) =>
+              let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
+              st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+                some (neConvPostOp kern.relu none fp16OneBits.toUInt16
+                  (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
+            | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
+              let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cinW + ci) * taps + tp) 0
+              let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
+              let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
+              st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+                some (evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
+                  scalePexp biasShift kern.relu readIn codeAt zpAt scaleAt biasAt oc oy ox)
           pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }) = .ok st' := by
       cases hs2 : ws.find? (fun w : DecodedWrite => w.byteAddr == regSrc2Cfg) with
       | none => simp only [hs2] at hStep ⊢; exact ⟨rfl, hStep⟩
@@ -571,11 +630,25 @@ private theorem stepNeConv_eq_decode_and_micro
           let cinW := if isDw then 1 else cin
           let taps := kh * kw
           let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
-          let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
           let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
-          let st' ← st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
-            some (neConvPostOp kern.relu kern.lut? kern.neScale
-              (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
+          let st' ← match kern.quant? with
+            | none =>
+              let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
+              st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+                some (neConvPostOp kern.relu kern.lut? kern.neScale
+                  (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
+            | some (.pal _ _ _) =>
+              let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
+              st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+                some (neConvPostOp kern.relu none fp16OneBits.toUInt16
+                  (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
+            | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
+              let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cinW + ci) * taps + tp) 0
+              let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
+              let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
+              st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+                some (evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
+                  scalePexp biasShift kern.relu readIn codeAt zpAt scaleAt biasAt oc oy ox)
           pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }) = .ok st' := by
       cases hwdw : ws.find? (fun w : DecodedWrite => w.byteAddr == regDwGroups) with
       | none =>
@@ -726,8 +799,52 @@ private theorem stepNeConv_eq_decode_and_micro
     subst hProg
     obtain ⟨srcBuf, hRd, hStep⟩ := ex_bind_mf hStep
     have ⟨hAll, hStep⟩ := ex_ite_err hStep
-    obtain ⟨st1, hWr, hPure⟩ := ex_bind_mf hStep
-    cases hPure
+    have hCinWLe : (if isDw then 1 else cin) ≤ cin := by cases isDw <;> simp <;> omega
+    have hWrAndEq : ∃ (st1 : ProgState) (pixVal : Nat → Nat → Nat → UInt16),
+        st' = { st1 with l2 := poisonRanges st1.l2 (srcStage?.toList ++ dstStage?.toList) } ∧
+        mst.prog.writeBuf dst.target dst.port cout hout wout (fun oc oy ox => some (pixVal oc oy ox)) = .ok st1 ∧
+        (∀ oc < cout, ∀ oy < hout, ∀ ox < wout,
+          (if oc < cout ∧ oy < hout ∧ ox < wout then
+            some (evalNeConvKernelPixel hin win (if isDw then 1 else cin) kh kw sy sx pt pl isDw kern
+              (fun ch y x => (if ch < cin ∧ y < hin ∧ x < win then srcBuf.getD (src.port.offset ch y x / 2) none else none).getD 0x0000)
+              oc oy ox)
+           else none) = some (pixVal oc oy ox)) := by
+      cases hQuant : kern.quant? with
+      | none =>
+        simp only [hQuant] at hStep
+        obtain ⟨st1, hWr, hPure⟩ := ex_bind_mf hStep
+        cases hPure
+        refine ⟨st1, _, rfl, hWr, fun oc hoc oy hoy ox hox => ?_⟩
+        simp only [hoc, hoy, hox, and_self, ↓reduceIte, evalNeConvKernelPixel, hQuant]
+        congr 2
+        apply evalNeConvPixel_read_congr (cin := cin)
+        · intro his; rw [hDwEq his]; exact hoc
+        · intro his; simp [his]
+        · intro ch hch y hy x hx; simp [hch, hy, hx]
+      | some q =>
+        cases q with
+        | pal _ _ _ =>
+          simp only [hQuant] at hStep
+          obtain ⟨st1, hWr, hPure⟩ := ex_bind_mf hStep
+          cases hPure
+          refine ⟨st1, _, rfl, hWr, fun oc hoc oy hoy ox hox => ?_⟩
+          simp only [hoc, hoy, hox, and_self, ↓reduceIte, evalNeConvKernelPixel, hQuant]
+          congr 2
+          apply evalNeConvPixel_read_congr (cin := cin)
+          · intro his; rw [hDwEq his]; exact hoc
+          · intro his; simp [his]
+          · intro ch hch y hy x hx; simp [hch, hy, hx]
+        | int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift =>
+          simp only [hQuant] at hStep
+          obtain ⟨st1, hWr, hPure⟩ := ex_bind_mf hStep
+          cases hPure
+          refine ⟨st1, _, rfl, hWr, fun oc hoc oy hoy ox hox => ?_⟩
+          simp only [hoc, hoy, hox, and_self, ↓reduceIte, evalNeConvKernelPixel, hQuant]
+          congr 1
+          apply evalNeConvQuantIntPixel_read_congr hCinWLe
+          intro ch hch y hy x hx; simp [hch, hy, hx]
+    obtain ⟨st1, pixVal, hSt'Eq, hWr, hOutValEq⟩ := hWrAndEq
+    subst hSt'Eq
     have hAllEq : allCoords cin hin win (fun ch y x =>
         (if ch < cin ∧ y < hin ∧ x < win then srcBuf.getD (src.port.offset ch y x / 2) none else none).isSome) =
         allCoords cin hin win (fun ch y x => (srcBuf.getD (src.port.offset ch y x / 2) none).isSome) := by
@@ -737,26 +854,6 @@ private theorem stepNeConv_eq_decode_and_micro
       rw [hAllEq]; exact hAll
     simp only [evalMicroTrace, bind, Except.bind, machineMicroStep, MicroOp.task, hOps, hRd,
       hAllFalse, Bool.false_eq_true, ↓reduceIte, BEq.refl]
-    have hOutValEq : ∀ oc < cout, ∀ oy < hout, ∀ ox < wout,
-        (if oc < cout ∧ oy < hout ∧ ox < wout then
-          some (neConvPostOp kern.relu kern.lut? kern.neScale
-            (evalNeConvPixel hin win (if isDw then 1 else cin) kh kw sy sx pt pl isDw
-              (fun ch y x => (if ch < cin ∧ y < hin ∧ x < win then srcBuf.getD (src.port.offset ch y x / 2) none else none).getD 0x0000)
-              (fun oc ci tp => kern.weights.getD ((oc * (if isDw then 1 else cin) + ci) * (kh * kw) + tp) 0x0000)
-              (fun oc => kern.bias.getD oc 0x0000) oc oy ox))
-         else none) =
-        some (neConvPostOp kern.relu kern.lut? kern.neScale
-          (evalNeConvPixel hin win (if isDw then 1 else cin) kh kw sy sx pt pl isDw
-            (fun ch y x => (srcBuf.getD (src.port.offset ch y x / 2) none).getD 0x0000)
-            (fun oc ci tp => kern.weights.getD ((oc * (if isDw then 1 else cin) + ci) * (kh * kw) + tp) 0x0000)
-            (fun oc => kern.bias.getD oc 0x0000) oc oy ox)) := by
-      intro oc hoc oy hoy ox hox
-      simp only [hoc, hoy, hox, and_self, ↓reduceIte]
-      congr 2
-      apply evalNeConvPixel_read_congr (cin := cin)
-      · intro his; rw [hDwEq his]; exact hoc
-      · intro his; simp [his]
-      · intro ch hch y hy x hx; simp [hch, hy, hx]
     cases hDt : dst.target with
     | l2 =>
       have hDSnone : dstStage? = none := hDSl2 hDt
@@ -786,11 +883,9 @@ private theorem stepNeConv_eq_decode_and_micro
       have hNeL2 : dst.target ≠ .l2 := by rw [hDt]; intro hc; cases hc
       let vOut : Nat → Nat → Nat → Option UInt16 := fun oc oy ox =>
         if oc < cout ∧ oy < hout ∧ ox < wout then
-          some (neConvPostOp kern.relu kern.lut? kern.neScale
-            (evalNeConvPixel hin win (if isDw then 1 else cin) kh kw sy sx pt pl isDw
-              (fun ch y x => (if ch < cin ∧ y < hin ∧ x < win then srcBuf.getD (src.port.offset ch y x / 2) none else none).getD 0x0000)
-              (fun oc ci tp => kern.weights.getD ((oc * (if isDw then 1 else cin) + ci) * (kh * kw) + tp) 0x0000)
-              (fun oc => kern.bias.getD oc 0x0000) oc oy ox))
+          some (evalNeConvKernelPixel hin win (if isDw then 1 else cin) kh kw sy sx pt pl isDw kern
+            (fun ch y x => (if ch < cin ∧ y < hin ∧ x < win then srcBuf.getD (src.port.offset ch y x / 2) none else none).getD 0x0000)
+            oc oy ox)
         else none
       have hValWr : mst.prog.writeBuf dst.target dst.port cout hout wout vOut = .ok st1 := by
         rw [writeBuf_val_congr mst.prog dst.target dst.port cout hout wout hOutValEq, hWr]
