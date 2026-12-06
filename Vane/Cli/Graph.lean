@@ -802,8 +802,49 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
               IO.eprintln s!"error: {ctx}: failed to read bias '{bPath}': {e}"; return 1
         pure (NodeOp.conv1x1P2 cin cout weightsBytes biasBytes? act, outDims)
 
+      | "partial_conv" =>
+        let parsed ← match (do
+            if ndInputs.size != 1 then throw s!"{ctx} (partial_conv): expected 1 input"
+            let some inDims := lookupShape ndInputs[0]!
+              | throw s!"{ctx} (partial_conv): unknown input '{ndInputs[0]!}'"
+            let cin := (← jsonOptPosNat nj "cin" ctx).getD inDims.c
+            let cp ← jsonReqPosNat nj "cp" ctx
+            if cp >= cin then
+              throw s!"{ctx} (partial_conv): cp={cp} must satisfy 1 <= cp < cin ({cin})"
+            let wRel ← jsonReqStr nj "weights" ctx
+            let bRel? ← jsonOptStr nj "bias" ctx
+            let reluFlag ← jsonOptBool nj "relu" ctx
+            let actInfo? ← parseJsonActField nj ctx
+            let act ← match actInfo? with
+              | none => parseConvAct reluFlag none {}
+              | some (nm, p) => parseConvAct reluFlag (some nm) p
+            let quantPaths? ← parseJsonQuantField nj ctx
+            pure (cin, cp, wRel, bRel?, act, quantPaths?, inDims)) with
+          | .ok v => pure v
+          | .error e => IO.eprintln s!"error: {e}"; return 1
+        let (cin, cp, wRel, bRel?, act, quantPaths?, outDims) := parsed
+        let wPath := resolveSpecRelPath specDir wRel
+        let weightsBytes ← try IO.FS.readBinFile wPath catch e =>
+          IO.eprintln s!"error: {ctx}: failed to read weights '{wPath}': {e}"; return 1
+        let biasBytes? ← match bRel? with
+          | none => pure none
+          | some bRel =>
+            let bPath := resolveSpecRelPath specDir bRel
+            try some <$> IO.FS.readBinFile bPath catch e =>
+              IO.eprintln s!"error: {ctx}: failed to read bias '{bPath}': {e}"; return 1
+        let quantSpec? ← match quantPaths? with
+          | none => pure none
+          | some qp =>
+            match ← loadQuantWeightSpecIO qp.format weightsBytes
+                (qp.scales?.map (resolveSpecRelPath specDir))
+                (qp.zeroPoints?.map (resolveSpecRelPath specDir))
+                (qp.palette?.map (resolveSpecRelPath specDir)) ctx with
+            | .ok q? => pure q?
+            | .error e => IO.eprintln s!"error: {e}"; return 1
+        pure (NodeOp.partialConv cin cp weightsBytes biasBytes? act quantSpec?, outDims)
+
       | other =>
-        IO.eprintln s!"error: {ctx}: unsupported node op '{other}' (expected conv1x1, linear, conv3x3, conv_transpose2x2, depth_to_space2x, conv1x1_p2, pe, lut, max_pool, avg_pool, reduce, transpose, slice, concat, reshape, or matmul)"
+        IO.eprintln s!"error: {ctx}: unsupported node op '{other}' (expected conv1x1, linear, conv3x3, conv_transpose2x2, depth_to_space2x, conv1x1_p2, partial_conv, pe, lut, max_pool, avg_pool, reduce, transpose, slice, concat, reshape, or matmul)"
         return 1
 
     graphNodes := graphNodes.push {

@@ -65,6 +65,7 @@ inductive NodeOp where
   | convTranspose2x2 (cin cout : Nat) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none)
   | depthToSpace2x (cin : Nat) (crdMode : Bool := false)
   | conv1x1P2 (cin cout : Nat) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none)
+  | partialConv (cin cp : Nat) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none) (quant : Option QuantWeightSpec := none)
   deriving BEq
 
 instance : Inhabited NodeOp := ⟨.pe2 .add false⟩
@@ -159,6 +160,75 @@ private def validateGraphConvWeightData (ctx : String) (cs : ConvSpec)
     validateQuantWeightSpec q cs.cout cinPerG kArea
     let q ← q.materializeExactScales
     pure (.quant q)
+
+/-- Lower a FasterNet `PartialConv` (`x[:, 0:cp] -> dense conv3x3 s=1 same`, `x[:, cp:cin]`
+    passthrough, concatenated along C) into typed `AneOp` nodes with zero-copy aliasable
+    C-slices and C-concat so `MemoryPlan` elides redundant scratch copies (emitting 2 tasks:
+    `conv3x3` writing `y[0:cp]` + 1 `dmaView` copying `x[cp:cin] -> y[cp:cin]`). -/
+def lowerPartialConvAne
+    (nodeId : String) (xVid : ValueId) (xDims : TensorDims)
+    (cin cp : Nat) (weights : ByteArray) (bias : Option ByteArray)
+    (act : ConvActivation) (quant? : Option QuantWeightSpec)
+    (wgId : Nat) (place : Option EdgePlacementMode) (nextVid : ValueId) :
+    Except String (Array (IRNode AneOp) × Array AneNodeMeta × ValueId × ValueId) := do
+  if xDims.c != cin then
+    throw s!"node '{nodeId}' (partial_conv): input channels {xDims.c} != cin={cin}"
+  if cp == 0 || cp >= cin then
+    throw s!"node '{nodeId}' (partial_conv): partial channels cp={cp} must satisfy 1 <= cp < cin ({cin})"
+  let cs : ConvSpec := {
+    kernelSize := 3, mode := .dense, h := xDims.h, w := xDims.w,
+    cin := cp, cout := cp, stride := 1, pad := .same
+  }
+  validateConvShape cs
+  let wd ← validateGraphConvWeightData s!"node '{nodeId}' (partial_conv)" cs weights bias quant?
+  let inSh : Shape4D := { n := 1, c := cin, h := xDims.h, w := xDims.w }
+  let partSh : Shape4D := { n := 1, c := cp, h := xDims.h, w := xDims.w }
+  let restSh : Shape4D := { n := 1, c := cin - cp, h := xDims.h, w := xDims.w }
+  let vpPart ← planSlice inSh #[0, 0, 0, 0] #[1, cp, xDims.h, xDims.w] #[1, 1, 1, 1]
+  let vpRest ← planSlice inSh #[0, cp, 0, 0] #[1, cin, xDims.h, xDims.w] #[1, 1, 1, 1]
+  let vPart := nextVid
+  let vConv := nextVid + 1
+  let vRest := nextVid + 2
+  let vOut := nextVid + 3
+  let nodes : Array (IRNode AneOp) := #[
+    {
+      name := s!"{nodeId}_pconv_part"
+      op := .dmaView (dmaViewSpecFromPlan inSh vpPart (aliasable := true)) "slice"
+      inputs := #[xVid]
+      outputs := #[(vPart, shape4DToTensorType partSh)]
+    },
+    {
+      name := s!"{nodeId}_conv3x3"
+      op := .neConv 3 3 1 1 .same .dense cp cp wd bias act none wgId "conv3x3"
+      inputs := #[vPart]
+      outputs := #[(vConv, shape4DToTensorType partSh)]
+    },
+    {
+      name := s!"{nodeId}_pconv_rest"
+      op := .dmaView (dmaViewSpecFromPlan inSh vpRest (aliasable := false)) "slice"
+      inputs := #[xVid]
+      outputs := #[(vRest, shape4DToTensorType restSh)]
+    },
+    {
+      name := nodeId
+      op := .dmaView {
+        inShape := partSh
+        outShape := inSh
+        concatAxis? := some 1
+        concatInShapes := #[partSh, restSh]
+        aliasable := true
+      } "concat"
+      inputs := #[vConv, vRest]
+      outputs := #[(vOut, shape4DToTensorType inSh)]
+    }
+  ]
+  let metas : Array AneNodeMeta := #[
+    { logicalId := nodeId, outPlacement := some .dram },
+    { logicalId := nodeId, outPlacement := some .dram },
+    { logicalId := nodeId, outPlacement := some .dram },
+    { logicalId := nodeId, outPlacement := place }
+  ]
+  pure (nodes, metas, vOut, nextVid + 4)
 
 /-- Translate a `GraphSpec` JSON/struct DAG into a typed `AneProgram` (`SSAGraph AneOp`)
     plus optional `P = 2` result DMA interleave descriptors for `convTranspose2x2` /
@@ -683,6 +753,17 @@ def graphSpecToAneWithP2 (spec : GraphSpec) :
           parentOutVid? := some ov
         })
         pure (ov, { c := outSh.c, h := outSh.h, w := outSh.w })
+
+      | .partialConv cin cp weights bias act quant? =>
+        if nd.inputs.size != 1 then
+          throw s!"node '{nd.id}' (partial_conv) expects 1 input, got {nd.inputs.size}"
+        let (xVid, xDims) ← lookup nd.id nd.inputs[0]!
+        let (pNodes, pMetas, ov, nextVid') ← lowerPartialConvAne
+          nd.id xVid xDims cin cp weights bias act quant? (wgId * 2) place nextVid
+        aneNodes := aneNodes ++ pNodes
+        nodeMeta := nodeMeta ++ pMetas
+        nextVid := nextVid'
+        pure (ov, xDims)
 
     nameToVid := nameToVid.push (nd.id, outVid)
     nameToDims := nameToDims.push (nd.id, outDims)

@@ -842,5 +842,50 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     tamperM5aTaskReg baseMid.hwx baseMid.info 1 regResBaseLo 0
   ) "partially covered")
 
+  -- 29. Positive & negative tests for FasterNetBlock PartialConv lowering (zero-copy slice/concat)
+  tasks := tasks.push (fun () => checkOk "partial_conv: FasterNet block (stem -> partialConv -> pw_up -> pw_down + add) lowers partialConv to 2 tasks with zero redundant scratch on H16 & H17" (do
+    let cin := 16; let cp := 4; let cExp := 32; let h := 8; let w := 16
+    let wStem := makeDummyWeights (cin * cin)
+    let wPconv := makeDummyWeights (cp * cp * 9)
+    let bPconv := makeDummyWeights cp
+    let wUp := makeDummyWeights (cExp * cin)
+    let wDn := makeDummyWeights (cin * cExp)
+    for tgt in #[Target.h16, Target.h17] do
+      let cg ← Vane.Graph.compileGraph {
+        target := tgt
+        inputs := #[{ name := "x", shape := { c := cin, h := h, w := w } }]
+        nodes := #[
+          { id := "stem", inputs := #["x"], op := .conv1x1 cin cin wStem },
+          { id := "pconv", inputs := #["stem"], op := .partialConv cin cp wPconv (some bPconv) },
+          { id := "pw1", inputs := #["pconv"], op := .conv1x1 cin cExp wUp none (.lut .gelu) },
+          { id := "pw2", inputs := #["pw1"], op := .conv1x1 cExp cin wDn },
+          { id := "res", inputs := #["stem", "pw2"], op := .pe2 .add }
+        ]
+      }
+      -- Expected tasks: stem (1) + pconv [conv3x3 + rest dmaView] (2) + pw1 (1) + pw2 (1) + add (1) = 6 tasks!
+      if cg.taskCount != 6 then
+        throw s!"expected 6 tasks (2 for zero-copy partialConv), got {cg.taskCount}"
+      matrixVerify tgt cg.hwx cg.sections { total := 6, neConv := 4, neAct := 0, peOp := 1, neView := 1 }
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkErr "partial_conv neg: cp == 0 rejected" (do
+    let _ ← Vane.Graph.compileGraph {
+      target := .h16
+      inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
+      nodes := #[{ id := "p", inputs := #["x"], op := .partialConv 16 0 ByteArray.empty }]
+    }
+    pure ()
+  ) "must satisfy 1 <= cp < cin")
+
+  tasks := tasks.push (fun () => checkErr "partial_conv neg: cp >= cin rejected" (do
+    let _ ← Vane.Graph.compileGraph {
+      target := .h16
+      inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
+      nodes := #[{ id := "p", inputs := #["x"], op := .partialConv 16 16 (makeDummyWeights (16 * 16 * 9)) }]
+    }
+    pure ()
+  ) "must satisfy 1 <= cp < cin")
+
   runTasks parallel tasks
 

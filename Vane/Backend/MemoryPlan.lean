@@ -733,7 +733,9 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
             | some pIdx =>
               let pNd := g.nodes[pIdx]!
               let pSh ← getSh iv pNd.name
-              match pNd.op with
+              if skippedNodes[pIdx]! then
+                canAlias := false
+              else match pNd.op with
               | .neConv 1 1 1 1 .. =>
                 offsets := offsets.push (cCursor * outPlaneSt)
                 prodIdxs := prodIdxs.push pIdx
@@ -749,6 +751,14 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
                 offsets := offsets.push (m0 * rowBN)
                 prodIdxs := prodIdxs.push pIdx
                 cCursor := cCursor + pSh.c
+              | .dmaView pDesc _ =>
+                if pNd.name.endsWith "_pconv_rest" && pDesc.concatAxis?.isNone && !pDesc.transposeCW &&
+                   pDesc.batchN <= 1 && pDesc.toViewCopy.outOff == 0 then
+                  offsets := offsets.push (cCursor * outPlaneSt)
+                  prodIdxs := prodIdxs.push pIdx
+                  cCursor := cCursor + pSh.c
+                else
+                  canAlias := false
               | _ => canAlias := false
           if canAlias then
             skippedNodes := skippedNodes.set! ni true
@@ -756,13 +766,24 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
             for k in [:prodIdxs.size] do
               prodSubviewOf := prodSubviewOf.set! prodIdxs[k]! (some (outVid, offsets[k]!))
         | none =>
-          -- Zero-copy contiguous C-axis slice if NOT a graph output, input is a graph input surface,
-          -- and ALL consumers are `neConv 1x1 s=(1,1)`!
+          -- Zero-copy contiguous C-axis slice if NOT a graph output, base offset is 64B-aligned,
+          -- and ALL consumers can read a DRAM C-slice directly:
+          -- - Input surface: `neConv 1x1 s=(1,1)`
+          -- - `_pconv_part` on intermediate DRAM tensor (not forced L2): `neConv 1x1` or `neConv 3x3 s=(1,1)`
           let outVid := nd.outputs[0]!.1
           let inVid := nd.inputs[0]!
           let inIsInputSurf := g.inputs.any fun e => e.1 == inVid
-          if !g.outputs.contains outVid && inIsInputSurf && desc.srcBaseOff % dmaLineBytes == 0 then
-            let mut allConsumersConv1x1 := true
+          let allowIntermSlice := nd.name.endsWith "_pconv_part"
+          let inIsReadSub := readSubviewOf.any fun e => e.1 == inVid
+          let prodAllowsDram :=
+            if inIsInputSurf then true
+            else if !allowIntermSlice then false
+            else match lookupAssoc prodNodeOf inVid with
+              | some pIdx => (prog.getNodeMeta pIdx).outPlacement.getD prog.defaultPlacement != .l2
+              | none => false
+          if !g.outputs.contains outVid && !inIsReadSub && prodAllowsDram &&
+             desc.srcBaseOff % dmaLineBytes == 0 then
+            let mut allConsumersOk := true
             let mut hasAnyConsumer := false
             for cj in [ni + 1 : g.nodes.size] do
               let cNd := g.nodes[cj]!
@@ -770,10 +791,14 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
                 hasAnyConsumer := true
                 match cNd.op with
                 | .neConv 1 1 1 1 .. => pure ()
-                | _ => allConsumersConv1x1 := false
-            if hasAnyConsumer && allConsumersConv1x1 then
+                | .neConv 3 3 1 1 .. =>
+                  if inIsInputSurf then allConsumersOk := false
+                | _ => allConsumersOk := false
+            if hasAnyConsumer && allConsumersOk then
               skippedNodes := skippedNodes.set! ni true
               readSubviewOf := readSubviewOf.push (outVid, inVid, desc.srcBaseOff, desc.outShape)
+              if !inIsInputSurf && !sharedParents.contains inVid then
+                sharedParents := sharedParents.push inVid
         | _ => pure ()
     | _ => pure ()
 
