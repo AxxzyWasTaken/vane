@@ -217,7 +217,7 @@ theorem matchesCoreMatmulJoin_spec {rel : List (ValueId × ValueId)} {aInIds : L
 -- 3. `CoreNodeSatisfied` Predicates for the 5 New Node Constructors
 -- ============================================================================
 
-def CoreMatmulJoinInputs (cEnv : Env UInt16) (heads n : Nat) :
+@[expose] def CoreMatmulJoinInputs (cEnv : Env UInt16) (heads n : Nat) :
     List ValueId → List Nat → List ((mi : Nat) × Tensor UInt16 { c := heads * mi, h := 1, w := n }) → Prop
   | [], [], [] => True
   | v :: vs, mi :: ms, ⟨mi', t⟩ :: ts =>

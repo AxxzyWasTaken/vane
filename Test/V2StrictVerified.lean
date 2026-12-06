@@ -7,6 +7,7 @@ public import Test.V2StrictVerified.MatmulView
 public import Test.V2StrictVerified.Fusion
 public import Test.V2StrictVerified.ConstBinary
 public import Test.V2StrictVerified.GeneralView
+public import Test.V2StrictVerified.CompositeUnaryAndNoOp
 import Vane.Backend.ValidateStripDag
 import Vane.Backend.ValidateWStripDag
 
@@ -308,7 +309,7 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
   ))
 
   -- 4. Negative fail-closed strictVerified=true rejection tests (truly unsupported features)
-  tasks := tasks.push (fun () => checkOk "v2-strict negative: strictVerified=true fails closed on raw-input non-id reshape/transpose, unmodeled elemUnary log, unsafe donation (lr>=fw), and multi-output donation" (do
+  tasks := tasks.push (fun () => checkOk "v2-strict negative: strictVerified=true fails closed on raw-input non-id reshape/transpose, unmodeled scalarDiv 0, unsafe donation (lr>=fw), and multi-output donation" (do
     -- 4a. raw (non-normed) input directly to non-identity reshape
     let gRawResh : SSAGraph CoreOp := {
       target := .h16
@@ -327,14 +328,14 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
     }
     expectStrictRejected "strict-reject-transpose" gTr
 
-    -- 4c. unmodeled elemUnary op (log)
-    let gLog : SSAGraph CoreOp := {
+    -- 4c. unmodeled elemUnary op (scalarDiv by 0.0)
+    let gDiv0 : SSAGraph CoreOp := {
       target := .h16
       inputs := #[(0, "x", mkTy 4 4 8)]
-      nodes := #[{ name := "lg", op := .elemUnary .log, inputs := #[0], outputs := #[(1, mkTy 4 4 8)] }]
+      nodes := #[{ name := "d0", op := .elemUnary (.scalarDiv 0x0000), inputs := #[0], outputs := #[(1, mkTy 4 4 8)] }]
       outputs := #[1]
     }
-    expectStrictRejected "strict-reject-elem-log" gLog
+    expectStrictRejected "strict-reject-elem-scalardiv-zero" gDiv0
 
     -- 4d. unsafe buffer donation where lastReadTask >= firstWriteTask (single-task lr=0, fw=0)
     let gUnsafeDon : SSAGraph CoreOp := {
@@ -1045,6 +1046,7 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
   tasks := tasks ++ fusionStrictTasks parallel
   tasks := tasks ++ constBinaryStrictTasks parallel
   tasks := tasks ++ generalViewStrictTasks parallel
+  tasks := tasks ++ compositeUnaryAndNoOpStrictTasks parallel
 
   runTasks parallel tasks
 

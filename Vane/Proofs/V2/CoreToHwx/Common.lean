@@ -830,5 +830,297 @@ theorem coreNodeSatisfied_of_agree {cEnv1 cEnv2 : Env UInt16} {cn : DagAneNode}
     simp only [DagAneNode.outId] at hOut
     refine ⟨tyVal, hy, ts, by rw [hOut]; exact hOut1, coreConcatInputs_of_agree hCci (fun v hv => hIn v hv), heq⟩
 
+-- ============================================================================
+-- 4. Alias Environment Invariant, 4D Extensionality & Op-Validity Helpers
+-- ============================================================================
+
+/-- Invariant on `CoreAliasEnv` threaded through `extractCoreDagNodes`:
+    every aliased key is bound in `sEnv`, and for every `v` bound in `sEnv`,
+    `resolveAlias aEnv v` has the same 3D shape and the exact same `TensorVal UInt16` in `cEnv`. -/
+@[expose] def CoreAliasEnvValid (sEnv : List (ValueId × TensorDims)) (aEnv : CoreAliasEnv)
+    (cEnv : Env UInt16) : Prop :=
+  (∀ p ∈ aEnv, (lookupShape sEnv p.1).isSome = true) ∧
+  ∀ v d, lookupShape sEnv v = some d →
+    lookupShape sEnv (resolveAlias aEnv v) = some d ∧
+    cEnv (resolveAlias aEnv v) = cEnv v
+
+theorem coreAliasEnvValid_nil (sEnv : List (ValueId × TensorDims)) (cEnv : Env UInt16) :
+    CoreAliasEnvValid sEnv [] cEnv :=
+  ⟨fun _ h => (by cases h), fun _ _ hl => ⟨hl, rfl⟩⟩
+
+theorem resolveAlias_fresh {sEnv : List (ValueId × TensorDims)} {aEnv : CoreAliasEnv} {outId : ValueId}
+    (hKeys : ∀ p ∈ aEnv, (lookupShape sEnv p.1).isSome = true)
+    (hFresh : lookupShape sEnv outId = none) :
+    resolveAlias aEnv outId = outId := by
+  induction aEnv with
+  | nil => rfl
+  | cons p rest ih =>
+    unfold resolveAlias
+    have hne : (p.1 == outId) = false := by
+      cases hb : (p.1 == outId) with
+      | false => rfl
+      | true =>
+        have heq := beq_iff_eq.mp hb
+        have hsome := hKeys p (List.mem_cons_self ..)
+        rw [heq, hFresh] at hsome; cases hsome
+    simp only [hne, Bool.false_eq_true, ↓reduceIte]
+    exact ih (fun q hq => hKeys q (List.mem_cons_of_mem _ hq))
+
+theorem coreAliasEnvValid_const {sEnv : List (ValueId × TensorDims)} {aEnv : CoreAliasEnv}
+    {cEnv : Env UInt16} {outId : ValueId} {tyVal : TensorVal UInt16}
+    (hAlias : CoreAliasEnvValid sEnv aEnv cEnv)
+    (hPresS : ∀ v d, lookupShape sEnv v = some d → Env.set cEnv outId tyVal v = cEnv v) :
+    CoreAliasEnvValid sEnv aEnv (Env.set cEnv outId tyVal) := by
+  refine ⟨hAlias.1, fun v d hlv => ?_⟩
+  obtain ⟨hRSh, hREnv⟩ := hAlias.2 v d hlv
+  exact ⟨hRSh, by rw [hPresS _ d hRSh, hPresS v d hlv, hREnv]⟩
+
+theorem coreAliasEnvValid_step {sEnv : List (ValueId × TensorDims)} {aEnv : CoreAliasEnv}
+    {cEnv : Env UInt16} {outId : ValueId} {outDims : TensorDims} {tyVal : TensorVal UInt16}
+    (hAlias : CoreAliasEnvValid sEnv aEnv cEnv)
+    (hFresh : lookupShape sEnv outId = none)
+    (hPresS : ∀ v d, lookupShape sEnv v = some d → Env.set cEnv outId tyVal v = cEnv v)
+    (hPresShape : ∀ v d, lookupShape sEnv v = some d → lookupShape ((outId, outDims) :: sEnv) v = some d) :
+    CoreAliasEnvValid ((outId, outDims) :: sEnv) aEnv (Env.set cEnv outId tyVal) := by
+  refine ⟨fun p hp => ?_, fun v d hlv => ?_⟩
+  · have hs := hAlias.1 p hp
+    cases hl : lookupShape sEnv p.1 with
+    | none => simp [hl] at hs
+    | some dp => rw [hPresShape p.1 dp hl]; rfl
+  · unfold lookupShape at hlv
+    by_cases heq : outId == v
+    · simp only [heq, ↓reduceIte, Option.some.injEq] at hlv
+      have hvEq : v = outId := (beq_iff_eq.mp heq).symm
+      subst hvEq; subst hlv
+      rw [resolveAlias_fresh hAlias.1 hFresh]
+      exact ⟨by simp [lookupShape], rfl⟩
+    · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+      obtain ⟨hRSh, hREnv⟩ := hAlias.2 v d hlv
+      exact ⟨hPresShape _ d hRSh, by rw [hPresS _ d hRSh, hPresS v d hlv, hREnv]⟩
+
+theorem coreAliasEnvValid_alias {sEnv : List (ValueId × TensorDims)} {aEnv : CoreAliasEnv}
+    {cEnv : Env UInt16} {inId outId : ValueId} {outDims : TensorDims} {txVal tyVal : TensorVal UInt16}
+    (hAlias : CoreAliasEnvValid sEnv aEnv cEnv)
+    (hFresh : lookupShape sEnv outId = none)
+    (hInSh : lookupShape sEnv inId = some outDims)
+    (hInEnv : cEnv inId = some txVal)
+    (hValEq : tyVal = txVal)
+    (hPresS : ∀ v d, lookupShape sEnv v = some d → Env.set cEnv outId tyVal v = cEnv v)
+    (hPresShape : ∀ v d, lookupShape sEnv v = some d → lookupShape ((outId, outDims) :: sEnv) v = some d) :
+    CoreAliasEnvValid ((outId, outDims) :: sEnv) ((outId, resolveAlias aEnv inId) :: aEnv)
+      (Env.set cEnv outId tyVal) := by
+  refine ⟨fun p hp => ?_, fun v d hlv => ?_⟩
+  · rcases List.mem_cons.mp hp with rfl | hp'
+    · simp [lookupShape]
+    · have hs := hAlias.1 p hp'
+      cases hl : lookupShape sEnv p.1 with
+      | none => simp [hl] at hs
+      | some dp => rw [hPresShape p.1 dp hl]; rfl
+  · unfold lookupShape at hlv
+    by_cases heq : outId == v
+    · simp only [heq, ↓reduceIte, Option.some.injEq] at hlv
+      have hvEq : v = outId := (beq_iff_eq.mp heq).symm
+      subst hvEq; subst hlv
+      simp only [resolveAlias, beq_self_eq_true, ↓reduceIte]
+      obtain ⟨hRInSh, hRInEnv⟩ := hAlias.2 inId outDims hInSh
+      refine ⟨hPresShape _ outDims hRInSh, ?_⟩
+      rw [hPresS _ outDims hRInSh, hRInEnv, hInEnv, hValEq]
+      simp [Env.set]
+    · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+      simp only [resolveAlias, heq, Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨hRSh, hREnv⟩ := hAlias.2 v d hlv
+      exact ⟨hPresShape _ d hRSh, by rw [hPresS _ d hRSh, hPresS v d hlv, hREnv]⟩
+
+theorem tensorVal_eq_of_4d_pixel_eq {d : TensorDims} {t1 t2 : TensorVal UInt16}
+    (hPos : 0 < d.c ∧ 0 < d.h ∧ 0 < d.w)
+    (h1 : t1.shape = [1, d.c, d.h, d.w])
+    (h2 : t2.shape = [1, d.c, d.h, d.w])
+    (hPix : ∀ (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w),
+      tensorValToTensor d t1 h1 ch r col = tensorValToTensor d t2 h2 ch r col) :
+    t1 = t2 := by
+  cases t1 with | mk sh1 d1 =>
+  cases t2 with | mk sh2 d2 =>
+  dsimp only at h1 h2 hPix
+  subst h1
+  have hsh : sh2 = [1, d.c, d.h, d.w] := h2
+  subst hsh
+  congr 1
+  funext idx
+  have hHwPos : 0 < d.h * d.w := Nat.mul_pos hPos.2.1 hPos.2.2
+  have hIdxLt : idx.val < d.c * (d.h * d.w) :=
+    Nat.lt_of_lt_of_eq idx.isLt (shapeProd_dimsToShape4D d)
+  let ch : Fin d.c := ⟨idx.val / (d.h * d.w), Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])⟩
+  let r : Fin d.h := ⟨(idx.val % (d.h * d.w)) / d.w,
+    Nat.div_lt_of_lt_mul (Nat.lt_of_lt_of_eq (Nat.mod_lt _ hHwPos) (Nat.mul_comm d.h d.w))⟩
+  let col : Fin d.w := ⟨(idx.val % (d.h * d.w)) % d.w, Nat.mod_lt _ hPos.2.2⟩
+  have hRecomb : flatIdx4D d ch.val r.val col.val = idx.val :=
+    flatIdx4D_recomb d hPos hIdxLt
+  have hP := hPix ch r col
+  dsimp only [tensorValToTensor] at hP
+  have hFinEq : (⟨flatIdx4D d ch.val r.val col.val, flatIdx4D_lt d ch r col⟩ :
+      Fin (shapeProd [1, d.c, d.h, d.w])) = idx := Fin.ext hRecomb
+  rw [hFinEq] at hP
+  exact hP
+
+theorem coreConcatInputs_resolveAlias {sEnv : List (ValueId × TensorDims)} {aEnv : CoreAliasEnv}
+    {cEnv : Env UInt16} (hAlias : CoreAliasEnvValid sEnv aEnv cEnv) :
+    ∀ {vs : List ValueId} {ds : List TensorDims} {ts : List ((d : TensorDims) × Tensor UInt16 d)},
+      lookupShapeList sEnv vs = some ds →
+      CoreConcatInputs cEnv vs ds ts →
+      CoreConcatInputs cEnv (vs.map (resolveAlias aEnv)) ds ts ∧
+      (∀ v ∈ vs.map (resolveAlias aEnv), (lookupShape sEnv v).isSome = true)
+  | [], [], [], _, _ => ⟨trivial, fun _ h => by cases h⟩
+  | v :: vs, d :: ds, ⟨d', t⟩ :: ts, hLu, ⟨hdEq, ⟨tVal, hsh, hEnv, hEq⟩, hRest⟩ => by
+    unfold lookupShapeList at hLu
+    cases hv : lookupShape sEnv v with
+    | none => simp [hv] at hLu
+    | some dv =>
+      cases hr : lookupShapeList sEnv vs with
+      | none => simp [hv, hr] at hLu
+      | some ds' =>
+        simp only [hv, hr, Option.some.injEq, List.cons.injEq] at hLu
+        rcases hLu with ⟨rfl, rfl⟩
+        obtain ⟨hRSh, hREnv⟩ := hAlias.2 v dv hv
+        obtain ⟨hCciRest, hMemRest⟩ := coreConcatInputs_resolveAlias hAlias hr hRest
+        refine ⟨⟨hdEq, ⟨tVal, hsh, hREnv.trans hEnv, hEq⟩, hCciRest⟩, fun w hw => ?_⟩
+        simp only [List.map_cons, List.mem_cons] at hw
+        rcases hw with rfl | hw'
+        · simp [hRSh]
+        · exact hMemRest w hw'
+  | [], _ :: _, _, hLu, _ => by cases hLu
+  | _ :: _, [], _, hLu, _ => by
+    unfold lookupShapeList at hLu
+    split at hLu <;> cases hLu
+  | [], [], _ :: _, _, hCci | _ :: _, _ :: _, [], _, hCci => False.elim hCci
+
+private theorem floatToFiniteNormF16?_valid {v : Float} {lbl : String} {h : UInt16}
+    (heq : floatToFiniteNormF16? v lbl = some h) :
+    isFiniteNormF16 h = true := by
+  unfold floatToFiniteNormF16? at heq
+  cases hf : floatToFiniteF16? v lbl with
+  | error _ => simp [hf] at heq
+  | ok u =>
+    simp only [hf] at heq
+    split at heq
+    · rename_i hok; cases heq; exact hok
+    · cases heq
+
+theorem extractNeActOp?_valid {spec : NeActSpec} {op : NeActOpDesc}
+    (h : extractNeActOp? spec = some op) : op.Valid := by
+  unfold extractNeActOp? at h
+  split at h
+  · cases h; trivial
+  · cases h; trivial
+  · cases h; trivial
+  · rename_i lo hi
+    split at h
+    · cases h
+    · cases hlo : floatToFiniteNormF16? lo "clip.lo" with
+      | none => simp [hlo] at h
+      | some loH =>
+        cases hhi : floatToFiniteNormF16? hi "clip.hi" with
+        | none => simp [hlo, hhi] at h
+        | some hiH =>
+          simp only [hlo, hhi] at h
+          split at h
+          · rename_i hord; cases h
+            exact ⟨floatToFiniteNormF16?_valid hlo, floatToFiniteNormF16?_valid hhi,
+              of_decide_eq_true hord⟩
+          · cases h
+  · cases h; trivial
+  · cases h; trivial
+  · rename_i a
+    cases hf : floatToFiniteNormF16? a "threshold.a" with
+    | none => simp [hf] at h
+    | some aH =>
+      simp only [hf, Option.map_some, Option.some.injEq] at h
+      subst h; exact floatToFiniteNormF16?_valid hf
+  · rename_i a
+    cases hf : floatToFiniteNormF16? a "thresholded_relu.a" with
+    | none => simp [hf] at h
+    | some aH =>
+      simp only [hf, Option.map_some, Option.some.injEq] at h
+      subst h; exact floatToFiniteNormF16?_valid hf
+  · rename_i v
+    cases hf : floatToFiniteNormF16? v "clamp_max.v" with
+    | none => simp [hf] at h
+    | some vH =>
+      simp only [hf, Option.map_some, Option.some.injEq] at h
+      subst h; exact floatToFiniteNormF16?_valid hf
+  · rename_i v
+    cases hf : floatToFiniteNormF16? v "clamp_min.v" with
+    | none => simp [hf] at h
+    | some vH =>
+      simp only [hf, Option.map_some, Option.some.injEq] at h
+      subst h; exact floatToFiniteNormF16?_valid hf
+  · rename_i lspec _ _ _ _ _ _ _ _
+    cases hb : buildLutTable lspec with
+    | error _ => simp [hb] at h
+    | ok lp =>
+      simp only [hb] at h
+      split at h
+      · cases h
+      · rename_i hps
+        have hpsTrue : isFiniteNormF16 lp.preScaleBits = true := by
+          cases hp : isFiniteNormF16 lp.preScaleBits with
+          | true => rfl
+          | false => simp [hp] at hps
+        cases hs : lp.inputShiftBits with
+        | none =>
+          simp only [hs, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+          cases hd : decodeLutBytes lp.bytes 0 with
+          | error _ => simp [hd] at h
+          | ok tbl =>
+            simp only [hd, Option.some.injEq] at h; subst h
+            exact ⟨hpsTrue, by simp⟩
+        | some sh =>
+          simp only [hs] at h
+          split at h
+          · cases h
+          · rename_i hsh
+            have hshTrue : isFiniteNormF16 sh = true := by
+              cases hok : isFiniteNormF16 sh with
+              | true => rfl
+              | false => simp [hok] at hsh
+            cases hd : decodeLutBytes lp.bytes 0 with
+            | error _ => simp [hd] at h
+            | ok tbl =>
+              simp only [hd, Option.some.injEq] at h; subst h
+              exact ⟨hpsTrue, by simp [hshTrue]⟩
+
+theorem extractConvAct?_valid {act : Vane.Conv.ConvActivation} {desc : ConvActDesc}
+    (h : extractConvAct? act = some desc) : desc.Valid := by
+  cases act with
+  | none => cases h; trivial
+  | relu => cases h; trivial
+  | lut lspec =>
+    unfold extractConvAct? at h
+    cases ho : extractNeActOp? (.lut lspec) with
+    | none => simp [ho] at h
+    | some op =>
+      simp only [ho] at h
+      cases op with
+      | copy | relu => cases h
+      | relu6 | clip _ _ | abs | sign | threshold _ | thresholdedRelu _ | clampMax _ | clampMin _
+      | generalLut _ _ _ =>
+        cases h
+        exact ⟨extractNeActOp?_valid ho, (by intro hc; cases hc), (by intro hc; cases hc)⟩
+
+theorem coreUnaryToDagOp?_valid {uop : ElemUnaryOp} {dagOp : DagNodeOp}
+    (h : coreUnaryToDagOp? uop = some dagOp) : dagOp.Valid := by
+  cases uop with
+  | abs | neg | square | scalarAdd _ | scalarSub _ | scalarRSub _ | scalarMul _ | linearAct _ _ =>
+    cases h; first | trivial | rfl
+  | log | softplus => cases h
+  | scalarDiv c =>
+    unfold coreUnaryToDagOp? at h
+    cases hd : PeOp.scalarDiv c with
+    | error _ => simp [hd] at h
+    | ok pop =>
+      cases pop with
+      | chain inS bi sc =>
+        cases inS <;> cases bi <;> cases sc <;> simp [hd] at h
+        subst h; rfl
+      | _ => simp [hd] at h
 
 end Vane.Proofs.V2
