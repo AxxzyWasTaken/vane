@@ -46,6 +46,12 @@ def palette : Array UInt16 := #[
 def mkTy (c h w : Nat) (dt : DType := .fp16) : TensorType :=
   { shape := #[1, c, h, w], dtype := dt }
 
+def mkTy2D (c : Nat) (dt : DType := .fp16) : TensorType :=
+  { shape := #[1, c], dtype := dt }
+
+def mkTy3D (h m k : Nat) (dt : DType := .fp16) : TensorType :=
+  { shape := #[h, m, k], dtype := dt }
+
 def mkF16Bytes (count seed : Nat) : ByteArray :=
   let pal : Array UInt16 := #[
     0x3400, 0xb400, 0x3800, 0xb800, 0x3c00, 0xbc00,
@@ -68,9 +74,11 @@ def mkCoreEnv (g : SSAGraph CoreOp) (seed : Nat) : Except String (Env UInt16) :=
   let mut env : Env UInt16 := Env.empty
   for h : i in [:g.inputs.size] do
     let (vid, _, ty) := g.inputs[i]
-    let some d := parseDims4D? ty.shape
-      | throw s!"mkCoreEnv: input %{vid} does not have positive 4D shape {ty.shape.toList}"
-    env := Env.set env vid (tensorToTensorVal d (mkTensor d (seed + i * 17)))
+    match hsh : logicalToDims? ty.shape.toList with
+    | none =>
+      throw s!"mkCoreEnv: input %{vid} does not have valid positive 2D/3D/4D shape {ty.shape.toList}"
+    | some d =>
+      env := Env.set env vid (tensorToTensorValLogical ty.shape.toList d hsh (mkTensor d (seed + i * 17)))
   pure env
 
 /-- Materialize a `TensorVal UInt16` closure into a flat `Array UInt16` so deep graphs evaluate in
@@ -203,7 +211,7 @@ def verifyMultiRunExact (label : String) (g0 g2 : SSAGraph CoreOp)
         let yCore := ysCore[oi]'(hLen.symm ▸ hOi.upper)
         let d := outSpec.dims
         let byteOff := packedOutOffset outs oi
-        if hsh : yCore.shape = [1, d.c, d.h, d.w] then
+        if hsh : logicalToDims? yCore.shape = some d then
           for ch in [:d.c] do
             for r in [:d.h] do
               for col in [:d.w] do
@@ -212,11 +220,11 @@ def verifyMultiRunExact (label : String) (g0 g2 : SSAGraph CoreOp)
                   let rF : Fin d.h := ⟨r, hc.2.1⟩
                   let colF : Fin d.w := ⟨col, hc.2.2⟩
                   let got := elemAt d byteOff yHwx chF rF colF
-                  let want := yCore.data ⟨flatIdx4D d ch r col, hsh ▸ flatIdx4D_lt d chF rF colF⟩
+                  let want := yCore.data ⟨flatIdx4D d ch r col, flatIdx4D_lt_of_logicalToDims hsh chF rF colF⟩
                   if got != some want then
                     throw s!"{label}: output[{oi}] mismatch at ({ch},{r},{col}) (off={byteOff}): got={repr got}, want={repr (some want)}"
         else
-          throw s!"{label}: output[{oi}] shape {yCore.shape} != [1, {d.c}, {d.h}, {d.w}]"
+          throw s!"{label}: output[{oi}] shape {yCore.shape} does not match logicalToDims? = some {repr d}"
       if checkConc || !donations.isEmpty then
         let machDons := cm.machine.donations.map fun d => (d.inputSurfIdx, d.outputSurfIdx)
         if machDons != donations then

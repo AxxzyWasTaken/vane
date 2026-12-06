@@ -48,10 +48,10 @@ theorem isRelated_iff {rel : List (ValueId × ValueId)} {a c : ValueId} :
     Prop :=
   ∀ aVid cVid, isRelated rel aVid cVid = true →
     ∀ d t, lookupDagVal vEnv aVid = some ⟨d, t⟩ →
-      ∃ (cVal : TensorVal UInt16) (hsh : cVal.shape = [1, d.c, d.h, d.w]),
+      ∃ (cVal : TensorVal UInt16) (hsh : logicalToDims? cVal.shape = some d),
         cEnvFinal cVid = some cVal ∧
         ∀ (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w),
-          t ch r col = tensorValToTensor d cVal hsh ch r col
+          t ch r col = tensorValToTensorLogical d cVal hsh ch r col
 
 @[expose] def RelDomainIn (sEnv : List (ValueId × TensorDims)) (rel : List (ValueId × ValueId)) :
     Prop :=
@@ -134,6 +134,12 @@ theorem surfaceOf_tensorValToTensor_eq {d1 d2 : TensorDims} (hd : d1 = d2)
     (t : TensorVal UInt16) (h1 : t.shape = [1, d1.c, d1.h, d1.w])
     (h2 : t.shape = [1, d2.c, d2.h, d2.w]) :
     surfaceOf d1 (tensorValToTensor d1 t h1) = surfaceOf d2 (tensorValToTensor d2 t h2) := by
+  subst hd; rfl
+
+theorem surfaceOf_tensorValToTensorLogical_eq {d1 d2 : TensorDims} (hd : d1 = d2)
+    (t : TensorVal UInt16) (h1 : logicalToDims? t.shape = some d1)
+    (h2 : logicalToDims? t.shape = some d2) :
+    surfaceOf d1 (tensorValToTensorLogical d1 t h1) = surfaceOf d2 (tensorValToTensorLogical d2 t h2) := by
   subst hd; rfl
 
 private theorem convActDesc_eq_of_beq {a b : ConvActDesc} (h : (a == b) = true) : a = b := by
@@ -434,10 +440,7 @@ theorem closeIdentitySlices_sound
             rcases hRelQ with ⟨cValIn, hInSh, hInEnv, hInEq⟩
             have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv)
             subst hTxEq
-            have hDInEq : d = cInD := by
-              have hShEq := hInSh.symm.trans hxSh
-              cases d; cases cInD; simp only [List.cons.injEq] at hShEq
-              rcases hShEq with ⟨_, hc, hh, hw, _⟩; subst hc hh hw; rfl
+            have hDInEq : d = cInD := Option.some.inj (hInSh.symm.trans hxSh)
             subst hDInEq; subst hdEq; subst hc0
             refine ⟨tyVal, hySh, hTyEnv, fun ch r col => ?_⟩
             rw [hInEq ch r col, hPix ch r col]
@@ -486,10 +489,7 @@ theorem closeIdentitySlices_sound
               rcases hRelQ with ⟨cValIn, hInSh, hInEnv, hInEq⟩
               have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv)
               subst hTxEq
-              have hDInEq : d = cInD := by
-                have hShEq := hInSh.symm.trans hxSh
-                cases d; cases cInD; simp only [List.cons.injEq] at hShEq
-                rcases hShEq with ⟨_, hc, hh, hw, _⟩; subst hc hh hw; rfl
+              have hDInEq : d = cInD := Option.some.inj (hInSh.symm.trans hxSh)
               subst hDInEq; subst hdEq
               refine ⟨tyVal, hySh, hTyEnv, fun ch r col => ?_⟩
               rw [hInEq ch r col, hPix ch r col]
@@ -508,7 +508,7 @@ theorem closeIdentitySlices_sound
                 rw [Nat.add_comm, Nat.add_mul_div_right _ _ hinPos.2.2, Nat.div_eq_of_lt col.isLt, Nat.zero_add]
               have hMod2 : (r.val * cOutD.w + col.val) % cOutD.w = col.val := by
                 rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt col.isLt]
-              dsimp only [tensorValToTensor]; congr 1; apply Fin.ext
+              dsimp only [tensorValToTensorLogical]; congr 1; apply Fin.ext
               simp only [flatIdx4D, hDiv1, hMod1, hDiv2, hMod2]
             · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
         · simp only [hId, Bool.false_eq_true, ↓reduceIte]
@@ -545,10 +545,7 @@ theorem closeIdentitySlices_sound
             rcases hRelQ with ⟨cValIn, hInSh, hInEnv, hInEq⟩
             have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv)
             subst hTxEq
-            have hDInEq : d = cInD := by
-              have hShEq := hInSh.symm.trans hxSh
-              cases d; cases cInD; simp only [List.cons.injEq] at hShEq
-              rcases hShEq with ⟨_, hc, hh, hw, _⟩; subst hc hh hw; rfl
+            have hDInEq : d = cInD := Option.some.inj (hInSh.symm.trans hxSh)
             subst hDInEq; subst hdEq; subst hPermEq
             refine ⟨tyVal, hySh, hTyEnv, fun ch r col => ?_⟩
             rw [hInEq ch r col, hPix ch r col]
@@ -790,10 +787,10 @@ theorem validateDagNodes_sound :
                           simp only [Bool.false_eq_true, ↓reduceIte]
                           rw [hCoreEq ch r col]
                           have hEqX : tx.bget hbA.1 ch r col =
-                              (tensorValToTensor dx cValX hxSh).bget hbxC ch r col := by
+                              (tensorValToTensorLogical dx cValX hxSh).bget hbxC ch r col := by
                             unfold Tensor.bget; exact hXEq _ _ _
                           have hEqZ : tz.bget hbA.2 ch r col =
-                              (tensorValToTensor dz cValZ hzSh).bget hbzC ch r col := by
+                              (tensorValToTensorLogical dz cValZ hzSh).bget hbzC ch r col := by
                             unfold Tensor.bget; exact hZEq _ _ _
                           rw [hEqX, hEqZ]
                         · exact absurd hOld (hNotInRel cVid)
@@ -1057,7 +1054,7 @@ theorem validateDagNodes_sound :
                     obtain ⟨cValIn, hInSh, hInEnv, hInEq⟩ := hRel aIn cIn hInRel dIn tIn hluV
                     have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv); subst hTxEq
                     refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
-                    have htEq : tIn = tensorValToTensor dIn cValIn hxSh := by
+                    have htEq : tIn = tensorValToTensorLogical dIn cValIn hxSh := by
                       funext c0 r0 col0; exact hInEq c0 r0 col0
                     rw [htEq, hCoreEq ch r col]
                   · exact absurd hOld (hNotInRel cVid)
@@ -1097,7 +1094,7 @@ theorem validateDagNodes_sound :
                     obtain ⟨cValIn, hInSh, hInEnv, hInEq⟩ := hRel aIn cIn hInRel dIn tIn hluV
                     have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv); subst hTxEq
                     refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
-                    have htEq : tIn = tensorValToTensor dIn cValIn hxSh := by
+                    have htEq : tIn = tensorValToTensorLogical dIn cValIn hxSh := by
                       funext c0 r0 col0; exact hInEq c0 r0 col0
                     rw [htEq, hCoreEq ch r col]
                   · exact absurd hOld (hNotInRel cVid)
@@ -1140,7 +1137,7 @@ theorem validateDagNodes_sound :
                     obtain ⟨cValIn, hInSh, hInEnv, hInEq⟩ := hRel aIn cIn hInRel dIn tIn hluV
                     have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv); subst hTxEq
                     refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
-                    have htEq : tIn = tensorValToTensor dIn cValIn hxSh := by
+                    have htEq : tIn = tensorValToTensorLogical dIn cValIn hxSh := by
                       funext c0 r0 col0; exact hInEq c0 r0 col0
                     rw [htEq, hCoreEq ch r col]
                   · exact absurd hOld (hNotInRel cVid)
@@ -1184,7 +1181,7 @@ theorem validateDagNodes_sound :
                     obtain ⟨cValIn, hInSh, hInEnv, hInEq⟩ := hRel aIn cIn hInRel dIn tIn hluV
                     have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv); subst hTxEq
                     refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
-                    have htEq : tIn = tensorValToTensor dIn cValIn hxSh := by
+                    have htEq : tIn = tensorValToTensorLogical dIn cValIn hxSh := by
                       funext c0 r0 col0; exact hInEq c0 r0 col0
                     have ⟨hC1, hC2, hC3⟩ := permsEquivOnDims_transposeReadCoord hPermEqv hAOutC hAOutH hAOutW ch r col
                     rw [htEq, hCoreEq ch r col]
@@ -1243,7 +1240,7 @@ theorem validateDagNodes_sound :
                     obtain ⟨cValIn, hInSh, hInEnv, hInEq⟩ := hRel aIn cIn hInRel _ tIn hluV
                     have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv); subst hTxEq
                     refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
-                    have htEq : tIn = tensorValToTensor _ cValIn hxSh := by
+                    have htEq : tIn = tensorValToTensorLogical _ cValIn hxSh := by
                       funext c0 r0 col0; exact hInEq c0 r0 col0
                     rw [htEq, hCoreEq ch r col]
                   · exact absurd hOld (hNotInRel cVid)
@@ -1292,8 +1289,8 @@ theorem validateDagNodes_sound :
                       have hTaEq : cValA = taVal := Option.some.inj (hAEnv'.symm.trans hAEnv); subst hTaEq
                       have hTbEq : cValB = tbVal := Option.some.inj (hBEnv'.symm.trans hBEnv); subst hTbEq
                       refine ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun ch r col => ?_⟩
-                      have htaEq : ta = tensorValToTensor _ cValA haSh := by funext c0 r0 col0; exact hAEq c0 r0 col0
-                      have htbEq : tb = tensorValToTensor _ cValB hbSh := by funext c0 r0 col0; exact hBEq c0 r0 col0
+                      have htaEq : ta = tensorValToTensorLogical _ cValA haSh := by funext c0 r0 col0; exact hAEq c0 r0 col0
+                      have htbEq : tb = tensorValToTensorLogical _ cValB hbSh := by funext c0 r0 col0; exact hBEq c0 r0 col0
                       rw [htaEq, htbEq, hCoreEq ch r col]
                     · exact absurd hOld (hNotInRel cVid)
                   · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv

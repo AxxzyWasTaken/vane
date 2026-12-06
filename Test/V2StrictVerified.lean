@@ -8,6 +8,7 @@ public import Test.V2StrictVerified.Fusion
 public import Test.V2StrictVerified.ConstBinary
 public import Test.V2StrictVerified.GeneralView
 public import Test.V2StrictVerified.CompositeUnaryAndNoOp
+public import Test.V2StrictVerified.Logical2D3D
 import Vane.Backend.ValidateStripDag
 import Vane.Backend.ValidateWStripDag
 
@@ -1047,6 +1048,7 @@ public def runV2StrictVerifiedTests (parallel : Bool := true) : IO (Array TestRe
   tasks := tasks ++ constBinaryStrictTasks parallel
   tasks := tasks ++ generalViewStrictTasks parallel
   tasks := tasks ++ compositeUnaryAndNoOpStrictTasks parallel
+  tasks := tasks ++ logical2D3DStrictTasks parallel
 
   runTasks parallel tasks
 

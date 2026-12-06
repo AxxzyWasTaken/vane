@@ -5729,44 +5729,55 @@ private theorem evalCoreConvVal_bitExact_act
   cases hdt : outTy.dtype != .fp16 with
   | true => simp [hdt] at hConv
   | false =>
-    simp only [hdt, Bool.false_eq_true, ↓reduceIte] at hConv ⊢
-    cases hxD : parseDims4DList? x.shape with
-    | none => simp [hxD] at hConv
-    | some inD =>
-      cases hoD : parseDims4D? outTy.shape with
-      | none => simp [hxD, hoD] at hConv
-      | some outD =>
-        simp only [hxD, hoD, extractConvAct?] at hConv
+    cases hPair : convShapePairOk x.shape outTy.shape.toList kh kw sy sx pads groups with
+    | false => simp [hdt, hPair] at hConv
+    | true =>
+      simp only [hdt, hPair, Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte] at hConv ⊢
+      split at hConv
+      · rename_i inD outD actD0 hxD hoD hAct0
+        simp only [extractConvAct?, Option.some.injEq] at hAct0
+        subst hAct0
         cases hGeom : checkCoreConvGeom? inD outD kh kw sy sx pads groups with
         | none => simp [hGeom] at hConv
         | some geom =>
           rcases geom with ⟨pt, pl, isDw⟩
           simp only [hGeom] at hConv
           split at hConv
-          · rename_i hxSh
-            split at hConv
-            · rename_i hWB
-              simp only [effectiveConvBias?, ConvActDesc.inputShift?, ConvActDesc.eval,
-                Option.some.injEq, List.cons.injEq, and_true] at hConv
-              subst hConv
-              unfold coreFp16EvalCompute at hLut
-              simp only [hdt, Bool.false_eq_true, ↓reduceIte, hoD] at hLut
-              cases hExt : extractNeActOp? neAct with
-              | none => simp [hExt] at hLut
-              | some actOp =>
-                simp only [hExt] at hLut
-                have hcSh : ∀ t : Tensor UInt16 outD, (tensorToTensorVal outD t).shape = [1, outD.c, outD.h, outD.w] := fun _ => rfl
-                simp only [hcSh, ↓reduceDIte, tensorValToTensor_tensorToTensorVal,
-                  Option.some.injEq, List.cons.injEq, and_true] at hLut
+          · rename_i hWB
+            simp only [effectiveConvBias?, ConvActDesc.inputShift?, ConvActDesc.eval,
+              Option.some.injEq, List.cons.injEq, and_true] at hConv
+            subst hConv
+            unfold coreFp16EvalCompute at hLut
+            simp only [hdt, Bool.false_eq_true, ↓reduceIte] at hLut
+            cases hExt : extractNeActOp? neAct with
+            | none => simp [hExt] at hLut
+            | some actOp =>
+              simp only [hExt] at hLut
+              split at hLut
+              · rename_i actOp' outD' hActEq hoD'
+                cases hActEq
+                rcases Option.some.inj (hoD.symm.trans hoD') with rfl
+                have hShapeL : ∀ logSh d h t, (tensorToTensorValLogical logSh d h t).shape = logSh :=
+                  fun _ _ _ _ => rfl
+                simp only [hShapeL, ↓reduceDIte, Option.some.injEq, List.cons.injEq, and_true] at hLut
                 subst hLut
                 obtain ⟨actDesc, hExtC, hNoShift, hEvalEq⟩ := bitExact_convAct_desc hAct hBit hExt
-                simp only [hExtC, hGeom, hxSh, ↓reduceDIte, hWB, ↓reduceIte,
-                  effectiveConvBias?, hNoShift]
-                congr 3
-                funext ch r col
-                exact hEvalEq _
-            · cases hConv
+                split
+                · rename_i inD2 outD2 actDesc2 hxD2 hoD2 hExtC2
+                  rcases Option.some.inj (hxD.symm.trans hxD2) with rfl
+                  rcases Option.some.inj (hoD.symm.trans hoD2) with rfl
+                  rcases Option.some.inj (hExtC.symm.trans hExtC2) with rfl
+                  simp only [hGeom, hWB, ↓reduceIte, effectiveConvBias?, hNoShift]
+                  congr 2
+                  congr 1
+                  funext ch r col
+                  rw [tensorValToTensorLogical_tensorToTensorValLogical]
+                  exact hEvalEq _
+                · rename_i hN
+                  exact False.elim (hN inD outD actDesc hxD hoD hExtC)
+              · cases hLut
           · cases hConv
+      · cases hConv
 
 theorem convAct_bitExact_coreFp16Sem : S_convAct_bitExact_coreFp16Sem := by
   intro kh kw sh sw pads groups hasBias neAct convAct convIns c y convTy outTy hAct hBit hTyEq hConv hLut
@@ -6049,53 +6060,96 @@ theorem matmulTranspose4D_bitExact_coreFp16Sem : S_matmulTranspose4D_bitExact_co
       rw [houtSh]
       by_cases hmPos : 0 < m
       · let aDims := if trA then ({ c := h, h := k, w := m } : Vane.Pe.TensorDims) else { c := h, h := m, w := k }
-        have haD : parseDims4DList? a.shape = some aDims := by
-          rw [haSh]; cases trA <;> exact parseDims4DList_of_shape hhPos (by assumption) (by assumption)
-        have hbTD : parseDims4DList? bT'.shape = some { c := h, h := k, w := n } := by
-          rw [hbTSh]; exact parseDims4DList_of_shape hhPos hkPos hnPos
-        have hbD : parseDims4DList? origB.shape = some { c := h, h := n, w := k } := by
-          rw [hbSh]; exact parseDims4DList_of_shape hhPos hnPos hkPos
-        have hoD : parseDims4D? #[1, h, m, n] = some { c := h, h := m, w := n } :=
-          parseDims4D_of_shape hhPos hmPos hnPos
-        rw [haD, hbTD, hbD, hoD]
+        have haD : logicalToDims? a.shape = some aDims := by
+          rw [haSh]
+          cases trA with
+          | false => exact logicalToDims_of_4D (d := { c := h, h := m, w := k }) ⟨hhPos, hmPos, hkPos⟩
+          | true => exact logicalToDims_of_4D (d := { c := h, h := k, w := m }) ⟨hhPos, hkPos, hmPos⟩
+        have hbTD : logicalToDims? bT'.shape = some { c := h, h := k, w := n } := by
+          rw [hbTSh]; exact logicalToDims_of_4D (d := { c := h, h := k, w := n }) ⟨hhPos, hkPos, hnPos⟩
+        have hbD : logicalToDims? origB.shape = some { c := h, h := n, w := k } := by
+          rw [hbSh]; exact logicalToDims_of_4D (d := { c := h, h := n, w := k }) ⟨hhPos, hnPos, hkPos⟩
+        have hoD : logicalToDims? #[1, h, m, n].toList = some { c := h, h := m, w := n } := by
+          change logicalToDims? [1, h, m, n] = _
+          exact logicalToDims_of_4D (d := { c := h, h := m, w := n }) ⟨hhPos, hmPos, hnPos⟩
         have haEq : a.shape = [1, aDims.c, aDims.h, aDims.w] := by
           rw [haSh]; cases trA <;> rfl
-        simp only [haEq, hbTSh, hbSh, ↓reduceDIte]
+        have hModeL : parseCoreMatmulModeLogical? trA false scaleBits a.shape bT'.shape #[1, h, m, n].toList
+            aDims { c := h, h := k, w := n } { c := h, h := m, w := n } =
+          parseCoreMatmulMode? trA false scaleBits aDims { c := h, h := k, w := n } { c := h, h := m, w := n } := by
+          rw [haEq, hbTSh]
+          unfold parseCoreMatmulModeLogical? parseCoreMatmulMode?
+          cases (!f16IsFinite scaleBits || (scaleBits &&& 0x7fff) == 0) <;> simp
+        have hModeR : parseCoreMatmulModeLogical? trA true scaleBits a.shape origB.shape #[1, h, m, n].toList
+            aDims { c := h, h := n, w := k } { c := h, h := m, w := n } =
+          parseCoreMatmulMode? trA true scaleBits aDims { c := h, h := n, w := k } { c := h, h := m, w := n } := by
+          rw [haEq, hbSh]
+          unfold parseCoreMatmulModeLogical? parseCoreMatmulMode?
+          cases (!f16IsFinite scaleBits || (scaleBits &&& 0x7fff) == 0) <;> simp
         have hModeEq : parseCoreMatmulMode? trA false scaleBits
               aDims { c := h, h := k, w := n } { c := h, h := m, w := n } =
             parseCoreMatmulMode? trA true scaleBits
               aDims { c := h, h := n, w := k } { c := h, h := m, w := n } := by
           unfold parseCoreMatmulMode?
           cases trA <;> simp [aDims, hnLe128]
-        rw [hModeEq]
-        cases hMode : parseCoreMatmulMode? trA true scaleBits
-            aDims { c := h, h := n, w := k } { c := h, h := m, w := n } with
-        | none => rfl
-        | some res =>
-          rcases res with ⟨is4D, heads, m', k', n'⟩
-          have his4D : is4D = true := by
-            unfold parseCoreMatmulMode? at hMode
-            cases trA <;> simp [aDims, hnLe128] at hMode <;> exact hMode.2.2.1
-          subst his4D
-          have hnormB : ((true && k != 1) || false) = ((true && n != 1) || true) := by
-            have hkNe1 : (k != 1) = true := by simp; omega
-            simp [hkNe1]
-          dsimp only
-          congr 3
-          funext ch r col
-          congr 1
-          funext ki
-          rw [hnormB]
-          simp only [↓reduceIte]
-          by_cases hc : ch.val < h ∧ ki < k ∧ col.val < n
-          · simp only [hc, and_self, ↓reduceDIte, tensorValToTensor]
-            rw [hbTData ⟨ch.val, hc.1⟩ ⟨ki, hc.2.1⟩ ⟨col.val, hc.2.2⟩]
-          · have hc2 : ¬(ch.val < h ∧ col.val < n ∧ ki < k) := fun h2 => hc ⟨h2.1, h2.2.2, h2.2.1⟩
-            simp only [hc, hc2, ↓reduceDIte]
-      · have hoNone : parseDims4D? #[1, h, m, n] = none := by
-          unfold parseDims4D?; simp [show ¬(0 < m) from hmPos]
-        rw [hoNone]
-        cases parseDims4DList? a.shape <;> cases parseDims4DList? bT'.shape <;> cases parseDims4DList? origB.shape <;> rfl
+        split
+        · rename_i aD1 bD1 outD1 hA1 hB1 hOut1
+          rcases Option.some.inj (haD.symm.trans hA1) with rfl
+          rcases Option.some.inj (hbTD.symm.trans hB1) with rfl
+          rcases Option.some.inj (hoD.symm.trans hOut1) with rfl
+          rw [hModeL, hModeEq]
+          cases hMode : parseCoreMatmulMode? trA true scaleBits
+              aDims { c := h, h := n, w := k } { c := h, h := m, w := n } with
+          | none =>
+            dsimp only
+            split
+            · rename_i aD2 bD2 outD2 hA2 hB2 hOut2
+              rcases Option.some.inj (haD.symm.trans hA2) with rfl
+              rcases Option.some.inj (hbD.symm.trans hB2) with rfl
+              rcases Option.some.inj (hoD.symm.trans hOut2) with rfl
+              rw [hModeR, hMode]
+            · rfl
+          | some res =>
+            rcases res with ⟨is4D, heads, m', k', n'⟩
+            have his4D : is4D = true := by
+              unfold parseCoreMatmulMode? at hMode
+              cases trA <;> simp [aDims, hnLe128] at hMode <;> exact hMode.2.2.1
+            subst his4D
+            dsimp only
+            symm
+            split
+            · rename_i aD2 bD2 outD2 hA2 hB2 hOut2
+              rcases Option.some.inj (haD.symm.trans hA2) with rfl
+              rcases Option.some.inj (hbD.symm.trans hB2) with rfl
+              rcases Option.some.inj (hoD.symm.trans hOut2) with rfl
+              rw [hModeR, hMode]
+              symm
+              have hnormB : ((true && k != 1) || false) = ((true && n != 1) || true) := by
+                have hkNe1 : (k != 1) = true := by simp; omega
+                simp [hkNe1]
+              dsimp only
+              congr 3
+              funext ch r col
+              congr 1
+              funext ki
+              rw [hnormB]
+              simp only [↓reduceIte]
+              by_cases hc : ch.val < h ∧ ki < k ∧ col.val < n
+              · simp only [hc, and_self, ↓reduceDIte, tensorValToTensorLogical]
+                rw [hbTData ⟨ch.val, hc.1⟩ ⟨ki, hc.2.1⟩ ⟨col.val, hc.2.2⟩]
+              · have hc2 : ¬(ch.val < h ∧ col.val < n ∧ ki < k) := fun h2 => hc ⟨h2.1, h2.2.2, h2.2.1⟩
+                simp only [hc, hc2, ↓reduceDIte]
+            · rename_i hN
+              exact False.elim (hN aDims { c := h, h := n, w := k } { c := h, h := m, w := n } haD hbD hoD)
+        · rename_i hN
+          exact False.elim (hN aDims { c := h, h := k, w := n } { c := h, h := m, w := n } haD hbTD hoD)
+      · have hoNone : logicalToDims? #[1, h, m, n].toList = none := by
+          unfold logicalToDims?; simp [show ¬(0 < m) from hmPos]
+        split
+        · rename_i _ _ _ _ _ hOut1; rw [hoNone] at hOut1; cases hOut1
+        · split
+          · rename_i _ _ _ _ _ hOut2; rw [hoNone] at hOut2; cases hOut2
+          · rfl
   · -- LHS fold (`trA = false -> true`)
     intro trB scaleBits h m k n origA aT b outTy hmGt1 hkLe128 haSh hbSh houtSh hTr
     change (evalTranspose #[0, 1, 3, 2] origA).map (fun r => [r]) = some [aT] at hTr
@@ -6120,53 +6174,96 @@ theorem matmulTranspose4D_bitExact_coreFp16Sem : S_matmulTranspose4D_bitExact_co
       rw [houtSh]
       by_cases hnPos : 0 < n
       · let bDims := if trB then ({ c := h, h := n, w := k } : Vane.Pe.TensorDims) else { c := h, h := k, w := n }
-        have haTD : parseDims4DList? aT'.shape = some { c := h, h := m, w := k } := by
-          rw [haTSh]; exact parseDims4DList_of_shape hhPos hmPos hkPos
-        have haD : parseDims4DList? origA.shape = some { c := h, h := k, w := m } := by
-          rw [haSh]; exact parseDims4DList_of_shape hhPos hkPos hmPos
-        have hbD : parseDims4DList? b.shape = some bDims := by
-          rw [hbSh]; cases trB <;> exact parseDims4DList_of_shape hhPos (by assumption) (by assumption)
-        have hoD : parseDims4D? #[1, h, m, n] = some { c := h, h := m, w := n } :=
-          parseDims4D_of_shape hhPos hmPos hnPos
-        rw [haTD, haD, hbD, hoD]
+        have haTD : logicalToDims? aT'.shape = some { c := h, h := m, w := k } := by
+          rw [haTSh]; exact logicalToDims_of_4D (d := { c := h, h := m, w := k }) ⟨hhPos, hmPos, hkPos⟩
+        have haD : logicalToDims? origA.shape = some { c := h, h := k, w := m } := by
+          rw [haSh]; exact logicalToDims_of_4D (d := { c := h, h := k, w := m }) ⟨hhPos, hkPos, hmPos⟩
+        have hbD : logicalToDims? b.shape = some bDims := by
+          rw [hbSh]
+          cases trB with
+          | false => exact logicalToDims_of_4D (d := { c := h, h := k, w := n }) ⟨hhPos, hkPos, hnPos⟩
+          | true => exact logicalToDims_of_4D (d := { c := h, h := n, w := k }) ⟨hhPos, hnPos, hkPos⟩
+        have hoD : logicalToDims? #[1, h, m, n].toList = some { c := h, h := m, w := n } := by
+          change logicalToDims? [1, h, m, n] = _
+          exact logicalToDims_of_4D (d := { c := h, h := m, w := n }) ⟨hhPos, hmPos, hnPos⟩
         have hbEq : b.shape = [1, bDims.c, bDims.h, bDims.w] := by
           rw [hbSh]; cases trB <;> rfl
-        simp only [haTSh, haSh, hbEq, ↓reduceDIte]
+        have hModeL : parseCoreMatmulModeLogical? false trB scaleBits aT'.shape b.shape #[1, h, m, n].toList
+            { c := h, h := m, w := k } bDims { c := h, h := m, w := n } =
+          parseCoreMatmulMode? false trB scaleBits { c := h, h := m, w := k } bDims { c := h, h := m, w := n } := by
+          rw [haTSh, hbEq]
+          unfold parseCoreMatmulModeLogical? parseCoreMatmulMode?
+          cases (!f16IsFinite scaleBits || (scaleBits &&& 0x7fff) == 0) <;> simp
+        have hModeR : parseCoreMatmulModeLogical? true trB scaleBits origA.shape b.shape #[1, h, m, n].toList
+            { c := h, h := k, w := m } bDims { c := h, h := m, w := n } =
+          parseCoreMatmulMode? true trB scaleBits { c := h, h := k, w := m } bDims { c := h, h := m, w := n } := by
+          rw [haSh, hbEq]
+          unfold parseCoreMatmulModeLogical? parseCoreMatmulMode?
+          cases (!f16IsFinite scaleBits || (scaleBits &&& 0x7fff) == 0) <;> simp
         have hModeEq : parseCoreMatmulMode? false trB scaleBits
               { c := h, h := m, w := k } bDims { c := h, h := m, w := n } =
             parseCoreMatmulMode? true trB scaleBits
               { c := h, h := k, w := m } bDims { c := h, h := m, w := n } := by
           unfold parseCoreMatmulMode?
           cases trB <;> simp [bDims, hkLe128]
-        rw [hModeEq]
-        cases hMode : parseCoreMatmulMode? true trB scaleBits
-            { c := h, h := k, w := m } bDims { c := h, h := m, w := n } with
-        | none => rfl
-        | some res =>
-          rcases res with ⟨is4D, heads, m', k', n'⟩
-          have his4D : is4D = true := by
-            unfold parseCoreMatmulMode? at hMode
-            cases trB <;> simp [bDims, hkLe128] at hMode <;> exact hMode.2.2.1
-          subst his4D
-          have hnormA : ((true && m != 1) || false) = ((true && k != 1) || true) := by
-            have hmNe1 : (m != 1) = true := by simp; omega
-            simp [hmNe1]
-          dsimp only
-          congr 3
-          funext ch r col
-          congr 2
-          funext ki
-          rw [hnormA]
-          simp only [↓reduceIte]
-          by_cases hc : ch.val < h ∧ r.val < m ∧ ki < k
-          · simp only [hc, and_self, ↓reduceDIte, tensorValToTensor]
-            rw [haTData ⟨ch.val, hc.1⟩ ⟨r.val, hc.2.1⟩ ⟨ki, hc.2.2⟩]
-          · have hc2 : ¬(ch.val < h ∧ ki < k ∧ r.val < m) := fun h2 => hc ⟨h2.1, h2.2.2, h2.2.1⟩
-            simp only [hc, hc2, ↓reduceDIte]
-      · have hoNone : parseDims4D? #[1, h, m, n] = none := by
-          unfold parseDims4D?; simp [show ¬(0 < n) from hnPos]
-        rw [hoNone]
-        cases parseDims4DList? aT'.shape <;> cases parseDims4DList? origA.shape <;> cases parseDims4DList? b.shape <;> rfl
+        split
+        · rename_i aD1 bD1 outD1 hA1 hB1 hOut1
+          rcases Option.some.inj (haTD.symm.trans hA1) with rfl
+          rcases Option.some.inj (hbD.symm.trans hB1) with rfl
+          rcases Option.some.inj (hoD.symm.trans hOut1) with rfl
+          rw [hModeL, hModeEq]
+          cases hMode : parseCoreMatmulMode? true trB scaleBits
+              { c := h, h := k, w := m } bDims { c := h, h := m, w := n } with
+          | none =>
+            dsimp only
+            split
+            · rename_i aD2 bD2 outD2 hA2 hB2 hOut2
+              rcases Option.some.inj (haD.symm.trans hA2) with rfl
+              rcases Option.some.inj (hbD.symm.trans hB2) with rfl
+              rcases Option.some.inj (hoD.symm.trans hOut2) with rfl
+              rw [hModeR, hMode]
+            · rfl
+          | some res =>
+            rcases res with ⟨is4D, heads, m', k', n'⟩
+            have his4D : is4D = true := by
+              unfold parseCoreMatmulMode? at hMode
+              cases trB <;> simp [bDims, hkLe128] at hMode <;> exact hMode.2.2.1
+            subst his4D
+            dsimp only
+            symm
+            split
+            · rename_i aD2 bD2 outD2 hA2 hB2 hOut2
+              rcases Option.some.inj (haD.symm.trans hA2) with rfl
+              rcases Option.some.inj (hbD.symm.trans hB2) with rfl
+              rcases Option.some.inj (hoD.symm.trans hOut2) with rfl
+              rw [hModeR, hMode]
+              symm
+              have hnormA : ((true && m != 1) || false) = ((true && k != 1) || true) := by
+                have hmNe1 : (m != 1) = true := by simp; omega
+                simp [hmNe1]
+              dsimp only
+              congr 3
+              funext ch r col
+              congr 2
+              funext ki
+              rw [hnormA]
+              simp only [↓reduceIte]
+              by_cases hc : ch.val < h ∧ r.val < m ∧ ki < k
+              · simp only [hc, and_self, ↓reduceDIte, tensorValToTensorLogical]
+                rw [haTData ⟨ch.val, hc.1⟩ ⟨r.val, hc.2.1⟩ ⟨ki, hc.2.2⟩]
+              · have hc2 : ¬(ch.val < h ∧ ki < k ∧ r.val < m) := fun h2 => hc ⟨h2.1, h2.2.2, h2.2.1⟩
+                simp only [hc, hc2, ↓reduceDIte]
+            · rename_i hN
+              exact False.elim (hN { c := h, h := k, w := m } bDims { c := h, h := m, w := n } haD hbD hoD)
+        · rename_i hN
+          exact False.elim (hN { c := h, h := m, w := k } bDims { c := h, h := m, w := n } haTD hbD hoD)
+      · have hoNone : logicalToDims? #[1, h, m, n].toList = none := by
+          unfold logicalToDims?; simp [show ¬(0 < n) from hnPos]
+        split
+        · rename_i _ _ _ _ _ hOut1; rw [hoNone] at hOut1; cases hOut1
+        · split
+          · rename_i _ _ _ _ _ hOut2; rw [hoNone] at hOut2; cases hOut2
+          · rfl
 
 -- 6e. Whole-Graph `fuseMatmulTranspose4D_bitExact_coreFp16Sem` & Upgraded E2E Concurrent HWX Composition
 
