@@ -1,34 +1,28 @@
 module
 
 import Test.Core
-import Test.M3
-import Test.C1
-import Test.C2
-import Test.C3
-import Test.C4
-import Test.C5a
+import Test.PeLut
+import Test.TensorIR
+import Test.AneBackend
+import Test.SoundnessWitnesses
+import Test.ModelsE2E
+import Test.FusionRegressions
 import Test.ConvNM
-import Test.M4
-import Test.M5a
-import Test.M5b
-import Test.M5c
-import Test.M5d
-import Test.M7b
-import Test.M8a
+import Test.AllocReach
+import Test.StripCascade
+import Test.PoolReduce
+import Test.ViewsAndSplits
+import Test.MatmulTransformer
+import Test.OnnxFrontend
+import Test.QuantWeights
 import Test.Matrix
-import Test.V2BackendDag
-import Test.V2BackendNeAct
-import Test.V2BackendPe
-import Test.V2BackendStripDag
-import Test.V2CoreFuse
-import Test.V2CoreToHwx
-import Test.V2StrictVerified
-
-private def runAllTests (parallel : Bool := true) : IO (Array TestResult) :=
-  runSuites parallel #[
-    fun () => runCoreM0M2Tests parallel,
-    fun () => runM3Tests parallel
-  ]
+import Test.BackendDag
+import Test.BackendNeAct
+import Test.BackendPe
+import Test.BackendStripDag
+import Test.CoreFuse
+import Test.CoreToHwx
+import Test.Verified
 
 public def main (args : List String) : IO UInt32 := do
   let mut parallel := true
@@ -54,26 +48,27 @@ public def main (args : List String) : IO UInt32 := do
       IO.eprintln s!"[TIME] {label}: {t1 - t0}ms ({rs.size} tests)"
       return rs
   let suites : Array (Unit → IO (Array TestResult)) := #[
-    timedSuite "runAllTests" (fun () => runAllTests parallel),
-    timedSuite "runM4Tests" (fun () => runM4Tests parallel),
-    timedSuite "runM5aTests" (fun () => runM5aTests parallel),
-    timedSuite "runM5bTests" (fun () => runM5bTests parallel),
-    timedSuite "runM5cTests" (fun () => runM5cTests parallel),
-    timedSuite "runM5dTests" (fun () => runM5dTests parallel),
-    timedSuite "runM7bTests" (fun () => runM7bTests parallel),
-    timedSuite "runM8aTests" (fun () => runM8aTests parallel),
-    timedSuite "C1Tests.runC1Tests" (fun () => C1Tests.runC1Tests parallel),
-    timedSuite "C2Tests.runC2Tests" (fun () => C2Tests.runC2Tests parallel),
-    timedSuite "C3Tests.runC3Tests" (fun () => C3Tests.runC3Tests parallel),
-    timedSuite "C4Tests.runC4Tests" (fun () => C4Tests.runC4Tests parallel),
-    timedSuite "C5aTests.runC5aTests" (fun () => C5aTests.runC5aTests parallel),
-    timedSuite "V2CoreFuseTests.runV2CoreFuseTests" (fun () => V2CoreFuseTests.runV2CoreFuseTests parallel),
-    timedSuite "V2BackendPeTests.runV2BackendPeTests" (fun () => V2BackendPeTests.runV2BackendPeTests parallel),
-    timedSuite "V2BackendNeActTests.runV2BackendNeActTests" (fun () => V2BackendNeActTests.runV2BackendNeActTests parallel),
-    timedSuite "V2BackendDagTests.runV2BackendDagTests" (fun () => V2BackendDagTests.runV2BackendDagTests parallel),
-    timedSuite "V2BackendStripDagTests.runV2BackendStripDagTests" (fun () => V2BackendStripDagTests.runV2BackendStripDagTests parallel),
-    timedSuite "V2CoreToHwxTests.runV2CoreToHwxTests" (fun () => V2CoreToHwxTests.runV2CoreToHwxTests parallel),
-    timedSuite "V2StrictVerifiedTests.runV2StrictVerifiedTests" (fun () => V2StrictVerifiedTests.runV2StrictVerifiedTests parallel),
+    timedSuite "runCoreTests" (fun () => runCoreTests parallel),
+    timedSuite "runPeLutTests" (fun () => runPeLutTests parallel),
+    timedSuite "runAllocReachTests" (fun () => runAllocReachTests parallel),
+    timedSuite "runStripCascadeTests" (fun () => runStripCascadeTests parallel),
+    timedSuite "runPoolReduceTests" (fun () => runPoolReduceTests parallel),
+    timedSuite "runViewsAndSplitsTests" (fun () => runViewsAndSplitsTests parallel),
+    timedSuite "runMatmulTransformerTests" (fun () => runMatmulTransformerTests parallel),
+    timedSuite "runOnnxFrontendTests" (fun () => runOnnxFrontendTests parallel),
+    timedSuite "runQuantWeightsTests" (fun () => runQuantWeightsTests parallel),
+    timedSuite "TensorIRTests.runTensorIRTests" (fun () => TensorIRTests.runTensorIRTests parallel),
+    timedSuite "AneBackendTests.runAneBackendTests" (fun () => AneBackendTests.runAneBackendTests parallel),
+    timedSuite "SoundnessWitnessesTests.runSoundnessWitnessesTests" (fun () => SoundnessWitnessesTests.runSoundnessWitnessesTests parallel),
+    timedSuite "ModelsE2ETests.runModelsE2ETests" (fun () => ModelsE2ETests.runModelsE2ETests parallel),
+    timedSuite "FusionRegressionsTests.runFusionRegressionsTests" (fun () => FusionRegressionsTests.runFusionRegressionsTests parallel),
+    timedSuite "CoreFuseTests.runCoreFuseTests" (fun () => CoreFuseTests.runCoreFuseTests parallel),
+    timedSuite "BackendPeTests.runBackendPeTests" (fun () => BackendPeTests.runBackendPeTests parallel),
+    timedSuite "BackendNeActTests.runBackendNeActTests" (fun () => BackendNeActTests.runBackendNeActTests parallel),
+    timedSuite "BackendDagTests.runBackendDagTests" (fun () => BackendDagTests.runBackendDagTests parallel),
+    timedSuite "BackendStripDagTests.runBackendStripDagTests" (fun () => BackendStripDagTests.runBackendStripDagTests parallel),
+    timedSuite "CoreToHwxTests.runCoreToHwxTests" (fun () => CoreToHwxTests.runCoreToHwxTests parallel),
+    timedSuite "VerifiedTests.runVerifiedTests" (fun () => VerifiedTests.runVerifiedTests parallel),
     timedSuite "ConvNMTests.runConvNMTests" (fun () => ConvNMTests.runConvNMTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
