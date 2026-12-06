@@ -626,6 +626,84 @@ def macAdd (a b : MacAcc) : MacAcc :=
     else if sum < q15MinVal then { val := 0, posInf := false, negInf := true }
     else { val := sum, posInf := false, negInf := false }
 
+/-- Exact zero-`Float` Q21.10 (`2^-10` units) input × affine integer weight product (`macProdQuant`,
+    silicon-verified on H16 & H17). Zero check `(x &&& 0x7fff) == 0 || qz == 0` precedes the
+    `expRaw >= 27` (`|x| >= 4096.0`) sticky-Inf check; no flush threshold on small shifts. -/
+def macProdQuant (x : UInt16) (qz : Int) : MacAcc :=
+  if (x &&& 0x7fff) == 0 || qz == 0 then
+    { val := 0, posInf := false, negInf := false }
+  else
+    let expRaw := ((x >>> 10) &&& 0x1f).toNat
+    let frac := (x &&& 0x3ff).toNat
+    let xNeg := (x >>> 15) == 1
+    let neg := xNeg != (qz < 0)
+    if expRaw ≥ 27 then
+      { val := 0, posInf := !neg, negInf := neg }
+    else
+      let sig : Nat := if expRaw == 0 then frac else 1024 + frac
+      let e : Int := if expRaw == 0 then -24 else (expRaw : Int) - 25
+      let prod : Nat := sig * qz.natAbs
+      let shift : Int := e + 10
+      let mag : Nat :=
+        if shift ≥ 0 then
+          prod <<< shift.toNat
+        else
+          let rsh := (-shift).toNat
+          (prod + ((1 : Nat) <<< (rsh - 1))) >>> rsh
+      if mag ≥ q15OverflowLimit then
+        { val := 0, posInf := !neg, negInf := neg }
+      else
+        { val := if neg then -(mag : Int) else (mag : Int), posInf := false, negInf := false }
+
+/-- Exact zero-`Float` folded fp16 bias conversion to signed Q21.10 (`biasToQ15Quant`,
+    silicon-verified on H16 & H17). -/
+def biasToQ15Quant (foldedBias : UInt16) (biasShift : Nat) : MacAcc :=
+  if (foldedBias &&& 0x7fff) == 0 then
+    { val := 0, posInf := false, negInf := false }
+  else
+    let expRaw := ((foldedBias >>> 10) &&& 0x1f).toNat
+    let frac := (foldedBias &&& 0x3ff).toNat
+    let neg := (foldedBias >>> 15) == 1
+    if expRaw == 31 then
+      { val := 0, posInf := !neg, negInf := neg }
+    else
+      let sig : Nat := if expRaw == 0 then frac else 1024 + frac
+      let e : Int := if expRaw == 0 then -24 else (expRaw : Int) - 25
+      let shift : Int := e + (biasShift : Int) + 10
+      let mag : Nat :=
+        if shift ≥ 0 then
+          sig <<< shift.toNat
+        else
+          let rsh := (-shift).toNat
+          (sig + ((1 : Nat) <<< (rsh - 1))) >>> rsh
+      if mag ≥ q15OverflowLimit then
+        { val := 0, posInf := !neg, negInf := neg }
+      else
+        { val := if neg then -(mag : Int) else (mag : Int), posInf := false, negInf := false }
+
+/-- Decode one affine integer weight difference `q - z ∈ [-255, 255]` for `uint8`, `int8`, `uint4`, `int4`. -/
+def quantDecodeDiff (wKind : UInt32) (hasZP : Bool) (code zp : UInt8) : Int :=
+  if wKind == wKindUint8 then
+    let q : Int := code.toNat
+    let z : Int := if hasZP then zp.toNat else 0
+    q - z
+  else if wKind == wKindInt8 then
+    let q : Int := if code.toNat ≥ 128 then (code.toNat : Int) - 256 else code.toNat
+    let z : Int := if hasZP then (if zp.toNat ≥ 128 then (zp.toNat : Int) - 256 else zp.toNat) else 0
+    q - z
+  else if wKind == wKindUint4 then
+    let c := (code &&& 0x0f).toNat
+    let q : Int := c
+    let z : Int := if hasZP then zp.toNat else 0
+    q - z
+  else if wKind == wKindInt4 then
+    let c := (code &&& 0x0f).toNat
+    let q : Int := if c ≥ 8 then (c : Int) - 16 else c
+    let z : Int := if hasZP then (if zp.toNat ≥ 128 then (zp.toNat : Int) - 256 else zp.toNat) else 0
+    q - z
+  else
+    0
+
 /-- Final Q15.16 → fp16 conversion with ties-away-from-zero rounding and ±Inf overflow (`q15ToFp16`). -/
 def q15ToFp16 (a : MacAcc) : UInt16 :=
   if a.posInf && a.negInf then 0x0000
@@ -1195,6 +1273,73 @@ def convPhaseTapSlots (kh kw sy sx : Nat) : Array (Option Nat) :=
           let ky := r * sy + p
           let kx := c * sx + q
           if ky < kh && kx < kw then some (ky * kw + kx) else none).toArray
+
+/-- Convert a Q21.10 quantized MAC accumulator to extended-exponent fp16 (`ExtF16`). -/
+def q15QuantToExtF16 (a : MacAcc) : ExtF16 :=
+  if a.posInf && a.negInf then extZero
+  else if a.posInf then extInf false
+  else if a.negInf then extInf true
+  else if a.val == 0 then extZero
+  else normRtaz (a.val < 0) a.val.natAbs (-10)
+
+/-- Decode a hardware fp16 scale word `s` and power-of-two shift `pexp` (`s * 2^-pexp`) as `ExtF16`. -/
+def scaleToExt (s : UInt16) (pexp : Nat) : ExtF16 :=
+  let e := f16ToExt s
+  if e.isInf || e.mant == 0 then e else { e with exp := e.exp - (pexp : Int) }
+
+/-- Shared bit-exact zero-`Float` scaled-integer NE convolution pixel evaluator in hardware
+    `(ci, convPhaseTapSlots)` order (skipping out-of-bounds padded pixels and `none` slots),
+    followed by `ExtF16` post-MAC scaling (`q15QuantToExtF16`, `scaleToExt`, `extMul`, `extToF16`)
+    and optional `neRelu` (silicon-verified bit-exact on H16 & H17). -/
+def evalNeConvQuantIntPixel
+    (hin win cin kh kw pt pl : Nat)
+    (wKind : UInt32) (hasZP biasInKernel : Bool)
+    (scalePexp biasShift : Nat) (relu : Bool)
+    (readIn : Nat → Nat → Nat → UInt16)
+    (codeAt : Nat → Nat → Nat → UInt8)
+    (zpAt : Nat → UInt8)
+    (scaleAt : Nat → UInt16)
+    (biasAt : Nat → UInt16)
+    (oc oy ox : Nat) : UInt16 :=
+  let tapSlots := convPhaseTapSlots kh kw 1 1
+  let acc0 : MacAcc :=
+    if biasInKernel then biasToQ15Quant (biasAt oc) biasShift
+    else { val := 0, posInf := false, negInf := false }
+  let zp := zpAt oc
+  let acc := (List.range cin).foldl (fun accCi ci =>
+    tapSlots.foldl (fun accTp tpOpt =>
+      match tpOpt with
+      | none => accTp
+      | some tp =>
+        let ky := tp / kw
+        let kx := tp % kw
+        let iySigned : Int := (oy + ky : Nat) - (pt : Int)
+        let ixSigned : Int := (ox + kx : Nat) - (pl : Int)
+        if 0 ≤ iySigned ∧ iySigned < (hin : Int) ∧ 0 ≤ ixSigned ∧ ixSigned < (win : Int) then
+          let x := readIn ci iySigned.toNat ixSigned.toNat
+          macAdd accTp (macProdQuant x (quantDecodeDiff wKind hasZP (codeAt oc ci tp) zp))
+        else
+          accTp
+    ) accCi
+  ) acc0
+  let u := extToF16 (extMul (q15QuantToExtF16 acc) (scaleToExt (scaleAt oc) scalePexp))
+  if relu then neRelu u else u
+
+/-- Pure LSB-first `width`-bit code unpacker reading at byte base `baseOff` inside `bytes`. -/
+def unpackCodeLSBAt (width : Nat) (bytes : ByteArray) (baseOff i : Nat) : UInt8 :=
+  let rec go (k acc : Nat) : Nat :=
+    match k with
+    | 0 => acc
+    | k' + 1 =>
+      let g := i * width + k'
+      let bIdx := baseOff + g / 8
+      let r := g % 8
+      let bit :=
+        if h : bIdx < bytes.size then
+          ((bytes[bIdx].toNat >>> r) &&& 1) <<< k'
+        else 0
+      go k' (acc ||| bit)
+  (go width 0).toUInt8
 
 /-- Shared bit-exact fp16 NE convolution pixel evaluator (pre-post-op) in hardware
     `(ci, convPhaseTapSlots)` accumulation order, shared by `stepNeConv`, `DagAneDesc`, and `CoreFp16Sem`. -/
@@ -1791,14 +1936,24 @@ def neConvRegs : List Nat := [
   regKernelStage, regKernelBaseLo, regKernelBaseHi,
   regOut0, regOut1, regOut2, regOut3, regOut4, regOut5] ++ neConvChunkRegs
 
-/-- Decoded fp16 NE convolution kernel parameters reconstructed directly from `__KERN_0` and
-    NE control registers. -/
+/-- Decoded quantized or palettized NE convolution kernel payload reconstructed directly from
+    `__KERN_0` and NE control registers. -/
+inductive DecodedNeConvQuant where
+  | pal (wWidth : Nat) (palette : Array UInt16) (codes : Array UInt8)
+  | int (wKind : UInt32) (hasZP : Bool) (biasInKernel : Bool)
+        (codes : Array UInt8) (scales : Array UInt16) (scalePexp : Nat)
+        (zeroPoints : Array UInt8) (biasShift : Nat)
+  deriving Repr, BEq, DecidableEq
+
+/-- Decoded NE convolution kernel parameters reconstructed directly from `__KERN_0` and
+    NE control registers (fp16 when `quant? = none`, or quantized/palettized when `quant? = some _`). -/
 structure DecodedNeConvKernel where
   weights : Array UInt16
   bias : Array UInt16
   relu : Bool
   lut? : Option LutTable
   neScale : UInt16
+  quant? : Option DecodedNeConvQuant := none
   deriving Repr, BEq, DecidableEq
 
 /-- Decode the 16-slot sparse mask vectors in `[vPos, bodyEnd)` recursively (total). -/
@@ -1848,8 +2003,313 @@ def decodeNeConvSparseBlock (kBytes : ByteArray) (pos chunkEnd expVecs : Nat) (l
     throw s!"{label}: sparse block decoded {decoded.size} slots != expected {16 * expVecs}"
   pure (decoded, bodyEnd)
 
-/-- Decode fp16 NE convolution registers and `__KERN_0` chunks (dense or zero-skipping sparse,
-    optional `biasInKernel` or `scalarBias`, optional fused ReLU or exact 128-byte PWL LUT),
+/-- Decode quantized/palettized NE convolution registers and `__KERN_0` chunks (dense stride-1
+    `1x1` or `3x3`, `int8`/`uint8`/`int4`/`uint4`/`pal1`/`pal2`/`pal4`/`pal6`/`pal8`),
+    verifying every replicated chunk matches bit-for-bit. -/
+def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWrite)
+    (taskId : Nat) (isLast : Bool) (cin cout kh kw sy sx : Nat) (isDw : Bool)
+    (f ocg fat wu : Nat) (wKind : UInt32) (wWidth : Nat) (sparseU32 hasZPU32 : UInt32) :
+    Except String DecodedNeConvKernel := do
+  let logNE := f + fat + wu
+  if logNE > 4 then
+    .error s!"NE conv quant: logNE={logNE} exceeds 4"
+  if !isLegalNeWeightFormat wKind wWidth then
+    .error s!"NE conv quant: illegal weight format (wKind={wKind}, wWidth={wWidth})"
+  if sparseU32 != 0 then
+    .error "NE conv quant: sparse flag must be 0"
+  if isDw then
+    .error "NE conv quant: depthwise convolution is not supported"
+  if sx != 1 || sy != 1 then
+    .error s!"NE conv quant: requires stride (1,1), got ({sy},{sx})"
+  if !((kh == 1 && kw == 1) || (kh == 3 && kw == 3)) then
+    .error s!"NE conv quant: requires 1x1 or 3x3 kernel, got {kh}x{kw}"
+  let ksWord ← reg ws regKernelStage "kernelStage"
+  if (← decodeFieldChecked kernelStageMultiLayout ksWord "sparse") != 0 ||
+     (← decodeFieldChecked kernelStageMultiLayout ksWord "kernEn") != 1 ||
+     (← decodeFieldChecked kernelStageMultiLayout ksWord "kernCfg") != 1 ||
+     (← decodeFieldChecked kernelStageMultiLayout ksWord "isLast") != (if isLast then 1 else 0) ||
+     (← decodeFieldChecked kernelStageMultiLayout ksWord "stage").toNat != taskId + 1 then
+    unsupported s!"unsupported NE conv quant kernelStage for task {taskId}"
+  let neOpWord ← reg ws regNeOp "neOp"
+  let biasInKernelU32 ← decodeFieldChecked neOpQuantLayout neOpWord "biasInKernel"
+  let unscaledU32 ← decodeFieldChecked neOpQuantLayout neOpWord "unscaled"
+  let perLaneScaleU32 ← decodeFieldChecked neOpQuantLayout neOpWord "perLaneScale"
+  let reluU32 ← decodeFieldChecked neOpQuantLayout neOpWord "relu"
+  let lutU32 ← decodeFieldChecked neOpQuantLayout neOpWord "lut"
+  let base20U32 ← decodeFieldChecked neOpQuantLayout neOpWord "base20"
+  if base20U32 != 1 then
+    .error "NE conv quant: neOp base20 must be 1"
+  if lutU32 != 0 then
+    .error "NE conv quant: fused LUT is not supported"
+  let isPal := wKind == wKindPal
+  if unscaledU32 != (if isPal then neOpUnscaledBits else 0) then
+    .error s!"NE conv quant: neOp unscaled field {toHex unscaledU32.toNat} mismatch"
+  if isPal && (hasZPU32 != 0 || perLaneScaleU32 != 0) then
+    .error "NE conv quant: palette format requires hasZP=0 and perLaneScale=0"
+  if cout == 1 && perLaneScaleU32 != 0 then
+    .error "NE conv quant: Cout=1 requires perLaneScale=0"
+  let biasInKernel := biasInKernelU32 == 1
+  let perLaneScale := perLaneScaleU32 == 1
+  let hasZP := hasZPU32 == 1
+  let isRelu := reluU32 == 1
+  let neScaleWord ← reg ws regNeScale "neScale"
+  let scaleVal ← decodeFieldChecked neScaleExtLayout neScaleWord "val"
+  let scalePexp := (← decodeFieldChecked neScaleExtLayout neScaleWord "pexp").toNat
+  if scalePexp > maxQuantScalePexp then
+    .error s!"NE conv quant: scalePexp {scalePexp} exceeds {maxQuantScalePexp}"
+  if isPal then
+    if scaleVal != fp16OneBits || scalePexp != 0 then
+      .error "NE conv quant: palette format requires neScale=1.0 and pexp=0"
+  else if perLaneScale then
+    if scaleVal != 0 then
+      .error "NE conv quant: per-lane scale requires neScale.val=0"
+  else
+    let s := scaleVal.toUInt16
+    if !f16IsFinite s || s == 0 || (s &&& 0x8000) != 0 then
+      .error s!"NE conv quant: tensor scale {toHex s.toNat} is not finite strictly positive fp16"
+  let sbWord ← reg ws regScalarBias "scalarBias"
+  let sbVal ← decodeFieldChecked scalarBiasExtLayout sbWord "val"
+  let biasShift := (← decodeFieldChecked scalarBiasExtLayout sbWord "biasShift").toNat
+  if sbVal != 0 then
+    .error "NE conv quant: scalarBias.val must be 0"
+  if biasShift > maxQuantBiasShift then
+    .error s!"NE conv quant: biasShift {biasShift} exceeds {maxQuantBiasShift}"
+  if (isPal || !biasInKernel) && biasShift != 0 then
+    .error "NE conv quant: biasShift must be 0 when palette or unbiased"
+  let some wLo := ws.find? (·.byteAddr == regKernelBaseLo) | .error "NE conv quant: missing kernelBaseLo"
+  let some wHi := ws.find? (·.byteAddr == regKernelBaseHi) | .error "NE conv quant: missing kernelBaseHi"
+  let some kSlot := wLo.barSlot | .error "NE conv quant: kernelBaseLo carries no BAR slot"
+  if wHi.barSlot != some kSlot then .error "NE conv quant: kernelBaseLo/Hi BAR slot mismatch"
+  let kSec ← match ← resolveBarTarget info kSlot with
+    | .kernel k => pure k
+    | _ => unsupported "NE conv quant kernel BAR slot does not target __KERN_0"
+  if !info.relocPatchOffsets.contains wLo.payloadOffset.toUInt32 then
+    .error "NE conv quant: missing Mach-O relocation for kernelBaseLo"
+  let kernBaseOff := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
+  if kernBaseOff % 64 != 0 then
+    .error s!"NE conv quant: kernelBaseOff {kernBaseOff} is not 64-byte aligned"
+  let kBytes ← readSlice hwx kSec.offset.toNat kSec.size.toNat
+  let groups := (1 : Nat) <<< f
+  let rep := ((1 : Nat) <<< logNE) >>> f
+  if rep == 0 || groups * rep > 16 then
+    .error s!"NE conv quant: invalid chunk replication geometry groups={groups}, rep={rep}"
+  let mut expectedSlots : Array (Option (Nat × Array (Nat × Nat))) := Array.replicate 16 none
+  for g in [:groups] do
+    let blocks := convGroupBlocks false cout f ocg g
+    if !blocks.isEmpty then
+      if info.target.profile.replicateKernelChunkSlots then
+        for j in [:rep] do
+          let s := g * rep + j
+          if s >= 16 then throw s!"NE conv quant: chunk slot {s} out of range"
+          expectedSlots := expectedSlots.set! s (some (g, blocks))
+      else
+        let s := g * rep
+        if s >= 16 then throw s!"NE conv quant: chunk slot {s} out of range"
+        expectedSlots := expectedSlots.set! s (some (g, blocks))
+  let mut slotRanges : Array (Option (Nat × Nat)) := Array.replicate 16 none
+  let mut activeCount : Nat := 0
+  for s in [:16] do
+    let slotW? := ws.find? (·.byteAddr == regChunkSlot s)
+    let offW? := ws.find? (·.byteAddr == regChunkOffset s)
+    let sizeW? := ws.find? (·.byteAddr == regChunkSize s)
+    let exp? := expectedSlots.getD s none
+    let enabled ← match slotW? with
+      | none =>
+        if taskId > 0 then
+          throw s!"NE conv quant: task {taskId} must explicitly write chunk slot {s}"
+        pure false
+      | some sw =>
+        let en ← decodeFieldChecked chunkSlotLayout sw.value "enable"
+        let on20 ← decodeFieldChecked chunkSlotLayout sw.value "on20"
+        let stask ← decodeFieldChecked chunkSlotLayout sw.value "task"
+        if on20 != 1 || stask.toNat != taskId then
+          throw s!"NE conv quant: invalid chunkSlot[{s}] control bits for task {taskId}"
+        pure (en == 1)
+    if enabled then
+      let some ow := offW? | throw s!"NE conv quant: enabled chunk slot {s} missing offset"
+      let some szw := sizeW? | throw s!"NE conv quant: enabled chunk slot {s} missing size"
+      if exp?.isNone then throw s!"NE conv quant: spurious chunk slot {s} enabled"
+      let cOff := ow.value.toNat
+      let cSz := szw.value.toNat
+      if cOff % 64 != 0 || cSz == 0 || cSz % 64 != 0 || cSz > 0x10000 then
+        throw s!"NE conv quant: invalid chunk slot {s} alignment/size (off={cOff}, sz={cSz})"
+      if kernBaseOff + cOff + cSz > kSec.size.toNat then
+        throw s!"NE conv quant: chunk slot {s} exceeds __KERN_0 size {kSec.size}"
+      slotRanges := slotRanges.set! s (some (kernBaseOff + cOff, cSz))
+      activeCount := activeCount + 1
+    else
+      if offW?.isSome || sizeW?.isSome then
+        throw s!"NE conv quant: disabled chunk slot {s} writes offset/size"
+      if exp?.isSome then
+        throw s!"NE conv quant: missing required active chunk slot {s}"
+  if activeCount == 0 then
+    .error "NE conv quant: zero active kernel chunk slots"
+  let taps := kh * kw
+  let totalWeights := cout * cin * taps
+  let tblBytes := quantTableBytes wKind wWidth
+  let mut codesArr : Array UInt8 := Array.replicate totalWeights 0
+  let mut codeSeen : Array Bool := Array.replicate totalWeights false
+  let mut weightsArr : Array UInt16 := if isPal then Array.replicate totalWeights 0x0000 else #[]
+  let mut biasArr : Array UInt16 := Array.replicate cout 0x0000
+  let mut biasSeen : Array Bool := Array.replicate cout (!biasInKernel)
+  let initScale : UInt16 := if isPal || perLaneScale then 0x3c00 else scaleVal.toUInt16
+  let mut scalesArr : Array UInt16 := Array.replicate cout initScale
+  let mut scaleSeen : Array Bool := Array.replicate cout (!perLaneScale)
+  let mut zpArr : Array UInt8 := Array.replicate cout 0
+  let mut zpSeen : Array Bool := Array.replicate cout (!hasZP)
+  let mut palette? : Option (Array UInt16) := none
+  for g in [:groups] do
+    let blocks := convGroupBlocks false cout f ocg g
+    if !blocks.isEmpty then
+      let s0 := g * rep
+      let some (chunkStart, chunkSize) := slotRanges.getD s0 none
+        | throw s!"NE conv quant: missing primary chunk slot {s0} for group {g}"
+      let chunkEnd := chunkStart + chunkSize
+      if info.target.profile.replicateKernelChunkSlots then
+        let refSlice ← readSlice kBytes chunkStart chunkSize
+        for j in [1 : rep] do
+          let sj := g * rep + j
+          let some (rStart, rSize) := slotRanges.getD sj none
+            | throw s!"NE conv quant: missing replicated chunk slot {sj} for group {g}"
+          if rSize != chunkSize then
+            throw s!"NE conv quant: replicated chunk slot {sj} size {rSize} != primary {chunkSize}"
+          let repSlice ← readSlice kBytes rStart rSize
+          if repSlice != refSlice then
+            throw s!"NE conv quant: replicated chunk slot {sj} bytes differ from primary slot {s0}"
+      let mut pos := chunkStart
+      if pos + tblBytes > chunkEnd then
+        throw s!"NE conv quant: table truncated in group {g}"
+      let curPal : Array UInt16 ←
+        if wKind == wKindInt4 then
+          for i in [:16] do
+            let b ← readU8 kBytes (pos + i)
+            if b != int4DecodeTable.getD i 0 then
+              throw s!"NE conv quant: int4 decode table mismatch at byte {i} in group {g}"
+          for i in [16 : tblBytes] do
+            let b ← readU8 kBytes (pos + i)
+            if b != 0 then
+              throw s!"NE conv quant: non-zero int4 table padding at byte {i} in group {g}"
+          pure #[]
+        else if wKind == wKindUint4 then
+          for i in [:16] do
+            let b ← readU8 kBytes (pos + i)
+            if b != uint4DecodeTable.getD i 0 then
+              throw s!"NE conv quant: uint4 decode table mismatch at byte {i} in group {g}"
+          for i in [16 : tblBytes] do
+            let b ← readU8 kBytes (pos + i)
+            if b != 0 then
+              throw s!"NE conv quant: non-zero uint4 table padding at byte {i} in group {g}"
+          pure #[]
+        else if isPal then
+          let numEntries := (1 : Nat) <<< wWidth
+          let mut pal : Array UInt16 := Array.mkEmpty numEntries
+          for i in [:numEntries] do
+            let h ← readU16LE kBytes (pos + 2 * i)
+            if !f16IsFinite h then
+              throw s!"NE conv quant: palette[{i}] ({toHex h.toNat}) is not finite fp16"
+            pal := pal.push h
+          for i in [2 * numEntries : tblBytes] do
+            let b ← readU8 kBytes (pos + i)
+            if b != 0 then
+              throw s!"NE conv quant: non-zero palette padding at byte {i} in group {g}"
+          match palette? with
+          | none => palette? := some pal
+          | some pal0 =>
+            if pal != pal0 then
+              throw s!"NE conv quant: palette in group {g} differs from earlier group"
+          pure pal
+        else
+          pure #[]
+      pos := pos + tblBytes
+      for (o0, n) in blocks do
+        if o0 + n > cout then
+          throw s!"NE conv quant: output block [{o0}, {o0 + n}) exceeds Cout={cout}"
+        if perLaneScale then
+          if pos + 2 * n > chunkEnd then
+            throw s!"NE conv quant: per-lane scale block truncated in group {g}"
+          for k in [:n] do
+            let oc := o0 + k
+            if scaleSeen.getD oc true then
+              throw s!"NE conv quant: duplicate scale write for output channel {oc}"
+            let sv ← readU16LE kBytes (pos + 2 * k)
+            if !f16IsFinite sv || sv == 0 || (sv &&& 0x8000) != 0 then
+              throw s!"NE conv quant: per-lane scale[{oc}] ({toHex sv.toNat}) is not finite positive fp16"
+            scalesArr := scalesArr.set! oc sv
+            scaleSeen := scaleSeen.set! oc true
+          pos := pos + 2 * n
+        if biasInKernel then
+          if pos + 2 * n > chunkEnd then
+            throw s!"NE conv quant: bias block truncated in group {g}"
+          for k in [:n] do
+            let oc := o0 + k
+            if biasSeen.getD oc true then
+              throw s!"NE conv quant: duplicate bias write for output channel {oc}"
+            let bv ← readU16LE kBytes (pos + 2 * k)
+            if !f16IsFinite bv then
+              throw s!"NE conv quant: folded bias[{oc}] ({toHex bv.toNat}) is not finite fp16"
+            biasArr := biasArr.set! oc bv
+            biasSeen := biasSeen.set! oc true
+          pos := pos + 2 * n
+        if hasZP then
+          if pos + n > chunkEnd then
+            throw s!"NE conv quant: zero-point block truncated in group {g}"
+          for k in [:n] do
+            let oc := o0 + k
+            if zpSeen.getD oc true then
+              throw s!"NE conv quant: duplicate zero-point write for output channel {oc}"
+            let zv ← readU8 kBytes (pos + k)
+            zpArr := zpArr.set! oc zv
+            zpSeen := zpSeen.set! oc true
+          pos := pos + n
+        let codeCount := cin * taps * n
+        let codeBytes := (codeCount * wWidth + 7) / 8
+        if pos + codeBytes > chunkEnd then
+          throw s!"NE conv quant: packed code block truncated in group {g}"
+        for ci in [:cin] do
+          for tp in [:taps] do
+            for k in [:n] do
+              let oc := o0 + k
+              let idx := (oc * cin + ci) * taps + tp
+              let packedIdx := (ci * taps + tp) * n + k
+              if idx >= totalWeights || codeSeen.getD idx true then
+                throw s!"NE conv quant: invalid or duplicate code index {idx}"
+              let c := unpackCodeLSBAt wWidth kBytes pos packedIdx
+              codesArr := codesArr.set! idx c
+              codeSeen := codeSeen.set! idx true
+              if isPal then
+                weightsArr := weightsArr.set! idx (curPal.getD c.toNat 0x0000)
+        pos := pos + codeBytes
+      if pos > chunkEnd || alignUp (pos - chunkStart) 64 != chunkSize then
+        throw s!"NE conv quant: group {g} chunk size {chunkSize} does not match decoded bytes {pos - chunkStart}"
+  if !codeSeen.all id then
+    .error "NE conv quant: incomplete code coverage across kernel chunks"
+  if !biasSeen.all id then
+    .error "NE conv quant: incomplete bias coverage across kernel chunks"
+  if !scaleSeen.all id then
+    .error "NE conv quant: incomplete scale coverage across kernel chunks"
+  if !zpSeen.all id then
+    .error "NE conv quant: incomplete zero-point coverage across kernel chunks"
+  if isPal then
+    let some pal := palette? | .error "NE conv quant: palette format decoded no palette table"
+    pure {
+      weights := weightsArr
+      bias := biasArr
+      relu := isRelu
+      lut? := none
+      neScale := fp16OneBits.toUInt16
+      quant? := some (.pal wWidth pal codesArr)
+    }
+  else
+    pure {
+      weights := #[]
+      bias := biasArr
+      relu := isRelu
+      lut? := none
+      neScale := scaleVal.toUInt16
+      quant? := some (.int wKind hasZP biasInKernel codesArr scalesArr scalePexp zpArr biasShift)
+    }
+
+/-- Decode fp16 or quantized/palettized NE convolution registers and `__KERN_0` chunks,
     verifying every replicated chunk matches bit-for-bit. -/
 def decodeNeConvKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWrite)
     (taskId : Nat) (isLast : Bool) (cin cout kh kw sy sx : Nat) (isDw : Bool)
@@ -1858,7 +2318,19 @@ def decodeNeConvKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWri
   if logNE > 4 then
     .error s!"NE conv: logNE={logNE} exceeds 4"
   let neCfgWord ← reg ws regNeCfg "neCfg"
-  let sparseU32 ← decodeFieldChecked (neCfgLayout info.target) neCfgWord "sparse"
+  let wKind ← decodeFieldChecked neCfgQuantLayout neCfgWord "wKind"
+  let wWidth := (← decodeFieldChecked neCfgQuantLayout neCfgWord "wWidth").toNat
+  let sparseU32 ← decodeFieldChecked neCfgQuantLayout neCfgWord "sparse"
+  let dynKern ← decodeFieldChecked neCfgQuantLayout neCfgWord "dynKern"
+  let hasZPU32 ← decodeFieldChecked neCfgQuantLayout neCfgWord "hasZP"
+  let h17Flag ← decodeFieldChecked neCfgQuantLayout neCfgWord "h17Flag"
+  if dynKern != 0 then
+    .error "NE conv: dynKern must be 0"
+  if h17Flag != (if info.target == .h17 && hasZPU32 == 0 then 1 else 0) then
+    .error "NE conv: neCfg h17Flag does not match target"
+  if !(wKind == wKindFp16 && wWidth == 8 && hasZPU32 == 0) then
+    return ← decodeNeConvQuantKernel hwx info ws taskId isLast cin cout kh kw sy sx isDw
+      f ocg fat wu wKind wWidth sparseU32 hasZPU32
   let isSparse := sparseU32 == 1
   if isSparse && sx == 1 && sy == 1 then
     .error "NE conv: sparse flag set on stride (1,1) convolution"
@@ -2208,11 +2680,25 @@ def stepNeConv (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
   let cinW := if isDw then 1 else cin
   let taps := kh * kw
   let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
-  let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
   let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
-  let st' ← st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
-    some (neConvPostOp kern.relu kern.lut? kern.neScale
-      (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
+  let st' ← match kern.quant? with
+    | none =>
+      let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
+      st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+        some (neConvPostOp kern.relu kern.lut? kern.neScale
+          (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
+    | some (.pal _ _ _) =>
+      let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
+      st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+        some (neConvPostOp kern.relu none fp16OneBits.toUInt16
+          (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
+    | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
+      let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cinW + ci) * taps + tp) 0
+      let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
+      let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
+      st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+        some (evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
+          scalePexp biasShift kern.relu readIn codeAt zpAt scaleAt biasAt oc oy ox)
   pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }
 
 /-! ### Bit-Exact fp16 PE Window Pooling (`.pePool`) & Weightless NE Window Pooling (`.nePool`) -/

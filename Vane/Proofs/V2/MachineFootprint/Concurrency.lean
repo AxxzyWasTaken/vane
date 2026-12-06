@@ -608,13 +608,9 @@ private theorem action_of_microStep
       dsimp only [MicroOp.task] at hAt hF4 hF5 hF6 ⊢
       let mkOut := fun (readOpt : Nat → Nat → Nat → Option UInt16) (_ : Nat → Nat → Nat → Option UInt16) (oc oy ox : Nat) =>
         let cinW := if isDw then 1 else cin
-        let taps := kh * kw
         let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
-        let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
-        let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
         if oc < cout ∧ oy < hout ∧ ox < wout then
-          some (neConvPostOp kern.relu kern.lut? kern.neScale
-            (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
+          some (evalNeConvKernelPixel hin win cinW kh kw sy sx pt pl isDw kern readIn oc oy ox)
         else none
       cases hDt : dst.target with
       | l2 =>

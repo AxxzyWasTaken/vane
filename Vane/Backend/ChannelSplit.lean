@@ -128,6 +128,22 @@ private def chooseConv3x3OutputSlicesQuant
   let numSlices := ceilDiv cout bestDc
   pure (balancedSlices cout numSlices).toArray
 
+/-- Materialize exact scales and pin global `forcedBiasShift?` before SOK output-channel slicing
+    so every channel slice uses the exact same `biasShift` as the unsplit quantized convolution. -/
+private def prepareQuantForSokSplit (q : QuantWeightSpec) (cout : Nat) (bias : Option ByteArray) :
+    Except String QuantWeightSpec := do
+  let q ← q.materializeExactScales
+  if !q.format.isInteger then
+    pure q
+  else match bias with
+    | none => pure q
+    | some bBytes =>
+      let mut rawH : Array UInt16 := Array.mkEmpty cout
+      for o in [:cout] do
+        rawH := rawH.push (← readU16LE bBytes (2 * o))
+      let (bShift, _) ← foldQuantBiasesExact q.storedScales q.scalePexp rawH q.forcedBiasShift?
+      pure { q with forcedBiasShift? := some bShift }
+
 /-- Pure SSA SOK (Split-Output-Channels) pass on `AneProgram` (`SSAGraph AneOp`).
     Splits any wide-`Cout` `neConv` node (1x1 fp16/quant, or 3x3 dense stride-1 fp16/quant)
     into parallel channel slices (each assigned a globally fresh `weightGroupId`) + an
@@ -176,13 +192,14 @@ def channelSplitPass (prog : AneProgram) : Except String AneProgram := do
             if let some b := bias then
               if b.size != 2 * cout then
                 throw s!"node '{nd.name}' ({opLbl}): bias byte size {b.size} != expected {2 * cout}"
+            let qPrep ← prepareQuantForSokSplit q cout bias
             let starts := prefixStarts slices.toList
             let mut sliceVids : Array ValueId := Array.mkEmpty slices.size
             let mut sliceShapes : Array Shape4D := Array.mkEmpty slices.size
             for si in [:slices.size] do
               let c0 := starts[si]!
               let dc := slices[si]!
-              let qSlice ← sliceQuantWeightSpec q c0 dc cin 1
+              let qSlice ← sliceQuantWeightSpec qPrep c0 dc cin 1
               let bSlice? := bias.map fun b => b.extract (2 * c0) (2 * (c0 + dc))
               let slVid := nextVid; nextVid := nextVid + 1
               let slSh : Shape4D := { outSh with c := dc }
@@ -318,7 +335,7 @@ def channelSplitPass (prog : AneProgram) : Except String AneProgram := do
             newMeta := newMeta.push { ndMeta with logicalId := nd.name }
             shMap := shMap.push (outVid, outSh)
         | .quant q =>
-          if kh == 3 && kw == 3 && sh == 1 && sw == 1 && pad == .same then
+          if kh == 3 && kw == 3 && sh == 1 && sw == 1 then
             if let .lut lspec := act then
               throw s!"node '{nd.name}' ({opLbl}): fused LUT activation '{lspec.name}' is not supported with quantized weights"
             validateQuantWeightSpec q cout cin 9
@@ -331,20 +348,21 @@ def channelSplitPass (prog : AneProgram) : Except String AneProgram := do
               if let some b := bias then
                 if b.size != 2 * cout then
                   throw s!"node '{nd.name}' ({opLbl}): bias byte size {b.size} != expected {2 * cout}"
+              let qPrep ← prepareQuantForSokSplit q cout bias
               let starts := prefixStarts slices.toList
               let mut sliceVids : Array ValueId := Array.mkEmpty slices.size
               let mut sliceShapes : Array Shape4D := Array.mkEmpty slices.size
               for si in [:slices.size] do
                 let c0 := starts[si]!
                 let dc := slices[si]!
-                let qSlice ← sliceQuantWeightSpec q c0 dc cin 9
+                let qSlice ← sliceQuantWeightSpec qPrep c0 dc cin 9
                 let bSlice? := bias.map fun b => b.extract (2 * c0) (2 * (c0 + dc))
                 let slVid := nextVid; nextVid := nextVid + 1
                 let slSh : Shape4D := { outSh with c := dc }
                 let slWg := nextWgId; nextWgId := nextWgId + 1
                 newNodes := newNodes.push {
                   name := s!"{nd.name}_s{si}"
-                  op := .neConv 3 3 1 1 .same .dense cin dc (.quant qSlice) bSlice? act tiling slWg opLbl
+                  op := .neConv 3 3 1 1 pad .dense cin dc (.quant qSlice) bSlice? act tiling slWg opLbl
                   inputs := #[inVid]
                   outputs := #[(slVid, shape4DToTensorType slSh)]
                 }

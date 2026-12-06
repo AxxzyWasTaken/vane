@@ -62,7 +62,7 @@ theorem s_e2e_core_to_hwx_machine_concurrent_unfolded :
         verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
         fps.size = cm.verifySummary.total ∧
         ∀ (env : Env UInt16) (yCore : TensorVal UInt16),
-          evalGraphOutputs coreFp16Sem g0 env = some [yCore] →
+          evalCoreFp16Outputs g0 env = some [yCore] →
           ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
             coreInputSurfaces g2 hCore env = some inSurfs ∧
             (∀ (tr : List MicroOp) (stEnd : ConcState),

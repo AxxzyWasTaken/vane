@@ -72,6 +72,18 @@ def matchesCoreNeConv (rel : List (ValueId × ValueId)) (aIn : ValueId)
     cWeights == aWeights && cBias? == aBias? && cAct == aAct
   | _ => false
 
+/-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` quantized NE conv node under `rel`. -/
+def matchesCoreNeConvQuant (rel : List (ValueId × ValueId)) (aIn : ValueId)
+    (aInDims aOutDims : TensorDims) (aKh aKw aPt aPl : Nat)
+    (aQWeights : QuantConvWeights) (aBias? : Option (Array UInt16)) (aRelu : Bool) :
+    DagAneNode → Bool
+  | .neConvQuant cIn' _ cInDims cOutDims cKh cKw cPt cPl cQWeights cBias? cRelu =>
+    isRelated rel aIn cIn' &&
+    cInDims == aInDims && cOutDims == aOutDims &&
+    cKh == aKh && cKw == aKw && cPt == aPt && cPl == aPl &&
+    cQWeights == aQWeights && cBias? == aBias? && cRelu == aRelu
+  | _ => false
+
 /-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` PE pool node under `rel`. -/
 def matchesCorePePool (rel : List (ValueId × ValueId)) (aIn : ValueId)
     (aInDims aOutDims : TensorDims) (aKh aKw aSy aSx aPt aPl : Nat) (aKind : Machine.PePoolKind) :
@@ -263,6 +275,14 @@ def findMatchingCoreNodes (cnodes : List DagAneNode) (an : DagAneNode)
         aWeights aBias? aAct)).map DagAneNode.outId
     if cOutIds.isEmpty then
       .error s!"validateCoreToAne: no matching CoreIR neConv node ({aKh}x{aKw}, s={aSy}x{aSx}, p={aPt},{aPl}, dw={aIsDw}) dims={repr aOutDims} aneInput=%{aIn}"
+    else
+      .ok cOutIds
+  | .neConvQuant aIn _ aInDims aOutDims aKh aKw aPt aPl aQWeights aBias? aRelu =>
+    let cOutIds :=
+      (cnodes.filter (matchesCoreNeConvQuant rel aIn aInDims aOutDims aKh aKw aPt aPl
+        aQWeights aBias? aRelu)).map DagAneNode.outId
+    if cOutIds.isEmpty then
+      .error s!"validateCoreToAne: no matching CoreIR neConvQuant node ({aKh}x{aKw}, p={aPt},{aPl}, relu={aRelu}) dims={repr aOutDims} aneInput=%{aIn}"
     else
       .ok cOutIds
   | .pePool aIn _ aInDims aOutDims aKh aKw aSy aSx aPt aPl aKind =>

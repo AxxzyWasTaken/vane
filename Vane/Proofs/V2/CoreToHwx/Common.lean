@@ -32,6 +32,681 @@ open Vane.Proofs
 theorem coreFp16Sem_viewLaw : CoreViewLawful coreFp16Sem :=
   mkCoreSemantics_lawful coreFp16EvalCompute coreFp16EvalCompute_len
 
+theorem coreFp16QuantSem_viewLaw : CoreViewLawful coreFp16QuantSem :=
+  mkCoreSemantics_lawful coreFp16QuantEvalCompute coreFp16QuantEvalCompute_len
+
+theorem isAllFp16Tensor_lift (t : TensorVal UInt16) : isAllFp16Tensor (liftFp16Tensor t) = true := by
+  unfold isAllFp16Tensor liftFp16Tensor
+  rw [List.all_eq_true]
+  intro i _
+  split <;> rfl
+
+theorem unliftFp16Tensor_lift (t : TensorVal UInt16) :
+    unliftFp16Tensor? (liftFp16Tensor t) = some t := by
+  unfold unliftFp16Tensor?
+  rw [isAllFp16Tensor_lift]
+  rfl
+
+theorem liftFp16Tensor_of_unlift {t : TensorVal CoreQuantScalar} {u : TensorVal UInt16}
+    (h : unliftFp16Tensor? t = some u) : t = liftFp16Tensor u := by
+  unfold unliftFp16Tensor? at h
+  split at h
+  · rename_i hall
+    cases h
+    cases t with | mk sh data =>
+    unfold liftFp16Tensor
+    congr 1
+    funext i
+    unfold isAllFp16Tensor at hall
+    rw [List.all_eq_true] at hall
+    have hi := hall i.val (List.mem_range.mpr i.isLt)
+    simp only [i.isLt, ↓reduceDIte] at hi
+    cases hd : data i <;> simp [hd] at hi ⊢
+  · cases h
+
+theorem unliftFp16Tensors_lift (ts : List (TensorVal UInt16)) :
+    unliftFp16Tensors? (ts.map liftFp16Tensor) = some ts := by
+  induction ts with
+  | nil => rfl
+  | cons t rest ih => simp [unliftFp16Tensors?, unliftFp16Tensor_lift, ih]
+
+theorem liftFp16Tensors_of_unlift :
+    ∀ {ts : List (TensorVal CoreQuantScalar)} {us : List (TensorVal UInt16)},
+      unliftFp16Tensors? ts = some us → ts = us.map liftFp16Tensor
+  | [], us, h => by cases h; rfl
+  | t :: rest, us, h => by
+    unfold unliftFp16Tensors? at h
+    cases h1 : unliftFp16Tensor? t with
+    | none => simp [h1] at h
+    | some u =>
+      cases h2 : unliftFp16Tensors? rest with
+      | none => simp [h1, h2] at h
+      | some us' =>
+        simp only [h1, h2, Option.some.injEq] at h
+        subst h
+        rw [liftFp16Tensor_of_unlift h1, liftFp16Tensors_of_unlift h2]
+        rfl
+
+theorem unliftFp16Env_lift (env : Env UInt16) :
+    unliftFp16Env (liftFp16Env env) = env := by
+  funext v
+  unfold unliftFp16Env liftFp16Env
+  cases hv : env v with
+  | none => rfl
+  | some t => simp [unliftFp16Tensor_lift]
+
+theorem unliftFp16Env_set_lift (qEnv : Env CoreQuantScalar) (v : ValueId) (t : TensorVal UInt16) :
+    unliftFp16Env (Env.set qEnv v (liftFp16Tensor t)) = Env.set (unliftFp16Env qEnv) v t := by
+  funext k
+  unfold unliftFp16Env Env.set
+  by_cases hk : k = v
+  · subst hk; simp [unliftFp16Tensor_lift]
+  · simp [hk]
+
+theorem evalReshape_lift (targetShape : Array Nat) (t : TensorVal UInt16) :
+    evalReshape targetShape (liftFp16Tensor t) = (evalReshape targetShape t).map liftFp16Tensor := by
+  unfold evalReshape liftFp16Tensor
+  dsimp only
+  split
+  · split <;> rfl
+  · rfl
+
+theorem evalTranspose_lift (perm : Array Nat) (t : TensorVal UInt16) :
+    evalTranspose perm (liftFp16Tensor t) = (evalTranspose perm t).map liftFp16Tensor := by
+  unfold evalTranspose liftFp16Tensor
+  dsimp only
+  split
+  · split
+    · simp only [Option.map_some, Option.some.injEq]
+      congr 1; funext outIdx
+      split <;> rfl
+    · rfl
+  · rfl
+
+theorem evalSlice_lift (beg en st : Array Nat) (t : TensorVal UInt16) :
+    evalSlice beg en st (liftFp16Tensor t) = (evalSlice beg en st t).map liftFp16Tensor := by
+  unfold evalSlice liftFp16Tensor
+  dsimp only
+  split
+  · split
+    · simp only [Option.map_some, Option.some.injEq]
+      congr 1; funext outIdx
+      split <;> rfl
+    · rfl
+  · rfl
+
+private theorem concatLookup_lift (ax : Nat) :
+    ∀ (ts : List (TensorVal UInt16)) (coord : Nat),
+      concatLookup ax (ts.map liftFp16Tensor) coord =
+        (concatLookup ax ts coord).map fun p => (liftFp16Tensor p.1, p.2)
+  | [], _ => rfl
+  | t :: rest, coord => by
+    simp only [List.map_cons, concatLookup, liftFp16Tensor]
+    split
+    · rfl
+    · exact concatLookup_lift ax rest _
+
+private theorem tensorVal_ext {α : Type} {t1 t2 : TensorVal α}
+    (hSh : t1.shape = t2.shape)
+    (hData : ∀ (i : Nat) (h1 : i < shapeProd t1.shape) (h2 : i < shapeProd t2.shape),
+      t1.data ⟨i, h1⟩ = t2.data ⟨i, h2⟩) : t1 = t2 := by
+  cases t1; cases t2; dsimp only at hSh hData; subst hSh
+  congr 1; funext ⟨i, hi⟩; exact hData i hi hi
+
+theorem evalConcat_lift (ax : Nat) (ts : List (TensorVal UInt16)) :
+    evalConcat ax (ts.map liftFp16Tensor) = (evalConcat ax ts).map liftFp16Tensor := by
+  cases ts with
+  | nil => rfl
+  | cons t0 rest =>
+    unfold evalConcat
+    have hCompat :
+        ((t0 :: rest).map liftFp16Tensor).all (fun t =>
+          t.shape.length == t0.shape.length &&
+          t.shape.all (· > 0) &&
+          (List.range t0.shape.length).all fun i => i == ax || t.shape.getD i 0 == t0.shape.getD i 0) =
+        (t0 :: rest).all (fun t =>
+          t.shape.length == t0.shape.length &&
+          t.shape.all (· > 0) &&
+          (List.range t0.shape.length).all fun i => i == ax || t.shape.getD i 0 == t0.shape.getD i 0) := by
+      simp [List.all_map, Function.comp_def, liftFp16Tensor]
+    have hSum :
+        ((t0 :: rest).map liftFp16Tensor).foldl (fun acc t => acc + t.shape.getD ax 0) 0 =
+        (t0 :: rest).foldl (fun acc t => acc + t.shape.getD ax 0) 0 := by
+      rw [List.foldl_map]; rfl
+    simp only [List.map_cons, liftFp16Tensor]
+    cases hBad : (decide (ax ≥ t0.shape.length) || !t0.shape.all (· > 0)) with
+    | true => simp
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      have hCompat' :
+          (({ shape := t0.shape, data := fun i => CoreQuantScalar.fp16 (t0.data i) } :: rest.map liftFp16Tensor).all
+            (fun t => t.shape.length == t0.shape.length && t.shape.all (· > 0) &&
+              (List.range t0.shape.length).all fun i => i == ax || t.shape.getD i 0 == t0.shape.getD i 0)) =
+          ((t0 :: rest).all
+            (fun t => t.shape.length == t0.shape.length && t.shape.all (· > 0) &&
+              (List.range t0.shape.length).all fun i => i == ax || t.shape.getD i 0 == t0.shape.getD i 0)) := by
+        simpa [List.map_cons, liftFp16Tensor] using hCompat
+      simp only [hCompat']
+      cases hComp :
+          (!(t0 :: rest).all
+            (fun t => t.shape.length == t0.shape.length && t.shape.all (· > 0) &&
+              (List.range t0.shape.length).all fun i => i == ax || t.shape.getD i 0 == t0.shape.getD i 0)) with
+      | true => simp
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        by_cases hn0 : 0 < shapeProd t0.shape
+        · simp only [hn0, ↓reduceDIte, Option.map_some, Option.some.injEq]
+          have hSum' :
+              (List.foldl (fun acc t => acc + t.shape.getD ax 0) 0
+                ({ shape := t0.shape, data := fun i => CoreQuantScalar.fp16 (t0.data i) } ::
+                  List.map liftFp16Tensor rest)) =
+              (List.foldl (fun acc t => acc + t.shape.getD ax 0) 0 (t0 :: rest)) := by
+            simpa [List.map_cons, liftFp16Tensor] using hSum
+          apply tensorVal_ext
+          · dsimp only [liftFp16Tensor]; simp only [hSum]
+          · intro idx h1 h2
+            dsimp only [liftFp16Tensor]
+            simp only [hSum']
+            have hCL := concatLookup_lift ax (t0 :: rest)
+              ((unflatten ((List.range t0.shape.length).map fun i =>
+                if i == ax then (t0 :: rest).foldl (fun acc t => acc + t.shape.getD ax 0) 0
+                else t0.shape.getD i 0) idx).getD ax 0)
+            simp only [List.map_cons, liftFp16Tensor] at hCL
+            rw [hCL]
+            cases concatLookup ax (t0 :: rest)
+              ((unflatten ((List.range t0.shape.length).map fun i =>
+                if i == ax then (t0 :: rest).foldl (fun acc t => acc + t.shape.getD ax 0) 0
+                else t0.shape.getD i 0) idx).getD ax 0) with
+            | none => rfl
+            | some p =>
+              simp only [Option.map_some]
+              split <;> rfl
+        · simp only [hn0, ↓reduceDIte, Option.map_none]
+
+theorem lookupAll_lift {qEnv : Env CoreQuantScalar} :
+    ∀ {vs : List ValueId} {vals : List (TensorVal CoreQuantScalar)},
+      lookupAll qEnv vs = some vals →
+      (∀ v ∈ vs, (unliftFp16Env qEnv v).isSome = true) →
+      ∃ us : List (TensorVal UInt16),
+        vals = us.map liftFp16Tensor ∧ lookupAll (unliftFp16Env qEnv) vs = some us
+  | [], vals, h, _ => by cases h; exact ⟨[], rfl, rfl⟩
+  | v :: vs, vals, h, hall => by
+    unfold lookupAll at h
+    cases hv : qEnv v with
+    | none => simp [hv] at h
+    | some tv =>
+      cases hr : lookupAll qEnv vs with
+      | none => simp [hv, hr] at h
+      | some rest =>
+        simp only [hv, hr, Option.some.injEq] at h
+        subst h
+        have hvU := hall v (List.mem_cons_self ..)
+        unfold unliftFp16Env at hvU
+        rw [hv] at hvU
+        cases hu : unliftFp16Tensor? tv with
+        | none => simp [hu] at hvU
+        | some u =>
+          obtain ⟨us, hRestEq, hLuRest⟩ := lookupAll_lift hr (fun w hw => hall w (List.mem_cons_of_mem _ hw))
+          refine ⟨u :: us, by rw [liftFp16Tensor_of_unlift hu, hRestEq]; rfl, ?_⟩
+          simp [lookupAll, unliftFp16Env, hv, hu, hLuRest]
+
+private theorem bindOutputs_lift :
+    ∀ {outs : List (ValueId × TensorType)} {us : List (TensorVal UInt16)} {qEnv : Env CoreQuantScalar},
+      outs.length = us.length →
+      unliftFp16Env (bindOutputs qEnv outs (us.map liftFp16Tensor)) =
+        bindOutputs (unliftFp16Env qEnv) outs us ∧
+      ∀ v, v ∉ outs.map Prod.fst → bindOutputs qEnv outs (us.map liftFp16Tensor) v = qEnv v
+  | [], [], qEnv, _ => ⟨rfl, fun _ _ => rfl⟩
+  | (vid, _) :: outs, u :: us, qEnv, hlen => by
+    simp only [List.length_cons, Nat.add_right_cancel_iff] at hlen
+    simp only [List.map_cons, bindOutputs]
+    have ⟨hU, hPres⟩ := bindOutputs_lift (outs := outs) (us := us) (qEnv := Env.set qEnv vid (liftFp16Tensor u)) hlen
+    rw [unliftFp16Env_set_lift] at hU
+    refine ⟨hU, fun v hv => ?_⟩
+    simp only [List.mem_cons, not_or] at hv
+    rw [hPres v hv.2]
+    unfold Env.set
+    simp [beq_false_of_ne hv.1]
+  | [], _ :: _, _, h | _ :: _, [], _, h => by simp at h
+
+private theorem shapesMatch_lift :
+    ∀ (outs : List (ValueId × TensorType)) (us : List (TensorVal UInt16)),
+      shapesMatch outs (us.map liftFp16Tensor) = shapesMatch outs us
+  | [], [] => rfl
+  | [], _ :: _ => rfl
+  | _ :: _, [] => rfl
+  | (_, _) :: os, u :: us => by
+    simp [shapesMatch, liftFp16Tensor, shapesMatch_lift os us]
+
+private theorem shapesMatch_len {α : Type} :
+    ∀ {outs : List (ValueId × TensorType)} {us : List (TensorVal α)},
+      shapesMatch outs us = true → outs.length = us.length
+  | [], [], _ => rfl
+  | (_, _) :: os, u :: us, h => by
+    simp only [shapesMatch, Bool.and_eq_true] at h
+    simp [shapesMatch_len h.2]
+  | [], _ :: _, h | _ :: _, [], h => by simp [shapesMatch] at h
+
+theorem evalNode_quant_to_fp16 {nd : IRNode CoreOp} {qEnv qEnv' : Env CoreQuantScalar}
+    (hNotQConst : ∀ q, nd.op ≠ .const (.quant q))
+    (hNotDeq : ∀ fmt, nd.op ≠ .dequantize fmt)
+    (hInsFp16 : ∀ v ∈ nd.inputs.toList, (unliftFp16Env qEnv v).isSome = true)
+    (hEv : evalNode coreFp16QuantSem qEnv nd = some qEnv') :
+    evalNode coreFp16Sem (unliftFp16Env qEnv) nd = some (unliftFp16Env qEnv') ∧
+    ∀ v, v ∉ nd.outputIds → qEnv' v = qEnv v := by
+  unfold evalNode at hEv ⊢
+  cases hlu : lookupAll qEnv nd.inputs.toList with
+  | none => simp [hlu] at hEv
+  | some qIns =>
+    simp only [hlu] at hEv
+    obtain ⟨fIns, hQInsEq, hLuF⟩ := lookupAll_lift hlu hInsFp16
+    subst hQInsEq
+    rw [hLuF]
+    dsimp only
+    cases hOp : coreFp16QuantSem.evalOp nd.op (fIns.map liftFp16Tensor) (nd.outputs.toList.map Prod.snd) with
+    | none => simp [hOp] at hEv
+    | some qOuts =>
+      simp only [hOp] at hEv
+      have hLiftOp : ∃ fOuts : List (TensorVal UInt16),
+          qOuts = fOuts.map liftFp16Tensor ∧
+          coreFp16Sem.evalOp nd.op fIns (nd.outputs.toList.map Prod.snd) = some fOuts := by
+        unfold coreFp16QuantSem at hOp
+        unfold coreFp16Sem
+        unfold mkCoreSemantics at hOp ⊢
+        dsimp only at hOp ⊢
+        cases hndOp : nd.op with
+        | reshape targetShape =>
+          rw [hndOp] at hOp
+          cases fIns with
+          | nil => simp [coreFp16QuantEvalCompute, coreFp16EvalCompute] at hOp; split at hOp <;> cases hOp
+          | cons t rest =>
+            cases rest with
+            | cons _ _ => simp [coreFp16QuantEvalCompute, coreFp16EvalCompute] at hOp; split at hOp <;> cases hOp
+            | nil =>
+              cases hOT : nd.outputs.toList.map Prod.snd with
+              | nil => simp [hOT, coreFp16QuantEvalCompute, coreFp16EvalCompute] at hOp; split at hOp <;> cases hOp
+              | cons o0 orest =>
+                cases orest with
+                | cons _ _ => simp [hOT, coreFp16QuantEvalCompute, coreFp16EvalCompute] at hOp; split at hOp <;> cases hOp
+                | nil =>
+                  simp only [List.map_cons, List.map_nil, hOT, evalReshape_lift, Option.map_eq_some_iff] at hOp
+                  rcases hOp with ⟨r, ⟨a, ha, rfl⟩, rfl⟩
+                  exact ⟨[a], rfl, by simp [ha]⟩
+        | transpose perm =>
+          rw [hndOp] at hOp
+          cases fIns with
+          | nil => simp [coreFp16QuantEvalCompute, coreFp16EvalCompute] at hOp; split at hOp <;> cases hOp
+          | cons t rest =>
+            cases rest with
+            | cons _ _ => simp [coreFp16QuantEvalCompute, coreFp16EvalCompute] at hOp; split at hOp <;> cases hOp
+            | nil =>
+              cases hOT : nd.outputs.toList.map Prod.snd with
+              | nil => simp [hOT, coreFp16QuantEvalCompute, coreFp16EvalCompute] at hOp; split at hOp <;> cases hOp
+              | cons o0 orest =>
+                cases orest with
+                | cons _ _ => simp [hOT, coreFp16QuantEvalCompute, coreFp16EvalCompute] at hOp; split at hOp <;> cases hOp
+                | nil =>
+                  simp only [List.map_cons, List.map_nil, hOT, evalTranspose_lift, Option.map_eq_some_iff] at hOp
+                  rcases hOp with ⟨r, ⟨a, ha, rfl⟩, rfl⟩
+                  exact ⟨[a], rfl, by simp [ha]⟩
+        | slice beg en st =>
+          rw [hndOp] at hOp
+          cases fIns with
+          | nil => simp [coreFp16QuantEvalCompute, coreFp16EvalCompute] at hOp; split at hOp <;> cases hOp
+          | cons t rest =>
+            cases rest with
+            | cons _ _ => simp [coreFp16QuantEvalCompute, coreFp16EvalCompute] at hOp; split at hOp <;> cases hOp
+            | nil =>
+              cases hOT : nd.outputs.toList.map Prod.snd with
+              | nil => simp [hOT, coreFp16QuantEvalCompute, coreFp16EvalCompute] at hOp; split at hOp <;> cases hOp
+              | cons o0 orest =>
+                cases orest with
+                | cons _ _ => simp [hOT, coreFp16QuantEvalCompute, coreFp16EvalCompute] at hOp; split at hOp <;> cases hOp
+                | nil =>
+                  simp only [List.map_cons, List.map_nil, hOT, evalSlice_lift, Option.map_eq_some_iff] at hOp
+                  rcases hOp with ⟨r, ⟨a, ha, rfl⟩, rfl⟩
+                  exact ⟨[a], rfl, by simp [ha]⟩
+        | concat ax =>
+          rw [hndOp] at hOp
+          cases hOT : nd.outputs.toList.map Prod.snd with
+          | nil => simp [hOT, coreFp16QuantEvalCompute, coreFp16EvalCompute] at hOp; split at hOp <;> cases hOp
+          | cons o0 orest =>
+            cases orest with
+            | cons _ _ => simp [hOT, coreFp16QuantEvalCompute, coreFp16EvalCompute] at hOp; split at hOp <;> cases hOp
+            | nil =>
+              simp only [hOT, evalConcat_lift, Option.map_eq_some_iff] at hOp
+              rcases hOp with ⟨r, ⟨a, ha, rfl⟩, rfl⟩
+              exact ⟨[a], rfl, by simp [ha]⟩
+        | const payload =>
+          cases payload with
+          | quant q => exact absurd hndOp (hNotQConst q)
+          | _ =>
+            rw [hndOp] at hOp
+            simp only [coreFp16QuantEvalCompute, unliftFp16Tensors_lift, Option.map_eq_some_iff] at hOp
+            rcases hOp with ⟨ys, hy, rfl⟩
+            exact ⟨ys, rfl, hy⟩
+        | dequantize fmt => exact absurd hndOp (hNotDeq fmt)
+        | conv kh kw sh sw pads groups hasBias act =>
+          rw [hndOp] at hOp
+          cases hOT : nd.outputs.toList.map Prod.snd with
+          | nil =>
+            simp only [hOT, coreFp16QuantEvalCompute, unliftFp16Tensors_lift, Option.map_eq_some_iff] at hOp
+            rcases hOp with ⟨ys, hy, rfl⟩
+            exact ⟨ys, rfl, hy⟩
+          | cons o0 orest =>
+            cases orest with
+            | cons _ _ =>
+              simp only [hOT, coreFp16QuantEvalCompute, unliftFp16Tensors_lift, Option.map_eq_some_iff] at hOp
+              rcases hOp with ⟨ys, hy, rfl⟩
+              exact ⟨ys, rfl, hy⟩
+            | nil =>
+              rw [hOT] at hOp
+              cases fIns with
+              | nil => simp [coreFp16QuantEvalCompute] at hOp
+              | cons x rest1 =>
+                cases rest1 with
+                | nil => simp [coreFp16QuantEvalCompute] at hOp
+                | cons w rest2 =>
+                  cases rest2 with
+                  | nil =>
+                    simp only [List.map_cons, List.map_nil, coreFp16QuantEvalCompute] at hOp
+                    by_cases hb : hasBias = true
+                    · simp [hb] at hOp
+                    · simp only [hb, Bool.false_eq_true, ↓reduceIte, unliftFp16Tensor_lift,
+                        Option.map_eq_some_iff] at hOp
+                      rcases hOp with ⟨ys, hy, rfl⟩
+                      exact ⟨ys, rfl, by simp [coreFp16EvalCompute, hb, hy]⟩
+                  | cons b rest3 =>
+                    cases rest3 with
+                    | nil =>
+                      simp only [List.map_cons, List.map_nil, coreFp16QuantEvalCompute] at hOp
+                      by_cases hb : hasBias = true
+                      · simp only [hb, Bool.not_true, Bool.false_eq_true, ↓reduceIte, unliftFp16Tensor_lift,
+                          Option.map_eq_some_iff] at hOp
+                        rcases hOp with ⟨ys, hy, rfl⟩
+                        exact ⟨ys, rfl, by simp [coreFp16EvalCompute, hb, hy]⟩
+                      · simp [hb] at hOp
+                    | cons _ _ => simp [coreFp16QuantEvalCompute] at hOp
+        | elemUnary _ | elemBinary _ | lut _ | pool _ _ _ _ _ _ _ | reduce _ _ _ _ | matmul _ _ _ =>
+          rw [hndOp] at hOp
+          simp only [coreFp16QuantEvalCompute, unliftFp16Tensors_lift, Option.map_eq_some_iff] at hOp
+          rcases hOp with ⟨ys, hy, rfl⟩
+          exact ⟨ys, rfl, hy⟩
+      rcases hLiftOp with ⟨fOuts, rfl, hFOp⟩
+      rw [hFOp]
+      dsimp only
+      rw [shapesMatch_lift] at hEv
+      cases hsm : shapesMatch nd.outputs.toList fOuts with
+      | false => simp [hsm] at hEv
+      | true =>
+        simp only [hsm, ↓reduceIte, Option.some.injEq] at hEv ⊢
+        subst hEv
+        have hLen := shapesMatch_len hsm
+        have ⟨hU, hPres⟩ := bindOutputs_lift (outs := nd.outputs.toList) (us := fOuts) (qEnv := qEnv) hLen
+        exact ⟨hU.symm, fun v hv => hPres v (by simpa [IRNode.outputIds] using hv)⟩
+
+private theorem inputShapesMatch_lift (env : Env UInt16) :
+    ∀ (ins : List (ValueId × String × TensorType)),
+      inputShapesMatch (liftFp16Env env) ins = inputShapesMatch env ins
+  | [] => rfl
+  | (v, _, ty) :: rest => by
+    unfold inputShapesMatch liftFp16Env
+    cases hv : env v with
+    | none => rfl
+    | some t =>
+      simp only [Option.map_some, liftFp16Tensor]
+      exact congrArg ((t.shape == ty.shape.toList) && ·) (inputShapesMatch_lift env rest)
+
+private theorem lookupAll_liftFp16Env (env : Env UInt16) :
+    ∀ {vs : List ValueId} {vals : List (TensorVal UInt16)},
+      lookupAll env vs = some vals →
+      lookupAll (liftFp16Env env) vs = some (vals.map liftFp16Tensor)
+  | [], vals, h => by cases h; rfl
+  | v :: vs, vals, h => by
+    unfold lookupAll at h ⊢
+    cases hv : env v with
+    | none => simp [hv] at h
+    | some t =>
+      cases hr : lookupAll env vs with
+      | none => simp [hv, hr] at h
+      | some rest =>
+        simp only [hv, hr, Option.some.injEq] at h
+        subst h
+        simp [liftFp16Env, hv, lookupAll_liftFp16Env env hr]
+
+private theorem envSet_liftFp16Env (env : Env UInt16) (v : ValueId) (t : TensorVal UInt16) :
+    Env.set (liftFp16Env env) v (liftFp16Tensor t) = liftFp16Env (Env.set env v t) := by
+  funext k
+  unfold Env.set liftFp16Env
+  by_cases hk : (k == v) = true
+  · simp [hk]
+  · simp [hk]
+
+private theorem bindOutputs_liftFp16Env :
+    ∀ {outs : List (ValueId × TensorType)} {us : List (TensorVal UInt16)} {env : Env UInt16},
+      outs.length = us.length →
+      bindOutputs (liftFp16Env env) outs (us.map liftFp16Tensor) =
+        liftFp16Env (bindOutputs env outs us)
+  | [], [], _, _ => rfl
+  | (vid, _) :: outs, u :: us, env, hlen => by
+    simp only [List.length_cons, Nat.add_right_cancel_iff] at hlen
+    simp only [List.map_cons, bindOutputs, envSet_liftFp16Env]
+    exact bindOutputs_liftFp16Env hlen
+  | [], _ :: _, _, h | _ :: _, [], _, h => by simp at h
+
+private theorem evalOp_fp16_to_quant {op : CoreOp} {fIns fOuts : List (TensorVal UInt16)}
+    {outTys : List TensorType}
+    (h : coreFp16Sem.evalOp op fIns outTys = some fOuts) :
+    coreFp16QuantSem.evalOp op (fIns.map liftFp16Tensor) outTys = some (fOuts.map liftFp16Tensor) := by
+  unfold coreFp16Sem mkCoreSemantics at h
+  unfold coreFp16QuantSem mkCoreSemantics
+  dsimp only at h ⊢
+  cases op with
+  | transpose perm =>
+    cases fIns with
+    | nil => simp [coreFp16EvalCompute] at h
+    | cons t rest =>
+      cases rest with
+      | cons _ _ => simp [coreFp16EvalCompute] at h
+      | nil =>
+        cases outTys with
+        | nil => simp [coreFp16EvalCompute] at h
+        | cons o0 orest =>
+          cases orest with
+          | cons _ _ => simp [coreFp16EvalCompute] at h
+          | nil =>
+            simp only [Option.map_eq_some_iff] at h
+            rcases h with ⟨r, hr, rfl⟩
+            simp [evalTranspose_lift, hr]
+  | reshape sh =>
+    cases fIns with
+    | nil => simp [coreFp16EvalCompute] at h
+    | cons t rest =>
+      cases rest with
+      | cons _ _ => simp [coreFp16EvalCompute] at h
+      | nil =>
+        cases outTys with
+        | nil => simp [coreFp16EvalCompute] at h
+        | cons o0 orest =>
+          cases orest with
+          | cons _ _ => simp [coreFp16EvalCompute] at h
+          | nil =>
+            simp only [Option.map_eq_some_iff] at h
+            rcases h with ⟨r, hr, rfl⟩
+            simp [evalReshape_lift, hr]
+  | slice beg en st =>
+    cases fIns with
+    | nil => simp [coreFp16EvalCompute] at h
+    | cons t rest =>
+      cases rest with
+      | cons _ _ => simp [coreFp16EvalCompute] at h
+      | nil =>
+        cases outTys with
+        | nil => simp [coreFp16EvalCompute] at h
+        | cons o0 orest =>
+          cases orest with
+          | cons _ _ => simp [coreFp16EvalCompute] at h
+          | nil =>
+            simp only [Option.map_eq_some_iff] at h
+            rcases h with ⟨r, hr, rfl⟩
+            simp [evalSlice_lift, hr]
+  | concat ax =>
+    cases outTys with
+    | nil => simp [coreFp16EvalCompute] at h
+    | cons o0 orest =>
+      cases orest with
+      | cons _ _ => simp [coreFp16EvalCompute] at h
+      | nil =>
+        simp only [Option.map_eq_some_iff] at h
+        rcases h with ⟨r, hr, rfl⟩
+        simp [evalConcat_lift, hr]
+  | const payload =>
+    cases payload with
+    | quant q =>
+      cases fIns with
+      | cons _ _ => simp [coreFp16EvalCompute] at h
+      | nil =>
+        cases outTys with
+        | nil => simp [coreFp16EvalCompute] at h
+        | cons o0 orest =>
+          cases orest with
+          | cons _ _ => simp [coreFp16EvalCompute] at h
+          | nil =>
+            simp only [coreFp16EvalCompute] at h
+            split at h
+            · cases h
+            · simp [constPayloadToF16Words?] at h
+    | fp16 _ | f32 _ =>
+      simp [coreFp16QuantEvalCompute, unliftFp16Tensors_lift, h]
+  | dequantize _ =>
+    simp [coreFp16EvalCompute] at h
+  | conv kh kw sh sw pads groups hasBias act =>
+    cases outTys with
+    | nil => simp [coreFp16EvalCompute] at h
+    | cons o0 orest =>
+      cases orest with
+      | cons _ _ => simp [coreFp16EvalCompute] at h
+      | nil =>
+        cases fIns with
+        | nil => simp [coreFp16EvalCompute] at h
+        | cons x r1 =>
+          cases r1 with
+          | nil => simp [coreFp16EvalCompute] at h
+          | cons w r2 =>
+            cases r2 with
+            | nil =>
+              simp only [coreFp16EvalCompute] at h
+              by_cases hb : hasBias = true
+              · simp [hb] at h
+              · simp only [hb, Bool.false_eq_true, ↓reduceIte] at h
+                simp [coreFp16QuantEvalCompute, hb, unliftFp16Tensor_lift, h]
+            | cons b r3 =>
+              cases r3 with
+              | nil =>
+                simp only [coreFp16EvalCompute] at h
+                by_cases hb : hasBias = true
+                · simp only [hb, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                  simp [coreFp16QuantEvalCompute, hb, unliftFp16Tensor_lift, h]
+                · simp [hb] at h
+              | cons _ _ => simp [coreFp16EvalCompute] at h
+  | elemUnary _ | elemBinary _ | lut _ | pool _ _ _ _ _ _ _ | reduce _ _ _ _ | matmul _ _ _ =>
+    simp [coreFp16QuantEvalCompute, unliftFp16Tensors_lift, h]
+
+private theorem evalNode_fp16_to_quant {nd : IRNode CoreOp} {env env' : Env UInt16}
+    (h : evalNode coreFp16Sem env nd = some env') :
+    evalNode coreFp16QuantSem (liftFp16Env env) nd = some (liftFp16Env env') := by
+  unfold evalNode at h ⊢
+  cases hlu : lookupAll env nd.inputs.toList with
+  | none => simp [hlu] at h
+  | some fIns =>
+    simp only [hlu] at h
+    rw [lookupAll_liftFp16Env env hlu]
+    dsimp only
+    cases hOp : coreFp16Sem.evalOp nd.op fIns (nd.outputs.toList.map Prod.snd) with
+    | none => simp [hOp] at h
+    | some fOuts =>
+      simp only [hOp] at h
+      rw [evalOp_fp16_to_quant hOp]
+      dsimp only
+      rw [shapesMatch_lift]
+      cases hsm : shapesMatch nd.outputs.toList fOuts with
+      | false => simp [hsm] at h
+      | true =>
+        simp only [hsm, ↓reduceIte, Option.some.injEq] at h ⊢
+        subst h
+        exact bindOutputs_liftFp16Env (shapesMatch_len hsm)
+
+private theorem evalNodes_fp16_to_quant :
+    ∀ {nds : List (IRNode CoreOp)} {env env' : Env UInt16},
+      evalNodes coreFp16Sem env nds = some env' →
+      evalNodes coreFp16QuantSem (liftFp16Env env) nds = some (liftFp16Env env')
+  | [], _, _, h => by cases h; rfl
+  | nd :: rest, env, env', h => by
+    unfold evalNodes at h ⊢
+    cases h1 : evalNode coreFp16Sem env nd with
+    | none => simp [h1] at h
+    | some env1 =>
+      simp only [h1] at h
+      rw [evalNode_fp16_to_quant h1]
+      exact evalNodes_fp16_to_quant h
+
+private theorem evalGraph_fp16_to_quant {g : SSAGraph CoreOp} {env env' : Env UInt16}
+    (h : evalGraph coreFp16Sem g env = some env') :
+    evalGraph coreFp16QuantSem g (liftFp16Env env) = some (liftFp16Env env') := by
+  unfold evalGraph at h ⊢
+  rw [inputShapesMatch_lift]
+  split at h
+  · rename_i hm
+    simp only [hm, ↓reduceIte]
+    exact evalNodes_fp16_to_quant h
+  · cases h
+
+/-- Bridge theorem proving `evalCoreFp16Outputs` strictly extends `evalGraphOutputs coreFp16Sem`:
+    every CoreIR graph that evaluates under pure-fp16 `coreFp16Sem` evaluates to the exact same
+    output tensors under `evalCoreFp16Outputs`. -/
+theorem evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs
+    (g : SSAGraph CoreOp) (env : Env UInt16) (ys : List (TensorVal UInt16))
+    (h : evalGraphOutputs coreFp16Sem g env = some ys) :
+    evalCoreFp16Outputs g env = some ys := by
+  unfold evalGraphOutputs at h
+  cases hg : evalGraph coreFp16Sem g env with
+  | none => simp [hg] at h
+  | some finalEnv =>
+    simp only [hg] at h
+    unfold evalCoreFp16Outputs evalGraphOutputs
+    rw [evalGraph_fp16_to_quant hg]
+    dsimp only
+    rw [lookupAll_liftFp16Env finalEnv h]
+    exact unliftFp16Tensors_lift ys
+
+@[expose] def CoreQuantEnvTyped (qEnvMap : CoreQuantEnv) (qEnv : Env CoreQuantScalar) : Prop :=
+  ∀ v isDeq qShape qWeights,
+    lookupCoreQuant qEnvMap v = some (isDeq, qShape, qWeights) →
+    ∃ cout cin kh kw,
+      qShape = [cout, cin, kh, kw] ∧
+      0 < cout ∧ 0 < cin ∧ 0 < kh ∧ 0 < kw ∧
+      qWeights.Valid cout cin (kh * kw) ∧
+      if isDeq then
+        ∃ t, qEnv v = some t ∧
+          t.shape = [cout, cin, kh, kw] ∧
+          ∀ (i : Fin (shapeProd t.shape)),
+            t.data i =
+              match qWeights with
+              | .pal wWidth pal codes =>
+                let code := codes.getD i.val 0
+                .deqPal wWidth code (pal.getD code.toNat 0x0000)
+              | .int wKind codes storedScales scalePexp zeroPoints? forcedBiasShift? =>
+                let stride := cin * kh * kw
+                let oc := if stride == 0 then 0 else i.val / stride
+                let sc := if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD oc 0x3c00
+                let zp? := zeroPoints?.map fun zps => zps.getD oc 0
+                .deqInt wKind (codes.getD i.val 0) zp? sc scalePexp forcedBiasShift?
+      else
+        qEnv v = some (quantWeightsToTensorVal cout cin kh kw qWeights)
+
+theorem coreQuantEnvTyped_nil (qEnv : Env CoreQuantScalar) : CoreQuantEnvTyped [] qEnv :=
+  fun _ _ _ _ h => by cases h
+
 -- ============================================================================
 -- 2. Small Decidability & Lookup Helpers
 -- ============================================================================
@@ -395,6 +1070,15 @@ theorem extractDagInputs_to_logical :
           tensorValToTensorLogical outDims tyVal hy ch r col =
             act.eval (evalNeConvPixel inDims.h inDims.w cinW kh kw sy sx pt pl isDw
               readIn weightAt biasAt ch.val r.val col.val)
+  | .neConvQuant cIn cOut inDims outDims kh kw pt pl qWeights bias? relu =>
+    ∃ (txVal tyVal : TensorVal UInt16)
+      (hx : logicalToDims? txVal.shape = some inDims)
+      (hy : logicalToDims? tyVal.shape = some outDims),
+      cEnvFinal cIn = some txVal ∧
+      cEnvFinal cOut = some tyVal ∧
+      evalNeConvQuantTensor inDims outDims kh kw pt pl qWeights bias? relu
+        (tensorValToTensorLogical inDims txVal hx) =
+        some (tensorValToTensorLogical outDims tyVal hy)
   | .pePool cIn cOut inDims outDims kh kw sy sx pt pl kind =>
     ∃ (txVal tyVal : TensorVal UInt16)
       (hx : logicalToDims? txVal.shape = some inDims)
@@ -1096,6 +1780,12 @@ theorem coreNodeSatisfied_of_agree {cEnv1 cEnv2 : Env UInt16} {cn : DagAneNode}
     rcases hsat with ⟨effBias?, hEff, txVal, tyVal, hx, hy, h1, h2, heq⟩
     simp only [DagAneNode.outId] at hOut
     refine ⟨effBias?, hEff, txVal, tyVal, hx, hy, ?_, ?_, heq⟩
+    · rw [hIn cIn (by simp [DagAneNode.inIds])]; exact h1
+    · rw [hOut]; exact h2
+  | neConvQuant cIn cOut inDims outDims kh kw pt pl qWeights bias? relu =>
+    rcases hsat with ⟨txVal, tyVal, hx, hy, h1, h2, heq⟩
+    simp only [DagAneNode.outId] at hOut
+    refine ⟨txVal, tyVal, hx, hy, ?_, ?_, heq⟩
     · rw [hIn cIn (by simp [DagAneNode.inIds])]; exact h1
     · rw [hOut]; exact h2
   | pePool cIn cOut inDims outDims kh kw sy sx pt pl kind =>

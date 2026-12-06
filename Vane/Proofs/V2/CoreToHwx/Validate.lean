@@ -252,6 +252,58 @@ private theorem matchesCoreNeConv_spec {rel : List (ValueId × ValueId)} {aIn : 
     exact ⟨cIn', hInRel, rfl⟩
   | _ => simp [matchesCoreNeConv] at h
 
+private theorem quantConvWeights_eq_of_beq {a b : QuantConvWeights} (h : (a == b) = true) : a = b := by
+  cases a with
+  | pal w1 p1 c1 =>
+    cases b with
+    | pal w2 p2 c2 =>
+      unfold BEq.beq instBEqQuantConvWeights at h; dsimp only at h
+      simp only [instBEqQuantConvWeights.beq, Bool.and_eq_true] at h
+      rcases h with ⟨h1, h2, h3⟩
+      have e1 : w1 = w2 := beq_iff_eq.mp (show (w1 == w2) = true from h1)
+      have e2 : p1 = p2 := beq_iff_eq.mp (show (p1 == p2) = true from h2)
+      have e3 : c1 = c2 := beq_iff_eq.mp (show (c1 == c2) = true from h3)
+      subst e1 e2 e3; rfl
+    | int _ _ _ _ _ _ => cases h
+  | int k1 c1 s1 p1 z1 f1 =>
+    cases b with
+    | pal _ _ _ => cases h
+    | int k2 c2 s2 p2 z2 f2 =>
+      unfold BEq.beq instBEqQuantConvWeights at h; dsimp only at h
+      simp only [instBEqQuantConvWeights.beq, Bool.and_eq_true] at h
+      rcases h with ⟨h1, h2, h3, h4, h5, h6⟩
+      have e1 : k1 = k2 := beq_iff_eq.mp (show (k1 == k2) = true from h1)
+      have e2 : c1 = c2 := beq_iff_eq.mp (show (c1 == c2) = true from h2)
+      have e3 : s1 = s2 := beq_iff_eq.mp (show (s1 == s2) = true from h3)
+      have e4 : p1 = p2 := beq_iff_eq.mp (show (p1 == p2) = true from h4)
+      have e5 : z1 = z2 := beq_iff_eq.mp (show (z1 == z2) = true from h5)
+      have e6 : f1 = f2 := beq_iff_eq.mp (show (f1 == f2) = true from h6)
+      subst e1 e2 e3 e4 e5 e6; rfl
+
+private theorem matchesCoreNeConvQuant_spec {rel : List (ValueId × ValueId)} {aIn : ValueId}
+    {aInDims aOutDims : TensorDims} {aKh aKw aPt aPl : Nat}
+    {aQW : QuantConvWeights} {aBias? : Option (Array UInt16)} {aRelu : Bool}
+    {cn : DagAneNode}
+    (h : matchesCoreNeConvQuant rel aIn aInDims aOutDims aKh aKw aPt aPl aQW aBias? aRelu cn = true) :
+    ∃ cIn, isRelated rel aIn cIn = true ∧
+      cn = .neConvQuant cIn cn.outId aInDims aOutDims aKh aKw aPt aPl aQW aBias? aRelu := by
+  cases cn with
+  | neConvQuant cIn' cOut cInDims cOutDims cKh cKw cPt cPl cQW cBias? cRelu =>
+    simp only [matchesCoreNeConvQuant, Bool.and_eq_true] at h
+    rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hInRel, hid⟩, hod⟩, hkh⟩, hkw⟩, hpt⟩, hpl⟩, hqw⟩, hb⟩, hrelu⟩
+    have h1 := tensorDims_eq_of_beq hid
+    have h2 := tensorDims_eq_of_beq hod
+    have h3 := beq_iff_eq.mp hkh
+    have h4 := beq_iff_eq.mp hkw
+    have h5 := beq_iff_eq.mp hpt
+    have h6 := beq_iff_eq.mp hpl
+    have h7 := quantConvWeights_eq_of_beq hqw
+    have h8 := beq_iff_eq.mp hb
+    have h9 := beq_iff_eq.mp hrelu
+    subst h1 h2 h3 h4 h5 h6 h7 h8 h9
+    exact ⟨cIn', hInRel, rfl⟩
+  | _ => simp [matchesCoreNeConvQuant] at h
+
 private theorem matchesCorePePool_spec {rel : List (ValueId × ValueId)} {aIn : ValueId}
     {aInDims aOutDims : TensorDims} {aKh aKw aSy aSx aPt aPl : Nat} {aKind : PePoolKind}
     {cn : DagAneNode}
@@ -558,6 +610,7 @@ theorem closeIdentitySlices_sound
       · simp only [hId, Bool.false_eq_true, ↓reduceIte]
         exact closeIdentitySlices_sound hSatRest hDom hRel
     | matmulTr _ _ _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
+    | neConvQuant _ _ _ _ _ _ _ _ _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
     | neMatmul _ _ _ _ _ _ _ _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
     | matmulJoin _ _ _ _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
     | constAnchor _ _ _ => unfold closeIdentitySlices; exact closeIdentitySlices_sound hSatRest hDom hRel
@@ -641,6 +694,7 @@ theorem validateDagNodes_sound :
         | unary _ _ _ _ => exact hndV.2.2.2.1
         | binary _ _ _ _ _ _ _ _ => exact hndV.2.2.2.1
         | neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ => exact hndV.2.2.2.1
+        | neConvQuant _ _ _ _ _ _ _ _ _ _ _ => exact hndV.2.2.2.1
         | pePool _ _ _ _ _ _ _ _ _ _ _ => exact hndV.2.2.2.1
         | nePool _ _ _ _ _ _ _ _ _ _ _ => exact hndV.2.2.2.1
         | cSlice _ _ _ _ _ => exact hndV.2.2.2.1
@@ -868,6 +922,65 @@ theorem validateDagNodes_sound :
                       subst hAOutEq; simp at heq
                     · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
                 · cases hEv1
+        | neConvQuant aIn aOut aInDims aOutDims aKh aKw aPt aPl aQW aBias? aRelu =>
+          unfold findMatchingCoreNodes at hFind
+          dsimp only at hFind
+          split at hFind
+          · cases hFind
+          · cases hFind
+            unfold evalDagNode at hEv1
+            cases hluV : lookupDagVal vEnv aIn with
+            | none => simp [hluV] at hEv1
+            | some val =>
+              rcases val with ⟨dIn, tIn⟩
+              simp only [hluV] at hEv1
+              split at hEv1
+              · rename_i hdEq
+                subst hdEq
+                cases hEvalA : evalNeConvQuantTensor dIn aOutDims aKh aKw aPt aPl aQW aBias? aRelu tIn with
+                | none => simp [hEvalA] at hEv1
+                | some outTA =>
+                  simp only [hEvalA, Option.some.injEq] at hEv1
+                  subst hEv1
+                  intro aVid cVid hIsRel d t hlv
+                  rw [isRelated_iff] at hIsRel
+                  unfold lookupDagVal at hlv
+                  by_cases heq : aOut == aVid
+                  · have hAVidEq : aVid = aOut := (beq_iff_eq.mp heq).symm
+                    subst hAVidEq
+                    simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlv
+                    cases hlv
+                    rcases List.mem_append.mp hIsRel with hNew | hOld
+                    · rw [List.mem_map] at hNew
+                      rcases hNew with ⟨cOut, hcOutMem, hPair⟩
+                      injection hPair with _ hCOutEq
+                      subst hCOutEq
+                      rw [List.mem_map] at hcOutMem
+                      rcases hcOutMem with ⟨cn, hcnFilt, hcnOut⟩
+                      rw [List.mem_filter] at hcnFilt
+                      rcases hcnFilt with ⟨hcnMem, hcnPred⟩
+                      obtain ⟨cIn, hInRel, hCnEq⟩ := matchesCoreNeConvQuant_spec hcnPred
+                      have hCnSat := hSat cn hcnMem
+                      rw [hCnEq] at hCnSat
+                      rcases hCnSat with ⟨txVal, tyVal, hxSh, hySh, hTxEnv, hTyEnv, hCoreEval⟩
+                      obtain ⟨cValIn, hInSh, hInEnv, hInEq⟩ := hRel aIn cIn hInRel dIn tIn hluV
+                      have hTxEq : cValIn = txVal := Option.some.inj (hInEnv.symm.trans hTxEnv)
+                      subst hTxEq
+                      have htEq : tIn = tensorValToTensorLogical dIn cValIn hxSh := by
+                        funext c0 r0 col0; exact hInEq c0 r0 col0
+                      rw [htEq, hCoreEval] at hEvalA
+                      cases hEvalA
+                      exact ⟨tyVal, hySh, hcnOut ▸ hTyEnv, fun _ _ _ => rfl⟩
+                    · exact absurd hOld (hNotInRel cVid)
+                  · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hlv
+                    rcases List.mem_append.mp hIsRel with hNew | hOld
+                    · rw [List.mem_map] at hNew
+                      rcases hNew with ⟨_, _, hPair⟩
+                      injection hPair with hAOutEq _
+                      dsimp only [DagAneNode.outId] at hAOutEq
+                      subst hAOutEq; simp at heq
+                    · exact hRel aVid cVid (isRelated_iff.mpr hOld) d t hlv
+              · cases hEv1
         | pePool aIn aOut aInDims aOutDims aKh aKw aSy aSx aPt aPl aKind =>
           unfold findMatchingCoreNodes at hFind; dsimp only at hFind
           split at hFind

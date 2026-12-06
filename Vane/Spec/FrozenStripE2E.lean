@@ -64,7 +64,7 @@ def S_e2e_core_to_hwx_strip_concurrent : Prop :=
       verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
       fps.size = cm.verifySummary.total ∧
       ∀ (env : Env UInt16) (yCore : TensorVal UInt16),
-        evalGraphOutputs coreFp16Sem g0 env = some [yCore] →
+        evalCoreFp16Outputs g0 env = some [yCore] →
         ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
           coreInputSurfaces g2 hCore env = some inSurfs ∧
           (∀ (tr : List MicroOp) (stEnd : ConcState),
@@ -105,7 +105,7 @@ def S_e2e_strict_verified_concurrent : Prop :=
       cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneProg.donations ∧
       ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
         (aneOut.stripAxis = 3 → EnvNonNaN env) →
-        evalGraphOutputs coreFp16Sem g0 env = some ysCore →
+        evalCoreFp16Outputs g0 env = some ysCore →
         ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
           multiCoreInputSurfaces g2 hCore env = some inSurfs ∧
           (∀ (tr : List MicroOp) (stEnd : ConcState),
@@ -186,7 +186,7 @@ def S_e2e_strict_verified_core_direct_concurrent : Prop :=
       cm.machine.donations.map (fun d => (d.inputSurfIdx, d.outputSurfIdx)) = aneProg.donations ∧
       ∀ (env : Env UInt16) (ysCore : List (TensorVal UInt16)),
         (aneOut.stripAxis = 3 → EnvNonNaN env) →
-        evalGraphOutputs coreFp16Sem g env = some ysCore →
+        evalCoreFp16Outputs g env = some ysCore →
         ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
           multiCoreInputSurfaces g hCore env = some inSurfs ∧
           (∀ (tr : List MicroOp) (stEnd : ConcState),

@@ -162,6 +162,7 @@ private def validateGraphConvWeightData (ctx : String) (cs : ConvSpec)
     pure (.fp16 weights)
   | some q =>
     validateQuantWeightSpec q cs.cout cinPerG kArea
+    let q ← q.materializeExactScales
     pure (.quant q)
 
 /-- Translate a `GraphSpec` JSON/struct DAG into a typed `AneProgram` (`SSAGraph AneOp`). -/

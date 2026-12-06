@@ -222,13 +222,16 @@ private def loadQuantWeightSpecIO
         let zBytes ← try IO.FS.readBinFile zPath catch e =>
           return .error s!"{ctx}: failed to read zero-points '{zPath}': {e}"
         pure (some zBytes.data)
-    return .ok (some {
+    let rawSpec : QuantWeightSpec := {
       format := fmt
       codes := codesBytes
       scales := scales
       zeroPoints := zp?
       palette := #[]
-    })
+    }
+    match rawSpec.materializeExactScales with
+    | .ok matSpec => return .ok (some matSpec)
+    | .error e => return .error s!"{ctx}: {e}"
   else
     if scalesPath?.isSome || zpPath?.isSome then
       return .error s!"{ctx}: palette weight format '{fmt.name}' cannot specify scales or zero-points"

@@ -111,6 +111,7 @@ def quantizeWeightsInt8 (vals : Array Float) (cout inner : Nat) : Except String 
     zeroPoints := none
     palette := #[]
   }
+  let spec ← spec.materializeExactScales
   validateQuantWeightSpec spec cout inner 1
   pure spec
 
@@ -148,6 +149,7 @@ def quantizeWeightsInt4 (vals : Array Float) (cout inner : Nat) : Except String 
     zeroPoints := none
     palette := #[]
   }
+  let spec ← spec.materializeExactScales
   validateQuantWeightSpec spec cout inner 1
   pure spec
 

@@ -1,8 +1,7 @@
 module
 
 public import Vane.Backend.SyncAndEmit
-public import Vane.IR.Semantics
-public import Vane.Spec.PeAneDesc
+public import Vane.Spec.CoreFp16Sem
 import Vane.Backend.ChannelSplit
 import Vane.Backend.MemoryPlan
 import Vane.Spec.MachineMicroOp
@@ -81,33 +80,36 @@ def mkCoreEnv (g : SSAGraph CoreOp) (seed : Nat) : Except String (Env UInt16) :=
       env := Env.set env vid (tensorToTensorValLogical ty.shape.toList d hsh (mkTensor d (seed + i * 17)))
   pure env
 
-/-- Materialize a `TensorVal UInt16` closure into a flat `Array UInt16` so deep graphs evaluate in
+/-- Materialize a `TensorVal CoreQuantScalar` closure into a flat array so deep graphs evaluate in
     O(depth) rather than re-evaluating exponential nested closures while remaining 100%
-    extensionally identical to `coreFp16Sem`. -/
-def materializeTensorVal (tv : TensorVal UInt16) : TensorVal UInt16 :=
+    extensionally identical to `coreFp16QuantSem`. -/
+def materializeQuantTensorVal (tv : TensorVal CoreQuantScalar) : TensorVal CoreQuantScalar :=
   let arr := Array.ofFn tv.data
-  { tv with data := fun i => arr[i.val]! }
+  { tv with data := fun i => arr[i.val]'(by simp [arr]) }
 
-/-- Memoizing evaluator for `coreFp16Sem`: calls `coreFp16Sem.evalOp` node-by-node and
-    materializes each output `TensorVal` into an `Array UInt16`. -/
+/-- Memoizing evaluator for `evalCoreFp16Outputs`: runs `coreFp16QuantSem.evalOp` node-by-node,
+    materializing each output `TensorVal CoreQuantScalar` into a flat array, and unlifts the final
+    pure-fp16 graph outputs. -/
 def evalGraphOutputsMemo (g : SSAGraph CoreOp) (env : Env UInt16) :
     Option (List (TensorVal UInt16)) := do
-  if !inputShapesMatch env g.inputs.toList then
+  let qEnv0 := liftFp16Env env
+  if !inputShapesMatch qEnv0 g.inputs.toList then
     none
-  let mut curEnv := env
+  let mut curEnv := qEnv0
   for (vid, _, _) in g.inputs do
     match curEnv vid with
-    | some tv => curEnv := Env.set curEnv vid (materializeTensorVal tv)
+    | some tv => curEnv := Env.set curEnv vid (materializeQuantTensorVal tv)
     | none => none
   for nd in g.nodes do
     let inVals ← lookupAll curEnv nd.inputs.toList
     let outTys := nd.outputs.toList.map Prod.snd
-    let outVals ← coreFp16Sem.evalOp nd.op inVals outTys
+    let outVals ← coreFp16QuantSem.evalOp nd.op inVals outTys
     if !shapesMatch nd.outputs.toList outVals then
       none
-    let memoVals := outVals.map materializeTensorVal
+    let memoVals := outVals.map materializeQuantTensorVal
     curEnv := bindOutputs curEnv nd.outputs.toList memoVals
-  lookupAll curEnv g.outputs.toList
+  let outsQ ← lookupAll curEnv g.outputs.toList
+  unliftFp16Tensors? outsQ
 
 /-- Compile `g0` through the full strict-verified pipeline (`validateGraph → dce → viewSimplify →
     lowerCoreToAne { strictVerified := true } → compileAneProgram ... true`)
@@ -128,8 +130,8 @@ def checkStrictE2E (label : String) (g0 : SSAGraph CoreOp) (seed : Nat)
       let some [yCore] := evalGraphOutputsMemo g0 env
         | throw s!"{label}: evalGraphOutputsMemo g0 failed"
       if checkUnmemo then
-        let some [yUnmemo] := evalGraphOutputs coreFp16Sem g0 env
-          | throw s!"{label}: evalGraphOutputs coreFp16Sem g0 failed"
+        let some [yUnmemo] := evalCoreFp16Outputs g0 env
+          | throw s!"{label}: evalCoreFp16Outputs g0 failed"
         if hShEq : yUnmemo.shape = yCore.shape then
           for hIdx : i in [:shapeProd yCore.shape] do
             let vMemo := yCore.data ⟨i, hIdx.upper⟩
@@ -332,8 +334,8 @@ def checkStrictE2EWithEnv (label : String) (g0 : SSAGraph CoreOp) (env : Env UIn
   let aneProg ← lowerCoreToAne g2 { strictVerified := true }
   let (aneOut, cm) ← compileAneProgram aneProg .off true true
   if hCore : CoreDagGraph g2 then
-    let some [yCore] := evalGraphOutputs coreFp16Sem g0 env
-      | throw s!"{label}: evalGraphOutputs coreFp16Sem g0 failed"
+    let some [yCore] := evalCoreFp16Outputs g0 env
+      | throw s!"{label}: evalCoreFp16Outputs g0 failed"
     let some inSurfs := coreInputSurfaces g2 hCore env
       | throw s!"{label}: coreInputSurfaces g2 failed"
     let outSurfs ← Machine.runProgram cm.hwx cm.info inSurfs

@@ -454,6 +454,27 @@ def initMicroProgState (st0 : ProgState) : MicroProgState :=
     identically across all states even when two non-conflicting micro-ops both error. -/
 def microOpErr : String := "machine micro-op error"
 
+/-- Evaluate a single output pixel of an NE convolution kernel (fp16, palettized, or quantized integer). -/
+def evalNeConvKernelPixel (hin win cinW kh kw sy sx pt pl : Nat) (isDw : Bool)
+    (kern : DecodedNeConvKernel) (readIn : Nat → Nat → Nat → UInt16) (oc oy ox : Nat) : UInt16 :=
+  let taps := kh * kw
+  let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
+  match kern.quant? with
+  | none =>
+    let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
+    neConvPostOp kern.relu kern.lut? kern.neScale
+      (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox)
+  | some (.pal _ _ _) =>
+    let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
+    neConvPostOp kern.relu none fp16OneBits.toUInt16
+      (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox)
+  | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
+    let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cinW + ci) * taps + tp) 0
+    let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
+    let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
+    evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
+      scalePexp biasShift kern.relu readIn codeAt zpAt scaleAt biasAt oc oy ox
+
 /-- Concrete 4-micro-op transition semantics matching `Machine.stepTask` and the
     4-phase hardware execution model (`s1`, `s2`, `c`, `r`). -/
 def machineMicroStep (ops : Array DecodedTaskOp) (m : MicroOp) (s : MicroProgState) :
@@ -577,14 +598,10 @@ def machineMicroStep (ops : Array DecodedTaskOp) (m : MicroOp) (s : MicroProgSta
       | none => .error microOpErr
       | some readOpt =>
         let cinW := if isDw then 1 else cin
-        let taps := kh * kw
         let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
-        let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
-        let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
         let outVal (oc oy ox : Nat) : Option UInt16 :=
           if oc < cout ∧ oy < hout ∧ ox < wout then
-            some (neConvPostOp kern.relu kern.lut? kern.neScale
-              (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
+            some (evalNeConvKernelPixel hin win cinW kh kw sy sx pt pl isDw kern readIn oc oy ox)
           else none
         match dst.target with
         | .l2 =>
@@ -1010,7 +1027,7 @@ def S_e2e_core_to_hwx_machine_concurrent : Prop :=
       verifyHwxTasksWithFootprints cm.hwx cm.info true = .ok (summary, fps) ∧
       fps.size = cm.verifySummary.total ∧
       ∀ (env : Env UInt16) (yCore : TensorVal UInt16),
-        evalGraphOutputs coreFp16Sem g0 env = some [yCore] →
+        evalCoreFp16Outputs g0 env = some [yCore] →
         ∃ (inSurfs : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
           coreInputSurfaces g2 hCore env = some inSurfs ∧
           (∀ (tr : List MicroOp) (stEnd : ConcState),

@@ -839,6 +839,13 @@ private theorem neNorm_extToF16 {x : ExtF16} (hwf : ExtF16.Wf x) :
                 · rw [hNat]
                   rcases hSignCase with hs | hs <;> rw [hs] <;> simp <;> omega
 
+/-- Every quantized NE conv post-MAC scaled output `extToF16 (extMul (q15QuantToExtF16 acc) (scaleToExt s pexp))`
+    is already `neNorm`-normalized. -/
+theorem neNorm_extToF16_extMul_quant (acc : MacAcc) (s : UInt16) (pexp : Nat) :
+    neNorm (extToF16 (extMul (q15QuantToExtF16 acc) (scaleToExt s pexp))) =
+      extToF16 (extMul (q15QuantToExtF16 acc) (scaleToExt s pexp)) :=
+  neNorm_extToF16 (extMul_wf _ _)
+
 private theorem ite_wf {c : Prop} [Decidable c] {a b : ExtF16}
     (ha : ExtF16.Wf a) (hb : ExtF16.Wf b) : ExtF16.Wf (if c then a else b) := by
   by_cases h : c

@@ -586,6 +586,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           zeroPoints := zps?
           palette := #[]
         }
+        let qSpec ← qSpec.materializeExactScales
         let qVid := nextId
         let dqVid := nextId + 1
         nextId := nextId + 2

@@ -15,13 +15,28 @@ open Vane.Lut
 -- Pass 6: CoreOp Pattern Fusion (SiLU, Conv+Bias, Conv+Act, MatMul+Tr+Scale)
 -- ============================================================================
 
-private def isDequantProducerCore (g : SSAGraph CoreOp) (v : ValueId) : Bool :=
-  match g.producerOf? v with
-  | some (_, nd, _) =>
-    match nd.op with
-    | .dequantize _ => true
-    | _ => false
-  | none => false
+/-- Pure structural lookup of the node in `nds` that defines `v`. -/
+def findProducerNode? {Op : Type} : List (IRNode Op) → ValueId → Option (IRNode Op)
+  | [], _ => none
+  | nd :: rest, v =>
+    if nd.outputs.any (fun o => o.1 == v) then some nd
+    else findProducerNode? rest v
+
+/-- Fuel-bounded check whether `v` may carry a quantized/palettized weight tensor
+    (originating from `CoreOp.const (.quant _)` or `CoreOp.dequantize _`, possibly passed
+    through view ops `.reshape`/`.transpose`/`.slice`/`.concat`). Fails closed (`true`) if
+    fuel is exhausted. -/
+def isQuantWeightCarrierCore : Nat → SSAGraph CoreOp → ValueId → Bool
+  | 0, _, _ => true
+  | fuel + 1, g, v =>
+    match findProducerNode? g.nodes.toList v with
+    | some nd =>
+      match nd.op with
+      | .const (.quant _) | .dequantize _ => true
+      | .reshape _ | .transpose _ | .slice _ _ _ | .concat _ =>
+        nd.inputs.any (isQuantWeightCarrierCore fuel g)
+      | _ => false
+    | none => false
 
 /-- Helper for `ruleFuseSilu`: check whether `(sigId, xId)` matches `Sigmoid(xId) = sigId`
     with a single consumer and matching `TensorType` (`sigTy == outTy`), and if so rewrite node
@@ -155,11 +170,17 @@ def neActToConvAct : NeActSpec → Option ConvActivation
   | .lut lspec => some (.lut lspec)
   | .copy => none
 
-/-- Check whether a convolution node's weight operand (`inputs[1]?`) is produced by `dequantize`. -/
+/-- Check whether a convolution node's weight operand (`inputs[1]?`) may carry a quantized/palettized
+    weight tensor (originating from `.const (.quant _)` or `.dequantize _`, including through views). -/
 def isConvQuantWeightCore (g : SSAGraph CoreOp) (convNd : IRNode CoreOp) : Bool :=
   match convNd.inputs[1]? with
-  | some wId => isDequantProducerCore g wId
+  | some wId => isQuantWeightCarrierCore (g.nodes.size + 1) g wId
   | none => false
+
+/-- Check whether a `ConvActivation` is `.relu`. -/
+def isReluConvAct : ConvActivation → Bool
+  | .relu => true
+  | _ => false
 
 /-- Declarative rule: fuse single-consumer `Conv(..., act = .none) -> lut (.relu | .lut lspec)`
     (with matching output type and M8A quantized-weight legality guard) in-place at the
@@ -177,7 +198,7 @@ def ruleFuseConvAct : RewriteRule CoreOp where
             | some convNd =>
               match convNd.op, convNd.outputs.toList with
               | .conv kh kw sh sw pads groups hasBias .none, [(_, convOutTy)] =>
-                if convOutTy == actOutTy && (!isConvQuantWeightCore g convNd || convAct == .relu) then
+                if convOutTy == actOutTy && (!isConvQuantWeightCore g convNd || isReluConvAct convAct) then
                   some (rewriteNodeInPlace g idx
                     (.conv kh kw sh sw pads groups hasBias convAct)
                     convNd.inputs (some convNd.name))

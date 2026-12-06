@@ -125,6 +125,16 @@ def dagNodeStripRadius (hFull wFull : Nat) (nd : DagAneNode) : Except String Nat
       pure 1
     else
       .error s!"strip DAG validator: neConv {kh}x{kw} pad=({pt},{pl}) ineligible for H-strip"
+  | .neConvQuant _ _ inDims outDims kh kw pt pl _ _ _ => do
+    guardOk (inDims.h == hFull && inDims.w == wFull &&
+             outDims.h == hFull && outDims.w == wFull)
+      s!"strip DAG validator: neConvQuant dims ineligible for H-strip"
+    if kh == 1 && kw == 1 && pt == 0 && pl == 0 then
+      pure 0
+    else if kh == 3 && kw == 3 && pt == 1 && pl == 1 then
+      pure 1
+    else
+      .error s!"strip DAG validator: neConvQuant {kh}x{kw} pad=({pt},{pl}) ineligible for H-strip"
   | .pePool .. => .error "strip DAG validator: pePool is not eligible for H-strip"
   | .nePool .. => .error "strip DAG validator: nePool is not eligible for H-strip"
   | .cSlice .. => .error "strip DAG validator: cSlice is not eligible for H-strip"
@@ -367,6 +377,25 @@ def validateStripNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSu
       s!"strip DAG validator (task {taskId}): expected NE conv task"
     validateDagNeConv hwx info out0 totalTasks taskId ws stripInDims stripOutDims
       kh kw 1 1 stripPt pl isDw weights bias? act srcReg
+  | .neConvQuant inId _ inDims outDims kh kw pt pl qWeights bias? relu =>
+    guardOk (inDims.h == hFull && inDims.w == wFull &&
+             outDims.h == hFull && outDims.w == wFull)
+      s!"strip DAG validator (task {taskId}): neConvQuant dims ineligible for H-strip"
+    let is1x1 := kh == 1 && kw == 1 && pt == 0 && pl == 0
+    let is3x3 := kh == 3 && kw == 3 && pt == 1 && pl == 1
+    guardOk (is1x1 || is3x3)
+      s!"strip DAG validator (task {taskId}): neConvQuant {kh}x{kw} pad=({pt},{pl}) ineligible for H-strip"
+    let rad := if is3x3 then 1 else 0
+    guardOk (decide ((inLo, inHi) = haloInBand hFull rad outLo outHi))
+      s!"strip DAG validator (task {taskId}): neConvQuant input halo [{inLo},{inHi}) != expected for [{outLo},{outHi})"
+    let stripInDims : TensorDims := { inDims with h := inHi - inLo }
+    let stripOutDims : TensorDims := { outDims with h := outHi - outLo }
+    let stripPt := if is3x3 then stripPadTop outLo else 0
+    let srcReg ← resolveStripInput inMap stripLoc inId stripInDims inLo inHi taskId
+    guardOk (classifyTask task == .neConv)
+      s!"strip DAG validator (task {taskId}): expected NE conv task for neConvQuant"
+    validateDagNeConvQuant hwx info out0 totalTasks taskId ws stripInDims stripOutDims
+      kh kw stripPt pl qWeights bias? relu srcReg
   | .pePool .. => .error s!"strip DAG validator (task {taskId}): pePool is not eligible for H-strip"
   | .nePool .. => .error s!"strip DAG validator (task {taskId}): nePool is not eligible for H-strip"
   | .cSlice .. => .error s!"strip DAG validator (task {taskId}): cSlice is not eligible for H-strip"
