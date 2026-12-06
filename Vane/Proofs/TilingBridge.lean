@@ -213,7 +213,7 @@ theorem chooseMatmulTaskPlan_legal
                 have hs1 := (findFreeOffset_sound _ _ _ _ hf1).1
                 have hs2 := (findFreeOffset_sound _ _ _ _ hf2).1
                 have ha1 := alignUp_ge (k * (2 * min (alignUp n 8) (max ((128 : Nat) >>> shPref) 32))) Vane.Program.dmaLineBytes
-                have ha2 := alignUp_ge (if decide (target.profile.directThreshold 0 shMax ≥ min 32 n) = true then ((1 : Nat) <<< ceilLog2 m) * 512 else m * (2 * min (alignUp n 8) (max ((128 : Nat) >>> shPref) 32))) Vane.Program.dmaLineBytes
+                have ha2 := alignUp_ge (if decide (target.profile.directThreshold 0 shMax ≥ min 32 n) = true then neDirectResBytes (ceilLog2 m) 0 0 0 else m * (2 * min (alignUp n 8) (max ((128 : Nat) >>> shPref) 32))) Vane.Program.dmaLineBytes
                 omega
           · obtain ⟨sb', hf1, hpl⟩ := Option.map_eq_some_iff.mp hpl
             simp only [Prod.mk.injEq] at hpl
@@ -225,7 +225,7 @@ theorem chooseMatmulTaskPlan_legal
             simp only [Prod.mk.injEq] at hpl
             rcases hpl with ⟨rfl, rfl, rfl⟩
             have hs1 := (findFreeOffset_sound _ _ _ _ hf1).1
-            have ha1 := alignUp_ge (if decide (target.profile.directThreshold 0 shMax ≥ min 32 n) = true then ((1 : Nat) <<< ceilLog2 m) * 512 else m * (2 * min (alignUp n 8) (max ((128 : Nat) >>> shPref) 32))) Vane.Program.dmaLineBytes
+            have ha1 := alignUp_ge (if decide (target.profile.directThreshold 0 shMax ≥ min 32 n) = true then neDirectResBytes (ceilLog2 m) 0 0 0 else m * (2 * min (alignUp n 8) (max ((128 : Nat) >>> shPref) 32))) Vane.Program.dmaLineBytes
             omega
           · simp only [Option.some.injEq, Prod.mk.injEq] at hpl
             rcases hpl with ⟨_, _, rfl⟩

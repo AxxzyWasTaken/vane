@@ -319,11 +319,11 @@ theorem peDirectResBytes_dvd64 (outC drow th : Nat) :
   exact alignUp_dvd _ 64 (by omega)
 
 /-- Production `neActDirectResBytes` is always strictly positive (`>= 512` bytes). -/
-theorem neActDirectResBytes_pos (f fat : Nat) :
-    0 < neActDirectResBytes f fat := by
+theorem neActDirectResBytes_pos (f fat wu : Nat) :
+    0 < neActDirectResBytes f fat wu := by
   unfold neActDirectResBytes
   rw [Nat.shiftLeft_eq, Nat.one_mul]
-  have hpow : 0 < 2 ^ (f + fat) := Nat.two_pow_pos (f + fat)
+  have hpow : 0 < 2 ^ (f + fat + wu) := Nat.two_pow_pos (f + fat + wu)
   omega
 
 /-- Any PE tiling accepted by production `validatePeTiling` satisfies the core hardware safety bounds. -/

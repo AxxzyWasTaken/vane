@@ -1610,6 +1610,11 @@ def decodeSrcStage (ws : Array DecodedWrite) (isNeAct : Bool) (src : MemRegion)
     let size := (if isNeAct then th else if sh > 1 then th else 1) * row
     some <$> checkStageRange lo size label
 
+/-- Hardware-proven direct-mode NE L2 result ring-buffer footprint in bytes:
+    `2^(F + fat + WU + effOcg) * 512` (verified on M4 Air H16 & M5 Air H17). -/
+def neDirectResBytes (f fat wu effOcg : Nat) : Nat :=
+  ((1 : Nat) <<< (f + fat + wu + effOcg)) * 512
+
 /-- Decode the L2 staging range of a result port (`none` if L2-resident; `some [lo, hi)` if DMA). -/
 def decodeResStage (ws : Array DecodedWrite) (isNeAct : Bool) (dst : MemRegion)
     (c w th : Nat) (label : String) : Except String (Option L2Range) :=
@@ -1623,8 +1628,10 @@ def decodeResStage (ws : Array DecodedWrite) (isNeAct : Bool) (dst : MemRegion)
       if direct == 1 then
         if isNeAct then
           let f := (← decodeFieldChecked neCommonLayout (← reg ws regNeCommon "neCommon") "F").toNat
-          let fat := (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "fat").toNat
-          pure (((1 : Nat) <<< (f + fat)) * 512)
+          let neTile ← reg ws regNeTile "neTile"
+          let fat := (← decodeFieldChecked neTileLayout neTile "fat").toNat
+          let wu := (← decodeFieldChecked neTileLayout neTile "WU").toNat
+          pure (neDirectResBytes f fat wu 0)
         else
           let k := (← decodeFieldChecked peTileLayout (← reg ws regPeTile "peTile") "k").toNat
           let stripW := (1 : Nat) <<< k
@@ -2635,7 +2642,8 @@ def decodeNeConvResStage (ws : Array DecodedWrite) (dst : MemRegion)
     let lo := (← reg ws regResBase s!"{label} L2 staging base").toNat
     let size ←
       if direct == 1 then
-        pure (((1 : Nat) <<< (f + effOcg + fat)) * 512)
+        let wu := (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "WU").toNat
+        pure (neDirectResBytes f fat wu effOcg)
       else
         let row := (← reg ws regResRowStride s!"{label} L2 staging row stride").toNat
         pure (th * row)
@@ -4010,12 +4018,13 @@ def decodeNeViewDims (ws : Array DecodedWrite) :
     .error s!"NE view: output dims ({cout}x{hout}x{wout}) != input dims ({c}x{h}x{w})"
   pure (batchN, c, h, w)
 
-/-- Decoded NE view control parameters `(transposeCW, f, ocg, fat, shMin, shMax, stripW, tmin)`. -/
+/-- Decoded NE view control parameters `(transposeCW, f, ocg, fat, wu, shMin, shMax, stripW, tmin)`. -/
 structure NeViewCtrl where
   transposeCW : Bool
   f : Nat
   ocg : Nat
   fat : Nat
+  wu : Nat
   shMin : Nat
   shMax : Nat
   stripW : Nat
@@ -4074,7 +4083,7 @@ def decodeNeViewCtrl (target : Target) (ws : Array DecodedWrite) (c w : Nat) :
     .error "NE view: neOp != neOpViewCopy"
   if (← reg ws regNeScale "neScale") != neScaleOne then
     .error "NE view: neScale != neScaleOne"
-  pure { transposeCW, f, ocg, fat, shMin, shMax, stripW, tmin }
+  pure { transposeCW, f, ocg, fat, wu, shMin, shMax, stripW, tmin }
 
 /-- Decode one 64B-aligned DMA view stride register, mirroring `verifyNeViewTaskMulti.checkViewStride`. -/
 def decodeNeViewDmaStride (ws : Array DecodedWrite) (dim addr : Nat) (nm dirLbl : String) :
@@ -4478,7 +4487,7 @@ def decodeNeViewDstStage (target : Target) (ws : Array DecodedWrite) (dst : NeVi
       .error s!"NE view: resCfg direct={direct} != expected {expDirect}"
     let lo := (← reg ws regResBase "NE view result L2 staging base").toNat
     if direct then
-      let size := ((1 : Nat) <<< (ctrl.f + ctrl.ocg + ctrl.fat)) * 512
+      let size := neDirectResBytes ctrl.f ctrl.fat ctrl.wu ctrl.ocg
       some <$> checkStageRange lo size "NE view result port"
     else
       let (rw, rch) := if ctrl.transposeCW then (c, w) else (w, c)
@@ -4576,9 +4585,11 @@ def decodeNeMatmulDims (ws : Array DecodedWrite) :
     .error s!"neMatmul: requires TH=1 (got {th})"
   pure (b, m, k, n)
 
-/-- Decoded NE MatMul control parameters `(f, shMax, stripW, scaleBits)`. -/
+/-- Decoded NE MatMul control parameters `(f, fat, wu, shMax, stripW, scaleBits)`. -/
 structure NeMatmulCtrl where
   f : Nat
+  fat : Nat
+  wu : Nat
   shMax : Nat
   stripW : Nat
   scaleBits : UInt16
@@ -4654,7 +4665,7 @@ def decodeNeMatmulCtrl (target : Target) (ws : Array DecodedWrite)
   let expH17Dyn : UInt32 := if target.profile.dynKernelStageBit && isDyn then 1 else 0
   if ksH17Dyn != expH17Dyn then
     .error s!"neMatmul: kernelStage h17Dyn={ksH17Dyn} != expected {expH17Dyn}"
-  pure { f, shMax, stripW, scaleBits := scaleVal.toUInt16 }
+  pure { f, fat, wu, shMax, stripW, scaleBits := scaleVal.toUInt16 }
 
 /-- Runtime dynamic-kernel port `A` (`[B, M, K]`) for an NE MatMul task (input surface or scratch). -/
 structure NeMatmulKernPort where
@@ -5089,7 +5100,7 @@ def decodeNeMatmulDstStage (target : Target) (ws : Array DecodedWrite) (dst : Ne
     if direct != expDirect then
       .error s!"neMatmul: resCfg direct={direct} != expected {expDirect}"
     let lo := (← reg ws regResBase "neMatmul res L2 staging base").toNat
-    let size := ((1 : Nat) <<< ctrl.f) * 512
+    let size := neDirectResBytes ctrl.f ctrl.fat ctrl.wu 0
     some <$> checkStageRange lo size "neMatmul result port"
 
 /-- Collect intra-task L2 accesses for an NE MatMul task. -/

@@ -435,10 +435,15 @@ def srcL2BytesConv (sh : ConvSpec) (t : Tiling) : Nat :=
 def resBaseBytesConv (sh : ConvSpec) (t : Tiling) : Nat :=
   alignUp (srcL2BytesConv sh t) 64
 
+/-- Hardware-proven direct-mode NE L2 result ring-buffer footprint in bytes:
+    `2^(F + fat + WU + effOcg) * 512`. -/
+def neDirectResBytes (f fat wu effOcg : Nat) : Nat :=
+  ((1 : Nat) <<< (f + fat + wu + effOcg)) * 512
+
 /-- Bytes of L2 SRAM occupied by result staging. -/
 def resL2BytesConv (target : Target) (sh : ConvSpec) (t : Tiling) : Nat :=
   if isDirectConv target sh t then
-    ((1 : Nat) <<< (t.f + effOcgConv sh t + t.fat)) * 512
+    neDirectResBytes t.f t.fat t.wu (effOcgConv sh t)
   else
     min t.tileHeight sh.outH * resRowStrideConv sh t
 
@@ -715,7 +720,7 @@ def maxTileHeightConv (target : Target) (sh : ConvSpec) (probe : Tiling) : Nat :
   if sh.is1x1 then
     let thBound1 : Nat :=
       if direct then
-        let resBytes := ((1 : Nat) <<< (probe.f + effOcgConv sh probe + probe.fat)) * 512
+        let resBytes := neDirectResBytes probe.f probe.fat probe.wu (effOcgConv sh probe)
         if resBytes >= l2CapacityBytes || srcRow == 0 then 0
         else min ho ((l2CapacityBytes - resBytes) / srcRow)
       else
@@ -743,7 +748,7 @@ def maxTileHeightConv (target : Target) (sh : ConvSpec) (probe : Tiling) : Nat :
   let pt := sh.padTop
   let thBound : Nat :=
     if direct then
-      let resBytes := ((1 : Nat) <<< (probe.f + effOcgConv sh probe + probe.fat)) * 512
+      let resBytes := neDirectResBytes probe.f probe.fat probe.wu (effOcgConv sh probe)
       if resBytes >= l2CapacityBytes || srcRow == 0 then 0
       else
         let maxInRows := (l2CapacityBytes - resBytes) / srcRow

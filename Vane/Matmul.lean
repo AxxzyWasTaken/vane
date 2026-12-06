@@ -147,7 +147,7 @@ def tryMatmulPlanCandidate
     let srcSz := if srcIsL2 then 0 else k * chs
     let resSz :=
       if resIsL2 then 0
-      else if direct then ((1 : Nat) <<< f) * 512
+      else if direct then neDirectResBytes f 0 0 0
       else m * chs
     let placed? : Option (Nat × Nat × Nat) :=
       if srcIsL2 && resIsL2 then
