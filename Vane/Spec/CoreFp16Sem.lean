@@ -124,6 +124,225 @@ theorem tensorValToTensor_tensorToTensorVal (d : TensorDims) (t : Tensor UInt16 
   funext ch r col
   exact tensorToTensorVal_data_flatIdx4D d t ch r col
 
+/-- Map a supported logical CoreIR shape (4D `[1, C, H, W]`, 3D `[H, M, K]`, or 2D `[1, C]`
+    with strictly positive dimensions) to its canonical physical 4D `TensorDims`, matching
+    `Vane.Backend.LayoutSelect.logicalToShape4D` bit-for-bit. -/
+def logicalToDims? : List Nat → Option TensorDims
+  | [1, c, h, w] =>
+    if c > 0 && h > 0 && w > 0 then some { c := c, h := h, w := w } else none
+  | [h, m, k] =>
+    if h > 0 && m > 0 && k > 0 then some { c := h * m, h := 1, w := k } else none
+  | [1, c] =>
+    if c > 0 then some { c := c, h := 1, w := 1 } else none
+  | _ => none
+
+theorem logicalToDims_pos {sh : List Nat} {d : TensorDims} (h : logicalToDims? sh = some d) :
+    0 < d.c ∧ 0 < d.h ∧ 0 < d.w := by
+  unfold logicalToDims? at h
+  split at h
+  · split at h
+    · rename_i hc; cases h
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+      exact ⟨hc.1.1, hc.1.2, hc.2⟩
+    · cases h
+  · split at h
+    · rename_i hc; cases h
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+      exact ⟨Nat.mul_pos hc.1.1 hc.1.2, Nat.zero_lt_one, hc.2⟩
+    · cases h
+  · split at h
+    · rename_i hc; cases h
+      exact ⟨hc, Nat.zero_lt_one, Nat.zero_lt_one⟩
+    · cases h
+  · cases h
+
+theorem logicalToDims_of_4D {d : TensorDims} (hp : 0 < d.c ∧ 0 < d.h ∧ 0 < d.w) :
+    logicalToDims? [1, d.c, d.h, d.w] = some d := by
+  unfold logicalToDims?
+  have hc : (d.c > 0 && d.h > 0 && d.w > 0) = true := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨⟨hp.1, hp.2.1⟩, hp.2.2⟩
+  simp [hc]
+
+theorem shapeProd_of_logicalToDims {sh : List Nat} {d : TensorDims}
+    (h : logicalToDims? sh = some d) :
+    shapeProd sh = d.c * (d.h * d.w) := by
+  unfold logicalToDims? at h
+  split at h
+  · split at h
+    · cases h; simp [shapeProd, Nat.one_mul, Nat.mul_one]
+    · cases h
+  · split at h
+    · cases h; simp [shapeProd, Nat.one_mul, Nat.mul_one, Nat.mul_assoc]
+    · cases h
+  · split at h
+    · cases h; simp [shapeProd, Nat.one_mul, Nat.mul_one]
+    · cases h
+  · cases h
+
+/-- Every valid 3D coordinate `(ch, r, col)` maps into `Fin (shapeProd sh)` whenever
+    `logicalToDims? sh = some d`. -/
+theorem flatIdx4D_lt_of_logicalToDims {sh : List Nat} {d : TensorDims}
+    (h : logicalToDims? sh = some d) (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w) :
+    flatIdx4D d ch.val r.val col.val < shapeProd sh := by
+  rw [shapeProd_of_logicalToDims h]
+  have hlt := flatIdx4D_lt d ch r col
+  rwa [shapeProd_dimsToShape4D] at hlt
+
+/-- Convert any 2D/3D/4D `TensorVal UInt16` satisfying `logicalToDims? t.shape = some d`
+    to its physical 3D `Tensor UInt16 d`. -/
+def tensorValToTensorLogical (d : TensorDims) (t : TensorVal UInt16)
+    (hsh : logicalToDims? t.shape = some d) : Tensor UInt16 d :=
+  fun ch r col => t.data ⟨flatIdx4D d ch.val r.val col.val, flatIdx4D_lt_of_logicalToDims hsh ch r col⟩
+
+/-- Convert a physical 3D `Tensor UInt16 d` to a `TensorVal UInt16` with logical shape `logSh`
+    satisfying `logicalToDims? logSh = some d`. -/
+def tensorToTensorValLogical (logSh : List Nat) (d : TensorDims)
+    (hsh : logicalToDims? logSh = some d) (t : Tensor UInt16 d) : TensorVal UInt16 where
+  shape := logSh
+  data := fun idx =>
+    let hw := d.h * d.w
+    have hIdx : idx.val < d.c * hw := shapeProd_of_logicalToDims hsh ▸ idx.isLt
+    have hHwPos : 0 < hw := Nat.pos_of_ne_zero fun h0 => by simp [h0] at hIdx
+    have hWPos : 0 < d.w := Nat.pos_of_ne_zero fun h0 => by simp [hw, h0] at hHwPos
+    have hCh : idx.val / hw < d.c := Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])
+    have hRem : idx.val % hw < hw := Nat.mod_lt _ hHwPos
+    have hR : (idx.val % hw) / d.w < d.h := Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])
+    have hCol : (idx.val % hw) % d.w < d.w := Nat.mod_lt _ hWPos
+    t ⟨idx.val / hw, hCh⟩ ⟨(idx.val % hw) / d.w, hR⟩ ⟨(idx.val % hw) % d.w, hCol⟩
+
+theorem tensorToTensorValLogical_data_flatIdx4D (logSh : List Nat) (d : TensorDims)
+    (hsh : logicalToDims? logSh = some d) (t : Tensor UInt16 d)
+    (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w) :
+    (tensorToTensorValLogical logSh d hsh t).data
+      ⟨flatIdx4D d ch.val r.val col.val, flatIdx4D_lt_of_logicalToDims hsh ch r col⟩ =
+      t ch r col := by
+  dsimp only [tensorToTensorValLogical, flatIdx4D]
+  have hWPos : 0 < d.w := Nat.lt_of_le_of_lt (Nat.zero_le _) col.isLt
+  have hHPos : 0 < d.h := Nat.lt_of_le_of_lt (Nat.zero_le _) r.isLt
+  have hHwPos : 0 < d.h * d.w := Nat.mul_pos hHPos hWPos
+  have hrw : r.val * d.w + col.val < d.h * d.w := by
+    have h1 : (r.val + 1) * d.w ≤ d.h * d.w := Nat.mul_le_mul_right d.w r.isLt
+    have h2 : r.val * d.w + col.val < (r.val + 1) * d.w := by
+      rw [Nat.add_mul, Nat.one_mul]; omega
+    omega
+  have hAssoc : ch.val * (d.h * d.w) + r.val * d.w + col.val =
+      ch.val * (d.h * d.w) + (r.val * d.w + col.val) := Nat.add_assoc ..
+  have hDiv1 : (ch.val * (d.h * d.w) + r.val * d.w + col.val) / (d.h * d.w) = ch.val := by
+    rw [hAssoc, Nat.mul_comm ch.val (d.h * d.w), Nat.mul_add_div hHwPos, Nat.div_eq_of_lt hrw,
+      Nat.add_zero]
+  have hMod1 : (ch.val * (d.h * d.w) + r.val * d.w + col.val) % (d.h * d.w) =
+      r.val * d.w + col.val := by
+    rw [hAssoc, Nat.mul_comm ch.val (d.h * d.w), Nat.mul_add_mod, Nat.mod_eq_of_lt hrw]
+  have hDiv2 : (r.val * d.w + col.val) / d.w = r.val := by
+    rw [Nat.mul_comm r.val d.w, Nat.mul_add_div hWPos, Nat.div_eq_of_lt col.isLt, Nat.add_zero]
+  have hMod2 : (r.val * d.w + col.val) % d.w = col.val := by
+    rw [Nat.mul_comm r.val d.w, Nat.mul_add_mod, Nat.mod_eq_of_lt col.isLt]
+  congr 1
+  · apply Fin.ext; dsimp only; exact hDiv1
+  · apply Fin.ext; dsimp only; rw [hMod1]; exact hDiv2
+  · apply Fin.ext; dsimp only; rw [hMod1]; exact hMod2
+
+theorem tensorValToTensorLogical_tensorToTensorValLogical (logSh : List Nat) (d : TensorDims)
+    (hsh : logicalToDims? logSh = some d) (t : Tensor UInt16 d) :
+    tensorValToTensorLogical d (tensorToTensorValLogical logSh d hsh t) hsh = t := by
+  funext ch r col
+  exact tensorToTensorValLogical_data_flatIdx4D logSh d hsh t ch r col
+
+private theorem shapeProd_replicate_one_append (k : Nat) (sh : List Nat) :
+    shapeProd (List.replicate k 1 ++ sh) = shapeProd sh := by
+  induction k with
+  | zero => rfl
+  | succ k ih => simp [List.replicate_succ, shapeProd, ih]
+
+/-- Right-align a positive shape `inSh` (with `inSh.length ≤ outLog.length`) by prepending `1`s
+    to `outLog.length`, and check logical-to-physical ANE broadcast legality against `outLog`
+    (matching `Vane.Backend.LayoutSelect.resolveBroadcast` bit-for-bit, including the 3D
+    `(hX == hO && mX == mO) || (hX == 1 && mX == 1)` rule). -/
+def alignToLogical? (inSh outLog : List Nat) : Option TensorDims :=
+  if !inSh.all (· > 0) || inSh.length > outLog.length then none
+  else
+    let aligned := List.replicate (outLog.length - inSh.length) 1 ++ inSh
+    match aligned, outLog with
+    | [1, cX, hX, wX], [1, cO, hO, wO] =>
+      if cO > 0 && hO > 0 && wO > 0 &&
+         (cX == cO || cX == 1) && (hX == hO || hX == 1) && (wX == wO || wX == 1) then
+        some { c := cX, h := hX, w := wX }
+      else none
+    | [hX, mX, kX], [hO, mO, kO] =>
+      if hO > 0 && mO > 0 && kO > 0 &&
+         ((hX == hO && mX == mO) || (hX == 1 && mX == 1)) &&
+         (kX == kO || kX == 1) then
+        some { c := hX * mX, h := 1, w := kX }
+      else none
+    | [1, cX], [1, cO] =>
+      if cO > 0 && (cX == cO || cX == 1) then
+        some { c := cX, h := 1, w := 1 }
+      else none
+    | _, _ => none
+
+theorem shapeProd_of_alignToLogical {inSh outLog : List Nat} {d : TensorDims}
+    (h : alignToLogical? inSh outLog = some d) :
+    shapeProd inSh = d.c * (d.h * d.w) := by
+  unfold alignToLogical? at h
+  split at h
+  · cases h
+  · dsimp only at h
+    have hProdEq : shapeProd inSh = shapeProd (List.replicate (outLog.length - inSh.length) 1 ++ inSh) :=
+      (shapeProd_replicate_one_append _ _).symm
+    rw [hProdEq]
+    generalize List.replicate (outLog.length - inSh.length) 1 ++ inSh = aligned at h ⊢
+    split at h
+    · split at h
+      · cases h; simp [shapeProd, Nat.one_mul, Nat.mul_one]
+      · cases h
+    · split at h
+      · cases h; simp [shapeProd, Nat.one_mul, Nat.mul_one, Nat.mul_assoc]
+      · cases h
+    · split at h
+      · cases h; simp [shapeProd, Nat.one_mul, Nat.mul_one]
+      · cases h
+    · cases h
+
+theorem alignToLogical_pos {inSh outLog : List Nat} {d : TensorDims}
+    (h : alignToLogical? inSh outLog = some d) :
+    0 < d.c ∧ 0 < d.h ∧ 0 < d.w := by
+  unfold alignToLogical? at h
+  split at h
+  · cases h
+  · rename_i hPre
+    simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, not_or] at hPre
+    have hAllPos : ∀ x ∈ inSh, 0 < x := by
+      have ha : inSh.all (· > 0) = true := by
+        cases h1 : inSh.all (· > 0) with | true => rfl | false => exact absurd h1 hPre.1
+      intro x hx; exact of_decide_eq_true (List.all_eq_true.mp ha x hx)
+    have hAlignedPos : ∀ x ∈ List.replicate (outLog.length - inSh.length) 1 ++ inSh, 0 < x := by
+      intro x hx
+      rcases List.mem_append.mp hx with h1 | h2
+      · rw [List.mem_replicate] at h1; rw [h1.2]; exact Nat.zero_lt_one
+      · exact hAllPos x h2
+    dsimp only at h
+    generalize hAl : List.replicate (outLog.length - inSh.length) 1 ++ inSh = aligned at h hAlignedPos
+    clear hAl
+    split at h
+    · rename_i cX hX wX _ _ _
+      split at h
+      · cases h
+        exact ⟨hAlignedPos cX (by simp), hAlignedPos hX (by simp), hAlignedPos wX (by simp)⟩
+      · cases h
+    · rename_i hX mX kX _ _ _
+      split at h
+      · cases h
+        exact ⟨Nat.mul_pos (hAlignedPos hX (by simp)) (hAlignedPos mX (by simp)),
+               Nat.zero_lt_one, hAlignedPos kX (by simp)⟩
+      · cases h
+    · rename_i cX _
+      split at h
+      · cases h
+        exact ⟨hAlignedPos cX (by simp), Nat.zero_lt_one, Nat.zero_lt_one⟩
+      · cases h
+    · cases h
+
 -- ============================================================================
 -- 2. Hardware-Exact fp16 `OpSemantics CoreOp UInt16`
 -- ============================================================================
@@ -291,42 +510,53 @@ def coreConvWBShapeOk (w : TensorVal UInt16) (b? : Option (TensorVal UInt16))
   | none => true
   | some b => b.shape == [outC]
 
-/-- Hardware-exact fp16 compute evaluation for one native `CoreOp.conv` node. -/
+/-- Check logical shape compatibility for `CoreOp.conv`: either 4D → 4D, or 2D → 2D `1x1` dense
+    (`kh = kw = sy = sx = 1`, `pads = [0, 0, 0, 0]`, `groups = 1`). -/
+def convShapePairOk (inSh outSh : List Nat) (kh kw sy sx : Nat) (pads : Array Nat)
+    (groups : Nat) : Bool :=
+  match inSh.length, outSh.length with
+  | 4, 4 => true
+  | 2, 2 =>
+    kh == 1 && kw == 1 && sy == 1 && sx == 1 && pads.toList == [0, 0, 0, 0] && groups == 1
+  | _, _ => false
+
+/-- Hardware-exact fp16 compute evaluation for one native `CoreOp.conv` node
+    (supporting 4D `[1, C, H, W]` and 2D `[1, C]` `1x1` dense Linear/Gemm). -/
 def evalCoreConvVal (kh kw sy sx : Nat) (pads : Array Nat) (groups : Nat)
     (act : ConvActivation) (x w : TensorVal UInt16) (b? : Option (TensorVal UInt16))
     (outTy : TensorType) : Option (List (TensorVal UInt16)) :=
-  if outTy.dtype != .fp16 then none
-  else match parseDims4DList? x.shape, parseDims4D? outTy.shape, extractConvAct? act with
+  if outTy.dtype != .fp16 || !convShapePairOk x.shape outTy.shape.toList kh kw sy sx pads groups then
+    none
+  else match hIn : logicalToDims? x.shape, hOut : logicalToDims? outTy.shape.toList,
+             extractConvAct? act with
     | some inD, some outD, some actDesc =>
       match checkCoreConvGeom? inD outD kh kw sy sx pads groups with
       | some (pt, pl, isDw) =>
-        if hx : x.shape = [1, inD.c, inD.h, inD.w] then
-          if coreConvWBShapeOk w b? inD.c outD.c kh kw isDw then
-            let cinW := if isDw then 1 else inD.c
-            let tx := tensorValToTensor inD x hx
-            let readIn (ch y x : Nat) : UInt16 :=
-              if hc : ch < inD.c ∧ y < inD.h ∧ x < inD.w then
-                tx ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
-              else 0x0000
-            let weightAt (oc ci tp : Nat) : UInt16 :=
-              let idx := (oc * cinW + ci) * (kh * kw) + tp
-              if hi : idx < shapeProd w.shape then w.data ⟨idx, hi⟩ else 0x0000
-            let bWords? : Option (Array UInt16) :=
-              b?.map fun b =>
-                Array.ofFn (n := outD.c) fun i =>
-                  if hi : i.val < shapeProd b.shape then b.data ⟨i.val, hi⟩ else 0x0000
-            match effectiveConvBias? outD.c bWords? actDesc with
-            | none => none
-            | some effBias? =>
-              let biasAt (oc : Nat) : UInt16 :=
-                match effBias? with
-                | none => 0x0000
-                | some b => b.getD oc 0x0000
-              let outT : Tensor UInt16 outD := fun ch r col =>
-                actDesc.eval (evalNeConvPixel inD.h inD.w cinW kh kw sy sx pt pl isDw
-                  readIn weightAt biasAt ch.val r.val col.val)
-              some [tensorToTensorVal outD outT]
-          else none
+        if coreConvWBShapeOk w b? inD.c outD.c kh kw isDw then
+          let cinW := if isDw then 1 else inD.c
+          let tx := tensorValToTensorLogical inD x hIn
+          let readIn (ch y x : Nat) : UInt16 :=
+            if hc : ch < inD.c ∧ y < inD.h ∧ x < inD.w then
+              tx ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+            else 0x0000
+          let weightAt (oc ci tp : Nat) : UInt16 :=
+            let idx := (oc * cinW + ci) * (kh * kw) + tp
+            if hi : idx < shapeProd w.shape then w.data ⟨idx, hi⟩ else 0x0000
+          let bWords? : Option (Array UInt16) :=
+            b?.map fun b =>
+              Array.ofFn (n := outD.c) fun i =>
+                if hi : i.val < shapeProd b.shape then b.data ⟨i.val, hi⟩ else 0x0000
+          match effectiveConvBias? outD.c bWords? actDesc with
+          | none => none
+          | some effBias? =>
+            let biasAt (oc : Nat) : UInt16 :=
+              match effBias? with
+              | none => 0x0000
+              | some b => b.getD oc 0x0000
+            let outT : Tensor UInt16 outD := fun ch r col =>
+              actDesc.eval (evalNeConvPixel inD.h inD.w cinW kh kw sy sx pt pl isDw
+                readIn weightAt biasAt ch.val r.val col.val)
+            some [tensorToTensorValLogical outTy.shape.toList outD hOut outT]
         else none
       | none => none
     | _, _, _ => none
@@ -492,16 +722,39 @@ def evalCoreReduceTensor? (op : ReduceOp) (rc rh rw : Bool) (eps : UInt16)
     else none
   else none
 
+/-- Parse logical CoreIR reduction axes for rank `2`, `3`, or `4`, returning
+    `(reduceC, reduceH, reduceW)` on the canonical physical 4D layout, matching
+    `Vane.Backend.LayoutSelect` lines 1061-1077 bit-for-bit. -/
+def parseCoreReduceAxesLogical? (rank : Nat) (axes : Array Nat) : Option (Bool × Bool × Bool) :=
+  if axes.isEmpty then none
+  else if rank == 4 then parseCoreReduceAxes? axes
+  else if rank == 3 then
+    if axes.all (· == 2) then some (false, false, true) else none
+  else if rank == 2 then
+    if axes.all (· == 1) then some (true, false, false) else none
+  else none
+
+/-- Expected logical output shape of a `keepDims = true` reduction on `inSh` with physical axes
+    `(rc, rh, rw)`. -/
+def expectedReduceLogicalShape? (inSh : List Nat) (rc rh rw : Bool) : Option (List Nat) :=
+  match inSh with
+  | [1, c, h, w] => some [1, if rc then 1 else c, if rh then 1 else h, if rw then 1 else w]
+  | [h, m, _] => if !rc && !rh && rw then some [h, m, 1] else none
+  | [1, _] => if rc && !rh && !rw then some [1, 1] else none
+  | _ => none
+
 /-- Hardware-exact fp16 compute evaluation for one modelled `CoreOp.reduce` node,
-    matching all 3 lowering paths in `Vane.Backend.LayoutSelect`. -/
+    supporting 4D (`{1,2,3}`), 3D (`axis = 2`), and 2D (`axis = 1`), matching all lowering paths
+    in `Vane.Backend.LayoutSelect`. -/
 def evalCoreReduceVal (op : ReduceOp) (axes : Array Nat) (keepDims : Bool) (eps : UInt16)
     (x : TensorVal UInt16) (outTy : TensorType) : Option (List (TensorVal UInt16)) :=
   if !keepDims || outTy.dtype != .fp16 then none
-  else match parseDims4DList? x.shape, parseDims4D? outTy.shape, parseCoreReduceAxes? axes with
+  else match hIn : logicalToDims? x.shape, hOut : logicalToDims? outTy.shape.toList,
+             parseCoreReduceAxesLogical? x.shape.length axes with
     | some inD, some outD, some (rc, rh, rw) =>
-      if hx : x.shape = [1, inD.c, inD.h, inD.w] then
-        (evalCoreReduceTensor? op rc rh rw eps inD outD (tensorValToTensor inD x hx)).map
-          fun outT => [tensorToTensorVal outD outT]
+      if expectedReduceLogicalShape? x.shape rc rh rw == some outTy.shape.toList then
+        (evalCoreReduceTensor? op rc rh rw eps inD outD (tensorValToTensorLogical inD x hIn)).map
+          fun outT => [tensorToTensorValLogical outTy.shape.toList outD hOut outT]
       else none
     | _, _, _ => none
 
@@ -548,125 +801,162 @@ def parseCoreMatmulMode? (trA trB : Bool) (scaleBits : UInt16)
         else none
       | none => none
 
+/-- Parse a modelled 3D `[H, M, K]`, 4D `[1, H, M, K]`, or head-stacked `[1, H*M, 1, K]`
+    `CoreOp.matmul` mode, returning `some (is4D, heads, m, k, n)` matching
+    `Vane.Backend.LayoutSelect` bit-for-bit. -/
+def parseCoreMatmulModeLogical? (trA trB : Bool) (scaleBits : UInt16)
+    (aSh bSh outSh : List Nat) (aD bD outD : TensorDims) :
+    Option (Bool × Nat × Nat × Nat × Nat) :=
+  if !f16IsFinite scaleBits || (scaleBits &&& 0x7fff) == 0 then none
+  else
+    let checkBounds (heads m k n : Nat) : Bool :=
+      heads > 0 && heads <= 65535 &&
+      m > 0 && m <= 2048 &&
+      k > 0 && k <= 65535 &&
+      n > 0 && n <= 65535 &&
+      alignUp (2 * k) 64 <= 0x10000 &&
+      (!trA || k <= 128) &&
+      (!trB || n <= 128)
+    match aSh, bSh, outSh with
+    | [hA, rA, cA], [hB, rB, cB], [hO, mO, nO] =>
+      let (m, ka) := if trA then (cA, rA) else (rA, cA)
+      let (kb, n) := if trB then (cB, rB) else (rB, cB)
+      if hA == hB && ka == kb && hO == hA && mO == m && nO == n &&
+         aD == { c := hA * rA, h := 1, w := cA } &&
+         bD == { c := hB * rB, h := 1, w := cB } &&
+         outD == { c := hO * mO, h := 1, w := nO } &&
+         checkBounds hA m ka n then
+        some (false, hA, m, ka, n)
+      else none
+    | [1, _, _, _], [1, _, _, _], [1, _, _, _] =>
+      parseCoreMatmulMode? trA trB scaleBits aD bD outD
+    | _, _, _ => none
+
 /-- Hardware-exact fp16 compute evaluation for one modelled `CoreOp.matmul` node
-    (supporting both 4D `[1, H, M/K, K/M]` and head-stacked `[1, H*M/K, 1, K/M]` inputs,
-    including exact NaN normalization semantics of `packA`/`packB` and `trA`/`trB`). -/
+    (supporting 3D `[H, M/K, K/M]`, 4D `[1, H, M/K, K/M]`, and head-stacked `[1, H*M/K, 1, K/M]`
+    inputs, including exact NaN normalization semantics of `packA`/`packB` and `trA`/`trB`). -/
 def evalCoreMatmulVal (trA trB : Bool) (scaleBits : UInt16)
     (a b : TensorVal UInt16) (outTy : TensorType) : Option (List (TensorVal UInt16)) :=
   if outTy.dtype != .fp16 then none
-  else match parseDims4DList? a.shape, parseDims4DList? b.shape, parseDims4D? outTy.shape with
+  else match hA : logicalToDims? a.shape, hB : logicalToDims? b.shape,
+             hOut : logicalToDims? outTy.shape.toList with
     | some aD, some bD, some outD =>
-      if ha : a.shape = [1, aD.c, aD.h, aD.w] then
-        if hb : b.shape = [1, bD.c, bD.h, bD.w] then
-          match parseCoreMatmulMode? trA trB scaleBits aD bD outD with
-          | some (is4D, _, m, k, _) =>
-            let ta := tensorValToTensor aD a ha
-            let tb := tensorValToTensor bD b hb
-            let normA : Bool := (is4D && aD.h != 1) || trA
-            let normB : Bool := (is4D && bD.h != 1) || trB
-            let rA := if trA then k else m
-            let rB := if trB then outD.w else k
-            let readA (bi mi ki : Nat) : UInt16 :=
-              let v :=
-                if is4D then
-                  let rr := if trA then ki else mi
-                  let cc := if trA then mi else ki
-                  if hc : bi < aD.c ∧ rr < aD.h ∧ cc < aD.w then
-                    ta ⟨bi, hc.1⟩ ⟨rr, hc.2.1⟩ ⟨cc, hc.2.2⟩
-                  else 0x0000
-                else
-                  let chA := bi * rA + (if trA then ki else mi)
-                  let cc := if trA then mi else ki
-                  if hc : chA < aD.c ∧ 0 < aD.h ∧ cc < aD.w then
-                    ta ⟨chA, hc.1⟩ ⟨0, hc.2.1⟩ ⟨cc, hc.2.2⟩
-                  else 0x0000
-              if normA then neNorm v else v
-            let readB (bi ni ki : Nat) : UInt16 :=
-              let v :=
-                if is4D then
-                  let rr := if trB then ni else ki
-                  let cc := if trB then ki else ni
-                  if hc : bi < bD.c ∧ rr < bD.h ∧ cc < bD.w then
-                    tb ⟨bi, hc.1⟩ ⟨rr, hc.2.1⟩ ⟨cc, hc.2.2⟩
-                  else 0x0000
-                else
-                  let chB := bi * rB + (if trB then ni else ki)
-                  let cc := if trB then ki else ni
-                  if hc : chB < bD.c ∧ 0 < bD.h ∧ cc < bD.w then
-                    tb ⟨chB, hc.1⟩ ⟨0, hc.2.1⟩ ⟨cc, hc.2.2⟩
-                  else 0x0000
-              if normB then neNorm v else v
-            let outT : Tensor UInt16 outD := fun ch r col =>
-              let bi := if is4D then ch.val else ch.val / m
-              let mi := if is4D then r.val else ch.val % m
-              evalNeMatmulCell k scaleBits (readA bi mi) (readB bi col.val)
-            some [tensorToTensorVal outD outT]
-          | none => none
-        else none
-      else none
+      match parseCoreMatmulModeLogical? trA trB scaleBits a.shape b.shape outTy.shape.toList aD bD outD with
+      | some (is4D, _, m, k, _) =>
+        let ta := tensorValToTensorLogical aD a hA
+        let tb := tensorValToTensorLogical bD b hB
+        let normA : Bool := (is4D && aD.h != 1) || trA
+        let normB : Bool := (is4D && bD.h != 1) || trB
+        let rA := if trA then k else m
+        let rB := if trB then outD.w else k
+        let readA (bi mi ki : Nat) : UInt16 :=
+          let v :=
+            if is4D then
+              let rr := if trA then ki else mi
+              let cc := if trA then mi else ki
+              if hc : bi < aD.c ∧ rr < aD.h ∧ cc < aD.w then
+                ta ⟨bi, hc.1⟩ ⟨rr, hc.2.1⟩ ⟨cc, hc.2.2⟩
+              else 0x0000
+            else
+              let chA := bi * rA + (if trA then ki else mi)
+              let cc := if trA then mi else ki
+              if hc : chA < aD.c ∧ 0 < aD.h ∧ cc < aD.w then
+                ta ⟨chA, hc.1⟩ ⟨0, hc.2.1⟩ ⟨cc, hc.2.2⟩
+              else 0x0000
+          if normA then neNorm v else v
+        let readB (bi ni ki : Nat) : UInt16 :=
+          let v :=
+            if is4D then
+              let rr := if trB then ni else ki
+              let cc := if trB then ki else ni
+              if hc : bi < bD.c ∧ rr < bD.h ∧ cc < bD.w then
+                tb ⟨bi, hc.1⟩ ⟨rr, hc.2.1⟩ ⟨cc, hc.2.2⟩
+              else 0x0000
+            else
+              let chB := bi * rB + (if trB then ni else ki)
+              let cc := if trB then ki else ni
+              if hc : chB < bD.c ∧ 0 < bD.h ∧ cc < bD.w then
+                tb ⟨chB, hc.1⟩ ⟨0, hc.2.1⟩ ⟨cc, hc.2.2⟩
+              else 0x0000
+          if normB then neNorm v else v
+        let outT : Tensor UInt16 outD := fun ch r col =>
+          let bi := if is4D then ch.val else ch.val / m
+          let mi := if is4D then r.val else ch.val % m
+          evalNeMatmulCell k scaleBits (readA bi mi) (readB bi col.val)
+        some [tensorToTensorValLogical outTy.shape.toList outD hOut outT]
+      | none => none
     | _, _, _ => none
 
 /-- Context-free hardware-exact fp16 compute evaluation for `CoreOp.elemBinary` (`add`, `sub`,
-    `mul`, `max`, `min`, `div`) with right-aligned 4D broadcasting. `.div` is defined uniformly via
-    the hardware inverse LUT followed by PE fp16 multiply (`peF16Binary .mul a (invAct.eval b)`). -/
+    `mul`, `max`, `min`, `div`) over 2D `[1, C]`, 3D `[H, M, K]`, and 4D `[1, C, H, W]` outputs
+    with rank-aligned broadcasting (matching `LayoutSelect.resolveBroadcast` including the 3D
+    `(H, M)` rule). `.div` is defined uniformly via the hardware inverse LUT followed by PE fp16
+    multiply (`peF16Binary .mul a (invAct.eval b)`). -/
 def evalCoreBinaryVal (bop : ElemBinaryOp) (x z : TensorVal UInt16) (outTy : TensorType) :
     Option (List (TensorVal UInt16)) :=
   if outTy.dtype != .fp16 then none
-  else match rightAlignTo4D? x.shape, rightAlignTo4D? z.shape, parseDims4D? outTy.shape with
-    | some dx, some dz, some outD =>
-      if h : shapeProd x.shape = dx.c * (dx.h * dx.w) ∧
-             shapeProd z.shape = dz.c * (dz.h * dz.w) ∧
-             outD = bcastDims dx dz then
-        if hb : BcastValid dx outD ∧ BcastValid dz outD then
-          let tx := tensorValToTensorAligned dx x h.1
-          let tz := tensorValToTensorAligned dz z h.2.1
-          match coreBinaryToPeBinOp? bop with
-          | some peBin =>
-            let outT : Tensor UInt16 outD := fun ch r col =>
-              peF16Binary (peBinOpToMachine peBin)
-                (tx.bget hb.1 ch r col)
-                (tz.bget hb.2 ch r col)
-            some [tensorToTensorVal outD outT]
-          | none =>
-            match extractNeActOp? (.lut .inverse) with
-            | some invAct =>
+  else
+    let outSh := outTy.shape.toList
+    if max x.shape.length z.shape.length != outSh.length then none
+    else match hOut : logicalToDims? outSh with
+    | none => none
+    | some outD =>
+      match alignToLogical? x.shape outSh, alignToLogical? z.shape outSh with
+      | some dx, some dz =>
+        if h : shapeProd x.shape = dx.c * (dx.h * dx.w) ∧
+               shapeProd z.shape = dz.c * (dz.h * dz.w) ∧
+               outD = bcastDims dx dz then
+          if hb : BcastValid dx outD ∧ BcastValid dz outD then
+            let tx := tensorValToTensorAligned dx x h.1
+            let tz := tensorValToTensorAligned dz z h.2.1
+            match coreBinaryToPeBinOp? bop with
+            | some peBin =>
               let outT : Tensor UInt16 outD := fun ch r col =>
-                peF16Binary .mul
+                peF16Binary (peBinOpToMachine peBin)
                   (tx.bget hb.1 ch r col)
-                  (invAct.eval (tz.bget hb.2 ch r col))
-              some [tensorToTensorVal outD outT]
-            | none => none
+                  (tz.bget hb.2 ch r col)
+              some [tensorToTensorValLogical outSh outD hOut outT]
+            | none =>
+              match extractNeActOp? (.lut .inverse) with
+              | some invAct =>
+                let outT : Tensor UInt16 outD := fun ch r col =>
+                  peF16Binary .mul
+                    (tx.bget hb.1 ch r col)
+                    (invAct.eval (tz.bget hb.2 ch r col))
+                some [tensorToTensorValLogical outSh outD hOut outT]
+              | none => none
+          else none
         else none
-      else none
-    | _, _, _ => none
+      | _, _ => none
 
-/-- Hardware-exact fp16 compute evaluation for one modelled `CoreOp.elemUnary` node, covering
-    single-node PE unary ops as well as composite `.log` (`log2Act → * f16Ln2`) and
-    `.softplus` (`expAct → + f16PosOne → log2Act → * f16Ln2`). -/
+/-- Hardware-exact fp16 compute evaluation for one modelled `CoreOp.elemUnary` node over 2D/3D/4D
+    logical shapes, covering single-node PE unary ops as well as composite `.log`
+    (`log2Act → * f16Ln2`) and `.softplus` (`expAct → + f16PosOne → log2Act → * f16Ln2`). -/
 def evalCoreUnaryVal (uop : ElemUnaryOp) (x : TensorVal UInt16) (outTy : TensorType) :
     Option (List (TensorVal UInt16)) :=
   if outTy.dtype != .fp16 then none
-  else match parseDims4D? outTy.shape with
+  else match hOut : logicalToDims? outTy.shape.toList with
     | none => none
     | some outD =>
-      if hsh : x.shape = [1, outD.c, outD.h, outD.w] then
-        let tx := tensorValToTensor outD x hsh
+      if hsh : x.shape = outTy.shape.toList then
+        let tx := tensorValToTensorLogical outD x (hsh ▸ hOut)
         match coreUnaryToDagOp? uop with
         | some dagOp =>
-          some [tensorToTensorVal outD (fun ch r col => evalDagUnaryOp dagOp (tx ch r col))]
+          some [tensorToTensorValLogical outTy.shape.toList outD hOut
+            (fun ch r col => evalDagUnaryOp dagOp (tx ch r col))]
         | none =>
           match uop with
           | .log =>
             match extractNeActOp? (.lut .log2) with
             | some log2Act =>
-              some [tensorToTensorVal outD fun ch r col =>
+              some [tensorToTensorValLogical outTy.shape.toList outD hOut fun ch r col =>
                 evalDagUnaryOp (.peChain none none (some f16Ln2))
                   (evalDagUnaryOp (.neAct log2Act) (tx ch r col))]
             | none => none
           | .softplus =>
             match extractNeActOp? (.lut .exp), extractNeActOp? (.lut .log2) with
             | some expAct, some log2Act =>
-              some [tensorToTensorVal outD fun ch r col =>
+              some [tensorToTensorValLogical outTy.shape.toList outD hOut fun ch r col =>
                 evalDagUnaryOp (.peChain none none (some f16Ln2))
                   (evalDagUnaryOp (.neAct log2Act)
                     (evalDagUnaryOp (.peChain none (some f16PosOne) none)
@@ -702,11 +992,12 @@ def coreFp16EvalCompute :
     evalCoreBinaryVal bop x z outTy
   | .lut act, [x], [outTy] =>
     if outTy.dtype != .fp16 then none
-    else match extractNeActOp? act, parseDims4D? outTy.shape with
+    else match extractNeActOp? act, hOut : logicalToDims? outTy.shape.toList with
       | some actOp, some outD =>
-        if hsh : x.shape = [1, outD.c, outD.h, outD.w] then
-          let tx := tensorValToTensor outD x hsh
-          some [tensorToTensorVal outD (fun ch r col => actOp.eval (tx ch r col))]
+        if hsh : x.shape = outTy.shape.toList then
+          let tx := tensorValToTensorLogical outD x (hsh ▸ hOut)
+          some [tensorToTensorValLogical outTy.shape.toList outD hOut
+            (fun ch r col => actOp.eval (tx ch r col))]
         else none
       | _, _ => none
   | .pool kind kh kw sh sw pad excl, [x], [outTy] =>
@@ -723,20 +1014,11 @@ private theorem evalCoreConvVal_len (kh kw sy sx : Nat) (pads : Array Nat) (grou
     (h : evalCoreConvVal kh kw sy sx pads groups act x w b? outTy = some outs) :
     outs.length = 1 := by
   unfold evalCoreConvVal at h
-  split at h
-  · cases h
-  · split at h
-    · split at h
-      · split at h
-        · split at h
-          · dsimp only at h
-            split at h
-            · cases h
-            · cases h; rfl
-          · cases h
-        · cases h
-      · cases h
-    · cases h
+  repeat
+    try dsimp only at h
+    first
+    | (cases h; try rfl)
+    | split at h
 
 private theorem evalCorePoolVal_len (kind : PoolKind) (kh kw sh sw : Nat) (pad : PoolPad) (excl : Bool)
     (x : TensorVal UInt16) (outTy : TensorType) (outs : List (TensorVal UInt16))
@@ -769,17 +1051,11 @@ private theorem evalCoreMatmulVal_len (trA trB : Bool) (scaleBits : UInt16)
     (h : evalCoreMatmulVal trA trB scaleBits a b outTy = some outs) :
     outs.length = 1 := by
   unfold evalCoreMatmulVal at h
-  split at h
-  · cases h
-  · split at h
-    · split at h
-      · split at h
-        · split at h
-          · cases h; rfl
-          · cases h
-        · cases h
-      · cases h
-    · cases h
+  repeat
+    try dsimp only at h
+    first
+    | (cases h; try rfl)
+    | split at h
 
 private theorem evalCoreBinaryVal_len (bop : ElemBinaryOp) (x z : TensorVal UInt16)
     (outTy : TensorType) (outs : List (TensorVal UInt16))
@@ -1043,98 +1319,139 @@ def buildMaterializeConst4DDagNodes (ancVid : ValueId) (cDims : TensorDims)
     let mv := nid1
     (chunkNodes ++ [.hwConcat chunkIds mv chunkDims cDims 3], mv, nid1 + 1)
 
+/-- Association list tracking `(ValueId, logicalShape, physicalDims)` for runtime SSA values. -/
+abbrev CoreShapeEnv := List (ValueId × List Nat × TensorDims)
+
+/-- Look up `(logicalShape, physicalDims)` bound to `v` in `CoreShapeEnv`. -/
+def lookupLogicalShape (env : CoreShapeEnv) (v : ValueId) : Option (List Nat × TensorDims) :=
+  match env with
+  | [] => none
+  | (k, sh, d) :: rest => if k == v then some (sh, d) else lookupLogicalShape rest v
+
+/-- Look up a list of `ValueId`s in `CoreShapeEnv`. -/
+def lookupLogicalShapeList (env : CoreShapeEnv) : List ValueId → Option (List (List Nat × TensorDims))
+  | [] => some []
+  | v :: vs =>
+    match lookupLogicalShape env v, lookupLogicalShapeList env vs with
+    | some p, some ps => some (p :: ps)
+    | _, _ => none
+
+/-- Convert paired physical input descriptors and logical shapes into an initial `CoreShapeEnv`. -/
+def dagInputLogicalShapeEnv : List DagAneInput → List (List Nat) → CoreShapeEnv
+  | [], [] => []
+  | inp :: restIn, sh :: restSh => (inp.id, sh, inp.dims) :: dagInputLogicalShapeEnv restIn restSh
+  | _, _ => []
+
+/-- Extract distinct positive 2D/3D/4D fp16 graph inputs in graph-input order, returning both
+    their canonical physical `DagAneInput` descriptors and exact logical shapes. -/
+def extractDagInputsLogical :
+    List (ValueId × String × TensorType) → Option (List DagAneInput × List (List Nat))
+  | [] => some ([], [])
+  | (id, _, ty) :: rest =>
+    if ty.dtype != .fp16 then none
+    else match logicalToDims? ty.shape.toList, extractDagInputsLogical rest with
+    | some d, some (inps, shs) =>
+      if inps.any (fun inp => inp.id == id) then none
+      else some ({ id := id, dims := d } :: inps, ty.shape.toList :: shs)
+    | _, _ => none
+
 /-- Extract `DagAneNode`s for a constant-operand `CoreOp.elemBinary` (`x op c` or `c op x`),
-    covering both scalar/uniform PE-chain lowering (`add`, `sub`, `mul`, `div`) and cached
-    4D constant materialization (any positive width `W ≥ 1`, exact Q15.16 bias roundtrip). -/
+    covering 2D/3D/4D logical broadcasting, scalar/uniform PE-chain lowering (`add`, `sub`, `mul`,
+    `div`), and cached 4D constant materialization (any positive width `W ≥ 1`, exact Q15.16 bias
+    roundtrip). -/
 def extractCoreConstBinary?
-    (bop : ElemBinaryOp) (outId : ValueId) (outDims : TensorDims)
-    (xId : ValueId) (xDims : TensorDims)
+    (bop : ElemBinaryOp) (outId : ValueId) (outLog : List Nat) (outDims : TensorDims)
+    (xId : ValueId) (xLog : List Nat) (xDims : TensorDims)
     (cId : ValueId) (cSh : List Nat) (cWords : Array UInt16) (constOnLeft : Bool)
     (mat : CoreMatState) (nextSynthId : ValueId) :
     Option (List DagAneNode × CoreMatState × ValueId) :=
-  match rightAlignTo4D? cSh with
-  | none => none
-  | some cDims =>
-    let lhsDims := if constOnLeft then cDims else xDims
-    let rhsDims := if constOnLeft then xDims else cDims
-    if cWords.size != cDims.c * (cDims.h * cDims.w) || !bcastCompatible lhsDims rhsDims outDims then
-      none
+  if max xLog.length cSh.length != outLog.length then none
+  else if !(xDims == { c := 1, h := 1, w := 1 } || xLog.length == outLog.length) then none
+  else match alignToLogical? xLog outLog, alignToLogical? cSh outLog with
+  | some xAlDims, some cDims =>
+    if xAlDims != xDims then none
     else
-      let unifSc? : Option UInt16 :=
-        if outDims == xDims && (bop == .add || bop == .sub || bop == .mul || bop == .div) then
-          uniformFiniteF16? cWords
-        else none
-      match unifSc? with
-      | some scBits =>
-        match bop with
-        | .add =>
-          if f32ToF16 (f16ToF32Bits scBits) == scBits then
-            some ([.unary xId outId outDims (.peChain none (some scBits) none)], mat, nextSynthId)
+      let lhsDims := if constOnLeft then cDims else xDims
+      let rhsDims := if constOnLeft then xDims else cDims
+      if cWords.size != cDims.c * (cDims.h * cDims.w) || !bcastCompatible lhsDims rhsDims outDims then
+        none
+      else
+        let unifSc? : Option UInt16 :=
+          if outDims == xDims && (bop == .add || bop == .sub || bop == .mul || bop == .div) then
+            uniformFiniteF16? cWords
           else none
-        | .mul =>
-          if f32ToF16 (f16ToF32Bits scBits) == scBits then
-            some ([.unary xId outId outDims (.peChain none none (some scBits))], mat, nextSynthId)
-          else none
-        | .sub =>
-          if constOnLeft then
+        match unifSc? with
+        | some scBits =>
+          match bop with
+          | .add =>
             if f32ToF16 (f16ToF32Bits scBits) == scBits then
-              some ([.unary xId outId outDims (.peChain (some f16NegOne) (some scBits) none)], mat, nextSynthId)
+              some ([.unary xId outId outDims (.peChain none (some scBits) none)], mat, nextSynthId)
             else none
-          else
-            let negSc := negF16CanonicalZero scBits
-            if f16IsFinite negSc && f32ToF16 (f16ToF32Bits negSc) == negSc then
-              some ([.unary xId outId outDims (.peChain none (some negSc) none)], mat, nextSynthId)
+          | .mul =>
+            if f32ToF16 (f16ToF32Bits scBits) == scBits then
+              some ([.unary xId outId outDims (.peChain none none (some scBits))], mat, nextSynthId)
             else none
-        | .div =>
-          match extractNeActOp? (.lut .inverse) with
-          | none => none
-          | some invAct =>
-            if !constOnLeft then
-              let invBits := invAct.eval scBits
-              if (scBits &&& 0x7fff) != 0 && f16IsFinite invBits &&
-                 f32ToF16 (f16ToF32Bits invBits) == invBits then
-                some ([.unary xId outId outDims (.peChain none none (some invBits))], mat, nextSynthId)
+          | .sub =>
+            if constOnLeft then
+              if f32ToF16 (f16ToF32Bits scBits) == scBits then
+                some ([.unary xId outId outDims (.peChain (some f16NegOne) (some scBits) none)], mat, nextSynthId)
               else none
             else
-              if f32ToF16 (f16ToF32Bits scBits) == scBits then
-                let vInv := nextSynthId
-                some ([.unary xId vInv outDims (.neAct invAct),
-                       .unary vInv outId outDims (.peChain none none (some scBits))],
-                      mat, nextSynthId + 1)
+              let negSc := negF16CanonicalZero scBits
+              if f16IsFinite negSc && f32ToF16 (f16ToF32Bits negSc) == negSc then
+                some ([.unary xId outId outDims (.peChain none (some negSc) none)], mat, nextSynthId)
               else none
-        | _ => none
-      | none =>
-        if !q15BiasRoundtripOk cWords then none
-        else
-          let (matNodes, matVid, mat', nid1) : List DagAneNode × ValueId × CoreMatState × ValueId :=
-            match lookupMatConst mat.matCache cId cDims with
-            | some existingVid => ([], existingVid, mat, nextSynthId)
-            | none =>
-              let (ancNodes, ancVid, ancOpt, nid0) :=
-                match mat.anchor? with
-                | some av => ([], av, some av, nextSynthId)
-                | none =>
-                  let av := nextSynthId
-                  ([DagAneNode.constAnchor mat.in0Id av mat.in0Dims], av, some av, nextSynthId + 1)
-              let (chunkNodes, mv, nidC) := buildMaterializeConst4DDagNodes ancVid cDims cWords nid0
-              (ancNodes ++ chunkNodes, mv,
-               { mat with anchor? := ancOpt, matCache := (cId, cDims, mv) :: mat.matCache }, nidC)
-          let (lhsId, rhsId) := if constOnLeft then (matVid, xId) else (xId, matVid)
-          match coreBinaryToPeBinOp? bop with
-          | some peBin =>
-            some (matNodes ++ [DagAneNode.binary lhsId rhsId outId lhsDims rhsDims outDims peBin false],
-                  mat', nid1)
-          | none =>
+          | .div =>
             match extractNeActOp? (.lut .inverse) with
             | none => none
             | some invAct =>
-              let vInv := nid1
-              some (matNodes ++
-                    [DagAneNode.unary rhsId vInv rhsDims (.neAct invAct),
-                     DagAneNode.binary lhsId vInv outId lhsDims rhsDims outDims .mul false],
-                    mat', nid1 + 1)
+              if !constOnLeft then
+                let invBits := invAct.eval scBits
+                if (scBits &&& 0x7fff) != 0 && f16IsFinite invBits &&
+                   f32ToF16 (f16ToF32Bits invBits) == invBits then
+                  some ([.unary xId outId outDims (.peChain none none (some invBits))], mat, nextSynthId)
+                else none
+              else
+                if f32ToF16 (f16ToF32Bits scBits) == scBits then
+                  let vInv := nextSynthId
+                  some ([.unary xId vInv outDims (.neAct invAct),
+                         .unary vInv outId outDims (.peChain none none (some scBits))],
+                        mat, nextSynthId + 1)
+                else none
+          | _ => none
+        | none =>
+          if !q15BiasRoundtripOk cWords then none
+          else
+            let (matNodes, matVid, mat', nid1) : List DagAneNode × ValueId × CoreMatState × ValueId :=
+              match lookupMatConst mat.matCache cId cDims with
+              | some existingVid => ([], existingVid, mat, nextSynthId)
+              | none =>
+                let (ancNodes, ancVid, ancOpt, nid0) :=
+                  match mat.anchor? with
+                  | some av => ([], av, some av, nextSynthId)
+                  | none =>
+                    let av := nextSynthId
+                    ([DagAneNode.constAnchor mat.in0Id av mat.in0Dims], av, some av, nextSynthId + 1)
+                let (chunkNodes, mv, nidC) := buildMaterializeConst4DDagNodes ancVid cDims cWords nid0
+                (ancNodes ++ chunkNodes, mv,
+                 { mat with anchor? := ancOpt, matCache := (cId, cDims, mv) :: mat.matCache }, nidC)
+            let (lhsId, rhsId) := if constOnLeft then (matVid, xId) else (xId, matVid)
+            match coreBinaryToPeBinOp? bop with
+            | some peBin =>
+              some (matNodes ++ [DagAneNode.binary lhsId rhsId outId lhsDims rhsDims outDims peBin false],
+                    mat', nid1)
+            | none =>
+              match extractNeActOp? (.lut .inverse) with
+              | none => none
+              | some invAct =>
+                let vInv := nid1
+                some (matNodes ++
+                      [DagAneNode.unary rhsId vInv rhsDims (.neAct invAct),
+                       DagAneNode.binary lhsId vInv outId lhsDims rhsDims outDims .mul false],
+                      mat', nid1 + 1)
+  | _, _ => none
 
-/-- Association list mapping elided physical no-op 4D view outputs `(viewOutId, resolvedSrcId)`
+/-- Association list mapping elided physical no-op view outputs `(viewOutId, resolvedSrcId)`
     to their underlying non-elided producer `ValueId`. -/
 abbrev CoreAliasEnv := List (ValueId × ValueId)
 
@@ -1168,15 +1485,18 @@ def isOversizedTransposeProducer (cNodes : List DagAneNode) (vid : ValueId) : Bo
 
 /-- Extract one modelled fp16 `CoreOp` node (`const`, `conv`, `elemUnary`, `elemBinary`, `lut`,
     `pool`, `reduce`, `slice`, `concat`, `reshape`, `transpose`, `matmul`) against
-    `(env, cEnv, aEnv, mat, nextSynthId)`, eliding physical no-op 4D views (`reshape` with
-    `outDims == inDims`, identity `transpose #[0,1,2,3]`, full-span unit-stride `slice`) with
-    zero emitted `DagAneNode`s by recording `(outId, resolveAlias aEnv inId)` in `aEnv`. -/
-def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv)
+    `(env, cEnv, aEnv, mat, nextSynthId)`.
+    When `allowLogical = false`, restricts outputs to 4D `[1, C, H, W]` (legacy `extractCoreDag?`).
+    When `allowLogical = true`, supports native 2D `[1, C]`, 3D `[H, M, K]`, and 4D `[1, C, H, W]`
+    logical shapes matching `Vane.Backend.LayoutSelect` bit-for-bit, eliding physical no-op views
+    (including cross-rank `reshape` aliases with `outDims == inDims`, identity `transpose`, and
+    full-span unit-stride `slice`) with zero emitted `DagAneNode`s. -/
+def extractCoreDagNode (allowLogical : Bool) (env : CoreShapeEnv) (cEnv : CoreConstEnv)
     (aEnv : CoreAliasEnv) (mat : CoreMatState) (nextSynthId : ValueId) (nd : IRNode CoreOp) :
-    Option (List DagAneNode × List (ValueId × TensorDims) × CoreConstEnv × CoreAliasEnv × CoreMatState × ValueId) :=
+    Option (List DagAneNode × CoreShapeEnv × CoreConstEnv × CoreAliasEnv × CoreMatState × ValueId) :=
   match nd.outputs.toList with
   | [(outId, outTy)] =>
-    if (lookupShape env outId).isSome || (lookupCoreConst cEnv outId).isSome then none
+    if (lookupLogicalShape env outId).isSome || (lookupCoreConst cEnv outId).isSome then none
     else match nd.op with
       | .const payload =>
         if !nd.inputs.isEmpty || !outTy.hasPositiveDims then none
@@ -1185,21 +1505,24 @@ def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv
           | none => none
       | _ =>
         if outTy.dtype != .fp16 then none
-        else match parseDims4D? outTy.shape with
+        else
+          let outLog := outTy.shape.toList
+          let outDims? := if allowLogical then logicalToDims? outLog else parseDims4D? outTy.shape
+          match outDims? with
           | none => none
           | some outDims =>
             match nd.op with
             | .elemUnary uop =>
               match nd.inputs.toList with
               | [inId] =>
-                match lookupShape env inId with
-                | some inDims =>
-                  if inDims != outDims then none
+                match lookupLogicalShape env inId with
+                | some (inLog, inDims) =>
+                  if inLog != outLog || inDims != outDims then none
                   else
                     let rIn := resolveAlias aEnv inId
                     match coreUnaryToDagOp? uop with
                     | some dagOp =>
-                      some ([.unary rIn outId outDims dagOp], (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                      some ([.unary rIn outId outDims dagOp], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
                     | none =>
                       match uop with
                       | .log =>
@@ -1208,7 +1531,7 @@ def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv
                           let v0 := nextSynthId
                           some ([.unary rIn v0 outDims (.neAct log2Act),
                                  .unary v0 outId outDims (.peChain none none (some f16Ln2))],
-                                (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 1)
+                                (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 1)
                         | none => none
                       | .softplus =>
                         match extractNeActOp? (.lut .exp), extractNeActOp? (.lut .log2) with
@@ -1220,7 +1543,7 @@ def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv
                                  .unary v0 v1 outDims (.peChain none (some f16PosOne) none),
                                  .unary v1 v2 outDims (.neAct log2Act),
                                  .unary v2 outId outDims (.peChain none none (some f16Ln2))],
-                                (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 3)
+                                (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 3)
                         | _, _ => none
                       | _ => none
                 | none => none
@@ -1228,15 +1551,20 @@ def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv
             | .elemBinary bop =>
               match nd.inputs.toList with
               | [xId, zId] =>
-                match lookupShape env xId, lookupShape env zId with
-                | some xDims, some zDims =>
+                match lookupLogicalShape env xId, lookupLogicalShape env zId with
+                | some (xLog, xDims), some (zLog, zDims) =>
                   let rX := resolveAlias aEnv xId
                   let rZ := resolveAlias aEnv zId
-                  if !bcastCompatible xDims zDims outDims then none
+                  if max xLog.length zLog.length != outLog.length ||
+                     !(xDims == { c := 1, h := 1, w := 1 } || xLog.length == outLog.length) ||
+                     !(zDims == { c := 1, h := 1, w := 1 } || zLog.length == outLog.length) ||
+                     alignToLogical? xLog outLog != some xDims ||
+                     alignToLogical? zLog outLog != some zDims ||
+                     !bcastCompatible xDims zDims outDims then none
                   else match coreBinaryToPeBinOp? bop with
                     | some peBin =>
                       some ([.binary rX rZ outId xDims zDims outDims peBin false],
-                        (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                        (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
                     | none =>
                       match extractNeActOp? (.lut .inverse) with
                       | none => none
@@ -1244,32 +1572,32 @@ def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv
                         let vInv := nextSynthId
                         some ([.unary rZ vInv zDims (.neAct invAct),
                                .binary rX vInv outId xDims zDims outDims .mul false],
-                              (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 1)
-                | some xDims, none =>
+                              (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 1)
+                | some (xLog, xDims), none =>
                   let rX := resolveAlias aEnv xId
                   match lookupCoreConst cEnv zId with
                   | some (cSh, cWords) =>
-                    (extractCoreConstBinary? bop outId outDims rX xDims zId cSh cWords false mat nextSynthId).map
-                      fun (nds, mat', nid') => (nds, (outId, outDims) :: env, cEnv, aEnv, mat', nid')
+                    (extractCoreConstBinary? bop outId outLog outDims rX xLog xDims zId cSh cWords false mat nextSynthId).map
+                      fun (nds, mat', nid') => (nds, (outId, outLog, outDims) :: env, cEnv, aEnv, mat', nid')
                   | none => none
-                | none, some zDims =>
+                | none, some (zLog, zDims) =>
                   let rZ := resolveAlias aEnv zId
                   match lookupCoreConst cEnv xId with
                   | some (cSh, cWords) =>
-                    (extractCoreConstBinary? bop outId outDims rZ zDims xId cSh cWords true mat nextSynthId).map
-                      fun (nds, mat', nid') => (nds, (outId, outDims) :: env, cEnv, aEnv, mat', nid')
+                    (extractCoreConstBinary? bop outId outLog outDims rZ zLog zDims xId cSh cWords true mat nextSynthId).map
+                      fun (nds, mat', nid') => (nds, (outId, outLog, outDims) :: env, cEnv, aEnv, mat', nid')
                   | none => none
                 | none, none => none
               | _ => none
             | .lut act =>
               match nd.inputs.toList with
               | [inId] =>
-                match lookupShape env inId, extractNeActOp? act with
-                | some inDims, some actOp =>
-                  if inDims != outDims then none
+                match lookupLogicalShape env inId, extractNeActOp? act with
+                | some (inLog, inDims), some actOp =>
+                  if inLog != outLog || inDims != outDims then none
                   else
                     let rIn := resolveAlias aEnv inId
-                    some ([.unary rIn outId outDims (.neAct actOp)], (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                    some ([.unary rIn outId outDims (.neAct actOp)], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
                 | _, _ => none
               | _ => none
             | .conv kh kw sh sw pads groups hasBias act =>
@@ -1284,9 +1612,10 @@ def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv
                 match parsed? with
                 | none => none
                 | some (xId, wId, bId?) =>
-                  match lookupShape env xId, lookupCoreConst cEnv wId with
-                  | some inDims, some (wShape, wWords) =>
-                    match checkCoreConvGeom? inDims outDims kh kw sh sw pads groups with
+                  match lookupLogicalShape env xId, lookupCoreConst cEnv wId with
+                  | some (inLog, inDims), some (wShape, wWords) =>
+                    if !convShapePairOk inLog outLog kh kw sh sw pads groups then none
+                    else match checkCoreConvGeom? inDims outDims kh kw sh sw pads groups with
                     | none => none
                     | some (pt, pl, isDw) =>
                       let rX := resolveAlias aEnv xId
@@ -1296,7 +1625,7 @@ def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv
                         | none =>
                           if (effectiveConvBias? outDims.c none actDesc).isSome then
                             some ([.neConv rX outId inDims outDims kh kw sh sw pt pl isDw
-                              wWords none actDesc], (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                              wWords none actDesc], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
                           else none
                         | some bId =>
                           match lookupCoreConst cEnv bId with
@@ -1304,153 +1633,162 @@ def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv
                             if bShape != [outDims.c] then none
                             else if (effectiveConvBias? outDims.c (some bWords) actDesc).isSome then
                               some ([.neConv rX outId inDims outDims kh kw sh sw pt pl isDw
-                                wWords (some bWords) actDesc], (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                                wWords (some bWords) actDesc], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
                             else none
                           | none => none
                   | _, _ => none
             | .pool kind kh kw sh sw pad excl =>
-              match nd.inputs.toList with
+              if outLog.length != 4 then none
+              else match nd.inputs.toList with
               | [inId] =>
-                match lookupShape env inId with
-                | some inDims =>
-                  let rIn := resolveAlias aEnv inId
-                  let pspec : PoolSpec := {
-                    target := .h16, op := kind, dims := inDims,
-                    kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl
-                  }
-                  match resolvePoolBackend pspec with
-                  | .ok (backend, gh, gw) =>
-                    if outDims.c == inDims.c && outDims.h == gh.out && outDims.w == gw.out then
-                      match backend with
-                      | .pePool =>
-                        if 1 <= kh && kh <= 5 && 1 <= kw && kw <= 5 &&
-                           (gh.sEff == 1 || gh.sEff == 2) && (gw.sEff == 1 || gw.sEff == 2) &&
-                           gh.padBefore < kh && gw.padBefore < kw then
-                          let pKind : PePoolKind := match kind with | .max => .max | .avg => .avg excl
-                          some ([.pePool rIn outId inDims outDims kh kw gh.sEff gw.sEff gh.padBefore gw.padBefore pKind],
-                            (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
-                        else none
-                      | .nePool =>
-                        let avgPadOk : Bool := match kind with
-                          | .max => true
-                          | .avg => !excl || (gh.padBefore == 0 && gh.padAfter == 0 &&
-                                              gw.padBefore == 0 && gw.padAfter == 0)
-                        if 1 <= kh && kh <= 15 && 1 <= kw && kw <= 8 &&
-                           (gh.sEff == 1 || gh.sEff == 2) && (gw.sEff == 1 || gw.sEff == 2) &&
-                           gh.padBefore < kh && gw.padBefore < kw && avgPadOk then
-                          let nKind : NePoolKind := match kind with
-                            | .max => .max
-                            | .avg => .avg (invF16 (kh * kw))
-                          some ([.nePool rIn outId inDims outDims kh kw gh.sEff gw.sEff gh.padBefore gw.padBefore nKind],
-                            (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
-                        else none
-                      | .peReduceGlobal =>
-                        if inDims.c <= 65535 && inDims.h <= 65535 && inDims.w <= 65535 &&
-                           outDims.c == inDims.c && outDims.h == 1 && outDims.w == 1 then
-                          let redOp : ReduceOp := match kind with | .max => .max | .avg => .mean
-                          let count := inDims.h * inDims.w
-                          let rKind := peReduceKindOf redOp count 0
-                          some ([.peReduce rIn outId inDims outDims false true rKind],
-                            (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
-                        else none
-                    else none
-                  | .error _ => none
+                match lookupLogicalShape env inId with
+                | some (inLog, inDims) =>
+                  if inLog.length != 4 then none
+                  else
+                    let rIn := resolveAlias aEnv inId
+                    let pspec : PoolSpec := {
+                      target := .h16, op := kind, dims := inDims,
+                      kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl
+                    }
+                    match resolvePoolBackend pspec with
+                    | .ok (backend, gh, gw) =>
+                      if outDims.c == inDims.c && outDims.h == gh.out && outDims.w == gw.out then
+                        match backend with
+                        | .pePool =>
+                          if 1 <= kh && kh <= 5 && 1 <= kw && kw <= 5 &&
+                             (gh.sEff == 1 || gh.sEff == 2) && (gw.sEff == 1 || gw.sEff == 2) &&
+                             gh.padBefore < kh && gw.padBefore < kw then
+                            let pKind : PePoolKind := match kind with | .max => .max | .avg => .avg excl
+                            some ([.pePool rIn outId inDims outDims kh kw gh.sEff gw.sEff gh.padBefore gw.padBefore pKind],
+                              (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                          else none
+                        | .nePool =>
+                          let avgPadOk : Bool := match kind with
+                            | .max => true
+                            | .avg => !excl || (gh.padBefore == 0 && gh.padAfter == 0 &&
+                                                gw.padBefore == 0 && gw.padAfter == 0)
+                          if 1 <= kh && kh <= 15 && 1 <= kw && kw <= 8 &&
+                             (gh.sEff == 1 || gh.sEff == 2) && (gw.sEff == 1 || gw.sEff == 2) &&
+                             gh.padBefore < kh && gw.padBefore < kw && avgPadOk then
+                            let nKind : NePoolKind := match kind with
+                              | .max => .max
+                              | .avg => .avg (invF16 (kh * kw))
+                            some ([.nePool rIn outId inDims outDims kh kw gh.sEff gw.sEff gh.padBefore gw.padBefore nKind],
+                              (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                          else none
+                        | .peReduceGlobal =>
+                          if inDims.c <= 65535 && inDims.h <= 65535 && inDims.w <= 65535 &&
+                             outDims.c == inDims.c && outDims.h == 1 && outDims.w == 1 then
+                            let redOp : ReduceOp := match kind with | .max => .max | .avg => .mean
+                            let count := inDims.h * inDims.w
+                            let rKind := peReduceKindOf redOp count 0
+                            some ([.peReduce rIn outId inDims outDims false true rKind],
+                              (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                          else none
+                      else none
+                    | .error _ => none
                 | none => none
               | _ => none
             | .reduce op axes keepDims eps =>
               if !keepDims then none
-              else match nd.inputs.toList, parseCoreReduceAxes? axes with
-                | [inId], some (rc, rh, rw) =>
-                  match lookupShape env inId with
-                  | some inDims =>
-                    let rIn := resolveAlias aEnv inId
-                    let expOutC := if rc then 1 else inDims.c
-                    let expOutH := if rh then 1 else inDims.h
-                    let expOutW := if rw then 1 else inDims.w
-                    if outDims.c != expOutC || outDims.h != expOutH || outDims.w != expOutW then none
-                    else if rw || inDims.w == 1 then
-                      let epsOk : Bool := !op.usesEps ||
-                        (f16IsFinite eps && !((eps &&& 0x8000) != 0 && (eps &&& 0x7fff) != 0))
-                      if inDims.c <= 65535 && inDims.h <= 65535 && inDims.w <= 65535 && epsOk then
-                        let count := (if rc then inDims.c else 1) * (if rh then inDims.h else 1) * inDims.w
-                        let rKind := peReduceKindOf op count eps
-                        some ([.peReduce rIn outId inDims outDims rc rh rKind],
-                          (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
-                      else none
-                    else if rc && !rh && !rw && inDims.w > 1 then
-                      if op.isNeChannelSupported then
-                        let nKind? : Option NeChannelReduceKind := match op with
-                          | .max => some .max
-                          | .min => some .min
-                          | .sum => some (.sum 0x3c00)
-                          | .mean => if inDims.c <= 16384 then some (.sum (invF16 inDims.c)) else none
-                          | _ => none
-                        match nKind? with
-                        | some nKind =>
-                          if inDims.c <= 65535 then
-                            some ([.neChannelReduce rIn outId inDims outDims nKind],
-                              (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+              else match nd.inputs.toList with
+                | [inId] =>
+                  match lookupLogicalShape env inId with
+                  | some (inLog, inDims) =>
+                    match parseCoreReduceAxesLogical? inLog.length axes with
+                    | some (rc, rh, rw) =>
+                      if expectedReduceLogicalShape? inLog rc rh rw != some outLog then none
+                      else
+                        let rIn := resolveAlias aEnv inId
+                        let expOutC := if rc then 1 else inDims.c
+                        let expOutH := if rh then 1 else inDims.h
+                        let expOutW := if rw then 1 else inDims.w
+                        if outDims.c != expOutC || outDims.h != expOutH || outDims.w != expOutW then none
+                        else if rw || inDims.w == 1 then
+                          let epsOk : Bool := !op.usesEps ||
+                            (f16IsFinite eps && !((eps &&& 0x8000) != 0 && (eps &&& 0x7fff) != 0))
+                          if inDims.c <= 65535 && inDims.h <= 65535 && inDims.w <= 65535 && epsOk then
+                            let count := (if rc then inDims.c else 1) * (if rh then inDims.h else 1) * inDims.w
+                            let rKind := peReduceKindOf op count eps
+                            some ([.peReduce rIn outId inDims outDims rc rh rKind],
+                              (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
                           else none
-                        | none => none
-                      else if inDims.c <= 65535 then
-                        match op with
-                        | .rsqrtMeanSquare | .rsqrtSumSquare =>
-                          let epsOk : Bool := f16IsFinite eps && !((eps &&& 0x8000) != 0 && (eps &&& 0x7fff) != 0)
-                          if !epsOk || (op == .rsqrtMeanSquare && inDims.c > 16384) then none
-                          else match extractNeActOp? (.lut (.rsqrt 0.0)) with
+                        else if rc && !rh && !rw && inDims.w > 1 then
+                          if op.isNeChannelSupported then
+                            let nKind? : Option NeChannelReduceKind := match op with
+                              | .max => some .max
+                              | .min => some .min
+                              | .sum => some (.sum 0x3c00)
+                              | .mean => if inDims.c <= 16384 then some (.sum (invF16 inDims.c)) else none
+                              | _ => none
+                            match nKind? with
+                            | some nKind =>
+                              if inDims.c <= 65535 then
+                                some ([.neChannelReduce rIn outId inDims outDims nKind],
+                                  (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                              else none
                             | none => none
-                            | some actOp =>
-                              let rKind : NeChannelReduceKind :=
-                                if op == .rsqrtMeanSquare then .sum (invF16 inDims.c) else .sum 0x3c00
+                          else if inDims.c <= 65535 then
+                            match op with
+                            | .rsqrtMeanSquare | .rsqrtSumSquare =>
+                              let epsOk : Bool := f16IsFinite eps && !((eps &&& 0x8000) != 0 && (eps &&& 0x7fff) != 0)
+                              if !epsOk || (op == .rsqrtMeanSquare && inDims.c > 16384) then none
+                              else match extractNeActOp? (.lut (.rsqrt 0.0)) with
+                                | none => none
+                                | some actOp =>
+                                  let rKind : NeChannelReduceKind :=
+                                    if op == .rsqrtMeanSquare then .sum (invF16 inDims.c) else .sum 0x3c00
+                                  let vSq := nextSynthId
+                                  let vRd := nextSynthId + 1
+                                  if (eps &&& 0x7fff) == 0 then
+                                    some ([.unary rIn vSq inDims .peSquare,
+                                           .neChannelReduce vSq vRd inDims outDims rKind,
+                                           .unary vRd outId outDims (.neAct actOp)],
+                                          (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 2)
+                                  else
+                                    let vPre := nextSynthId + 2
+                                    some ([.unary rIn vSq inDims .peSquare,
+                                           .neChannelReduce vSq vRd inDims outDims rKind,
+                                           .unary vRd vPre outDims (.peChain none (some eps) none),
+                                           .unary vPre outId outDims (.neAct actOp)],
+                                          (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 3)
+                            | .sumSquare =>
                               let vSq := nextSynthId
-                              let vRd := nextSynthId + 1
-                              if (eps &&& 0x7fff) == 0 then
+                              some ([.unary rIn vSq inDims .peSquare,
+                                     .neChannelReduce vSq outId inDims outDims (.sum 0x3c00)],
+                                    (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 1)
+                            | .l2 =>
+                              match extractNeActOp? (.lut .sqrt) with
+                              | none => none
+                              | some actOp =>
+                                let vSq := nextSynthId
+                                let vRd := nextSynthId + 1
                                 some ([.unary rIn vSq inDims .peSquare,
-                                       .neChannelReduce vSq vRd inDims outDims rKind,
+                                       .neChannelReduce vSq vRd inDims outDims (.sum 0x3c00),
                                        .unary vRd outId outDims (.neAct actOp)],
-                                      (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 2)
-                              else
-                                let vPre := nextSynthId + 2
-                                some ([.unary rIn vSq inDims .peSquare,
-                                       .neChannelReduce vSq vRd inDims outDims rKind,
-                                       .unary vRd vPre outDims (.peChain none (some eps) none),
-                                       .unary vPre outId outDims (.neAct actOp)],
-                                      (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 3)
-                        | .sumSquare =>
-                          let vSq := nextSynthId
-                          some ([.unary rIn vSq inDims .peSquare,
-                                 .neChannelReduce vSq outId inDims outDims (.sum 0x3c00)],
-                                (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 1)
-                        | .l2 =>
-                          match extractNeActOp? (.lut .sqrt) with
-                          | none => none
-                          | some actOp =>
-                            let vSq := nextSynthId
-                            let vRd := nextSynthId + 1
-                            some ([.unary rIn vSq inDims .peSquare,
-                                   .neChannelReduce vSq vRd inDims outDims (.sum 0x3c00),
-                                   .unary vRd outId outDims (.neAct actOp)],
-                                  (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 2)
-                        | .invSum =>
-                          match extractNeActOp? (.lut .inverse) with
-                          | none => none
-                          | some actOp =>
-                            let vRd := nextSynthId
-                            some ([.neChannelReduce rIn vRd inDims outDims (.sum 0x3c00),
-                                   .unary vRd outId outDims (.neAct actOp)],
-                                  (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 1)
-                        | _ => none
-                      else none
-                    else none
+                                      (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 2)
+                            | .invSum =>
+                              match extractNeActOp? (.lut .inverse) with
+                              | none => none
+                              | some actOp =>
+                                let vRd := nextSynthId
+                                some ([.neChannelReduce rIn vRd inDims outDims (.sum 0x3c00),
+                                       .unary vRd outId outDims (.neAct actOp)],
+                                      (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 1)
+                            | _ => none
+                          else none
+                        else none
+                    | none => none
                   | none => none
-                | _, _ => none
+                | _ => none
             | .slice beg en st =>
               match nd.inputs.toList with
               | [inId] =>
-                match lookupShape env inId with
-                | some inDims =>
-                  match beg.toList, en.toList, st.toList with
-                  | [0, c0, h0, w0], [1, c1, h1, w1], [1, sC, sH, 1] =>
+                match lookupLogicalShape env inId with
+                | some (inLog, inDims) =>
+                  let rIn := resolveAlias aEnv inId
+                  match inLog, outLog, beg.toList, en.toList, st.toList with
+                  | [1, _, _, _], [1, _, _, _], [0, c0, h0, w0], [1, c1, h1, w1], [1, sC, sH, 1] =>
                     if sC >= 1 && sH >= 1 && w0 % 32 == 0 &&
                        c0 < c1 && c1 <= inDims.c &&
                        h0 < h1 && h1 <= inDims.h &&
@@ -1458,109 +1796,175 @@ def extractCoreDagNode (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv
                        outDims.c == ceilDiv (c1 - c0) sC &&
                        outDims.h == ceilDiv (h1 - h0) sH &&
                        outDims.w == w1 - w0 then
-                      let rIn := resolveAlias aEnv inId
                       if c0 == 0 && h0 == 0 && w0 == 0 &&
                          c1 == inDims.c && h1 == inDims.h && w1 == inDims.w &&
                          sC == 1 && sH == 1 then
-                        some ([], (outId, outDims) :: env, cEnv, (outId, rIn) :: aEnv, mat, nextSynthId)
+                        some ([], (outId, outLog, outDims) :: env, cEnv, (outId, rIn) :: aEnv, mat, nextSynthId)
                       else
                         let cStep := if outDims.c == 1 then 1 else sC
                         let hStep := if outDims.h == 1 then 1 else sH
                         if h0 == 0 && w0 == 0 && outDims.h == inDims.h && outDims.w == inDims.w &&
                            cStep == 1 && hStep == 1 then
-                          some ([.cSlice rIn outId inDims outDims c0], (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                          some ([.cSlice rIn outId inDims outDims c0], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
                         else
-                          some ([.slice4D rIn outId inDims outDims c0 h0 w0 cStep hStep], (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                          some ([.slice4D rIn outId inDims outDims c0 h0 w0 cStep hStep], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
                     else none
-                  | _, _, _ => none
+                  | [hIn, mIn, kIn], [hOut, mOut, kOut], [b0, b1, b2], [e0, e1, e2], [1, 1, 1] =>
+                    if b0 < e0 && e0 <= hIn && b1 < e1 && e1 <= mIn && b2 < e2 && e2 <= kIn &&
+                       hOut == e0 - b0 && mOut == e1 - b1 && kOut == e2 - b2 then
+                      if b0 == 0 && b1 == 0 && b2 == 0 && e0 == hIn && e1 == mIn && e2 == kIn then
+                        some ([], (outId, outLog, outDims) :: env, cEnv, (outId, rIn) :: aEnv, mat, nextSynthId)
+                      else if b0 == 0 && e0 == hIn && b1 == 0 && e1 == mIn && b2 % 32 == 0 then
+                        some ([.slice4D rIn outId inDims outDims 0 0 b2 1 1], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                      else if b1 == 0 && e1 == mIn && b2 == 0 && e2 == kIn then
+                        some ([.cSlice rIn outId inDims outDims (b0 * mIn)], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                      else none
+                    else none
+                  | [1, cIn], [1, cOut], [0, c0], [1, c1], [1, sC] =>
+                    if sC >= 1 && c0 < c1 && c1 <= cIn && cOut == ceilDiv (c1 - c0) sC then
+                      if c0 == 0 && c1 == cIn && sC == 1 then
+                        some ([], (outId, outLog, outDims) :: env, cEnv, (outId, rIn) :: aEnv, mat, nextSynthId)
+                      else
+                        let cStep := if cOut == 1 then 1 else sC
+                        if cStep == 1 then
+                          some ([.cSlice rIn outId inDims outDims c0], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                        else
+                          some ([.slice4D rIn outId inDims outDims c0 0 0 cStep 1], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                    else none
+                  | _, _, _, _, _ => none
                 | none => none
               | _ => none
             | .concat axis =>
-              if axis == 1 && nd.inputs.size >= 2 then
-                match lookupShapeList env nd.inputs.toList with
-                | some inDims =>
-                  if inDims.all (fun d => d.h == outDims.h && d.w == outDims.w) &&
-                     cConcatSumC inDims == outDims.c then
-                    let rIns := nd.inputs.toList.map (resolveAlias aEnv)
-                    some ([.cConcat rIns outId inDims outDims], (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
-                  else none
+              if nd.inputs.size < 2 then none
+              else match lookupLogicalShapeList env nd.inputs.toList with
                 | none => none
-              else if (axis == 2 || axis == 3) && nd.inputs.size >= 2 then
-                match lookupShapeList env nd.inputs.toList with
-                | some inDims =>
-                  let compatOk :=
-                    if axis == 2 then inDims.all (fun d => d.c == outDims.c && d.w == outDims.w)
-                    else inDims.all (fun d => d.c == outDims.c && d.h == outDims.h) && wConcatPrefixAligned 0 inDims
-                  let sumOk := hwConcatSumAxis axis inDims == (if axis == 2 then outDims.h else outDims.w)
-                  if compatOk && sumOk then
-                    let rIns := nd.inputs.toList.map (resolveAlias aEnv)
-                    some ([.hwConcat rIns outId inDims outDims axis], (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
-                  else none
-                | none => none
-              else none
+                | some inPairs =>
+                  let inDims := inPairs.map Prod.snd
+                  let rIns := nd.inputs.toList.map (resolveAlias aEnv)
+                  match outLog with
+                  | [1, _, _, _] =>
+                    if !inPairs.all (fun p => p.1.length == 4) then none
+                    else if axis == 1 then
+                      if inDims.all (fun d => d.h == outDims.h && d.w == outDims.w) &&
+                         cConcatSumC inDims == outDims.c then
+                        some ([.cConcat rIns outId inDims outDims], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                      else none
+                    else if axis == 2 || axis == 3 then
+                      let compatOk :=
+                        if axis == 2 then inDims.all (fun d => d.c == outDims.c && d.w == outDims.w)
+                        else inDims.all (fun d => d.c == outDims.c && d.h == outDims.h) && wConcatPrefixAligned 0 inDims
+                      let sumOk := hwConcatSumAxis axis inDims == (if axis == 2 then outDims.h else outDims.w)
+                      if compatOk && sumOk then
+                        some ([.hwConcat rIns outId inDims outDims axis], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                      else none
+                    else none
+                  | [hO, mO, kO] =>
+                    if axis == 2 &&
+                       inPairs.all (fun p => match p.1 with | [hI, mI, _] => hI == hO && mI == mO | _ => false) &&
+                       wConcatPrefixAligned 0 inDims &&
+                       hwConcatSumAxis 3 inDims == kO then
+                      some ([.hwConcat rIns outId inDims outDims 3], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                    else none
+                  | [1, cO] =>
+                    if axis == 1 &&
+                       inPairs.all (fun p => p.1.length == 2) &&
+                       cConcatSumC inDims == cO then
+                      some ([.cConcat rIns outId inDims outDims], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                    else none
+                  | _ => none
             | .reshape targetShape =>
               match nd.inputs.toList with
               | [inId] =>
-                match lookupShape env inId, parseDims4D? targetShape with
-                | some inDims, some targetD =>
-                  if targetD == outDims &&
+                match lookupLogicalShape env inId with
+                | some (_, inDims) =>
+                  if targetShape.toList == outLog &&
                      inDims.c * inDims.h * inDims.w == outDims.c * outDims.h * outDims.w then
                     let rIn := resolveAlias aEnv inId
                     if outDims == inDims then
-                      some ([], (outId, outDims) :: env, cEnv, (outId, rIn) :: aEnv, mat, nextSynthId)
+                      some ([], (outId, outLog, outDims) :: env, cEnv, (outId, rIn) :: aEnv, mat, nextSynthId)
                     else
-                      some ([.reshape rIn outId inDims outDims false], (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                      some ([.reshape rIn outId inDims outDims false], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
                   else none
-                | _, _ => none
+                | none => none
               | _ => none
             | .transpose perm =>
               match nd.inputs.toList with
               | [inId] =>
-                match lookupShape env inId with
-                | some inDims =>
-                  if perm.size == 4 && perm[0]! == 0 && isValidPerm perm &&
-                     outDims.c == dimAt inDims perm[1]! &&
-                     outDims.h == dimAt inDims perm[2]! &&
-                     outDims.w == dimAt inDims perm[3]! then
-                    let rIn := resolveAlias aEnv inId
-                    if perm == #[0, 1, 2, 3] then
-                      some ([], (outId, outDims) :: env, cEnv, (outId, rIn) :: aEnv, mat, nextSynthId)
-                    else
-                      some ([.transpose rIn outId inDims outDims perm], (outId, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
-                  else none
+                match lookupLogicalShape env inId with
+                | some (inLog, inDims) =>
+                  let rIn := resolveAlias aEnv inId
+                  match inLog, outLog with
+                  | [1, _], [1, _] =>
+                    if perm == #[0, 1] && inLog == outLog then
+                      some ([], (outId, outLog, outDims) :: env, cEnv, (outId, rIn) :: aEnv, mat, nextSynthId)
+                    else none
+                  | [h0, r0, c0], [hO, rO, cO] =>
+                    if perm == #[0, 1, 2] && inLog == outLog then
+                      some ([], (outId, outLog, outDims) :: env, cEnv, (outId, rIn) :: aEnv, mat, nextSynthId)
+                    else if perm == #[0, 2, 1] && hO == h0 && rO == c0 && cO == r0 then
+                      if h0 == 1 then
+                        if (planTransposeViewCopy { n := 1, c := r0, h := 1, w := c0 } #[0, 3, 2, 1]).isSome &&
+                           !isOversizedTranspose inDims #[0, 3, 2, 1] then
+                          some ([.transpose rIn outId inDims outDims #[0, 3, 2, 1]],
+                                (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                        else none
+                      else
+                        let sh4In : TensorDims := { c := h0, h := r0, w := c0 }
+                        let sh4Out : TensorDims := { c := h0, h := c0, w := r0 }
+                        if (planTransposeViewCopy { n := 1, c := h0, h := r0, w := c0 } #[0, 1, 3, 2]).isSome &&
+                           !isOversizedTranspose sh4In #[0, 1, 3, 2] then
+                          let v1 := nextSynthId
+                          let v2 := nextSynthId + 1
+                          some ([.reshape rIn v1 inDims sh4In false,
+                                 .transpose v1 v2 sh4In sh4Out #[0, 1, 3, 2],
+                                 .reshape v2 outId sh4Out outDims false],
+                                (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId + 2)
+                        else none
+                    else none
+                  | [1, _, _, _], [1, _, _, _] =>
+                    if perm.size == 4 && perm[0]! == 0 && isValidPerm perm &&
+                       outDims.c == dimAt inDims perm[1]! &&
+                       outDims.h == dimAt inDims perm[2]! &&
+                       outDims.w == dimAt inDims perm[3]! then
+                      if perm == #[0, 1, 2, 3] then
+                        some ([], (outId, outLog, outDims) :: env, cEnv, (outId, rIn) :: aEnv, mat, nextSynthId)
+                      else
+                        some ([.transpose rIn outId inDims outDims perm], (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextSynthId)
+                    else none
+                  | _, _ => none
                 | none => none
               | _ => none
             | .matmul trA trB scaleBits =>
               match nd.inputs.toList with
               | [aId, bId] =>
-                match lookupShape env aId, lookupShape env bId with
-                | some aDims, some bDims =>
-                  match parseCoreMatmulMode? trA trB scaleBits aDims bDims outDims with
+                match lookupLogicalShape env aId, lookupLogicalShape env bId with
+                | some (aLog, aDims), some (bLog, bDims) =>
+                  match parseCoreMatmulModeLogical? trA trB scaleBits aLog bLog outLog aDims bDims outDims with
                   | some (is4D, heads, m, k, n) =>
                     let rA := resolveAlias aEnv aId
                     let rB := resolveAlias aEnv bId
                     let (mmNodes, nextId') :=
                       buildCoreMatmulDagNodes rA rB outId aDims bDims outDims
                         is4D trA trB heads m k n scaleBits nextSynthId
-                    some (mmNodes, (outId, outDims) :: env, cEnv, aEnv, mat, nextId')
+                    some (mmNodes, (outId, outLog, outDims) :: env, cEnv, aEnv, mat, nextId')
                   | none => none
                 | _, _ => none
               | _ => none
             | _ => none
   | _ => none
 
-/-- Extract a topological sequence of modelled CoreIR DAG nodes, threading alias,
+/-- Extract a topological sequence of modelled CoreIR DAG nodes, threading logical shapes, alias,
     materialization state, and synthetic `ValueId`s. -/
-def extractCoreDagNodes (env : List (ValueId × TensorDims)) (cEnv : CoreConstEnv)
+def extractCoreDagNodes (allowLogical : Bool) (env : CoreShapeEnv) (cEnv : CoreConstEnv)
     (aEnv : CoreAliasEnv) (mat : CoreMatState) (nextSynthId : ValueId) :
     List (IRNode CoreOp) →
-      Option (List DagAneNode × List (ValueId × TensorDims) × CoreConstEnv × CoreAliasEnv × CoreMatState × ValueId)
+      Option (List DagAneNode × CoreShapeEnv × CoreConstEnv × CoreAliasEnv × CoreMatState × ValueId)
   | [] => some ([], env, cEnv, aEnv, mat, nextSynthId)
   | nd :: rest =>
-    match extractCoreDagNode env cEnv aEnv mat nextSynthId nd with
+    match extractCoreDagNode allowLogical env cEnv aEnv mat nextSynthId nd with
     | none => none
     | some (cNodes1, env', cEnv', aEnv', mat', nextSynthId') =>
-      match extractCoreDagNodes env' cEnv' aEnv' mat' nextSynthId' rest with
+      match extractCoreDagNodes allowLogical env' cEnv' aEnv' mat' nextSynthId' rest with
       | none => none
       | some (cNodesRest, envFinal, cEnvFinal, aEnvFinal, matFinal, nextSynthIdFinal) =>
         some (cNodes1 ++ cNodesRest, envFinal, cEnvFinal, aEnvFinal, matFinal, nextSynthIdFinal)
@@ -1568,16 +1972,16 @@ def extractCoreDagNodes (env : List (ValueId × TensorDims)) (cEnv : CoreConstEn
 /-- Resolve graph outputs through `aEnv`, rejecting outputs that resolve to raw graph inputs
     and appending a trailing `.unary rOut copyId d (.neAct .copy)` node whenever a graph output
     resolves to an oversized `planTransposeScratch` producer (`isOversizedTransposeProducer`). -/
-def resolveCoreOutputs (env0 envFinal : List (ValueId × TensorDims))
+def resolveCoreOutputs (env0 envFinal : CoreShapeEnv)
     (aEnv : CoreAliasEnv) (cNodes : List DagAneNode) :
     ValueId → List ValueId → Option (List DagAneNode × List DagAneOutput × ValueId)
   | nextId, [] => some ([], [], nextId)
   | nextId, outId :: rest =>
-    match lookupShape envFinal outId with
+    match lookupLogicalShape envFinal outId with
     | none => none
-    | some d =>
+    | some (_, d) =>
       let rOut := resolveAlias aEnv outId
-      if (lookupShape env0 rOut).isSome then none
+      if (lookupLogicalShape env0 rOut).isSome then none
       else
         let needCopy := isOversizedTransposeProducer cNodes rOut
         let nextId' := if needCopy then nextId + 1 else nextId
@@ -1599,10 +2003,11 @@ def extractCoreDag? (g : SSAGraph CoreOp) : Option CoreDagDesc :=
       match extractDagInputs g.inputs.toList with
       | some (in0 :: restInps) =>
         let inps := in0 :: restInps
-        let env0 := dagInputShapeEnv inps
+        let inShapes := inps.map fun i => [1, i.dims.c, i.dims.h, i.dims.w]
+        let env0 := dagInputLogicalShapeEnv inps inShapes
         let mat0 : CoreMatState := { in0Id := in0.id, in0Dims := in0.dims }
         let nextSynth0 := maxGraphValueId g + 1
-        match extractCoreDagNodes env0 [] [] mat0 nextSynth0 g.nodes.toList with
+        match extractCoreDagNodes false env0 [] [] mat0 nextSynth0 g.nodes.toList with
         | none => none
         | some (cNodes, envFinal, _, aliasFinal, _, nextSynthFinal) =>
           if cNodes.isEmpty || !dagNodesNormOk [] cNodes then none
@@ -1670,24 +2075,28 @@ def coreEnvOfInputs (g : SSAGraph CoreOp) (h : CoreDagGraph g)
 -- 4. Multi-Output CoreIR DAG Descriptor & Non-NaN Precondition
 -- ============================================================================
 
-/-- Spec-owned descriptor of a multi-output (`K ≥ 1`) modelled fp16 `SSAGraph CoreOp` DAG. -/
+/-- Spec-owned descriptor of a multi-output (`K ≥ 1`) modelled fp16 `SSAGraph CoreOp` DAG
+    supporting native 2D `[1, C]`, 3D `[H, M, K]`, and 4D `[1, C, H, W]` logical shapes. -/
 structure MultiCoreDagDesc where
   inputs : Array DagAneInput
+  inputShapes : Array (List Nat)
   nodes : Array DagAneNode
   outputs : Array DagAneOutput
   deriving Repr, BEq, DecidableEq
 
 /-- Spec-owned decidable extractor for multi-output (`K ≥ 1`) fp16 modelled `SSAGraph CoreOp` DAGs
-    (`1..3` fp16 positive-4D inputs, `≥ 1` non-aliased fp16 outputs, `nodes.size ≥ 1`, fresh SSA IDs). -/
+    (`1..3` fp16 positive 2D/3D/4D inputs, `≥ 1` non-aliased fp16 outputs, `nodes.size ≥ 1`, fresh
+    SSA IDs). -/
 def extractMultiCoreDag? (g : SSAGraph CoreOp) : Option MultiCoreDagDesc :=
   if g.nodes.size < 1 || g.inputs.size < 1 || g.inputs.size > 3 || g.outputs.size < 1 then none
-  else match extractDagInputs g.inputs.toList with
-    | some (in0 :: restInps) =>
+  else match extractDagInputsLogical g.inputs.toList with
+    | some (in0 :: restInps, sh0 :: restShs) =>
       let inps := in0 :: restInps
-      let env0 := dagInputShapeEnv inps
+      let inShapes := sh0 :: restShs
+      let env0 := dagInputLogicalShapeEnv inps inShapes
       let mat0 : CoreMatState := { in0Id := in0.id, in0Dims := in0.dims }
       let nextSynth0 := maxGraphValueId g + 1
-      match extractCoreDagNodes env0 [] [] mat0 nextSynth0 g.nodes.toList with
+      match extractCoreDagNodes true env0 [] [] mat0 nextSynth0 g.nodes.toList with
       | none => none
       | some (cNodes, envFinal, _, aliasFinal, _, nextSynthFinal) =>
         if cNodes.isEmpty || !dagNodesNormOk [] cNodes then none
@@ -1696,6 +2105,7 @@ def extractMultiCoreDag? (g : SSAGraph CoreOp) : Option MultiCoreDagDesc :=
           | some (copyNodes, outs, _) =>
             some {
               inputs := inps.toArray
+              inputShapes := inShapes.toArray
               nodes := (cNodes ++ copyNodes).toArray
               outputs := outs.toArray
             }
@@ -1716,10 +2126,34 @@ def multiCoreDagDesc (g : SSAGraph CoreOp) (h : MultiCoreDagGraph g) : MultiCore
 def multiCoreDagOuts (g : SSAGraph CoreOp) (h : MultiCoreDagGraph g) : Array DagAneOutput :=
   (multiCoreDagDesc g h).outputs
 
+/-- Encode one CoreIR graph input from `env` into a `Machine.Surface UInt16`, enforcing exact
+    logical shape equality `t.shape = logSh` with `logicalToDims? logSh = some inp.dims`. -/
+def coreInputSurfaceLogical? (inp : DagAneInput) (logSh : List Nat) (env : Env UInt16) :
+    Option (Machine.Surface UInt16) :=
+  match env inp.id with
+  | none => none
+  | some t =>
+    if hsh : t.shape = logSh then
+      if hlog : logicalToDims? logSh = some inp.dims then
+        some (surfaceOf inp.dims (tensorValToTensorLogical inp.dims t (hsh ▸ hlog)))
+      else none
+    else none
+
+/-- Encode paired CoreIR graph inputs and logical shapes from `env` into HWX input surfaces. -/
+def coreInputSurfacesLogicalList :
+    List DagAneInput → List (List Nat) → Env UInt16 → Option (List (Machine.Surface UInt16))
+  | [], [], _ => some []
+  | inp :: restIn, sh :: restSh, env =>
+    match coreInputSurfaceLogical? inp sh env, coreInputSurfacesLogicalList restIn restSh env with
+    | some s, some ss => some (s :: ss)
+    | _, _ => none
+  | _, _, _ => none
+
 /-- Encode all runtime inputs of a `MultiCoreDagGraph` from `env` into HWX input surfaces. -/
 def multiCoreInputSurfaces (g : SSAGraph CoreOp) (h : MultiCoreDagGraph g) (env : Env UInt16) :
     Option (Array (Machine.Surface UInt16)) :=
-  (coreInputSurfacesList (multiCoreDagDesc g h).inputs.toList env).map List.toArray
+  let desc := multiCoreDagDesc g h
+  (coreInputSurfacesLogicalList desc.inputs.toList desc.inputShapes.toList env).map List.toArray
 
 /-- `true` iff `u` is an IEEE 754 binary16 NaN bit pattern (exponent `0x1f`, non-zero fraction). -/
 def isF16NaN (u : UInt16) : Bool :=

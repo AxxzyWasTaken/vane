@@ -3321,6 +3321,7 @@ private theorem e2e_core_to_hwx_strip_donated_aux
   have hMultiCore : MultiCoreDagGraph g2 := by simp [MultiCoreDagGraph, hExtMultiCore]
   have hMultiCoreDesc : multiCoreDagDesc g2 hMultiCore = {
       inputs := (coreDagDesc g2 hCore).inputs
+      inputShapes := (coreDagDesc g2 hCore).inputs.map fun i => [1, i.dims.c, i.dims.h, i.dims.w]
       nodes := (coreDagDesc g2 hCore).nodes
       outputs := #[{ id := (coreDagDesc g2 hCore).outId, dims := (coreDagDesc g2 hCore).outDims }]
     } := by
@@ -3362,11 +3363,13 @@ private theorem e2e_core_to_hwx_strip_donated_aux
     simpa [coreDagOutDims, hOutSpec0] using hD0
   have hMC : multiCoreInputSurfaces g2 hMultiCore env = coreInputSurfaces g2 hCore env := by
     unfold multiCoreInputSurfaces coreInputSurfaces; rw [hMultiCoreDesc]
+    dsimp only; rw [Array.toList_map]
+    rw [coreInputSurfacesLogicalList_4d _ env (extractCoreDag_inputs_pos hExtCore)]
   rw [hMC] at hSurfs
-  obtain ⟨hsh0, hElem0⟩ := hOutAll ⟨0, h0Lt⟩
+  obtain ⟨_, hElem0⟩ := hOutAll ⟨0, h0Lt⟩
   have hsh : yCore.shape =
-      [1, (coreDagOutDims g2 hCore).c, (coreDagOutDims g2 hCore).h, (coreDagOutDims g2 hCore).w] := by
-    simpa [coreDagOutDims, hOutSpec0] using hsh0
+      [1, (coreDagOutDims g2 hCore).c, (coreDagOutDims g2 hCore).h, (coreDagOutDims g2 hCore).w] :=
+    extractCoreDag_out_shape_4d hExtCore hev2
   refine ⟨(multiDagAneDesc aneProg hMultiDag).inputSurfaces xs, yHwx, hSurfs, ?_, hsh, ?_⟩
   · intro tr stEnd hTr hDone
     exact runProgramConcurrent_eq_runProgram cm.hwx cm.info summary fps
@@ -3558,7 +3561,7 @@ private theorem e2e_strict_map_outputs
     (hOutAll : ∀ oi : Fin (multiCoreDagOuts g2 hCore).size,
       let outSpec := (multiCoreDagOuts g2 hCore)[oi]
       let yCore := ysCore[oi.val]'(hLen.symm ▸ oi.isLt)
-      ∃ (hsh : yCore.shape = [1, outSpec.dims.c, outSpec.dims.h, outSpec.dims.w]),
+      ∃ (hsh : logicalToDims? yCore.shape = some outSpec.dims),
         ∀ (ch : Fin outSpec.dims.c) (r : Fin outSpec.dims.h) (col : Fin outSpec.dims.w),
           (multiDagAneDesc aneProg hDag).eval (multiDagAneDesc_valid aneProg hDag) xs
             ⟨oi.val, hOutSz.symm ▸ oi.isLt⟩
@@ -3566,16 +3569,16 @@ private theorem e2e_strict_map_outputs
             ⟨r.val, (hDims oi).symm ▸ r.isLt⟩
             ⟨col.val, (hDims oi).symm ▸ col.isLt⟩ =
           yCore.data ⟨flatIdx4D outSpec.dims ch.val r.val col.val,
-            hsh ▸ flatIdx4D_lt outSpec.dims ch r col⟩) :
+            flatIdx4D_lt_of_logicalToDims hsh ch r col⟩) :
     ∀ (oi : Fin (multiCoreDagOuts g2 hCore).size),
       let outSpec := (multiCoreDagOuts g2 hCore)[oi]
       let yCore := ysCore[oi.val]'(hLen.symm ▸ oi.isLt)
       let byteOff := packedOutOffset (multiCoreDagOuts g2 hCore) oi.val
-      ∃ (hsh : yCore.shape = [1, outSpec.dims.c, outSpec.dims.h, outSpec.dims.w]),
+      ∃ (hsh : logicalToDims? yCore.shape = some outSpec.dims),
         ∀ (ch : Fin outSpec.dims.c) (r : Fin outSpec.dims.h) (col : Fin outSpec.dims.w),
           elemAt outSpec.dims byteOff yHwx ch r col =
             some (yCore.data ⟨flatIdx4D outSpec.dims ch.val r.val col.val,
-              hsh ▸ flatIdx4D_lt outSpec.dims ch r col⟩) := by
+              flatIdx4D_lt_of_logicalToDims hsh ch r col⟩) := by
   intro oi
   obtain ⟨hsh, hCoreElem⟩ := hOutAll oi
   refine ⟨hsh, fun ch r col => ?_⟩
@@ -3591,7 +3594,7 @@ private theorem e2e_strict_map_outputs
       ⟨col.val, by rw [hDimOi]; exact col.isLt⟩ =
       (ysCore[oi.val]'(hLen.symm ▸ oi.isLt)).data
         ⟨flatIdx4D (multiCoreDagOuts g2 hCore)[oi].dims ch.val r.val col.val,
-          hsh ▸ flatIdx4D_lt (multiCoreDagOuts g2 hCore)[oi].dims ch r col⟩ := by
+          flatIdx4D_lt_of_logicalToDims hsh ch r col⟩ := by
     simpa [aDesc, oiA] using h2
   rw [hEvalEq] at h1
   have hOffEq : packedOutOffset aDesc.outputs oi.val =
@@ -3666,11 +3669,11 @@ private theorem e2e_strict_verified_concurrent_aux
               let outSpec := (multiCoreDagOuts g2 hCore)[oi]
               let yCore := ysCore[oi.val]'(hLen.symm ▸ oi.isLt)
               let byteOff := packedOutOffset (multiCoreDagOuts g2 hCore) oi.val
-              ∃ (hsh : yCore.shape = [1, outSpec.dims.c, outSpec.dims.h, outSpec.dims.w]),
+              ∃ (hsh : logicalToDims? yCore.shape = some outSpec.dims),
                 ∀ (ch : Fin outSpec.dims.c) (r : Fin outSpec.dims.h) (col : Fin outSpec.dims.w),
                   elemAt outSpec.dims byteOff yHwx ch r col =
                     some (yCore.data ⟨flatIdx4D outSpec.dims ch.val r.val col.val,
-                      hsh ▸ flatIdx4D_lt outSpec.dims ch r col⟩) := by
+                      flatIdx4D_lt_of_logicalToDims hsh ch r col⟩) := by
   have hCore : MultiCoreDagGraph g2 := lowerCoreToAne_strict_multiCoreDag g2 opts aneProg hStrict hLower
   obtain ⟨summary, fps, hFp, hSz, _, _, _⟩ :=
     compileAneProgram_verifyFootprints aneProg stripMode allowW aneOut cm true hComp
@@ -3697,7 +3700,8 @@ private theorem e2e_strict_verified_concurrent_aux
   exact runProgramConcurrentDonated_eq_runProgram hDon hFp hRun hCellNone hTr hDone
 
 /-- Fail-closed end-to-end soundness under `strictVerified = true` (`--strict-verified`):
-    covers multi-output packed surfaces (`outputs.size ≥ 1`), SOK channel-split (`Cout > 512`),
+    covers multi-output packed surfaces (`outputs.size ≥ 1`), native 2D `[1, C]`, 3D `[H, M, K]`,
+    and 4D `[1, C, H, W]` logical shapes, SOK channel-split (`Cout > 512`),
     unstripped (`stripCount = 1`), spatial H-strips (`stripAxis = 2`), sequence W-strips
     (`stripAxis = 3` under `EnvNonNaN`), and aliased-BO buffer donations
     (`runProgramConcurrentDonated`), requiring NO `MultiCoreDagGraph`, NO `MultiDagAneProgram`,
@@ -3739,11 +3743,11 @@ theorem s_e2e_strict_verified_concurrent_unfolded :
                 let outSpec := (multiCoreDagOuts g2 hCore)[oi]
                 let yCore := ysCore[oi.val]'(hLen.symm ▸ oi.isLt)
                 let byteOff := packedOutOffset (multiCoreDagOuts g2 hCore) oi.val
-                ∃ (hsh : yCore.shape = [1, outSpec.dims.c, outSpec.dims.h, outSpec.dims.w]),
+                ∃ (hsh : logicalToDims? yCore.shape = some outSpec.dims),
                   ∀ (ch : Fin outSpec.dims.c) (r : Fin outSpec.dims.h) (col : Fin outSpec.dims.w),
                     elemAt outSpec.dims byteOff yHwx ch r col =
                       some (yCore.data ⟨flatIdx4D outSpec.dims ch.val r.val col.val,
-                        hsh ▸ flatIdx4D_lt outSpec.dims ch r col⟩) :=
+                        flatIdx4D_lt_of_logicalToDims hsh ch r col⟩) :=
   e2e_strict_verified_concurrent_sound
 
 /-- Fail-closed end-to-end AneIR → `compileAneProgram` → concrete 4-micro-op concurrent HWX
@@ -3871,11 +3875,11 @@ theorem s_e2e_strict_verified_core_direct_concurrent_unfolded :
                 let outSpec := (multiCoreDagOuts g hCore)[oi]
                 let yCore := ysCore[oi.val]'(hLen.symm ▸ oi.isLt)
                 let byteOff := packedOutOffset (multiCoreDagOuts g hCore) oi.val
-                ∃ (hsh : yCore.shape = [1, outSpec.dims.c, outSpec.dims.h, outSpec.dims.w]),
+                ∃ (hsh : logicalToDims? yCore.shape = some outSpec.dims),
                   ∀ (ch : Fin outSpec.dims.c) (r : Fin outSpec.dims.h) (col : Fin outSpec.dims.w),
                     elemAt outSpec.dims byteOff yHwx ch r col =
                       some (yCore.data ⟨flatIdx4D outSpec.dims ch.val r.val col.val,
-                        hsh ▸ flatIdx4D_lt outSpec.dims ch r col⟩) :=
+                        flatIdx4D_lt_of_logicalToDims hsh ch r col⟩) :=
   e2e_strict_verified_core_direct_concurrent_sound
 
 end Vane.Proofs.V2

@@ -933,11 +933,11 @@ def S_e2e_strict_verified_fused_concurrent : Prop :=
               let outSpec := (multiCoreDagOuts g2 hCore)[oi]
               let yCore := ysCore[oi.val]'(hLen.symm ▸ oi.isLt)
               let byteOff := packedOutOffset (multiCoreDagOuts g2 hCore) oi.val
-              ∃ (hsh : yCore.shape = [1, outSpec.dims.c, outSpec.dims.h, outSpec.dims.w]),
+              ∃ (hsh : logicalToDims? yCore.shape = some outSpec.dims),
                 ∀ (ch : Fin outSpec.dims.c) (r : Fin outSpec.dims.h) (col : Fin outSpec.dims.w),
                   elemAt outSpec.dims byteOff yHwx ch r col =
                     some (yCore.data ⟨flatIdx4D outSpec.dims ch.val r.val col.val,
-                      hsh ▸ flatIdx4D_lt outSpec.dims ch r col⟩)
+                      flatIdx4D_lt_of_logicalToDims hsh ch r col⟩)
 
 /-- Concrete kernel-checked firing witnesses proving non-vacuity and non-buggy production
     execution across all four Slice 2 graph predicates:
