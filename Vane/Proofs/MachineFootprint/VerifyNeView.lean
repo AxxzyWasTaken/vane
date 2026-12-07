@@ -27,229 +27,6 @@ open Vane.Spec.ConcurrentMachine
 open Vane.Spec.MachineMicroOp
 open Vane.Proofs
 
-private theorem neView_l2_src1_step
-    {ws : Array DecodedWrite} {t batchN c h w th : Nat} {ctrl : NeViewCtrl}
-    {m1V : UInt32} {src : NeViewSrcPort} {srcStage? : Option L2Range}
-    {wSrc1Base wSrc1Row : DecodedWrite}
-    {l2Accs0 : Array VerifiedL2Access}
-    {mL2B : Except String Unit} {mStage1 mStage2 : Except String DecodedWrite}
-    {cL2_1 : Bool} {eL2_1 eL2_2 : String}
-    {cStg1 cStg2 cStg3 : DecodedWrite → DecodedWrite → Bool}
-    {eStg1 eStg2 eStg3 : DecodedWrite → DecodedWrite → String}
-    {k : Unit → Array VerifiedL2Access → Except String VerifiedTaskFootprint}
-    {fp : VerifiedTaskFootprint}
-    (hfS1B : ws.find? (fun x => x.byteAddr == regSrc1Base) = some wSrc1Base)
-    (hfS1R : ws.find? (fun x => x.byteAddr == regSrc1RowStride) = some wSrc1Row)
-    (hS1L2Ex : m1V = portModeL2 →
-      src.target = .l2 ∧ src.isL2 = true ∧
-      ∃ wB wR,
-        ws.find? (fun w => w.byteAddr == regSrc1Base) = some wB ∧
-        ws.find? (fun w => w.byteAddr == regSrc1RowStride) = some wR ∧
-        src.base = wB.value.toNat ∧ src.hStride = wR.value.toNat)
-    (hS1DmaNe : m1V ≠ portModeL2 → src.target ≠ .l2)
-    (hSS : decodeNeViewSrcStage ws src c w th ctrl = .ok srcStage?)
-    (hVer :
-      (let s1L2B := wSrc1Base.value.toNat
-       if (m1V == portModeL2) = true then do
-         let _ ← mL2B
-         if cL2_1 then throw eL2_1
-         if wSrc1Row.value.toNat != c * (2 * alignUp w 8) then throw eL2_2
-         k () (l2Accs0.push
-           { lo := s1L2B
-             hi := s1L2B + alignUp (h * (c * (2 * alignUp w 8))) 64
-             isWrite := false, role := .src1L2 })
-       else do
-         let w1 ← mStage1
-         let w2 ← mStage2
-         if cStg1 w1 w2 then throw (eStg1 w1 w2)
-         if cStg2 w1 w2 then throw (eStg2 w1 w2)
-         if cStg3 w1 w2 then throw (eStg3 w1 w2)
-         k () (l2Accs0.push
-           { lo := s1L2B
-             hi := s1L2B + th * wSrc1Row.value.toNat
-             isWrite := true, role := .src1Stage })) = .ok fp) :
-    ∃ (l2_1 : Array VerifiedL2Access),
-      (src.target = .l2 →
-        ∃ a ∈ l2_1.toList, l2OpTouches #[] (.s1 t) a ∧ a.lo ≤ src.base ∧
-          src.base + src.extent batchN c h w ≤ a.hi) ∧
-      (∀ r, srcStage? = some r →
-        ∃ a ∈ l2_1.toList, l2OpTouches #[] (.s1 t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
-      k () l2_1 = .ok fp := by
-  cases hL2 : (m1V == portModeL2) with
-  | true =>
-    simp -zeta only [hL2, ↓reduceIte] at hVer
-    obtain ⟨⟨⟩, _, hVer⟩ := ex_bind_mf hVer
-    have ⟨_, hVer⟩ := ex_throw_ite hVer
-    have ⟨hRowEq, hVer⟩ := ex_throw_ite hVer
-    have hModeL2 : m1V = portModeL2 := beq_iff_eq.mp hL2
-    obtain ⟨hTgtL2, hIsL2, wB', wR', hfB', hfR', hB, hR⟩ := hS1L2Ex hModeL2
-    rw [hfS1B] at hfB'; cases hfB'; rw [hfS1R] at hfR'; cases hfR'
-    have hRowVal : wSrc1Row.value.toNat = c * (2 * alignUp w 8) := bne_eq_false_iff_eq.mp hRowEq
-    refine ⟨_, ?_, ?_, hVer⟩
-    · intro _
-      refine ⟨_, mem_toList_push_right _ _, trivial, by simp [hB], ?_⟩
-      rw [NeViewSrcPort.extent, hIsL2, hB, hR, hRowVal]; simp
-    · intro r hr
-      have hNone := (decodeNeViewSrcStage_props hSS).1 hTgtL2
-      rw [hNone] at hr; cases hr
-  | false =>
-    simp -zeta only [hL2, Bool.false_eq_true, ↓reduceIte] at hVer
-    obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-    obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-    have ⟨_, hVer⟩ := ex_throw_ite hVer
-    have ⟨_, hVer⟩ := ex_throw_ite hVer
-    have ⟨_, hVer⟩ := ex_throw_ite hVer
-    have hModeNe : m1V ≠ portModeL2 := beq_eq_false_iff_ne.mp hL2
-    have hTgtNe := hS1DmaNe hModeNe
-    refine ⟨_, ?_, ?_, hVer⟩
-    · intro hEq; exact absurd hEq hTgtNe
-    · intro r hr
-      obtain ⟨_, wB', wR', hfB', hfR', hLo, hHi⟩ :=
-        decodeNeViewSrcStage_some_extract (hSS.trans (congrArg Except.ok hr))
-      rw [hfS1B] at hfB'; cases hfB'; rw [hfS1R] at hfR'; cases hfR'
-      refine ⟨_, mem_toList_push_right _ _, trivial, rfl, by simp [hLo], ?_⟩
-      rw [hHi, hLo]; simp
-
-private theorem neView_l2_res_step
-    {target : Target} {ws : Array DecodedWrite} {t batchN c h w th : Nat}
-    {ctrl : NeViewCtrl} {outC outW : Nat}
-    {resIsL2 direct : Bool} {mResV dirU fU ocgU fatU wuU : UInt32}
-    {dst : NeViewDstPort} {dstStage? : Option L2Range}
-    {wResCfg wResBase : DecodedWrite}
-    {l2_1 : Array VerifiedL2Access}
-    {mL2B : Except String Unit} {mResChs mResRow : Except String DecodedWrite}
-    {cL2_1 : DecodedWrite → DecodedWrite → Bool} {eL2_1 eL2_2 : DecodedWrite → DecodedWrite → String}
-    {cDma0 : Bool} {eDma0 : String}
-    {mDirB : Except String Unit}
-    {pDout : Prop} [Decidable pDout] {eDout : String}
-    {mND1 mND2 mND3 mND4 : Except String DecodedWrite}
-    {cND1 cND2 cND3 : DecodedWrite → DecodedWrite → DecodedWrite → DecodedWrite → Bool}
-    {eND1 eND2 eND3 : DecodedWrite → DecodedWrite → DecodedWrite → DecodedWrite → String}
-    {k : Unit → Array VerifiedL2Access → Except String VerifiedTaskFootprint}
-    {fp : VerifiedTaskFootprint}
-    (hResIsL2 : resIsL2 = (mResV == portModeL2))
-    (hDirectEq : direct = (dirU == 1))
-    (hfResCfg : ws.find? (fun x => x.byteAddr == regResCfg) = some wResCfg)
-    (hDirU : decodeFieldChecked resCfgMultiLayout wResCfg.value "direct" = .ok dirU)
-    (hfResB : ws.find? (fun x => x.byteAddr == regResBase) = some wResBase)
-    (hCtrlF : ctrl.f = fU.toNat) (hCtrlOcg : ctrl.ocg = ocgU.toNat) (hCtrlFat : ctrl.fat = fatU.toNat)
-    (hCtrlWu : ctrl.wu = wuU.toNat)
-    (hResL2Ex : mResV = portModeL2 →
-      dst.target = .l2 ∧ dst.isL2 = true ∧ ctrl.transposeCW = false ∧
-      ∃ wB wR,
-        ws.find? (fun w => w.byteAddr == regResBase) = some wB ∧
-        ws.find? (fun w => w.byteAddr == regResRowStride) = some wR ∧
-        dst.base = wB.value.toNat ∧ dst.hStride = wR.value.toNat)
-    (hResDmaNe : mResV ≠ portModeL2 → dst.target ≠ .l2)
-    (hDS : decodeNeViewDstStage target ws dst c w th ctrl = .ok dstStage?)
-    (hVer :
-      (let resL2B := wResBase.value.toNat
-       if resIsL2 = true then do
-         let _ ← mL2B
-         let wResChs ← mResChs
-         let wResRow ← mResRow
-         if cL2_1 wResChs wResRow then throw (eL2_1 wResChs wResRow)
-         if wResRow.value.toNat != c * (2 * alignUp w 8) then throw (eL2_2 wResChs wResRow)
-         k () (l2_1.push
-           { lo := resL2B
-             hi := resL2B + alignUp (h * (c * (2 * alignUp w 8))) 64
-             isWrite := true, role := .resL2 })
-       else do
-         if cDma0 then throw eDma0
-         if direct = true then do
-           let _ ← mDirB
-           k () (l2_1.push
-             { lo := resL2B
-               hi := resL2B + vNeDirectResBytes fU.toNat fatU.toNat wuU.toNat ocgU.toNat
-               isWrite := true, role := .resStage })
-         else do
-           if pDout then throw eDout
-           let w1 ← mND1
-           let wResRow ← mND2
-           let w3 ← mND3
-           let w4 ← mND4
-           if cND1 w1 wResRow w3 w4 then throw (eND1 w1 wResRow w3 w4)
-           if cND2 w1 wResRow w3 w4 then throw (eND2 w1 wResRow w3 w4)
-           if cND3 w1 wResRow w3 w4 then throw (eND3 w1 wResRow w3 w4)
-           k () (l2_1.push
-             { lo := resL2B
-               hi := resL2B + th * wResRow.value.toNat
-               isWrite := true, role := .resStage })) = .ok fp)
-    (hmResRow : ∀ x, mResRow = .ok x → ws.find? (fun w => w.byteAddr == regResRowStride) = some x)
-    (hmND2 : ∀ x, mND2 = .ok x → ws.find? (fun w => w.byteAddr == regResRowStride) = some x) :
-    ∃ (l2_2 : Array VerifiedL2Access),
-      (∀ x ∈ l2_1.toList, x ∈ l2_2.toList) ∧
-      (dst.target = .l2 →
-        ∃ a ∈ l2_2.toList, l2OpTouches #[] (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ dst.base ∧
-          dst.base + dst.extent batchN outC h outW ≤ a.hi) ∧
-      (∀ r, dstStage? = some r →
-        ∃ a ∈ l2_2.toList, l2OpTouches #[] (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
-      k () l2_2 = .ok fp := by
-  cases hL2 : resIsL2 with
-  | true =>
-    simp -zeta only [hL2, ↓reduceIte] at hVer
-    obtain ⟨⟨⟩, _, hVer⟩ := ex_bind_mf hVer
-    obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-    obtain ⟨wResRow, hRRW, hVer⟩ := ex_bind_mf hVer
-    have hfRR := hmResRow wResRow hRRW
-    have ⟨_, hVer⟩ := ex_throw_ite hVer
-    have ⟨hRowEq, hVer⟩ := ex_throw_ite hVer
-    have hModeL2 : mResV = portModeL2 := beq_iff_eq.mp (hResIsL2.symm.trans hL2)
-    obtain ⟨hTgtL2, hIsL2, _, wB', wR', hfB', hfR', hB, hR⟩ := hResL2Ex hModeL2
-    rw [hfResB] at hfB'; cases hfB'; rw [hfRR] at hfR'; cases hfR'
-    have hRowVal : wResRow.value.toNat = c * (2 * alignUp w 8) := bne_eq_false_iff_eq.mp hRowEq
-    refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, ?_, hVer⟩
-    · intro _
-      refine ⟨_, mem_toList_push_right _ _, trivial, rfl, by simp [hB], ?_⟩
-      rw [NeViewDstPort.extent, hIsL2, hB, hR, hRowVal]; simp
-    · intro r hr
-      have hNone := (decodeNeViewDstStage_props hDS).1 hTgtL2
-      rw [hNone] at hr; cases hr
-  | false =>
-    simp -zeta only [hL2, Bool.false_eq_true, ↓reduceIte] at hVer
-    have ⟨_, hVer⟩ := ex_throw_ite hVer
-    have hModeNe : mResV ≠ portModeL2 := beq_eq_false_iff_ne.mp (hResIsL2.symm.trans hL2)
-    have hTgtNe := hResDmaNe hModeNe
-    cases hDir : direct with
-    | true =>
-      simp -zeta only [hDir, ↓reduceIte] at hVer
-      obtain ⟨⟨⟩, _, hVer⟩ := ex_bind_mf hVer
-      have hDir1 : dirU = 1 := beq_iff_eq.mp (hDirectEq.symm.trans hDir)
-      refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, ?_, hVer⟩
-      · intro hEq; exact absurd hEq hTgtNe
-      · intro r hr
-        obtain ⟨_, wCfg', dirU', wB', hfCfg', hDir', hfB', hLo, hD1, _⟩ :=
-          decodeNeViewDstStage_some_extract (hDS.trans (congrArg Except.ok hr))
-        rw [hfResCfg] at hfCfg'; cases hfCfg'; rw [hDirU] at hDir'; cases hDir'
-        rw [hfResB] at hfB'; cases hfB'
-        have hHi := hD1 hDir1
-        refine ⟨_, mem_toList_push_right _ _, trivial, rfl, by simp [hLo], ?_⟩
-        rw [hHi, hLo, hCtrlF, hCtrlOcg, hCtrlFat, hCtrlWu]; exact Nat.le_refl _
-    | false =>
-      simp -zeta only [hDir, Bool.false_eq_true, ↓reduceIte] at hVer
-      have ⟨_, hVer⟩ := ex_throw_ite_prop hVer
-      dsimp -zeta only at hVer
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-      obtain ⟨wResRow, hRRW, hVer⟩ := ex_bind_mf hVer
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-      have hfRR := hmND2 wResRow hRRW
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      have hDirNe1 : dirU ≠ 1 := beq_eq_false_iff_ne.mp (hDirectEq.symm.trans hDir)
-      refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, ?_, hVer⟩
-      · intro hEq; exact absurd hEq hTgtNe
-      · intro r hr
-        obtain ⟨_, wCfg', dirU', wB', hfCfg', hDir', hfB', hLo, _, hDNe⟩ :=
-          decodeNeViewDstStage_some_extract (hDS.trans (congrArg Except.ok hr))
-        rw [hfResCfg] at hfCfg'; cases hfCfg'; rw [hDirU] at hDir'; cases hDir'
-        rw [hfResB] at hfB'; cases hfB'
-        obtain ⟨wR', hfR', hHi⟩ := hDNe hDirNe1
-        rw [hfRR] at hfR'; cases hfR'
-        refine ⟨_, mem_toList_push_right _ _, trivial, rfl, by simp [hLo], ?_⟩
-        rw [hHi, hLo]; simp
-
 private theorem neView_dram1_step
     {info : HwxInfo} {ws : Array DecodedWrite} {t batchN c h w taskId : Nat}
     {isFirst : Bool} {prefixMsg : String} {m1V : UInt32}
@@ -304,38 +81,29 @@ private theorem neView_dram1_step
     have hIsL2F := hS1IsL2F hMode
     cases src1DmaTgt? with
     | none => cases hSome
-    | some v =>
+    | some _ =>
       cases hSome; dsimp -zeta only at hVer
-      obtain ⟨⟨dk, dd, resId, cap, isSurf, lbl⟩, hHdr, hVer⟩ := ex_bind_mf hVer
+      obtain ⟨⟨_, _, resId, _, _, _⟩, hHdr, hVer⟩ := ex_bind_mf hVer
       have hResId : resId = (vDmaTargetInfo info tgt).1 := congrArg Prod.fst (vVerifySrcDmaHeader_ok hHdr)
       have ⟨hOffMod, hVer⟩ := ex_throw_ite hVer
       have hOff64 : off % 64 = 0 := bne_eq_false_iff_eq.mp hOffMod
-      obtain ⟨inR, hInR, hVer⟩ := ex_bind_mf hVer
-      obtain ⟨inP, hInP, hVer⟩ := ex_bind_mf hVer
-      obtain ⟨inD, _, hVer⟩ := ex_bind_mf hVer
-      obtain ⟨inN, hInN, hVer⟩ := ex_bind_mf hVer
+      obtain ⟨inR, inP, inD, inN, hInR, hInP, _, hInN, hVer⟩ := ex_bind_4 hVer
       have ⟨_, hVerF⟩ := ex_throw_ite_prop hVer
       have hEqR := hInREq hMode inR hInR
       have hEqP := hInPEq hMode inP hInP
       have hEqN := hInNEq hMode inN hInN
       have hEndEq : alignUp (off + (2 * w + (h - 1) * inR + (c - 1) * inP + (1 - 1) * inD + (batchN - 1) * inN)) 64 =
           off + src.extent batchN c h w := by
-        rw [hEqR, hEqP, hEqN]
-        rw [alignUp64_add_left hOff64, NeViewSrcPort.extent, hIsL2F]; simp
+        rw [hEqR, hEqP, hEqN, alignUp64_add_left hOff64, NeViewSrcPort.extent, hIsL2F]; simp
       cases tgt with
       | surface s =>
-        refine ⟨_, _, ?_, hVerF⟩
-        intro _
-        refine ⟨_, mem_toList_push_right _ _, rfl, ?_, rfl, ?_, ?_⟩
-        · dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_surface_res]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩
-        · dsimp only; rw [hB1]; exact Nat.le_refl _
-        · dsimp only; rw [hB1, hEndEq]; exact Nat.le_refl _
+        refine ⟨_, _, fun _ => ⟨_, mem_toList_push_right _ _, rfl, ?_, rfl,
+          by dsimp only; rw [hB1]; exact Nat.le_refl _, by dsimp only; rw [hB1, hEndEq]; exact Nat.le_refl _⟩, hVerF⟩
+        dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_surface_res]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩
       | scratch sc =>
-        refine ⟨_, _, ?_, hVerF⟩
-        intro _
-        refine ⟨_, mem_toList_push_right _ _, rfl, by dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_scratch_res]; rfl, rfl, ?_, ?_⟩
-        · dsimp only; rw [hB1]; exact Nat.le_refl _
-        · dsimp only; rw [hB1, hEndEq]; exact Nat.le_refl _
+        refine ⟨_, _, fun _ => ⟨_, mem_toList_push_right _ _, rfl,
+          by dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_scratch_res]; rfl, rfl,
+          by dsimp only; rw [hB1]; exact Nat.le_refl _, by dsimp only; rw [hB1, hEndEq]; exact Nat.le_refl _⟩, hVerF⟩
       | kernel _ => exact False.elim hTgtMatch
       | configZero => exact False.elim hTgtMatch
 
@@ -402,16 +170,13 @@ private theorem neView_dram2_step
     have hIsL2F := hResIsL2F hModeNe
     cases resDmaTgt? with
     | none => cases hSome
-    | some v =>
+    | some _ =>
       cases hSome; dsimp -zeta only at hVer
-      obtain ⟨⟨resId, cap, isSurf, lbl⟩, hHdr, hVer⟩ := ex_bind_mf hVer
+      obtain ⟨⟨resId, _, _, _⟩, hHdr, hVer⟩ := ex_bind_mf hVer
       have hResId : resId = (vDmaTargetInfo info tgt).1 := congrArg Prod.fst (vVerifyResDmaHeader_ok hHdr)
       have ⟨hOffMod, hVer⟩ := ex_throw_ite hVer
       have hOff64 : off % 64 = 0 := bne_eq_false_iff_eq.mp hOffMod
-      obtain ⟨outR, hOutR, hVer⟩ := ex_bind_mf hVer
-      obtain ⟨outP, hOutP, hVer⟩ := ex_bind_mf hVer
-      obtain ⟨outD, _, hVer⟩ := ex_bind_mf hVer
-      obtain ⟨outN, hOutN, hVer⟩ := ex_bind_mf hVer
+      obtain ⟨outR, outP, outD, outN, hOutR, hOutP, _, hOutN, hVer⟩ := ex_bind_4 hVer
       have ⟨_, hVer⟩ := ex_throw_ite_prop hVer
       have ⟨_, hVer⟩ := ex_throw_ite hVer
       have ⟨_, hVerF⟩ := ex_throw_ite_prop hVer
@@ -420,22 +185,16 @@ private theorem neView_dram2_step
       have hEqN := hOutNEq hModeNe outN hOutN
       have hEndEq : alignUp (off + (2 * rw + (h - 1) * outR + (rch - 1) * outP + (1 - 1) * outD + (batchN - 1) * outN)) 64 =
           off + dst.extent batchN outC h outW := by
-        rw [hOutWEq, hOutCEq, hEqR, hEqP, hEqN]
-        rw [alignUp64_add_left hOff64, NeViewDstPort.extent, hIsL2F]; simp
+        rw [hOutWEq, hOutCEq, hEqR, hEqP, hEqN, alignUp64_add_left hOff64, NeViewDstPort.extent, hIsL2F]; simp
       cases tgt with
       | surface s =>
-        refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, hVerF⟩
-        intro _
-        refine ⟨_, mem_toList_push_right _ _, rfl, ?_, rfl, ?_, ?_⟩
-        · dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_surface_res]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩
-        · dsimp only; rw [hBR]; exact Nat.le_refl _
-        · dsimp only; rw [hBR, hEndEq]; exact Nat.le_refl _
+        refine ⟨_, fun _ hx => mem_toList_push_left hx, fun _ => ⟨_, mem_toList_push_right _ _, rfl, ?_, rfl,
+          by dsimp only; rw [hBR]; exact Nat.le_refl _, by dsimp only; rw [hBR, hEndEq]; exact Nat.le_refl _⟩, hVerF⟩
+        dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_surface_res]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩
       | scratch sc =>
-        refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, hVerF⟩
-        intro _
-        refine ⟨_, mem_toList_push_right _ _, rfl, by dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_scratch_res]; rfl, rfl, ?_, ?_⟩
-        · dsimp only; rw [hBR]; exact Nat.le_refl _
-        · dsimp only; rw [hBR, hEndEq]; exact Nat.le_refl _
+        refine ⟨_, fun _ hx => mem_toList_push_left hx, fun _ => ⟨_, mem_toList_push_right _ _, rfl,
+          by dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_scratch_res]; rfl, rfl,
+          by dsimp only; rw [hBR]; exact Nat.le_refl _, by dsimp only; rw [hBR, hEndEq]; exact Nat.le_refl _⟩, hVerF⟩
       | kernel _ => exact False.elim hTgtMatch
       | configZero => exact False.elim hTgtMatch
 
@@ -448,252 +207,191 @@ theorem verifyNeViewTaskMulti_footprint
   obtain ⟨batchN, c, h, w, th, ctrl, src, dst, srcStage?, dstStage?,
     hDims, hTh, hCtrl, hSrc, hDst, hSS, hDS, rfl⟩ := decodeNeViewOp_extract hDec
   unfold verifyNeViewTaskMulti at hVer
-  obtain ⟨⟨taskId, _, h7, _⟩, ⟨⟩, ⟨⟩, _, _, _, hVer⟩ := ex_bind_3 hVer
-  obtain ⟨wWin, wHin, wCin, wWout, wHout, hWinW, hHinW, hCinW, _, _, hVer⟩ := ex_bind_5 hVer
-  obtain ⟨wCout, wDw, wTH, wNeCommon, wNeTile, wTargetCfg, _, _, hThW, hNCW, hNTW, _, hVer⟩ := ex_bind_6 hVer
-  have hfWin := myRequireDecodedWrite_ok hWinW
-  have hfHin := myRequireDecodedWrite_ok hHinW
-  have hfCin := myRequireDecodedWrite_ok hCinW
-  have hfTh := myRequireDecodedWrite_ok hThW
+  obtain ⟨⟨taskId, _, h7, _⟩, ⟨⟩, ⟨⟩, dims, dIn, dOut, _, _, _, hDimsV, hDinV, hDoutV, hVer⟩ := ex_bind_6 hVer
+  obtain ⟨batchNV, _, wNeCommon, wNeTile, _, hBnV, _, hNCW, hNTW, _, hVer⟩ := ex_bind_5 hVer
   have hfNC := myRequireDecodedWrite_ok hNCW
   have hfNT := myRequireDecodedWrite_ok hNTW
-  clear hWinW hHinW hCinW hThW hNCW hNTW
-  obtain ⟨wU, hU, woutU, houtU, hWU, hHU, _, _, hVer⟩ := ex_bind_4 hVer
+  clear hNCW hNTW
+  have ⟨hDinEq, _, _, _, hVer⟩ := ex_throw_ite_4 hVer
+  have ⟨_, hVer⟩ := ex_throw_ite hVer -- targetCfg
+  -- Match dims, dIn=1, dOut=1, batchNV=batchN, th
+  obtain ⟨wWin, winU, wHin, hinU, wCin, _, _, _, _, _, wTH, thU,
+    hfWin, hWinU, hdW, hfHin, hHinU, hdH, hfCin, hdC, _, _, _, _, _, _, _, _, hfTh, hThU, hdTh⟩ :=
+    vDecodeCommonDims_ok hDimsV
   obtain ⟨wW', winU', wH', hinU', wC', hfW', hWin', rfl, hfH', hHin', rfl, hfC', rfl,
     hDin1, hDout1, hBnNone, hBnSome⟩ := decodeNeViewDims_extract hDims
-  rw [hfWin] at hfW'; cases hfW'
-  rw [hfHin] at hfH'; cases hfH'
-  rw [hfCin] at hfC'; cases hfC'
-  rw [hWU] at hWin'; cases hWin'
-  rw [hHU] at hHin'; cases hHin'
-  clear hDims hfWin hfHin hfCin hWU hHU
-  -- `dIn` = 1, `dOut` = 1, `batchN` matches `decodeNeViewDims`
-  extract_lets -underBinder +onlyGivenNames houtV coutV jpDin at hVer
-  have hVer1 : jpDin 1 = Except.ok fp := by
-    change (match task.writes.find? (fun x => x.byteAddr == regDin) with
-      | some wd => _ | none => pure 1 >>= jpDin) = Except.ok fp at hVer
-    cases hfd : task.writes.find? (fun x => x.byteAddr == regDin) with
-    | none =>
-      rw [hfd] at hVer
-      obtain ⟨_, hP, hVer⟩ := ex_bind_mf hVer; cases hP; exact hVer
-    | some wd =>
-      rw [hfd] at hVer; dsimp -zeta only at hVer
-      obtain ⟨u, hu, hVer⟩ := ex_bind_mf hVer
-      obtain ⟨u', hu', hu1⟩ := hDin1 wd hfd
-      rw [hu] at hu'; cases hu'
-      obtain ⟨_, hP, hVer⟩ := ex_bind_mf hVer; cases hP
-      rw [hu1] at hVer; exact hVer
-  dsimp -zeta only [jpDin] at hVer1; clear hVer hDin1; try clear jpDin
-  extract_lets -underBinder +onlyGivenNames jpDout at hVer1
-  have hVer2 : jpDout 1 = Except.ok fp := by
-    change (match task.writes.find? (fun x => x.byteAddr == regDout) with
-      | some wd => _ | none => pure 1 >>= jpDout) = Except.ok fp at hVer1
-    cases hfd : task.writes.find? (fun x => x.byteAddr == regDout) with
-    | none =>
-      rw [hfd] at hVer1
-      obtain ⟨_, hP, hVer1⟩ := ex_bind_mf hVer1; cases hP; exact hVer1
-    | some wd =>
-      rw [hfd] at hVer1; dsimp -zeta only at hVer1
-      obtain ⟨u, hu, hVer1⟩ := ex_bind_mf hVer1
-      obtain ⟨u', hu', hu1⟩ := hDout1 wd hfd
-      rw [hu] at hu'; cases hu'
-      obtain ⟨_, hP, hVer1⟩ := ex_bind_mf hVer1; cases hP
-      rw [hu1] at hVer1; exact hVer1
-  dsimp -zeta only [jpDout] at hVer2; clear hVer1; try clear hDout1 jpDout
-  extract_lets -underBinder +onlyGivenNames jpBN at hVer2
-  have hVer3 : jpBN batchN = Except.ok fp := by
-    change (match task.writes.find? (fun x => x.byteAddr == regBatchN) with
-      | some wn => _ | none => pure 1 >>= jpBN) = Except.ok fp at hVer2
-    cases hbn : task.writes.find? (fun x => x.byteAddr == regBatchN) with
-    | none =>
-      rw [hbn] at hVer2
-      obtain ⟨_, hP, hVer2⟩ := ex_bind_mf hVer2; cases hP
-      rw [hBnNone hbn]; exact hVer2
-    | some wn =>
-      rw [hbn] at hVer2; dsimp -zeta only at hVer2
-      obtain ⟨u, hu, hVer2⟩ := ex_bind_mf hVer2
-      obtain ⟨bnU, hbnU, hbnEq⟩ := hBnSome wn hbn
-      rw [hu] at hbnU; cases hbnU
-      obtain ⟨_, hP, hVer2⟩ := ex_bind_mf hVer2; cases hP
-      rw [hbnEq]; exact hVer2
-  dsimp -zeta only [jpBN] at hVer3; clear hVer2; try clear hBnNone hBnSome jpBN
-  obtain ⟨thU, hThU, hVer3⟩ := ex_bind_mf hVer3
   obtain ⟨wT', thU', hfT', hThU', rfl⟩ := decodeTh_extract hTh
-  rw [hfTh] at hfT'; cases hfT'
-  rw [hThU] at hThU'; cases hThU'
-  clear hTh hfTh hThU
-  have ⟨_, hVer3⟩ := ex_throw_ite hVer3
-  have ⟨_, _, _, _, hVer3⟩ := ex_throw_ite_4 hVer3
-  obtain ⟨_, _, _, _, fU, tOutU, _, _, _, _, hFU, hTOutU, hVer3⟩ := ex_bind_6 hVer3
-  obtain ⟨_, _, hVer3⟩ := ex_bind_mf hVer3 -- transposeWideGroup
-  have ⟨_, _, hVer3⟩ := ex_throw_ite_2 hVer3
-  obtain ⟨_, _, hVer3⟩ := ex_bind_mf hVer3 -- gotCode
-  have ⟨_, _, hVer3⟩ := ex_throw_ite_2 hVer3
-  obtain ⟨ocgU, fatU, wuU, hOcgU, hFatU, hWuU, hVer3⟩ := ex_bind_3 hVer3
+  rw [hfWin] at hfW'; cases hfW'; rw [hWinU] at hWin'; cases hWin'
+  rw [hfHin] at hfH'; cases hfH'; rw [hHinU] at hHin'; cases hHin'
+  rw [hfCin] at hfC'; cases hfC'; rw [hfTh] at hfT'; cases hfT'; rw [hThU] at hThU'; cases hThU'
+  rw [← hdW, ← hdH, ← hdC, ← hdTh] at *
+  have hDIn1 : dIn = 1 := by
+    simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hDinEq; exact hDinEq.1
+  have hDOut1 : dOut = 1 := by
+    simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hDinEq; exact hDinEq.2
+  have hBnEq : batchNV = batchN := by
+    obtain ⟨hNone, hSome⟩ := vDecodeOptDim16_ok hBnV
+    cases hf : task.writes.find? (fun x => x.byteAddr == regBatchN) with
+    | none => rw [hNone hf, hBnNone hf]
+    | some wn =>
+      obtain ⟨u, hu, hv⟩ := hSome wn hf
+      obtain ⟨u', hu', hv'⟩ := hBnSome wn hf
+      rw [hu] at hu'; cases hu'; rw [hv, hv']
+  subst hDIn1; subst hDOut1; subst batchNV
+  clear hDims hTh hDimsV hDinV hDoutV hBnV hDinEq hDin1 hDout1 hBnNone hBnSome
+    hfWin hWinU hfHin hHinU hfCin hfTh hThU
+  -- Decode `neViewCommon`, `dwGroups`, `neTile`, `neOp`, `neScale`, ports
+  obtain ⟨_, _, _, _, fU, tOutU, _, _, _, _, hFU, hTOutU, hVer⟩ := ex_bind_6 hVer
+  obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer -- transposeWideGroup
+  have ⟨_, _, hVer⟩ := ex_throw_ite_2 hVer
+  obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer -- gotCode
+  have ⟨_, _, hVer⟩ := ex_throw_ite_2 hVer
+  obtain ⟨ocgU, fatU, wuU, hOcgU, hFatU, hWuU, hVer⟩ := ex_bind_3 hVer
   obtain ⟨wNC', wNT', fU', tOutU', ocgU', fatU', wuU', hfNC', hF', hCtrlF, hTOut', hCtrlTcw,
     hfNT', hOcg', hCtrlOcg, hFat', hCtrlFat, hWu', hCtrlWu⟩ := decodeNeViewCtrl_extract hCtrl
-  rw [hfNC] at hfNC'; cases hfNC'
-  rw [hfNT] at hfNT'; cases hfNT'
-  rw [hFU] at hF'; cases hF'
-  rw [hTOutU] at hTOut'; cases hTOut'
-  rw [hOcgU] at hOcg'; cases hOcg'
-  rw [hFatU] at hFat'; cases hFat'
-  rw [hWuU] at hWu'; cases hWu'
+  rw [hfNC] at hfNC'; cases hfNC'; rw [hfNT] at hfNT'; cases hfNT'
+  rw [hFU] at hF'; cases hF'; rw [hTOutU] at hTOut'; cases hTOut'
+  rw [hOcgU] at hOcg'; cases hOcg'; rw [hFatU] at hFat'; cases hFat'; rw [hWuU] at hWu'; cases hWu'
   clear hCtrl hfNC hfNT hFU hTOutU hOcgU hFatU hWuU
-  have ⟨_, hVer3⟩ := ex_throw_ite hVer3 -- ocg != expOcg
-  have ⟨_, hVer3⟩ := ex_throw_ite hVer3 -- fat/wu
-  have ⟨_, hVer3⟩ := ex_throw_ite hVer3 -- stripW
-  dsimp -zeta only at hVer3
-  extract_lets -underBinder +onlyGivenNames jpTCW at hVer3
-  have hVer3t : jpTCW () = Except.ok fp := by
-    split at hVer3
-    · split at hVer3
-      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVer3
-      · dsimp only at hVer3
-        split at hVer3
-        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVer3
-        · split at hVer3
-          · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVer3
-          · exact hVer3
-    · exact hVer3
-  dsimp -zeta only [jpTCW] at hVer3t; clear hVer3; try clear jpTCW
-  obtain ⟨_, _, hVer3t⟩ := ex_bind_mf hVer3t -- wNeOp
-  have ⟨_, hVer3t⟩ := ex_throw_ite hVer3t
-  obtain ⟨_, _, hVer3t⟩ := ex_bind_mf hVer3t -- wNeScale
-  have ⟨_, hVer3t⟩ := ex_throw_ite hVer3t
-  obtain ⟨wSrc1Cfg, hS1CfgW, hVer3t⟩ := ex_bind_mf hVer3t
-  have hfS1Cfg := myRequireDecodedWrite_ok hS1CfgW; clear hS1CfgW
-  obtain ⟨src1Cfg, hS1Cfg, hVer3t⟩ := ex_bind_mf hVer3t
-  obtain ⟨m1V, _, _, _, _, hm1V, hS1CfgEq⟩ := myDecodeSrcPortCfgGen_eq hS1Cfg
-  clear hS1Cfg
-  obtain ⟨⟨⟩, _, hVer3s⟩ := ex_bind_mf hVer3t; clear hVer3t
-  obtain ⟨wResCfg, hResCfgW, hVer3s⟩ := ex_bind_mf hVer3s
-  have hfResCfg := myRequireDecodedWrite_ok hResCfgW; clear hResCfgW
-  obtain ⟨⟨resIsL2, direct⟩, hResCfg, hVer3s⟩ := ex_bind_mf hVer3s
-  obtain ⟨mResV, dirU, hmResV, hDirU, hResIsL2, hDirectEq⟩ := myDecodeResPortCfg_ok hResCfg
-  clear hResCfg
-  -- Match src/dst ports
+  have ⟨_, hVer⟩ := ex_throw_ite hVer -- ocg != expOcg
+  have ⟨_, hVer⟩ := ex_throw_ite hVer -- fat/wu
+  have ⟨_, hVer⟩ := ex_throw_ite hVer -- stripW
+  dsimp -zeta only at hVer
+  extract_lets -underBinder +onlyGivenNames jpTCW at hVer
+  have hVerT : jpTCW () = Except.ok fp := by
+    split at hVer
+    · have ⟨_, hVer⟩ := ex_throw_ite_prop hVer
+      dsimp -zeta only at hVer
+      have ⟨_, hVer⟩ := ex_throw_ite_prop hVer
+      dsimp -zeta only at hVer
+      exact (ex_throw_ite_prop hVer).2
+    · exact hVer
+  dsimp -zeta only [jpTCW] at hVerT; clear hVer; try clear jpTCW
+  obtain ⟨_, _, hVerT⟩ := ex_bind_mf hVerT -- wNeOp
+  have ⟨_, hVerT⟩ := ex_throw_ite hVerT
+  obtain ⟨_, _, hVerT⟩ := ex_bind_mf hVerT -- wNeScale
+  have ⟨_, hVerT⟩ := ex_throw_ite hVerT
+  obtain ⟨⟨src1Cfg, resIsL2, direct⟩, hPorts, hVer⟩ := ex_bind_mf hVerT; clear hVerT
+  obtain ⟨wSrc1Cfg, m1V, wResCfg, mResV, dirU, hfS1Cfg, hm1V, hS1IsL2, hfResCfg, hmResV, hDirU, hResIsL2, hDirectEq⟩ :=
+    vDecodeStdPortCfgs_ok hPorts
   obtain ⟨cfgW1', m1', hfC1', hm1', hS1L2Ex, hS1DmaEx⟩ := decodeNeViewSrcPort_extract hSrc
   rw [hfS1Cfg] at hfC1'; cases hfC1'; rw [hm1V] at hm1'; cases hm1'
   obtain ⟨cfgWR', mR', hfCR', hmR', hResL2Ex, hResDmaEx⟩ := decodeNeViewDstPort_extract hDst
   rw [hfResCfg] at hfCR'; cases hfCR'; rw [hmResV] at hmR'; cases hmR'
-  clear hSrc hDst hfS1Cfg hm1V hmResV
+  clear hPorts hSrc hDst hfS1Cfg hm1V hmResV
   -- Step 5: resolve `src1DmaTarget?`, `resDmaTarget?`
-  have hS1IsL2 : src1Cfg.isL2 = (m1V == portModeL2) := by subst hS1CfgEq; rfl
-  extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 at hVer3s
-  have ⟨_, hVer3s⟩ := ex_throw_ite hVer3s
-  obtain ⟨src1DmaTgt?, hS1Tgt, hVer4⟩ := ex_bind_mf hVer3s; clear hVer3s
+  extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 at hVer
+  have ⟨_, hVer⟩ := ex_throw_ite hVer
+  obtain ⟨src1DmaTgt?, hS1Tgt, hVer⟩ := ex_bind_mf hVer
   have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveSrc1Port_match (portBase := src.base) (portTgt := src.target) hS1IsL2 hS1Tgt
     (fun hne => by
       obtain ⟨_, _, _, wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hB1, _, _, _, hTm⟩ := hS1DmaEx hne
       exact ⟨wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hB1, hTm⟩)
-  clear hS1Tgt
-  have ⟨_, hVer4⟩ := ex_throw_ite hVer4
-  obtain ⟨resDmaTgt?, hResTgt, hVer5⟩ := ex_bind_mf hVer4; clear hVer4
+  have ⟨_, hVer⟩ := ex_throw_ite hVer
+  obtain ⟨resDmaTgt?, hResTgt, hVer⟩ := ex_bind_mf hVer
   have ⟨hResTgtL2, hResTgtDma⟩ := vResolveResPort_match (portBase := dst.base) (portTgt := dst.target) hResIsL2 hResTgt
     (fun hne => by
       obtain ⟨_, _, _, wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hBR, _, _, _, hTm⟩ := hResDmaEx hne
       exact ⟨wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hBR, hTm⟩)
-  clear hResTgt
+  clear hS1Tgt hResTgt
   -- Step 6: L2 accesses (`src1`, `res`)
-  extract_lets -underBinder +onlyGivenNames l2Accs0 at hVer5
-  obtain ⟨wSrc1Base, hS1BW, hVer5⟩ := ex_bind_mf hVer5
-  obtain ⟨wSrc1Chs, hS1CW, hVer5⟩ := ex_bind_mf hVer5
-  obtain ⟨wSrc1Row, hS1RW, hVer5⟩ := ex_bind_mf hVer5
-  have hfS1B := myRequireDecodedWrite_ok hS1BW
-  have hfS1R := myRequireDecodedWrite_ok hS1RW
-  clear hS1BW hS1CW hS1RW
-  extract_lets -underBinder +onlyGivenNames s1L2B jpL2_1 at hVer5
-  have hVer5 := (ex_ite_infer_cond hVer5 hS1IsL2).2
-  obtain ⟨l2_1, hL2_1_res, hL2_1_stg, hVer6⟩ :=
-    neView_l2_src1_step (t := t) (batchN := batchN) (c := wCin.value.toNat) (h := hU.toNat) (w := wU.toNat)
-      (th := thU.toNat) (k := jpL2_1) hfS1B hfS1R hS1L2Ex (fun hne => (hS1DmaEx hne).2.1) hSS hVer5
-  dsimp -zeta only [jpL2_1] at hVer6; clear hVer5; try clear s1L2B l2Accs0 hfS1B hfS1R hSS jpL2_1
-  obtain ⟨wResBase, hResBW, hVer6⟩ := ex_bind_mf hVer6
-  have hfResB := myRequireDecodedWrite_ok hResBW; clear hResBW
-  extract_lets -underBinder +onlyGivenNames resL2B jpL2_2 at hVer6
-  let outC := (if ctrl.transposeCW = true then (wU.toNat, wCin.value.toNat) else (wCin.value.toNat, wU.toNat)).1
-  let outW := (if ctrl.transposeCW = true then (wU.toNat, wCin.value.toNat) else (wCin.value.toNat, wU.toNat)).2
-  obtain ⟨l2_2, hL2_12, hL2_2_res, hL2_2_stg, hVer7⟩ :=
-    neView_l2_res_step (t := t) (batchN := batchN) (c := wCin.value.toNat) (h := hU.toNat) (w := wU.toNat)
-      (th := thU.toNat) (outC := outC) (outW := outW) (k := jpL2_2)
-      hResIsL2 hDirectEq hfResCfg hDirU hfResB hCtrlF hCtrlOcg hCtrlFat hCtrlWu
-      hResL2Ex (fun hne => (hResDmaEx hne).2.1) hDS hVer6
-      (by intro _ h; exact myRequireDecodedWrite_ok h)
-      (by intro _ h; exact myRequireDecodedWrite_ok h)
-  dsimp -zeta only [jpL2_2] at hVer7; clear hVer6; try clear resL2B hfResCfg hDirU hfResB hCtrlF hCtrlOcg hCtrlFat hCtrlWu hDS jpL2_2
-  obtain ⟨⟨⟩, _, hVer7⟩ := ex_bind_mf hVer7 -- vCheckTaskL2Accesses
+  obtain ⟨src1L2Acc, resL2Acc, ⟨⟩, hL2S1, hL2Res, _, hVer⟩ := ex_bind_3 hVer
+  let outC := (if ctrl.transposeCW = true then (dims.win, dims.cin) else (dims.cin, dims.win)).1
+  let outW := (if ctrl.transposeCW = true then (dims.win, dims.cin) else (dims.cin, dims.win)).2
+  have hL2_1 :
+      (src.target = .l2 → l2OpTouches #[] (.s1 t) src1L2Acc ∧ src1L2Acc.lo ≤ src.base ∧
+        src.base + src.extent batchN dims.cin dims.hin dims.win ≤ src1L2Acc.hi) ∧
+      (∀ r, srcStage? = some r → l2OpTouches #[] (.s1 t) src1L2Acc ∧ src1L2Acc.isWrite = true ∧
+        src1L2Acc.lo ≤ r.lo ∧ r.hi ≤ src1L2Acc.hi) := by
+    obtain ⟨wB, _, wR, hfB, _, hfR, hL2B, hStgB⟩ := vVerifySrcL2Port_ok hL2S1
+    cases hL : src1Cfg.isL2 with
+    | true =>
+      obtain ⟨hRowEq, hAccEq⟩ := hL2B hL
+      obtain ⟨hTgtL2, hIsL2, wB', wR', hfB', hfR', hB, hR⟩ := hS1L2Ex (beq_iff_eq.mp (hS1IsL2.symm.trans hL))
+      rw [hfB] at hfB'; cases hfB'; rw [hfR] at hfR'; cases hfR'
+      rw [hAccEq]
+      refine ⟨fun _ => ⟨trivial, by simp [hB], ?_⟩, fun r hr => by rw [(decodeNeViewSrcStage_props hSS).1 hTgtL2] at hr; cases hr⟩
+      rw [NeViewSrcPort.extent, hIsL2, hB, hR]; exact Nat.le_refl _
+    | false =>
+      have hAccEq := hStgB hL
+      have hTgtNe := (hS1DmaEx (beq_eq_false_iff_ne.mp (hS1IsL2.symm.trans hL))).2.1
+      rw [hAccEq]
+      refine ⟨fun hEq => absurd hEq hTgtNe, fun r hr => ?_⟩
+      obtain ⟨_, wB', wR', hfB', hfR', hLo, hHi⟩ := decodeNeViewSrcStage_some_extract (hSS.trans (congrArg Except.ok hr))
+      rw [hfB] at hfB'; cases hfB'; rw [hfR] at hfR'; cases hfR'
+      exact ⟨trivial, rfl, by simp [hLo], by rw [hHi, hLo]; simp⟩
+  have hL2_2 :
+      (dst.target = .l2 → l2OpTouches #[] (.c t) resL2Acc ∧ resL2Acc.isWrite = true ∧ resL2Acc.lo ≤ dst.base ∧
+        dst.base + dst.extent batchN outC dims.hin outW ≤ resL2Acc.hi) ∧
+      (∀ r, dstStage? = some r → l2OpTouches #[] (.c t) resL2Acc ∧ resL2Acc.isWrite = true ∧
+        resL2Acc.lo ≤ r.lo ∧ r.hi ≤ resL2Acc.hi) := by
+    obtain ⟨wB, hfB, hL2B, hDirB, hNonDirB⟩ := vVerifyResL2Port_ok hL2Res
+    cases hL : resIsL2 with
+    | true =>
+      obtain ⟨_, wR, _, hfR, hRowEq, hAccEq⟩ := hL2B hL
+      obtain ⟨hTgtL2, hIsL2, _, wB', wR', hfB', hfR', hB, hR⟩ := hResL2Ex (beq_iff_eq.mp (hResIsL2.symm.trans hL))
+      rw [hfB] at hfB'; cases hfB'; rw [hfR] at hfR'; cases hfR'
+      rw [hAccEq]
+      refine ⟨fun _ => ⟨trivial, rfl, by simp [hB], ?_⟩, fun r hr => by rw [(decodeNeViewDstStage_props hDS).1 hTgtL2] at hr; cases hr⟩
+      rw [NeViewDstPort.extent, hIsL2, hB, hR]; exact Nat.le_refl _
+    | false =>
+      have hTgtNe := (hResDmaEx (beq_eq_false_iff_ne.mp (hResIsL2.symm.trans hL))).2.1
+      cases hDir : direct with
+      | true =>
+        rw [hDirB hL hDir]
+        have hDir1 : dirU = 1 := beq_iff_eq.mp (hDirectEq.symm.trans hDir)
+        refine ⟨fun hEq => absurd hEq hTgtNe, fun r hr => ?_⟩
+        obtain ⟨_, wCfg', dirU', wB', hfCfg', hDir', hfB', hLo, hD1, _⟩ :=
+          decodeNeViewDstStage_some_extract (hDS.trans (congrArg Except.ok hr))
+        rw [hfResCfg] at hfCfg'; cases hfCfg'; rw [hDirU] at hDir'; cases hDir'; rw [hfB] at hfB'; cases hfB'
+        exact ⟨trivial, rfl, by simp [hLo], by rw [hD1 hDir1, hLo, hCtrlF, hCtrlOcg, hCtrlFat, hCtrlWu]; exact Nat.le_refl _⟩
+      | false =>
+        obtain ⟨wR, hfR, hAccEq⟩ := hNonDirB hL hDir
+        rw [hAccEq]
+        have hDirNe1 : dirU ≠ 1 := beq_eq_false_iff_ne.mp (hDirectEq.symm.trans hDir)
+        refine ⟨fun hEq => absurd hEq hTgtNe, fun r hr => ?_⟩
+        obtain ⟨_, wCfg', dirU', wB', hfCfg', hDir', hfB', hLo, _, hDNe⟩ :=
+          decodeNeViewDstStage_some_extract (hDS.trans (congrArg Except.ok hr))
+        rw [hfResCfg] at hfCfg'; cases hfCfg'; rw [hDirU] at hDir'; cases hDir'; rw [hfB] at hfB'; cases hfB'
+        obtain ⟨wR', hfR', hHi⟩ := hDNe hDirNe1
+        rw [hfR] at hfR'; cases hfR'
+        exact ⟨trivial, rfl, by simp [hLo], by rw [hHi, hLo]; simp⟩
+  clear hL2S1 hL2Res hSS hDS hfResCfg hDirU hCtrlF hCtrlOcg hCtrlFat hCtrlWu
   -- Step 7: DMA accesses (`src1Dma`, `resDma`) with exact `ane_hx_dma_tile` bounds
-  extract_lets -underBinder +onlyGivenNames chkStride jpD1 at hVer7
-  have hChkEq : ∀ (dim addr : Nat) (nm dirLbl : String) (sv sv' : Nat),
-      chkStride dim addr nm dirLbl = .ok sv →
-      decodeNeViewDmaStride task.writes dim addr nm dirLbl = .ok sv' →
-      sv = sv' := by
-    intro dim addr nm dirLbl sv sv' hchk hdec
-    obtain ⟨_, hSome, hNone⟩ := decodeNeViewDmaStride_extract hdec
-    change (match task.writes.find? (fun x => x.byteAddr == addr) with
-      | some wr =>
-        if wr.value.toNat % 64 != 0 then throw _
-        else if dim > 1 && wr.value.toNat == 0 then throw _
-        else pure wr.value.toNat
-      | none =>
-        if dim > 1 then throw _ else pure 0) = Except.ok sv at hchk
-    cases hfind : task.writes.find? (fun x => x.byteAddr == addr) with
-    | some wr =>
-      rw [hfind] at hchk; dsimp only at hchk
-      split at hchk
-      · simp [throw, throwThe, MonadExceptOf.throw] at hchk
-      · split at hchk
-        · simp [throw, throwThe, MonadExceptOf.throw] at hchk
-        · simp only [pure, Except.pure, Except.ok.injEq] at hchk
-          rw [← hchk, hSome wr hfind]
-    | none =>
-      rw [hfind] at hchk; dsimp only at hchk
-      split at hchk
-      · simp [throw, throwThe, MonadExceptOf.throw] at hchk
-      · simp only [pure, Except.pure, Except.ok.injEq] at hchk
-        rw [← hchk, hNone hfind]
+  extract_lets -underBinder +onlyGivenNames jpD1 at hVer
   obtain ⟨d1, _, hD1Cov, hVer8⟩ :=
-    neView_dram1_step (t := t) (batchN := batchN) (c := wCin.value.toNat) (h := hU.toNat) (w := wU.toNat)
+    neView_dram1_step (t := t) (batchN := batchN) (c := dims.cin) (h := dims.hin) (w := dims.win)
       (k := jpD1) (fun h => (hS1L2Ex h).1) (fun h => (hS1DmaEx h).2.2.1)
       (fun h => hS1TgtL2 (hS1IsL2.trans (beq_iff_eq.mpr h)))
-      (fun h => hS1TgtDma (hS1IsL2.trans (beq_eq_false_iff_ne.mpr h))) hVer7
-      (by intro hm _ hInR; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hDecR, _, _, _⟩ := hS1DmaEx hm; exact hChkEq _ _ _ _ _ _ hInR hDecR)
-      (by intro hm _ hInP; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hDecP, _, _⟩ := hS1DmaEx hm; exact hChkEq _ _ _ _ _ _ hInP hDecP)
-      (by intro hm _ hInN; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hDecN, _⟩ := hS1DmaEx hm; exact hChkEq _ _ _ _ _ _ hInN hDecN)
-  dsimp -zeta only [jpD1] at hVer8; clear hVer7; try clear dramAccs0 sync0 src1DmaTgt? hS1TgtL2 hS1TgtDma hS1L2Ex hS1DmaEx jpD1
+      (fun h => hS1TgtDma (hS1IsL2.trans (beq_eq_false_iff_ne.mpr h))) hVer
+      (by intro hm _ hInR; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hDecR, _, _, _⟩ := hS1DmaEx hm; exact vCheckNeViewDmaStride_eq hInR hDecR)
+      (by intro hm _ hInP; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hDecP, _, _⟩ := hS1DmaEx hm; exact vCheckNeViewDmaStride_eq hInP hDecP)
+      (by intro hm _ hInN; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hDecN, _⟩ := hS1DmaEx hm; exact vCheckNeViewDmaStride_eq hInN hDecN)
+  dsimp -zeta only [jpD1] at hVer8; clear hVer; try clear dramAccs0 sync0 src1DmaTgt? hS1TgtL2 hS1TgtDma hS1L2Ex hS1DmaEx jpD1
   extract_lets -underBinder +onlyGivenNames jpD2 at hVer8
-  have hOutCEq : (if (tOutU.toNat == 1) = true then (wCin.value.toNat, wU.toNat) else (wU.toNat, wCin.value.toNat)).2 = outC := by
+  have hOutCEq : (if (tOutU.toNat == 1) = true then (dims.cin, dims.win) else (dims.win, dims.cin)).2 = outC := by
     dsimp only [outC]; rw [hCtrlTcw]; cases (tOutU.toNat == 1) <;> rfl
-  have hOutWEq : (if (tOutU.toNat == 1) = true then (wCin.value.toNat, wU.toNat) else (wU.toNat, wCin.value.toNat)).1 = outW := by
+  have hOutWEq : (if (tOutU.toNat == 1) = true then (dims.cin, dims.win) else (dims.win, dims.cin)).1 = outW := by
     dsimp only [outW]; rw [hCtrlTcw]; cases (tOutU.toNat == 1) <;> rfl
   obtain ⟨d2, hD12, hD2Cov, hVer9⟩ :=
-    neView_dram2_step (t := t) (batchN := batchN) (c := wCin.value.toNat) (h := hU.toNat) (w := wU.toNat)
+    neView_dram2_step (t := t) (batchN := batchN) (c := dims.cin) (h := dims.hin) (w := dims.win)
       (outC := outC) (outW := outW) (k := jpD2)
       hResIsL2 (fun h => (hResL2Ex h).1) (fun h => (hResDmaEx h).2.2.1) hResTgtL2 hResTgtDma
       hOutWEq hOutCEq hVer8
-      (by intro hm _ hOutR; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hDecR, _, _, _⟩ := hResDmaEx hm; exact hChkEq _ _ _ _ _ _ hOutR hDecR)
-      (by intro hm _ hOutP; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hDecP, _, _⟩ := hResDmaEx hm; rw [hCtrlTcw] at hDecP; exact hChkEq _ _ _ _ _ _ hOutP hDecP)
-      (by intro hm _ hOutN; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hDecN, _⟩ := hResDmaEx hm; exact hChkEq _ _ _ _ _ _ hOutN hDecN)
-  dsimp -zeta only [jpD2] at hVer9; clear hVer8; try clear chkStride hChkEq resDmaTgt? hResTgtL2 hResTgtDma hResL2Ex hResDmaEx jpD2
-  obtain ⟨⟨⟩, _, hVer9⟩ := ex_bind_mf hVer9 -- vVerifyKernelStageMulti
-  obtain ⟨⟨⟩, _, hVer9⟩ := ex_bind_mf hVer9 -- vVerifyOutputStageMulti
-  have hFpEq : fp.l2Accesses = l2_2 ∧ fp.dramAccesses = d2 := by
-    obtain ⟨⟨⟩, _, hPureFp⟩ := ex_bind_mf hVer9
-    cases hPureFp; exact ⟨rfl, rfl⟩
-  rcases hFpEq with ⟨hFpL2, hFpD⟩
+      (by intro hm _ hOutR; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hDecR, _, _, _⟩ := hResDmaEx hm; exact vCheckNeViewDmaStride_eq hOutR hDecR)
+      (by intro hm _ hOutP; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hDecP, _, _⟩ := hResDmaEx hm; rw [hCtrlTcw] at hDecP; exact vCheckNeViewDmaStride_eq hOutP hDecP)
+      (by intro hm _ hOutN; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hDecN, _⟩ := hResDmaEx hm; exact vCheckNeViewDmaStride_eq hOutN hDecN)
+  dsimp -zeta only [jpD2] at hVer9; clear hVer8; try clear resDmaTgt? hResTgtL2 hResTgtDma hResL2Ex hResDmaEx jpD2
+  obtain ⟨⟨⟩, ⟨⟩, ⟨⟩, _, _, _, hPureFp⟩ := ex_bind_3 hVer9
+  cases hPureFp
+  have ha1 : src1L2Acc ∈ (#[src1L2Acc, resL2Acc] : Array VerifiedL2Access).toList := List.Mem.head _
+  have ha2 : resL2Acc ∈ (#[src1L2Acc, resL2Acc] : Array VerifiedL2Access).toList := List.Mem.tail _ (List.Mem.head _)
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro hEq; obtain ⟨a, ha, ht, hlo, hhi⟩ := hL2_1_res hEq
-    exact ⟨a, hFpL2 ▸ hL2_12 _ ha, ht, Or.inl rfl, hlo, hhi⟩
-  · intro hNe; obtain ⟨a, ha, hop, hres, hw, hlo, hhi⟩ := hD1Cov hNe
-    exact ⟨a, hFpD ▸ hD12 _ ha, hop, hres, hw, hlo, hhi⟩
-  · intro r hr; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_1_stg r hr
-    exact ⟨a, hFpL2 ▸ hL2_12 _ ha, ht, Or.inr hw, hlo, hhi⟩
-  · intro hEq; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_2_res hEq
-    exact ⟨a, hFpL2 ▸ ha, ht, Or.inr hw, hlo, hhi⟩
-  · intro hNe; obtain ⟨a, ha, hop, hres, hw, hlo, hhi⟩ := hD2Cov hNe
-    exact ⟨a, hFpD ▸ ha, hop, hres, hw, hlo, hhi⟩
-  · intro r hr; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_2_stg r hr
-    exact ⟨a, hFpL2 ▸ ha, ht, Or.inr hw, hlo, hhi⟩
+  · intro hEq; obtain ⟨ht, hlo, hhi⟩ := hL2_1.1 hEq; exact ⟨src1L2Acc, ha1, ht, Or.inl rfl, hlo, hhi⟩
+  · intro hNe; obtain ⟨a, ha, hop, hres, hw, hlo, hhi⟩ := hD1Cov hNe; exact ⟨a, hD12 _ ha, hop, hres, hw, hlo, hhi⟩
+  · intro r hr; obtain ⟨ht, hw, hlo, hhi⟩ := hL2_1.2 r hr; exact ⟨src1L2Acc, ha1, ht, Or.inr hw, hlo, hhi⟩
+  · intro hEq; obtain ⟨ht, hw, hlo, hhi⟩ := hL2_2.1 hEq; exact ⟨resL2Acc, ha2, ht, Or.inr hw, hlo, hhi⟩
+  · intro hNe; obtain ⟨a, ha, hop, hres, hw, hlo, hhi⟩ := hD2Cov hNe; exact ⟨a, ha, hop, hres, hw, hlo, hhi⟩
+  · intro r hr; obtain ⟨ht, hw, hlo, hhi⟩ := hL2_2.2 r hr; exact ⟨resL2Acc, ha2, ht, Or.inr hw, hlo, hhi⟩
 
 end Vane.Proofs
