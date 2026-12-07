@@ -79,10 +79,11 @@ def checkWStripNodeEligible (wFull : Nat) (nd : DagAneNode) : Except String Unit
              outDims.h == 1 && outDims.w == wFull &&
              xDims == outDims && zDims == outDims)
       s!"W-strip DAG validator: binary node must be non-broadcast 1x{wFull}"
-  | .neConv _ _ inDims outDims kh kw sy sx pt pl isDw _ _ _ =>
+  | .neConv _ _ inDims outDims kh kw sy sx pt pl isDw _ _ _ hx vy edgePad =>
     guardOk (inDims.h == 1 && inDims.w == wFull &&
              outDims.h == 1 && outDims.w == wFull &&
-             kh == 1 && kw == 1 && sy == 1 && sx == 1 && pt == 0 && pl == 0 && !isDw)
+             kh == 1 && kw == 1 && sy == 1 && sx == 1 && pt == 0 && pl == 0 && !isDw &&
+             hx == 1 && vy == 1 && !edgePad)
       s!"W-strip DAG validator: neConv must be dense 1x1 s=(1,1) pad=(0,0) on 1x{wFull}"
   | .neConvQuant _ _ inDims outDims kh kw pt pl _ _ _ =>
     guardOk (inDims.h == 1 && inDims.w == wFull &&
@@ -110,8 +111,8 @@ def stripNodeW (curW : Nat) : DagAneNode → DagAneNode
     .unary inId outId { dims with w := curW } op
   | .binary xId zId outId xDims zDims outDims op rev =>
     .binary xId zId outId { xDims with w := curW } { zDims with w := curW } { outDims with w := curW } op rev
-  | .neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
-    .neConv inId outId { inDims with w := curW } { outDims with w := curW } kh kw sy sx pt pl isDw weights bias? act
+  | .neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
+    .neConv inId outId { inDims with w := curW } { outDims with w := curW } kh kw sy sx pt pl isDw weights bias? act hx vy edgePad
   | .neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
     .neConvQuant inId outId { inDims with w := curW } { outDims with w := curW } kh kw pt pl qWeights bias? act
   | other => other

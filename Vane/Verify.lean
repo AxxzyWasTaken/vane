@@ -286,7 +286,7 @@ private def vMaxBlockSlots (isDepthwise : Bool) (cin cout f effOcg : Nat) : Nat 
 /-- Independently verify general rectangular `kh × kw` `(same | valid | strip | explicit)` spatial geometry
     and return expected `(Win, Hin)`. -/
 private def vVerifyConvGeometry
-    (fullH fullW kh kw sy sx hout wout pt pl : Nat) : Except String (Nat × Nat) := do
+    (fullH fullW kh kw sy sx hout wout pt pl : Nat) (edgePad : Bool := false) : Except String (Nat × Nat) := do
   if hout == 0 || wout == 0 then
     throw s!"{kh}x{kw} spatial geometry mismatch: Hout={hout}, Wout={wout} must be >= 1"
   if pt >= kh || pl >= kw then
@@ -307,8 +307,8 @@ private def vVerifyConvGeometry
     throw s!"{kh}x{kw} spatial geometry mismatch: input=({fullH}x{fullW}), stride=({sy}x{sx}), output=({hout}x{wout}), pad=(pt={pt}, pl={pl}) has no valid pb < {kh}, pr < {kw}"
   let rkW := alignUp kw sx
   let rkH := alignUp kh sy
-  let expWin := if sx == 1 then fullW else min fullW ((wout - 1) * sx + rkW - pl)
-  let expHin := if sy == 1 then fullH else min fullH ((hout - 1) * sy + rkH - pt)
+  let expWin := if sx == 1 || edgePad then fullW else min fullW ((wout - 1) * sx + rkW - pl)
+  let expHin := if sy == 1 || edgePad then fullH else min fullH ((hout - 1) * sy + rkH - pt)
   pure (expWin, expHin)
 
 private def vPopcount16 (m : UInt16) : Nat := Id.run do
@@ -1159,6 +1159,14 @@ def verifyConvTaskMulti
   let pt := (← decodeFieldChecked convCfgLayout wConvCfg.value "pt").toNat
   let hx := (← decodeFieldChecked convCfgLayout wConvCfg.value "hx").toNat
   let vy := (← decodeFieldChecked convCfgLayout wConvCfg.value "vy").toNat
+  if (hx != 1 && hx != 2) || (vy != 1 && vy != 2) then
+    throw s!"{prefixMsg}: convCfg hx={hx}, vy={vy} must each be 1 or 2"
+  let phases := hx * vy
+  let isPhaseConv := phases > 1
+  let outH := hout * vy
+  let outW := wout * hx
+  if outH > 65535 || outW > 65535 then
+    throw s!"{prefixMsg}: phase-conv output dims ({outH}x{outW}) exceed 65535"
 
   if wTargetCfg.value != targetCfgValue target then
     throw s!"{prefixMsg}: targetCfg {toHex wTargetCfg.value.toNat} != expected {toHex (targetCfgValue target).toNat}"
@@ -1278,11 +1286,11 @@ def verifyConvTaskMulti
         if s.n != 1 then
           throw s!"{prefixMsg}: single-batch output surface required (got n={s.n})"
         let outHeightOk :=
-          if kw == 3 && sx == 2 then s.height.toNat == hout
-          else hout <= s.height.toNat
-        let outChanOk := if kw == 1 && kh == 1 then cout <= s.channels.toNat else s.channels.toNat == cout
-        if !outChanOk || !outHeightOk || s.width.toNat != wout then
-          throw s!"{prefixMsg}: output dims ({cout}x{hout}x{wout}) incompatible with bound output surface ({s.channels}x{s.height}x{s.width})"
+          if kw == 3 && sx == 2 then s.height.toNat == outH
+          else outH <= s.height.toNat
+        let outChanOk := if kw == 1 && kh == 1 && !isPhaseConv then cout <= s.channels.toNat else s.channels.toNat == cout
+        if !outChanOk || !outHeightOk || s.width.toNat != outW then
+          throw s!"{prefixMsg}: output dims ({cout}x{outH}x{outW}) incompatible with bound output surface ({s.channels}x{s.height}x{s.width})"
         pure (some (outBarSlot, outTarget, resBaseOff))
       | .scratch _ =>
         if outBarSlot != barSlotScratch then
@@ -1327,8 +1335,9 @@ def verifyConvTaskMulti
         throw s!"{prefixMsg}: H17 quantized neCfg bit 28 (h17Flag={h17FlagBit}) != expected {expH17} (must be 0 when hasZeroPoint=1)"
 
   -- 6. Kernel-specific geometry, dwGroups, ocg/coverage safety, and wide3x3 / bit 27 precondition
-  if hx != 1 || vy != 1 then
-    throw s!"{prefixMsg}: convCfg hx={hx}, vy={vy} must both be 1"
+  let wNeOpEarly ← requireDecodedWrite task.writes regNeOp "neOp"
+  let edgePadBit ← decodeFieldChecked neOpQuantLayout wNeOpEarly.value "edgePad"
+  let edgePad := edgePadBit == 1
   if kh == 0 || kh > 16 || kw == 0 || kw > 8 then
     throw s!"{prefixMsg}: unsupported conv kernel size kh={kh}, kw={kw} (expected 1..16 x 1..8)"
   if (sx != 1 && sx != 2) || (sy != 1 && sy != 2) then
@@ -1351,7 +1360,7 @@ def verifyConvTaskMulti
         throw s!"{prefixMsg}: 1x1 Cout={cout} exceeds {target.name} coverage {maxCout} (F={f}, ocg={ocg})"
       pure false
     else
-      let (expWin, expHin) ← vVerifyConvGeometry fullH fullW kh kw sy sx hout wout pt pl
+      let (expWin, expHin) ← vVerifyConvGeometry fullH fullW kh kw sy sx hout wout pt pl edgePad
       let isDw ← match findDecodedWrite task.writes regDwGroups with
         | none => pure false
         | some wDw =>
@@ -1383,6 +1392,18 @@ def verifyConvTaskMulti
   let isSparse := neCfgSparse == 1
   if isSparse && (sx == 1 && sy == 1) then
     throw s!"{prefixMsg}: sparse flag {neCfgSparse} is forbidden for stride (1,1) convolution"
+
+  if isPhaseConv then
+    if !isFp16 then
+      throw s!"{prefixMsg}: phase-conv (hx={hx}, vy={vy}) requires fp16 weights"
+    if isSparse then
+      throw s!"{prefixMsg}: phase-conv (hx={hx}, vy={vy}) forbids sparse=1"
+    if wide3x3Bit != 0 then
+      throw s!"{prefixMsg}: phase-conv (hx={hx}, vy={vy}) forbids wide3x3=1"
+    if !isDepthwise && cout > ((1 : Nat) <<< (f + effOcg)) then
+      throw s!"{prefixMsg}: phase-conv dense Cout={cout} exceeds single-round coverage {(1 : Nat) <<< (f + effOcg)} (F={f}, ocg={effOcg})"
+    if ((1 : Nat) <<< effOcg) * phases > 16 then
+      throw s!"{prefixMsg}: phase-conv lanes (1 << {effOcg}) * {phases} exceeds hardware cap 16"
 
   if !isFp16 then
     if isDepthwise then
@@ -1451,14 +1472,14 @@ def verifyConvTaskMulti
     ] "L2-resident res" prefixMsg
     let wResChs ← requireDecodedWrite task.writes regResChanStride "resChanStride"
     let wResRow ← requireDecodedWrite task.writes regResRowStride "resRowStride"
-    let (expChs, expRow, l2Bytes) := vL2ResidentGeometry cout hout wout
+    let (expChs, expRow, l2Bytes) := vL2ResidentGeometry cout outH outW
     if wResChs.value.toNat != expChs then
       throw s!"{prefixMsg}: L2 resChanStride {wResChs.value} != expected {expChs}"
     if wResRow.value.toNat != expRow then
       throw s!"{prefixMsg}: L2 resRowStride {wResRow.value} != expected {expRow}"
     l2Accs := l2Accs.push { lo := resBase, hi := resBase + l2Bytes, isWrite := true, role := .resL2 }
   else
-    let expectedDirect := vIsDirect target fat shMax wout
+    let expectedDirect := vIsDirect target fat shMax outW
     if direct != expectedDirect then
       throw s!"{prefixMsg}: resCfg direct={direct} disagrees with target/tiling direct={expectedDirect}"
     if direct then
@@ -1466,14 +1487,14 @@ def verifyConvTaskMulti
         (regResChanStride, "resChanStride"), (regResRowStride, "resRowStride"),
         (regResRowBytesA, "resRowBytesA"), (regResRowBytesB, "resRowBytesB")
       ] "direct mode" prefixMsg
-      let resBytes := vNeDirectResBytes f fat wu effOcg
+      let resBytes := vNeDirectResBytes f fat wu effOcg * phases
       l2Accs := l2Accs.push { lo := resBase, hi := resBase + resBytes, isWrite := true, role := .resStage }
     else
       let wResChs ← requireDecodedWrite task.writes regResChanStride "resChanStride"
       let wResRow ← requireDecodedWrite task.writes regResRowStride "resRowStride"
       let wResRowA ← requireDecodedWrite task.writes regResRowBytesA "resRowBytesA"
       let wResRowB ← requireDecodedWrite task.writes regResRowBytesB "resRowBytesB"
-      let expDchs := vDchs wout stripW
+      let expDchs := vDchs outW (stripW * hx)
       if wResChs.value.toNat != expDchs then
         throw s!"{prefixMsg}: resChanStride {wResChs.value} != expected dchs {expDchs}"
       let minResRow := cout * expDchs
@@ -1481,12 +1502,12 @@ def verifyConvTaskMulti
         throw s!"{prefixMsg}: resRowStride {wResRow.value} incompatible with Cout*dchs={minResRow} + 16*resSkew"
       if wResRowA.value.toNat != minResRow || wResRowB.value.toNat != minResRow then
         throw s!"{prefixMsg}: resRowBytesA/B ({wResRowA.value}, {wResRowB.value}) != Cout*dchs ({minResRow})"
-      let resBytes := th * wResRow.value.toNat
+      let resBytes := th * vy * wResRow.value.toNat
       l2Accs := l2Accs.push { lo := resBase, hi := resBase + resBytes, isWrite := true, role := .resStage }
 
   vCheckTaskL2Accesses l2Accs prefixMsg
 
-  -- 8. Verify NE block, neOp, neScale, sparse consistency across 0x4900 and 0x5500, and scalarBias/biasShift rules
+  -- 8. Verify NE block, neOp, neScale, sparse consistency across 0x4900 and 0x5500, edgePad/cmpFlags coupling, and scalarBias/biasShift rules
   vVerifyKernelStageMulti task.writes taskId isLast true isSparse prefixMsg
 
   let wNeOp ← requireDecodedWrite task.writes regNeOp "neOp"
@@ -1503,6 +1524,19 @@ def verifyConvTaskMulti
   let biasInKernel := biasInKernelBit == 1
   let perLaneScale := perLaneScaleBit == 1
   let hasLut := lutBit == 1
+  if edgePad then
+    if !isFp16 then
+      throw s!"{prefixMsg}: edgePad (neOp bit 18) requires fp16 weights"
+    if isSparse then
+      throw s!"{prefixMsg}: edgePad (neOp bit 18) requires sparse=0"
+    if wide3x3Bit != 0 then
+      throw s!"{prefixMsg}: edgePad (neOp bit 18) forbids wide3x3=1"
+    let wCmp ← requireDecodedWrite task.writes regCmpFlags "cmpFlags"
+    if wCmp.value != cmpFlagsEdgePad then
+      throw s!"{prefixMsg}: edgePad requires cmpFlags (0x4100) = {cmpFlagsEdgePad}, got {toHex wCmp.value.toNat}"
+  else
+    if (findDecodedWrite task.writes regCmpFlags).isSome then
+      throw s!"{prefixMsg}: cmpFlags (0x4100) must be omitted when edgePad=0"
   if isFp16 || isPal then
     if perLaneScale then
       throw s!"{prefixMsg}: neOp perLaneScale (bit 14) must be 0 for fp16 and palette weights"
@@ -1512,7 +1546,7 @@ def verifyConvTaskMulti
     if unscaledBits != 0 then
       throw s!"{prefixMsg}: neOp unscaledBits ({toHex unscaledBits.toNat}) must be 0 for scaled integer weights (wKind={wKind})"
 
-  let scalarBiasMode := isFp16 && !isDepthwise && cout == 1
+  let scalarBiasMode := isFp16 && !isDepthwise && cout == 1 && (!isPhaseConv || !biasInKernel)
   if isFp16 then
     if scalarBiasMode then
       let wScalarBias ← requireDecodedWrite task.writes regScalarBias "scalarBias"
@@ -1521,7 +1555,7 @@ def verifyConvTaskMulti
         throw s!"{prefixMsg}: dense Cout=1 uses scalarBias (0x490c) and must have biasInKernel=0"
     else
       if (findDecodedWrite task.writes regScalarBias).isSome then
-        throw s!"{prefixMsg}: scalarBias (0x490c) must only be written when effMode == dense && Cout == 1"
+        throw s!"{prefixMsg}: scalarBias (0x490c) must only be written when effMode == dense && Cout == 1 (and biasInKernel=0)"
   else if isPal then
     -- Palette format: require explicit 0x490c (with biasShift=0) to prevent carry-over across tasks
     let wScalarBias ← requireDecodedWrite task.writes regScalarBias "scalarBias"
@@ -1679,7 +1713,7 @@ def verifyConvTaskMulti
 
         let groupOuts := vGroupOuts blocks
         if !isSparse then
-          let minBytes := alignUp (lutOverhead + 2 * groupOuts * (cinW * phaseTaps + (if biasInKernel then 1 else 0))) vDmaLineBytes
+          let minBytes := alignUp (lutOverhead + 2 * groupOuts * phases * (cinW * phaseTaps + (if biasInKernel then 1 else 0))) vDmaLineBytes
           if cSz < minBytes then
             throw s!"{prefixMsg}: chunk slot {s} size {cSz}B < minimum required {minBytes}B for dense kernel"
         else
@@ -1748,7 +1782,7 @@ def verifyConvTaskMulti
       | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
       | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
       | _ => (BarResource.scratch, 0, false, "invalid")
-    let (outExtent, outCov) ← vVerifyDmaStridesAndBounds task.writes cout hout wout resBaseOff cap isSurf
+    let (outExtent, outCov) ← vVerifyDmaStridesAndBounds task.writes cout outH outW resBaseOff cap isSurf
       regResDmaRowStride regResDmaPlaneStride "resDmaRowStride" "resDmaPlaneStride" "output DMA" lbl prefixMsg
     dramAccs := dramAccs.push { resource := resId, lo := resBaseOff, hi := resBaseOff + outExtent, isWrite := true, port := .resDma, coverage := outCov }
 
@@ -1792,6 +1826,8 @@ def verifyConvTaskMulti
     allowedConvRegs := allowedConvRegs.push regDwGroups
   if scalarBiasMode || !isFp16 then
     allowedConvRegs := allowedConvRegs.push regScalarBias
+  if edgePad then
+    allowedConvRegs := allowedConvRegs.push regCmpFlags
   for s in [:16] do
     if h : s < expectedSlotMap.size then
       if expectedSlotMap[s].isSome then

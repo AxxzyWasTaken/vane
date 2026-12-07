@@ -51,6 +51,7 @@ inductive DecodedTaskOp where
       (src1Stage? src2Stage? dstStage? : Option L2Range) (op : BinaryOp)
   | neConv (cin hin win cout hout wout kh kw sy sx pt pl : Nat) (isDw : Bool)
       (kern : DecodedNeConvKernel) (src dst : MemRegion) (srcStage? dstStage? : Option L2Range)
+      (hx : Nat := 1) (vy : Nat := 1)
   | pePool (cin hin win cout hout wout kh kw sy sx pt pl : Nat) (kind : PePoolKind)
       (src dst : MemRegion) (srcStage? dstStage? : Option L2Range)
   | nePool (cin hin win cout hout wout kh kw sy sx pt pl : Nat) (kind : NePoolKind)
@@ -125,7 +126,9 @@ def decodeNeConvOp (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
   if let some w := ws.find? (fun w => !neConvRegs.contains w.byteAddr) then
     unsupported s!"register {toHex w.byteAddr} outside the NE conv register set"
   let (cin, hin, win, cout, hout, wout) ← decodeNeConvDims ws
-  let (kh, kw, sy, sx, pt, pl) ← decodeNeConvCfg ws hin win hout wout
+  let (kh, kw, sy, sx, pt, pl, hx, vy) ← decodeNeConvCfg ws hin win hout wout
+  let outH := hout * vy
+  let outW := wout * hx
   let th ← decodeTh ws hout
   if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
     if s2.value != src2CfgValue then unsupported "enabled second source port"
@@ -151,18 +154,18 @@ def decodeNeConvOp (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
         .error "NE conv dwGroups forbidden on 1x1 stride-(1,1)"
       pure true
   let kern ← decodeNeConvKernel hwx info ws taskId (taskId + 1 == totalTasks)
-    cin cout kh kw sy sx isDw f ocg fat wu
+    cin cout kh kw sy sx isDw f ocg fat wu hx vy
   let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
     regSrc1Base regSrc1ChanStride regSrc1RowStride
     regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
     cin hin win "source port"
-  let dst ← decodeResMemPort info ws cout hout wout "result port"
-  checkSrcDstDisjoint src cin hin win dst cout hout wout "NE conv task"
+  let dst ← decodeResMemPort info ws cout outH outW "result port"
+  checkSrcDstDisjoint src cin hin win dst cout outH outW "NE conv task"
   let srcStage? ← decodeNeConvSrcStage ws src kh kw hin sy sx pt hout th "source port"
   let effOcg := if isDw then 0 else ocg
-  let dstStage? ← decodeNeConvResStage ws dst f effOcg fat th "result port"
-  checkIntraTaskL2 (neConvL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
-  pure (.neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage?)
+  let dstStage? ← decodeNeConvResStage ws dst f effOcg fat th "result port" hx vy
+  checkIntraTaskL2 (neConvL2Accesses src cin hin win dst cout outH outW srcStage? dstStage?)
+  pure (.neConv cin hin win cout outH outW kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? hx vy)
 
 /-- Statically decode a PE window pooling task (`.pePool`), performing the exact
     register/port/disjointness/staging checks of `Machine.stepPePool`. -/
@@ -456,14 +459,21 @@ def microOpErr : String := "machine micro-op error"
 
 /-- Evaluate a single output pixel of an NE convolution kernel (fp16, palettized, or quantized integer). -/
 def evalNeConvKernelPixel (hin win cinW kh kw sy sx pt pl : Nat) (isDw : Bool)
-    (kern : DecodedNeConvKernel) (readIn : Nat → Nat → Nat → UInt16) (oc oy ox : Nat) : UInt16 :=
+    (kern : DecodedNeConvKernel) (readIn : Nat → Nat → Nat → UInt16) (oc oy ox : Nat)
+    (hx : Nat := 1) (vy : Nat := 1) : UInt16 :=
   let taps := kh * kw
-  let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
+  let biasAt (lane : Nat) : UInt16 := kern.bias.getD lane 0x0000
   match kern.quant? with
   | none =>
-    let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
+    let weightAt (lane ci tp : Nat) : UInt16 := kern.weights.getD ((lane * cinW + ci) * taps + tp) 0x0000
+    let qy := oy / vy
+    let py := oy % vy
+    let qx := ox / hx
+    let px := ox % hx
+    let lane := (oc * vy + py) * hx + px
     neConvPostOp kern.relu kern.lut? kern.neScale
-      (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox)
+      (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn
+        (fun _ ci tp => weightAt lane ci tp) (fun _ => biasAt lane) oc qy qx kern.edgePad)
   | some (.pal _ _ _) =>
     let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
     neConvPostOp kern.relu kern.lut? kern.neScale
@@ -578,7 +588,7 @@ def machineMicroStep (ops : Array DecodedTaskOp) (m : MicroOp) (s : MicroProgSta
           match s.prog.writeBuf tgt dst.port c h w outVal with
           | .error _ => .error microOpErr
           | .ok prog' => .ok { s with prog := prog' }
-    | .s1 t, .neConv cin hin win _ _ _ _ _ _ _ _ _ _ _ src _ srcStage? _ =>
+    | .s1 t, .neConv cin hin win _ _ _ _ _ _ _ _ _ _ _ src _ srcStage? _ _ _ =>
       match s.prog.readBuf src.target with
       | .error _ => .error microOpErr
       | .ok srcBuf =>
@@ -592,9 +602,9 @@ def machineMicroStep (ops : Array DecodedTaskOp) (m : MicroOp) (s : MicroProgSta
           .ok { s with
             prog := { s.prog with l2 := poisonRanges s.prog.l2 srcStage?.toList }
             src1Buf := fun k => if k == t then some readOpt else s.src1Buf k }
-    | .s2 _, .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+    | .s2 _, .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
       .ok s
-    | .c t, .neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern _ dst _ dstStage? =>
+    | .c t, .neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern _ dst _ dstStage? hx vy =>
       match s.src1Buf t with
       | none => .error microOpErr
       | some readOpt =>
@@ -602,7 +612,7 @@ def machineMicroStep (ops : Array DecodedTaskOp) (m : MicroOp) (s : MicroProgSta
         let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
         let outVal (oc oy ox : Nat) : Option UInt16 :=
           if oc < cout ∧ oy < hout ∧ ox < wout then
-            some (evalNeConvKernelPixel hin win cinW kh kw sy sx pt pl isDw kern readIn oc oy ox)
+            some (evalNeConvKernelPixel hin win cinW kh kw sy sx pt pl isDw kern readIn oc oy ox hx vy)
           else none
         match dst.target with
         | .l2 =>
@@ -612,7 +622,7 @@ def machineMicroStep (ops : Array DecodedTaskOp) (m : MicroOp) (s : MicroProgSta
           .ok { s with
             prog := { s.prog with l2 := poisonRanges s.prog.l2 dstStage?.toList }
             resBuf := fun k => if k == t then some outVal else s.resBuf k }
-    | .r t, .neConv _ _ _ cout hout wout _ _ _ _ _ _ _ _ _ dst _ _ =>
+    | .r t, .neConv _ _ _ cout hout wout _ _ _ _ _ _ _ _ _ dst _ _ _ _ =>
       match dst.target with
       | .l2 => .ok s
       | tgt =>

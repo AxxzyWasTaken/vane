@@ -608,24 +608,27 @@ theorem neTile_roundTrip (ocg fat wu : UInt32)
     encodeWord_decodeFieldChecked _ _ _ "fat" fat henc rfl,
     encodeWord_decodeFieldChecked _ _ _ "WU" wu henc rfl⟩
 
-theorem neOp_roundTrip (bias relu lut : UInt32)
-    (hbias : bias < 2) (hrelu : relu < 2) (hlut : lut < 2) :
-    ∃ w, encodeWord neOpLayout #[("biasInKernel", bias), ("relu", relu), ("lut", lut)] = .ok w ∧
+theorem neOp_roundTrip (bias relu lut edgePad : UInt32)
+    (hbias : bias < 2) (hrelu : relu < 2) (hlut : lut < 2) (he : edgePad < 2) :
+    ∃ w, encodeWord neOpLayout #[("biasInKernel", bias), ("relu", relu), ("lut", lut), ("edgePad", edgePad)] = .ok w ∧
          decodeFieldChecked neOpLayout w "biasInKernel" = .ok bias ∧
          decodeFieldChecked neOpLayout w "relu" = .ok relu ∧
-         decodeFieldChecked neOpLayout w "lut" = .ok lut := by
+         decodeFieldChecked neOpLayout w "lut" = .ok lut ∧
+         decodeFieldChecked neOpLayout w "edgePad" = .ok edgePad := by
   have h1 : ¬ bias.toNat ≥ 2 := u32_not_ge_of_lt hbias
   have h2 : ¬ relu.toNat ≥ 2 := u32_not_ge_of_lt hrelu
   have h3 : ¬ lut.toNat ≥ 2 := u32_not_ge_of_lt hlut
-  have henc : encodeWord neOpLayout #[("biasInKernel", bias), ("relu", relu), ("lut", lut)] =
-      .ok ((((0x00103c00 : UInt32) ||| (bias <<< 4)) ||| (relu <<< 16)) ||| (lut <<< 17)) := by
-    change (if bias.toNat ≥ 2 then _ else if relu.toNat ≥ 2 then _ else if lut.toNat ≥ 2 then _ else _) = _
-    simp only [h1, h2, h3, ↓reduceIte]
+  have h4 : ¬ edgePad.toNat ≥ 2 := u32_not_ge_of_lt he
+  have henc : encodeWord neOpLayout #[("biasInKernel", bias), ("relu", relu), ("lut", lut), ("edgePad", edgePad)] =
+      .ok (((((0x00103c00 : UInt32) ||| (bias <<< 4)) ||| (relu <<< 16)) ||| (lut <<< 17)) ||| (edgePad <<< 18)) := by
+    change (if bias.toNat ≥ 2 then _ else if relu.toNat ≥ 2 then _ else if lut.toNat ≥ 2 then _ else if edgePad.toNat ≥ 2 then _ else _) = _
+    simp only [h1, h2, h3, h4, ↓reduceIte]
     rfl
   exact ⟨_, henc,
     encodeWord_decodeFieldChecked _ _ _ "biasInKernel" bias henc rfl,
     encodeWord_decodeFieldChecked _ _ _ "relu" relu henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "lut" lut henc rfl⟩
+    encodeWord_decodeFieldChecked _ _ _ "lut" lut henc rfl,
+    encodeWord_decodeFieldChecked _ _ _ "edgePad" edgePad henc rfl⟩
 
 theorem neActOp_roundTrip (noShift relu lut : UInt32)
     (hns : noShift < 2) (hrelu : relu < 2) (hlut : lut < 2) :

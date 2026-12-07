@@ -60,34 +60,37 @@ theorem neCfgQuant_roundTrip (wKind wWidth sparse dynKern hasZP h17Flag : UInt32
     encodeWord_decodeFieldChecked _ _ _ "hasZP" hasZP henc rfl,
     encodeWord_decodeFieldChecked _ _ _ "h17Flag" h17Flag henc rfl⟩
 
-theorem neOpQuant_roundTrip (biasInKernel unscaled perLaneScale relu lut base20 : UInt32)
+theorem neOpQuant_roundTrip (biasInKernel unscaled perLaneScale relu lut edgePad base20 : UInt32)
     (hb : biasInKernel < 2) (hu : unscaled < 16) (hp : perLaneScale < 2)
-    (hr : relu < 2) (hl : lut < 2) (h20 : base20 < 2) :
+    (hr : relu < 2) (hl : lut < 2) (he : edgePad < 2) (h20 : base20 < 2) :
     ∃ w, encodeWord neOpQuantLayout #[
             ("biasInKernel", biasInKernel), ("unscaled", unscaled), ("perLaneScale", perLaneScale),
-            ("relu", relu), ("lut", lut), ("base20", base20)
+            ("relu", relu), ("lut", lut), ("edgePad", edgePad), ("base20", base20)
           ] = .ok w ∧
          decodeFieldChecked neOpQuantLayout w "biasInKernel" = .ok biasInKernel ∧
          decodeFieldChecked neOpQuantLayout w "unscaled" = .ok unscaled ∧
          decodeFieldChecked neOpQuantLayout w "perLaneScale" = .ok perLaneScale ∧
          decodeFieldChecked neOpQuantLayout w "relu" = .ok relu ∧
          decodeFieldChecked neOpQuantLayout w "lut" = .ok lut ∧
+         decodeFieldChecked neOpQuantLayout w "edgePad" = .ok edgePad ∧
          decodeFieldChecked neOpQuantLayout w "base20" = .ok base20 := by
   have h1 : ¬ biasInKernel.toNat ≥ 2 := u32_not_ge_of_lt hb
   have h2 : ¬ unscaled.toNat ≥ 16 := u32_not_ge_of_lt hu
   have h3 : ¬ perLaneScale.toNat ≥ 2 := u32_not_ge_of_lt hp
   have h4 : ¬ relu.toNat ≥ 2 := u32_not_ge_of_lt hr
   have h5 : ¬ lut.toNat ≥ 2 := u32_not_ge_of_lt hl
-  have h6 : ¬ base20.toNat ≥ 2 := u32_not_ge_of_lt h20
+  have h6 : ¬ edgePad.toNat ≥ 2 := u32_not_ge_of_lt he
+  have h7 : ¬ base20.toNat ≥ 2 := u32_not_ge_of_lt h20
   have henc : encodeWord neOpQuantLayout #[
       ("biasInKernel", biasInKernel), ("unscaled", unscaled), ("perLaneScale", perLaneScale),
-      ("relu", relu), ("lut", lut), ("base20", base20)
-    ] = .ok (((((((0 : UInt32) ||| (biasInKernel <<< 4)) ||| (unscaled <<< 10)) |||
-              (perLaneScale <<< 14)) ||| (relu <<< 16)) ||| (lut <<< 17)) ||| (base20 <<< 20)) := by
+      ("relu", relu), ("lut", lut), ("edgePad", edgePad), ("base20", base20)
+    ] = .ok ((((((((0 : UInt32) ||| (biasInKernel <<< 4)) ||| (unscaled <<< 10)) |||
+              (perLaneScale <<< 14)) ||| (relu <<< 16)) ||| (lut <<< 17)) ||| (edgePad <<< 18)) ||| (base20 <<< 20)) := by
     change (if biasInKernel.toNat ≥ 2 then _ else if unscaled.toNat ≥ 16 then _ else
             if perLaneScale.toNat ≥ 2 then _ else if relu.toNat ≥ 2 then _ else
-            if lut.toNat ≥ 2 then _ else if base20.toNat ≥ 2 then _ else _) = _
-    simp only [h1, h2, h3, h4, h5, h6, ↓reduceIte]
+            if lut.toNat ≥ 2 then _ else if edgePad.toNat ≥ 2 then _ else
+            if base20.toNat ≥ 2 then _ else _) = _
+    simp only [h1, h2, h3, h4, h5, h6, h7, ↓reduceIte]
     rfl
   exact ⟨_, henc,
     encodeWord_decodeFieldChecked _ _ _ "biasInKernel" biasInKernel henc rfl,
@@ -95,6 +98,7 @@ theorem neOpQuant_roundTrip (biasInKernel unscaled perLaneScale relu lut base20 
     encodeWord_decodeFieldChecked _ _ _ "perLaneScale" perLaneScale henc rfl,
     encodeWord_decodeFieldChecked _ _ _ "relu" relu henc rfl,
     encodeWord_decodeFieldChecked _ _ _ "lut" lut henc rfl,
+    encodeWord_decodeFieldChecked _ _ _ "edgePad" edgePad henc rfl,
     encodeWord_decodeFieldChecked _ _ _ "base20" base20 henc rfl⟩
 
 theorem neScaleExt_roundTrip (val pexp : UInt32)

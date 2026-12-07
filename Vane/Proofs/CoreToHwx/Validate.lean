@@ -237,16 +237,17 @@ private theorem matchesCoreBinary_spec {rel : List (ValueId × ValueId)} {aX aZ 
 private theorem matchesCoreNeConv_spec {rel : List (ValueId × ValueId)} {aIn : ValueId}
     {aInDims aOutDims : TensorDims} {aKh aKw aSy aSx aPt aPl : Nat} {aIsDw : Bool}
     {aWeights : Array UInt16} {aBias? : Option (Array UInt16)} {aAct : ConvActDesc}
+    {aHx aVy : Nat} {aEdgePad : Bool}
     {cn : DagAneNode}
     (h : matchesCoreNeConv rel aIn aInDims aOutDims aKh aKw aSy aSx aPt aPl aIsDw
-      aWeights aBias? aAct cn = true) :
+      aWeights aBias? aAct aHx aVy aEdgePad cn = true) :
     ∃ cIn, isRelated rel aIn cIn = true ∧
       cn = .neConv cIn cn.outId aInDims aOutDims aKh aKw aSy aSx aPt aPl aIsDw
-        aWeights aBias? aAct := by
+        aWeights aBias? aAct aHx aVy aEdgePad := by
   cases cn with
-  | neConv cIn' _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+  | neConv cIn' _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
     simp only [matchesCoreNeConv, Bool.and_eq_true, beq_iff_eq] at h
-    rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hInRel, hid⟩, hod⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, hact⟩
+    rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hInRel, hid⟩, hod⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, hact⟩, rfl⟩, rfl⟩, rfl⟩
     rw [tensorDims_eq_of_beq hid, tensorDims_eq_of_beq hod, convActDesc_eq_of_beq hact]
     exact ⟨cIn', hInRel, rfl⟩
   | _ => simp [matchesCoreNeConv] at h
@@ -749,20 +750,25 @@ theorem validateDagNodes_sound :
           have hEqZ : tz.bget hbA.2 ch r col = (tensorValToTensorLogical dz tzVal hzSh).bget hbzC ch r col := by
             unfold Tensor.bget; exact hZEq _ _ _
           rw [hEqX, hEqZ]
-      | neConv aIn aOut aInDims aOutDims aKh aKw aSy aSx aPt aPl aIsDw aWeights aBias? aAct =>
+      | neConv aIn aOut aInDims aOutDims aKh aKw aSy aSx aPt aPl aIsDw aWeights aBias? aAct aHx aVy aEdgePad =>
         unfold findMatchingCoreNodes at hFind; unfold evalDagNode at hEv1
         rcases hluV : lookupDagVal vEnv aIn with _ | ⟨dIn, tIn⟩; · simp [hluV] at hEv1
-        rcases hEff : effectiveConvBias? aOutDims.c aBias? aAct with _ | effBias?; · simp [hluV, hEff] at hEv1
+        rcases hEff : effectiveConvBias? (aOutDims.c * (aHx * aVy)) aBias? aAct with _ | effBias?; · simp [hluV, hEff] at hEv1
         simp only [hluV, hEff] at hEv1
         obtain ⟨rfl, hEv1⟩ := option_dite_some hEv1; cases hEv1
         refine relMatchesCore_step hRel hNotInRel hFind fun cn hcnMem hcnPred => ?_
         obtain ⟨cIn, hInRel, hCnEq⟩ := matchesCoreNeConv_spec hcnPred
         have hCnSat := hSat cn hcnMem; rw [hCnEq] at hCnSat
+        rcases aHx with _ | _ | _ <;> rcases aVy with _ | _ | _ <;> rcases aEdgePad with _ | _
+        all_goals try exact False.elim hCnSat
         rcases hCnSat with ⟨effBias?', hEff', txVal, tyVal, hxSh, hySh, hTxEnv, hTyEnv, hCoreEq⟩
-        cases some_eq_of_eq_some hEff' hEff
+        have hEff1 : effectiveConvBias? aOutDims.c aBias? aAct = some effBias? := by
+          simpa using hEff
+        cases some_eq_of_eq_some hEff' hEff1
         have hInEq := relMatchesCore_lookup_eq hRel (hxSh := hxSh) hInRel hluV hTxEnv
         refine ⟨tyVal, hySh, hTyEnv, fun ch r col => ?_⟩
         rw [hCoreEq ch r col]
+        simp only [Nat.zero_add, Nat.div_one, Nat.mod_one, Nat.mul_one, Nat.add_zero]
         exact congrArg aAct.eval (evalNeConvPixel_congr rfl (fun _ _ _ _ _ => rfl)
           (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl) fun ci _ y hy x hx => by
             by_cases hch : (if aIsDw then ch.val else ci) < dIn.c

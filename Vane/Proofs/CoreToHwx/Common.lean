@@ -1045,18 +1045,18 @@ theorem extractDagInputs_to_logical :
           peF16Binary (peBinOpToMachine peBin)
             ((tensorValToTensorLogical xDims txVal hx).bget hbx ch r col)
             ((tensorValToTensorLogical zDims tzVal hz).bget hbz ch r col)
-  | .neConv cIn cOut inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
+  | .neConv cIn cOut inDims outDims kh kw sy sx pt pl isDw weights bias? act 1 1 false =>
     ∃ (effBias? : Option (Array UInt16)),
       effectiveConvBias? outDims.c bias? act = some effBias? ∧
       ∃ (txVal tyVal : TensorVal UInt16)
-        (hx : logicalToDims? txVal.shape = some inDims)
-        (hy : logicalToDims? tyVal.shape = some outDims),
+        (hxSh : logicalToDims? txVal.shape = some inDims)
+        (hySh : logicalToDims? tyVal.shape = some outDims),
         cEnvFinal cIn = some txVal ∧
         cEnvFinal cOut = some tyVal ∧
         ∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
           let cinW := if isDw then 1 else inDims.c
           let taps := kh * kw
-          let tx := tensorValToTensorLogical inDims txVal hx
+          let tx := tensorValToTensorLogical inDims txVal hxSh
           let readIn (c y x : Nat) : UInt16 :=
             if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
               tx ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
@@ -1067,9 +1067,10 @@ theorem extractDagInputs_to_logical :
             match effBias? with
             | none => 0x0000
             | some b => b.getD oc 0x0000
-          tensorValToTensorLogical outDims tyVal hy ch r col =
+          tensorValToTensorLogical outDims tyVal hySh ch r col =
             act.eval (evalNeConvPixel inDims.h inDims.w cinW kh kw sy sx pt pl isDw
               readIn weightAt biasAt ch.val r.val col.val)
+  | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => False
   | .neConvQuant cIn cOut inDims outDims kh kw pt pl qWeights bias? act =>
     ∃ (txVal tyVal : TensorVal UInt16)
       (hx : logicalToDims? txVal.shape = some inDims)
@@ -1776,7 +1777,9 @@ theorem coreNodeSatisfied_of_agree {cEnv1 cEnv2 : Env UInt16} {cn : DagAneNode}
     · rw [hIn cX (by simp [DagAneNode.inIds])]; exact h1
     · rw [hIn cZ (by simp [DagAneNode.inIds])]; exact h2
     · rw [hOut]; exact h3
-  | neConv cIn cOut inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
+  | neConv cIn cOut inDims outDims kh kw sy sx pt pl isDw weights bias? act hx' vy' ep' =>
+    rcases hx' with _ | _ | _ <;> rcases vy' with _ | _ | _ <;> rcases ep' with _ | _
+    all_goals try exact False.elim hsat
     rcases hsat with ⟨effBias?, hEff, txVal, tyVal, hx, hy, h1, h2, heq⟩
     simp only [DagAneNode.outId] at hOut
     refine ⟨effBias?, hEff, txVal, tyVal, hx, hy, ?_, ?_, heq⟩

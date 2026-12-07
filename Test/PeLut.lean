@@ -376,7 +376,7 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "scalarBias")
 
   tasks := tasks.push (fun () => checkErr "m2 neg verifier: dense Cout=1 with biasInKernel=1 rejected" (do
-    let wOpBad ← encodeWord neOpLayout #[("biasInKernel", 1), ("relu", 0), ("lut", 0)]
+    let wOpBad ← encodeWord neOpLayout #[("biasInKernel", 1), ("relu", 0), ("lut", 0), ("edgePad", 0)]
     let plain := baseTd1C1.plainWrites.map fun w =>
       if w.byteAddr == regNeOp then { w with value := wOpBad } else w
     emitTaskAndVerify .h17 baseIn1C1 baseOut1C1 basePk1C1.bytes { baseTd1C1 with plainWrites := plain }
@@ -1079,7 +1079,7 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
 
   -- Fused Conv + LUT negative tests
   tasks := tasks.push (fun () => checkErr "m3 neg verifier (fused conv): relu == 1 && lut == 1 rejected" (do
-    let wBad ← encodeWord neOpLayout #[("biasInKernel", 1), ("relu", 1), ("lut", 1)]
+    let wBad ← encodeWord neOpLayout #[("biasInKernel", 1), ("relu", 1), ("lut", 1), ("edgePad", 0)]
     tamperGenericAndVerify baseFusedS1.hwx baseFusedS1.info regNeOp wBad
   ) "both relu")
 
