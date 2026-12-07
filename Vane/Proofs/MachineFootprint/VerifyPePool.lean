@@ -195,7 +195,6 @@ theorem verifyPePoolTaskMulti_footprint
         dsimp -zeta only at hVer1
         have ⟨_, hVer1⟩ := ex_throw_ite hVer1
         have ⟨_, hVer1⟩ := ex_throw_ite hVer1
-        have ⟨_, hVer1⟩ := ex_throw_ite hVer1
         obtain ⟨_, hP, hVer1⟩ := ex_bind_mf hVer1; cases hP
         exact ⟨s.height.toNat, s.width.toNat, true, some (slot, .surface s, off),
           (fun hc => by cases hc), fun heq => absurd heq hNe,
@@ -228,7 +227,7 @@ theorem verifyPePoolTaskMulti_footprint
   -- Resolve `resDmaTarget?`
   extract_lets -underBinder +onlyGivenNames jpResTgt at hVer2
   obtain ⟨resDmaTgt?, hResTgtL2, hResTgtDma, hVer3⟩ :=
-    vResolveDmaTarget32_step (isOut := true) (loAddr := regResBaseLo) (hiAddr := regResBaseHi) (k := jpResTgt)
+    vResolveDmaTarget22_step (isOut := true) (loAddr := regResBaseLo) (hiAddr := regResBaseHi) (k := jpResTgt)
       hResIsL2 (fun hne => (hResDmaEx hne).2.2.2) hVer2 (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
   dsimp -zeta only [jpResTgt] at hVer3; clear hVer2; try clear jpResTgt
   -- L2 accesses (`src1`, `res`)
@@ -244,7 +243,6 @@ theorem verifyPePoolTaskMulti_footprint
   have hVer3 := (ex_ite_infer_cond hVer3 hS1IsL2).2
   obtain ⟨l2_1, hL2_1_res, hL2_1_stg, hVer4⟩ :=
     vL2Src1_step (t := t) (c := wCin.value.toNat) (h := hinU.toNat) (w := winU.toNat)
-      (l2RowBytes := wCin.value.toNat * wSrc1Chs.value.toNat)
       (stgBytes := alignUp (myVPoolInRows hinU.toNat khU.toNat syU.toNat ptU.toNat houtU.toNat thU.toNat false * wSrc1Row.value.toNat) 64)
       (k := jpL2_1) hfS1B hfS1C hfS1R hS1L2Ex (fun hne => (hS1DmaEx hne).2.1)
       (decodePoolSrcStage_props hSS).1 (decodePoolSrcStage_l2_bounds hfS1B hfS1R hSS) hVer3

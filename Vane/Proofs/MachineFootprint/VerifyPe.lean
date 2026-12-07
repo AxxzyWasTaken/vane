@@ -38,7 +38,7 @@ private theorem pe_l2_src_step
     {l2In : Array VerifiedL2Access}
     {l2B sRow : Nat}
     {mL2B : Except String Unit} {mStg1 mStg2 : Except String DecodedWrite}
-    {cL2_1 : Bool} {eL2_1 eL2_2 : String}
+    {cL2_1 cL2_2 : Bool} {eL2_1 eL2_2 : String}
     {pStg1 : Prop} [Decidable pStg1] {eStg1 : String}
     {cStg2 cStg3 cStg4 : DecodedWrite → DecodedWrite → Bool}
     {eStg2 eStg3 eStg4 : DecodedWrite → DecodedWrite → String}
@@ -64,10 +64,10 @@ private theorem pe_l2_src_step
       (if (mV == portModeL2) = true then do
          let _ ← mL2B
          if cL2_1 then throw eL2_1
-         if sRow != c * (2 * alignUp w 8) then throw eL2_2
+         if cL2_2 then throw eL2_2
          k () (l2In.push
            { lo := l2B
-             hi := l2B + alignUp (h * (c * (2 * alignUp w 8))) 64
+             hi := l2B + alignUp (h * sRow) 64
              isWrite := false, role := roleL2 })
        else do
          let w1 ← mStg1
@@ -94,17 +94,15 @@ private theorem pe_l2_src_step
   | true =>
     simp -zeta only [hL2, ↓reduceIte] at hVer
     obtain ⟨⟨⟩, _, hVer⟩ := except_bind_ok hVer
-    have ⟨_, hRowEq, hVer⟩ := except_ite_throw_2 hVer
+    have ⟨_, _, hVer⟩ := except_ite_throw_2 hVer
     obtain ⟨hTgtL2, hLay, wB', wC', wR', hfB', hfC', hfR', hB, _, hR⟩ := hL2Ex (beq_iff_eq.mp hL2)
     cases some_eq_of_eq_some hfB hfB'
     cases some_eq_of_eq_some hfC hfC'
     cases some_eq_of_eq_some hfR hfR'
-    have hRowVal : wRow.value.toNat = c * (2 * alignUp w 8) := by
-      rw [← hSRow]; exact bne_eq_false_iff_eq.mp hRowEq
     refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, ?_, hVer⟩
     · intro _
       refine ⟨_, mem_toList_push_right _ _, hTouchL2 _ _, by simp [hL2B, hB], ?_⟩
-      rw [MemPort.extent, hLay, hB, hR, hRowVal]; simp [hL2B]
+      rw [MemPort.extent, hLay, hB, hR]; simp [hL2B, hSRow]
     · intro r hr
       have hNone := (decodeSrcStage_props hSS).1 hTgtL2
       rw [hNone] at hr; cases hr
@@ -129,7 +127,7 @@ private theorem pe_l2_res_step
     {wResCfg wResBase wPeTile : DecodedWrite}
     {l2In : Array VerifiedL2Access} {resL2B : Nat}
     {mL2B : Except String Unit} {mResChs mResRow : Except String DecodedWrite}
-    {cL2_1 : DecodedWrite → DecodedWrite → Bool} {eL2_1 eL2_2 : DecodedWrite → DecodedWrite → String}
+    {cL2_1 cL2_2 : DecodedWrite → DecodedWrite → Bool} {eL2_1 eL2_2 : DecodedWrite → DecodedWrite → String}
     {cDma0 cDma1 : Bool} {eDma0 eDma1 : String}
     {mDirB : Except String Unit}
     {mND1 mND2 mND3 mND4 : Except String DecodedWrite}
@@ -163,10 +161,10 @@ private theorem pe_l2_res_step
          let wResChs ← mResChs
          let wResRow ← mResRow
          if cL2_1 wResChs wResRow then throw (eL2_1 wResChs wResRow)
-         if wResRow.value.toNat != c * (2 * alignUp w 8) then throw (eL2_2 wResChs wResRow)
+         if cL2_2 wResChs wResRow then throw (eL2_2 wResChs wResRow)
          kCont () (l2In.push
            { lo := resL2B
-             hi := resL2B + alignUp (h * (c * (2 * alignUp w 8))) 64
+             hi := resL2B + alignUp (h * wResRow.value.toNat) 64
              isWrite := true, role := .resL2 })
        else do
          if cDma0 then throw eDma0
@@ -207,17 +205,16 @@ private theorem pe_l2_res_step
   | true =>
     simp -zeta only [hL2, ↓reduceIte] at hVer
     obtain ⟨⟨⟩, wResChs, wResRow, _, hRCW, hRRW, hVer⟩ := except_bind_3 hVer
-    have ⟨_, hRowEq, hVer⟩ := except_ite_throw_2 hVer
+    have ⟨_, _, hVer⟩ := except_ite_throw_2 hVer
     obtain ⟨hTgtL2, hLay, wB', wC', wR', hfB', hfC', hfR', hB, _, hR⟩ :=
       hResL2Ex (beq_iff_eq.mp (hResIsL2.symm.trans hL2))
     cases some_eq_of_eq_some hfResB hfB'
     cases some_eq_of_eq_some (hmResChs wResChs hRCW) hfC'
     cases some_eq_of_eq_some (hmResRow wResRow hRRW) hfR'
-    have hRowVal : wResRow.value.toNat = c * (2 * alignUp w 8) := bne_eq_false_iff_eq.mp hRowEq
     refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, ?_, hVer⟩
     · intro _
       refine ⟨_, mem_toList_push_right _ _, trivial, rfl, by simp [hResL2B, hB], ?_⟩
-      rw [MemPort.extent, hLay, hB, hR, hRowVal]; simp [hResL2B]
+      rw [MemPort.extent, hLay, hB, hR]; simp [hResL2B]
     · intro r hr
       have hNone := (decodeResStage_props hDS).1 hTgtL2
       rw [hNone] at hr; cases hr
@@ -334,8 +331,8 @@ private theorem pe_resTgt_step
     {dst : MemRegion} {fp : VerifiedTaskFootprint}
     {mOmit : Except String Unit}
     {mBp : Except String (UInt8 × BarTarget × Nat × Nat)}
-    {sC1 sC2 sC3 : ValidatedSurface → Bool}
-    {sE1 sE2 sE3 : (UInt8 × BarTarget × Nat × Nat) → ValidatedSurface → String}
+    {sC1 sC2 : ValidatedSurface → Bool}
+    {sE1 sE2 : (UInt8 × BarTarget × Nat × Nat) → ValidatedSurface → String}
     {mAlias : (UInt8 × BarTarget × Nat × Nat) → Except String VerifiedTaskFootprint}
     {scC1 scC2 : (UInt8 × BarTarget × Nat × Nat) → Bool}
     {scE1 scE2 othE : (UInt8 × BarTarget × Nat × Nat) → String}
@@ -363,7 +360,6 @@ private theorem pe_resTgt_step
          | .surface s =>
            if sC1 s then throw (sE1 x s)
            if sC2 s then throw (sE2 x s)
-           if sC3 s then throw (sE3 x s)
            mAlias x
          | .scratch _ =>
            if scC1 x then throw (scE1 x)
@@ -409,7 +405,6 @@ private theorem pe_resTgt_step
     cases tgt with
     | surface s =>
       dsimp -zeta only at hVer
-      have ⟨_, hVer⟩ := except_ite_throw_ok hVer
       have ⟨_, hVer⟩ := except_ite_throw_ok hVer
       have ⟨_, hVer⟩ := except_ite_throw_ok hVer
       exact ⟨some (slot, .surface s, off), (fun hc => by cases hc),
@@ -553,13 +548,13 @@ private theorem verifyPeTaskMulti_footprint_twoSrc
   extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 jpS1Tgt at hVerBc2
   obtain ⟨hS1IsL2, hVerBc2⟩ := ex_ite_infer_cond hVerBc2 (b := (m1V == portModeL2)) (by subst hS1CfgEq; rfl)
   obtain ⟨src1DmaTgt?, hS1TgtL2, hS1TgtDma, hVer2⟩ :=
-    vResolveDmaTarget32_step (isOut := false) (loAddr := regSrc1BaseLo) (hiAddr := regSrc1BaseHi) (k := jpS1Tgt)
+    vResolveDmaTarget22_step (isOut := false) (loAddr := regSrc1BaseLo) (hiAddr := regSrc1BaseHi) (k := jpS1Tgt)
       rfl (fun hne => (hS1DmaEx hne).2.2.2) hVerBc2 (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
   dsimp -zeta only [jpS1Tgt] at hVer2; clear hVerBc2; try clear jpS1Tgt
   extract_lets -underBinder +onlyGivenNames jpS2Tgt at hVer2
   obtain ⟨hS2IsL2, hVer2⟩ := ex_ite_infer_cond hVer2 (b := (m2V == portModeL2)) (by subst hS2CfgEq; rfl)
   obtain ⟨src2DmaTgt?, hS2TgtL2, hS2TgtDma, hVer3⟩ :=
-    vResolveDmaTarget32_step (isOut := false) (loAddr := regSrc2BaseLo) (hiAddr := regSrc2BaseHi) (k := jpS2Tgt)
+    vResolveDmaTarget22_step (isOut := false) (loAddr := regSrc2BaseLo) (hiAddr := regSrc2BaseHi) (k := jpS2Tgt)
       rfl (fun hne => (hS2DmaEx hne).2.2.2) hVer2 (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
   dsimp -zeta only [jpS2Tgt] at hVer3; clear hVer2; try clear jpS2Tgt
   extract_lets -underBinder +onlyGivenNames jpResTgt at hVer3
@@ -787,7 +782,7 @@ private theorem verifyPeTaskMulti_footprint_oneSrc
   extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 jpS1Tgt at hVerBc
   obtain ⟨hS1IsL2, hVerBc⟩ := ex_ite_infer_cond hVerBc (b := (m1V == portModeL2)) (by subst hS1CfgEq; rfl)
   obtain ⟨src1DmaTgt?, hS1TgtL2, hS1TgtDma, hVer2⟩ :=
-    vResolveDmaTarget32_step (isOut := false) (loAddr := regSrc1BaseLo) (hiAddr := regSrc1BaseHi) (k := jpS1Tgt)
+    vResolveDmaTarget22_step (isOut := false) (loAddr := regSrc1BaseLo) (hiAddr := regSrc1BaseHi) (k := jpS1Tgt)
       rfl (fun hne => (hS1DmaEx hne).2.2.2) hVerBc (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
   dsimp -zeta only [jpS1Tgt] at hVer2; clear hVerBc; try clear jpS1Tgt
   extract_lets -underBinder +onlyGivenNames jpS2Tgt at hVer2

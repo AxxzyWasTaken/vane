@@ -65,7 +65,6 @@ theorem verifyConvTaskMulti_footprint
   obtain ⟨_, _, _, _, fU, wideU, _, _, _, _, hFU, _, hVer_⟩ := ex_bind_6 hVer; clear hVer; revert hVer_; intro hVer
   have hVer_ := (ex_throw_ite hVer).2; clear hVer; revert hVer_; intro hVer
   have hVer_ := (ex_throw_ite hVer).2; clear hVer; revert hVer_; intro hVer; dsimp -zeta only at hVer
-  have hVer_ := (ex_throw_ite_prop hVer).2; clear hVer; revert hVer_; intro hVer
   have hVer_ := (ex_throw_ite_prop hVer).2; clear hVer; revert hVer_; intro hVer; dsimp -zeta only at hVer
   obtain ⟨ocgU, fatU, wuU, hOcgU, hFatU, hWuU, hVer_⟩ := ex_bind_3 hVer; clear hVer; revert hVer_; intro hVer
   have hVer_ := (ex_throw_ite_prop hVer).2; clear hVer; revert hVer_; intro hVer; dsimp -zeta only at hVer
@@ -160,7 +159,6 @@ theorem verifyConvTaskMulti_footprint
         have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
         have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
         have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
-        have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
         dsimp -zeta only at hVer1
         extract_lets -underBinder +onlyGivenNames jpFh at hVer1
         have hFhEx : ∃ fh, jpFh fh = Except.ok fp := by
@@ -188,7 +186,7 @@ theorem verifyConvTaskMulti_footprint
   dsimp -zeta only [jpS1Tgt] at hVer2; clear hVer1; try clear jpS1Tgt
   extract_lets -underBinder +onlyGivenNames jpResTgt at hVer2
   obtain ⟨resDmaTgt?, hResTgtL2, hResTgtDma, hVer3⟩ :=
-    vResolveDmaTarget32_step (isOut := true) (loAddr := regResBaseLo) (hiAddr := regResBaseHi) (k := jpResTgt)
+    vResolveDmaTarget22_step (isOut := true) (loAddr := regResBaseLo) (hiAddr := regResBaseHi) (k := jpResTgt)
       hResIsL2 (fun hne => (hResDmaEx hne).2.2.2) hVer2 (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
   dsimp -zeta only [jpResTgt] at hVer3; clear hVer2; try clear jpResTgt
   -- Step 5b: skip `neCfg` checks
@@ -345,15 +343,14 @@ theorem verifyConvTaskMulti_footprint
       simp -zeta only [hL2, ↓reduceIte] at hVer4w
       obtain ⟨_, _, hVer4w_⟩ := ex_bind_mf hVer4w; clear hVer4w; revert hVer4w_; intro hVer4w
       have hVer4w_ := (ex_throw_ite hVer4w).2; clear hVer4w; revert hVer4w_; intro hVer4w
-      have ⟨hRowEq, hVer4w_⟩ := ex_throw_ite hVer4w; clear hVer4w; revert hVer4w_; intro hVer4w
+      have hVer4w_ := (ex_throw_ite hVer4w).2; clear hVer4w; revert hVer4w_; intro hVer4w
       have hModeL2 : m1V = portModeL2 := beq_iff_eq.mp hL2
       obtain ⟨hTgtL2, hLay, wB', wC', wR', hfB', hfC', hfR', hB, _, hR⟩ := hS1L2Ex hModeL2
       rw [hfS1B] at hfB'; cases hfB'; rw [hfS1C] at hfC'; cases hfC'; rw [hfS1R] at hfR'; cases hfR'
-      have hRowVal : wSrc1Row.value.toNat = wCin.value.toNat * (2 * alignUp winU.toNat 8) := bne_eq_false_iff_eq.mp hRowEq
       refine ⟨_, ?_, ?_, hVer4w⟩
       · intro _
         refine ⟨_, mem_toList_push_right _ _, trivial, by simp [s1L2B, hB], ?_⟩
-        rw [MemPort.extent, hLay, hB, hR, hRowVal]; exact Nat.le_refl _
+        rw [MemPort.extent, hLay, hB, hR]; exact Nat.le_refl _
       · intro r hr
         have hNone := (decodeNeConvSrcStage_props hSS).1 hTgtL2
         rw [hNone] at hr; cases hr
@@ -396,15 +393,14 @@ theorem verifyConvTaskMulti_footprint
       have hfRC := myRequireDecodedWrite_ok hRCW
       have hfRR := myRequireDecodedWrite_ok hRRW
       have hVer5_ := (ex_throw_ite hVer5).2; clear hVer5; revert hVer5_; intro hVer5
-      have ⟨hRowEq, hVer5_⟩ := ex_throw_ite hVer5; clear hVer5; revert hVer5_; intro hVer5
+      have hVer5_ := (ex_throw_ite hVer5).2; clear hVer5; revert hVer5_; intro hVer5
       have hModeL2 : mResV = portModeL2 := beq_iff_eq.mp (hResIsL2.symm.trans hL2)
       obtain ⟨hTgtL2, hLay, wB', wC', wR', hfB', hfC', hfR', hB, _, hR⟩ := hResL2Ex hModeL2
       rw [hfResB] at hfB'; cases hfB'; rw [hfRC] at hfC'; cases hfC'; rw [hfRR] at hfR'; cases hfR'
-      have hRowVal : wResRow.value.toNat = wCout.value.toNat * (2 * alignUp (woutU.toNat * hxU.toNat) 8) := bne_eq_false_iff_eq.mp hRowEq
       refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, ?_, hVer5⟩
       · intro _
         refine ⟨_, mem_toList_push_right _ _, trivial, rfl, by simp [resL2B, hB], ?_⟩
-        rw [MemPort.extent, hLay, hB, hR, hRowVal]; exact Nat.le_refl _
+        rw [MemPort.extent, hLay, hB, hR]; exact Nat.le_refl _
       · intro r hr
         have hNone := (decodeNeConvResStage_props hDS).1 hTgtL2
         rw [hNone] at hr; cases hr

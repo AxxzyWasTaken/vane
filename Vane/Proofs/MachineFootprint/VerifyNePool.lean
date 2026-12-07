@@ -32,8 +32,8 @@ private theorem nePool_s1Tgt_step
     {src : MemRegion} {fp : VerifiedTaskFootprint}
     {mOmit : Except String Unit}
     {mBp : Except String (UInt8 × BarTarget × Nat × Nat)}
-    {sC1 sC2 sC3 : ValidatedSurface → Bool}
-    {sE1 sE2 sE3 : (UInt8 × BarTarget × Nat × Nat) → ValidatedSurface → String}
+    {sC1 sC2 : ValidatedSurface → Bool}
+    {sE1 sE2 : (UInt8 × BarTarget × Nat × Nat) → ValidatedSurface → String}
     {scC1 scC2 : (UInt8 × BarTarget × Nat × Nat) → Bool}
     {scE1 scE2 othE : (UInt8 × BarTarget × Nat × Nat) → String}
     {k : Nat × Nat × Bool × Option (UInt8 × BarTarget × Nat) → Except String VerifiedTaskFootprint}
@@ -59,7 +59,6 @@ private theorem nePool_s1Tgt_step
          | .surface s =>
            if sC1 s then throw (sE1 x s)
            if sC2 s then throw (sE2 x s)
-           if sC3 s then throw (sE3 x s)
            let r ← (pure (s.height.toNat, s.width.toNat, true, some (x.1, x.2.1, x.2.2.1)) : Except String (Nat × Nat × Bool × Option (UInt8 × BarTarget × Nat)))
            k r
          | .scratch _ =>
@@ -106,7 +105,6 @@ private theorem nePool_s1Tgt_step
     cases tgt with
     | surface s =>
       dsimp -zeta only at hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
       have ⟨_, hVer⟩ := ex_throw_ite hVer
       have ⟨_, hVer⟩ := ex_throw_ite hVer
       obtain ⟨_, hP, hVer⟩ := ex_bind_mf hVer; cases hP
@@ -266,7 +264,7 @@ theorem verifyNePoolTaskMulti_footprint
   -- Resolve `resDmaTarget?`
   extract_lets -underBinder +onlyGivenNames jpResTgt at hVer2
   obtain ⟨resDmaTgt?, hResTgtL2, hResTgtDma, hVer3⟩ :=
-    vResolveDmaTarget32_step (isOut := true) (loAddr := regResBaseLo) (hiAddr := regResBaseHi) (k := jpResTgt)
+    vResolveDmaTarget22_step (isOut := true) (loAddr := regResBaseLo) (hiAddr := regResBaseHi) (k := jpResTgt)
       hResIsL2 (fun hne => (hResDmaEx hne).2.2.2) hVer2 (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
   dsimp -zeta only [jpResTgt] at hVer3; clear hVer2; try clear jpResTgt
   -- L2 accesses (`src1`, `res`)
@@ -282,7 +280,6 @@ theorem verifyNePoolTaskMulti_footprint
   have hVer3 := (ex_ite_infer_cond hVer3 hS1IsL2).2
   obtain ⟨l2_1, hL2_1_res, hL2_1_stg, hVer4⟩ :=
     vL2Src1_step (t := t) (c := wCin.value.toNat) (h := hinU.toNat) (w := winU.toNat)
-      (l2RowBytes := wCin.value.toNat * wSrc1Chs.value.toNat)
       (stgBytes := alignUp (myVPoolInRows hinU.toNat khU.toNat syU.toNat ptU.toNat houtU.toNat thU.toNat true * wSrc1Row.value.toNat) 64)
       (k := jpL2_1) hfS1B hfS1C hfS1R hS1L2Ex (fun hne => (hS1DmaEx hne).2.1)
       (decodePoolSrcStage_props hSS).1 (decodePoolSrcStage_l2_bounds hfS1B hfS1R hSS) hVer3

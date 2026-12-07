@@ -1228,10 +1228,8 @@ def verifyConvTaskMulti
   let wide3x3Bit := (← decodeFieldChecked neCommonLayout wNeCommon.value "wide3x3").toNat
   if kind != 0 then
     throw s!"{prefixMsg}: neCommon kind={kind} != 0"
-  if shMin != shPref then
-    throw s!"{prefixMsg}: neCommon shMin={shMin} != shPref={shPref}"
-  if shPref > shMax then
-    throw s!"{prefixMsg}: neCommon shPref={shPref} > shMax={shMax}"
+  if shPref > shMin || shMin > shMax then
+    throw s!"{prefixMsg}: neCommon invalid shifts shPref={shPref}, shMin={shMin}, shMax={shMax}"
   if shMax > 4 then
     throw s!"{prefixMsg}: neCommon shMax={shMax} exceeds maximum 4"
 
@@ -1293,9 +1291,6 @@ def verifyConvTaskMulti
           throw s!"{prefixMsg}: src1Base BAR slot {inBarSlot} bound to non-input surface '{s.shortName}'"
         if s.n != 1 then
           throw s!"{prefixMsg}: single-batch input surface required (got n={s.n})"
-        let inChanOk := if kw == 1 && kh == 1 then cin <= s.channels.toNat else s.channels.toNat == cin
-        if !inChanOk then
-          throw s!"{prefixMsg}: Cin={cin} incompatible with bound input surface channels {s.channels}"
         let sfh := s.height.toNat
         let sfw := s.width.toNat
         if sfh == 0 || sfh > 65535 || sfw == 0 || sfw > 65535 then
@@ -1334,12 +1329,6 @@ def verifyConvTaskMulti
           throw s!"{prefixMsg}: resBase BAR slot {outBarSlot} bound to non-output surface '{s.shortName}'"
         if s.n != 1 then
           throw s!"{prefixMsg}: single-batch output surface required (got n={s.n})"
-        let outHeightOk :=
-          if kw == 3 && sx == 2 then s.height.toNat == outH
-          else outH <= s.height.toNat
-        let outChanOk := if kw == 1 && kh == 1 && !isPhaseConv then cout <= s.channels.toNat else s.channels.toNat == cout
-        if !outChanOk || !outHeightOk || s.width.toNat != outW then
-          throw s!"{prefixMsg}: output dims ({cout}x{outH}x{outW}) incompatible with bound output surface ({s.channels}x{s.height}x{s.width})"
         pure (some (outBarSlot, outTarget, resBaseOff))
       | .scratch _ =>
         if outBarSlot != barSlotScratch then
@@ -1492,11 +1481,15 @@ def verifyConvTaskMulti
     vCheckOmitted task.writes #[
       (regSrc1RowBytesA, "src1RowBytesA"), (regSrc1RowBytesB, "src1RowBytesB")
     ] "L2-resident src1" prefixMsg
-    let (expChs, expRow, l2Bytes) := vL2ResidentGeometry cin hinReg winReg
-    if wSrc1Chs.value.toNat != expChs then
-      throw s!"{prefixMsg}: L2 src1ChanStride {wSrc1Chs.value} != expected {expChs}"
-    if wSrc1Row.value.toNat != expRow then
-      throw s!"{prefixMsg}: L2 src1RowStride {wSrc1Row.value} != expected {expRow}"
+    let minChs := 2 * alignUp winReg 8
+    let gotChs := wSrc1Chs.value.toNat
+    if gotChs < minChs || gotChs % 16 != 0 then
+      throw s!"{prefixMsg}: L2 src1ChanStride {gotChs} invalid (must be >= {minChs} and multiple of 16)"
+    let minRow := cin * gotChs
+    let gotRow := wSrc1Row.value.toNat
+    if gotRow < minRow || gotRow % 16 != 0 then
+      throw s!"{prefixMsg}: L2 src1RowStride {gotRow} invalid (must be >= {minRow} and multiple of 16)"
+    let l2Bytes := alignUp (hinReg * gotRow) vDmaLineBytes
     l2Accs := l2Accs.push { lo := srcBase, hi := srcBase + l2Bytes, isWrite := false, role := .src1L2 }
   else
     let wSrc1RowA ← requireDecodedWrite task.writes regSrc1RowBytesA "src1RowBytesA"
@@ -1521,15 +1514,19 @@ def verifyConvTaskMulti
     ] "L2-resident res" prefixMsg
     let wResChs ← requireDecodedWrite task.writes regResChanStride "resChanStride"
     let wResRow ← requireDecodedWrite task.writes regResRowStride "resRowStride"
-    let (expChs, expRow, l2Bytes) := vL2ResidentGeometry cout outH outW
-    if wResChs.value.toNat != expChs then
-      throw s!"{prefixMsg}: L2 resChanStride {wResChs.value} != expected {expChs}"
-    if wResRow.value.toNat != expRow then
-      throw s!"{prefixMsg}: L2 resRowStride {wResRow.value} != expected {expRow}"
+    let minChs := 2 * alignUp outW 8
+    let gotChs := wResChs.value.toNat
+    if gotChs < minChs || gotChs % 16 != 0 then
+      throw s!"{prefixMsg}: L2 resChanStride {gotChs} invalid (must be >= {minChs} and multiple of 16)"
+    let minRow := cout * gotChs
+    let gotRow := wResRow.value.toNat
+    if gotRow < minRow || gotRow % 16 != 0 then
+      throw s!"{prefixMsg}: L2 resRowStride {gotRow} invalid (must be >= {minRow} and multiple of 16)"
+    let l2Bytes := alignUp (outH * gotRow) vDmaLineBytes
     l2Accs := l2Accs.push { lo := resBase, hi := resBase + l2Bytes, isWrite := true, role := .resL2 }
   else
     let expectedDirect := vIsDirect target fat shMax outW
-    if direct != expectedDirect then
+    if direct && !expectedDirect then
       throw s!"{prefixMsg}: resCfg direct={direct} disagrees with target/tiling direct={expectedDirect}"
     if direct then
       vCheckOmitted task.writes #[
@@ -2111,9 +2108,6 @@ def verifyPeTaskMulti
           throw s!"{prefixMsg}: src1Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
         if s.n != 1 then
           throw s!"{prefixMsg}: src1 surface must be single-batch (n=1), got {s.n}"
-        let s1HOk := if s1H != outH then s.height.toNat == s1H else s1H <= s.height.toNat
-        if s.channels.toNat != s1C || !s1HOk || s.width.toNat != s1W then
-          throw s!"{prefixMsg}: peBcast mismatches src1 surface ({s.channels}x{s.height}x{s.width}) vs expected ({s1C}x{s1H}x{s1W})"
         pure (some (slot, tgt, off))
       | .scratch _ =>
         if slot != barSlotScratch then
@@ -2125,7 +2119,7 @@ def verifyPeTaskMulti
 
   let src2DmaTarget? ←
     match s2Dims?, src2Cfg? with
-    | some (s2C, s2H, s2W), some s2Cfg =>
+    | some (_, _, _), some s2Cfg =>
       if s2Cfg.isL2 then
         vCheckOmitted task.writes #[
           (regSrc2Dep, "src2Dep"), (regSrc2DmaCfg, "src2DmaCfg"),
@@ -2142,9 +2136,6 @@ def verifyPeTaskMulti
             throw s!"{prefixMsg}: src2Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
           if s.n != 1 then
             throw s!"{prefixMsg}: src2 surface must be single-batch (n=1), got {s.n}"
-          let s2HOk := if s2H != outH then s.height.toNat == s2H else s2H <= s.height.toNat
-          if s.channels.toNat != s2C || !s2HOk || s.width.toNat != s2W then
-            throw s!"{prefixMsg}: peBcast mismatches src2 surface ({s.channels}x{s.height}x{s.width}) vs expected ({s2C}x{s2H}x{s2W})"
           pure (some (slot, tgt, off))
         | .scratch _ =>
           if slot != barSlotScratch then
@@ -2171,8 +2162,6 @@ def verifyPeTaskMulti
           throw s!"{prefixMsg}: resBase BAR slot {slot} bound to non-output surface '{s.shortName}'"
         if s.n != 1 then
           throw s!"{prefixMsg}: output surface must be single-batch (n=1), got {s.n}"
-        if s.channels.toNat != outC || outH > s.height.toNat || s.width.toNat != outW then
-          throw s!"{prefixMsg}: output surface ({s.channels}x{s.height}x{s.width}) incompatible with PE dims ({outC}x{outH}x{outW})"
         if let some (s1Slot, .surface _, _) := src1DmaTarget? then
           if slot == s1Slot then throw s!"{prefixMsg}: output BAR slot {slot} aliases src1 BAR slot"
         if let some (s2Slot, .surface _, _) := src2DmaTarget? then
@@ -2223,11 +2212,13 @@ def verifyPeTaskMulti
     vCheckOmitted task.writes #[
       (regSrc1RowBytesA, "src1RowBytesA"), (regSrc1RowBytesB, "src1RowBytesB")
     ] "L2-resident PE src1" prefixMsg
-    let (expChs, expRow, l2Bytes) := vL2ResidentGeometry s1C s1H s1W
-    if src1Chs != expChs then
-      throw s!"{prefixMsg}: L2 src1ChanStride ({src1Chs}) != expected {expChs}"
-    if src1Row != expRow then
-      throw s!"{prefixMsg}: L2 src1RowStride ({src1Row}) != expected {expRow}"
+    let minChs := 2 * alignUp s1W 8
+    if src1Chs < minChs || src1Chs % 16 != 0 then
+      throw s!"{prefixMsg}: L2 src1ChanStride ({src1Chs}) invalid (must be >= {minChs} and multiple of 16)"
+    let minRow := s1C * src1Chs
+    if src1Row < minRow || src1Row % 16 != 0 then
+      throw s!"{prefixMsg}: L2 src1RowStride ({src1Row}) invalid (must be >= {minRow} and multiple of 16)"
+    let l2Bytes := alignUp (s1H * src1Row) vDmaLineBytes
     l2Accs := l2Accs.push { lo := src1L2Base, hi := src1L2Base + l2Bytes, isWrite := false, role := .src1L2 }
   else
     let wSrc1RowA ← requireDecodedWrite task.writes regSrc1RowBytesA "src1RowBytesA"
@@ -2259,11 +2250,13 @@ def verifyPeTaskMulti
       vCheckOmitted task.writes #[
         (regSrc2RowBytesA, "src2RowBytesA"), (regSrc2RowBytesB, "src2RowBytesB")
       ] "L2-resident PE src2" prefixMsg
-      let (expChs, expRow, l2Bytes) := vL2ResidentGeometry s2C s2H s2W
-      if src2Chs != expChs then
-        throw s!"{prefixMsg}: L2 src2ChanStride ({src2Chs}) != expected {expChs}"
-      if src2Row != expRow then
-        throw s!"{prefixMsg}: L2 src2RowStride ({src2Row}) != expected {expRow}"
+      let minChs := 2 * alignUp s2W 8
+      if src2Chs < minChs || src2Chs % 16 != 0 then
+        throw s!"{prefixMsg}: L2 src2ChanStride ({src2Chs}) invalid (must be >= {minChs} and multiple of 16)"
+      let minRow := s2C * src2Chs
+      if src2Row < minRow || src2Row % 16 != 0 then
+        throw s!"{prefixMsg}: L2 src2RowStride ({src2Row}) invalid (must be >= {minRow} and multiple of 16)"
+      let l2Bytes := alignUp (s2H * src2Row) vDmaLineBytes
       l2Accs := l2Accs.push { lo := src2L2Base, hi := src2L2Base + l2Bytes, isWrite := false, role := .src2L2 }
     else
       let wSrc2RowA ← requireDecodedWrite task.writes regSrc2RowBytesA "src2RowBytesA"
@@ -2292,18 +2285,22 @@ def verifyPeTaskMulti
     ] "L2-resident PE res" prefixMsg
     let wResChs ← requireDecodedWrite task.writes regResChanStride "resChanStride"
     let wResRow ← requireDecodedWrite task.writes regResRowStride "resRowStride"
-    let (expChs, expRow, l2Bytes) := vL2ResidentGeometry outC outH outW
-    if wResChs.value.toNat != expChs then
-      throw s!"{prefixMsg}: L2 resChanStride {wResChs.value} != expected {expChs}"
-    if wResRow.value.toNat != expRow then
-      throw s!"{prefixMsg}: L2 resRowStride {wResRow.value} != expected {expRow}"
+    let minChs := 2 * alignUp outW 8
+    let gotChs := wResChs.value.toNat
+    if gotChs < minChs || gotChs % 16 != 0 then
+      throw s!"{prefixMsg}: L2 resChanStride {gotChs} invalid (must be >= {minChs} and multiple of 16)"
+    let minRow := outC * gotChs
+    let gotRow := wResRow.value.toNat
+    if gotRow < minRow || gotRow % 16 != 0 then
+      throw s!"{prefixMsg}: L2 resRowStride {gotRow} invalid (must be >= {minRow} and multiple of 16)"
+    let l2Bytes := alignUp (outH * gotRow) vDmaLineBytes
     l2Accs := l2Accs.push { lo := resL2Base, hi := resL2Base + l2Bytes, isWrite := true, role := .resL2 }
   else
     -- Enforce [DL] direct PE DRAM write line rule
     if direct && outW > stripW && stripW % 32 != 0 then
       throw s!"{prefixMsg}: [DL] direct PE DRAM write illegal for W={outW} > 2^{k}={stripW} (strip width not a multiple of 32 pixels)"
     let expDirect := vPeIsDirect target outW k
-    if direct != expDirect then
+    if direct && !expDirect then
       throw s!"{prefixMsg}: resCfg direct={direct} disagrees with {target.name} PE direct={expDirect} (W={outW}, k={k})"
     let expDrow := 2 * min (alignUp outW 8) (max stripW 32)
     if direct then
@@ -2523,7 +2520,7 @@ def verifyNeActTaskMulti
   let wide3x3Bit := (← decodeFieldChecked neCommonLayout wNeCommon.value "wide3x3").toNat
   if kind != 0 || wide3x3Bit != 0 then
     throw s!"{prefixMsg}: neCommon kind={kind}, wide3x3={wide3x3Bit} must both be 0"
-  if shMin != shPref || shPref > shMax || shMax > 4 then
+  if shPref > shMin || shMin > shMax || shMax > 4 then
     throw s!"{prefixMsg}: invalid shifts shPref={shPref}, shMin={shMin}, shMax={shMax}"
 
   let ocg := (← decodeFieldChecked neTileLayout wNeTile.value "ocg").toNat
@@ -2576,8 +2573,6 @@ def verifyNeActTaskMulti
         if s.direction != .input then
           throw s!"{prefixMsg}: src1Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
         if s.n != 1 then throw s!"{prefixMsg}: single-batch input surface required"
-        if s.channels.toNat != c || h > s.height.toNat || s.width.toNat != w then
-          throw s!"{prefixMsg}: input surface dims mismatch"
         pure (some (slot, tgt, off))
       | .scratch _ =>
         if slot != barSlotScratch then
@@ -2601,8 +2596,6 @@ def verifyNeActTaskMulti
         if s.direction != .output then
           throw s!"{prefixMsg}: resBase BAR slot {slot} bound to non-output surface '{s.shortName}'"
         if s.n != 1 then throw s!"{prefixMsg}: single-batch output surface required"
-        if s.channels.toNat != c || h > s.height.toNat || s.width.toNat != w then
-          throw s!"{prefixMsg}: output surface dims mismatch"
         pure (some (slot, tgt, off))
       | .scratch _ =>
         if slot != barSlotScratch then
@@ -2696,11 +2689,15 @@ def verifyNeActTaskMulti
     vCheckOmitted task.writes #[
       (regSrc1RowBytesA, "src1RowBytesA"), (regSrc1RowBytesB, "src1RowBytesB")
     ] "L2-resident NE act src1" prefixMsg
-    let (expChs, expRow, l2Bytes) := vL2ResidentGeometry c h w
-    if wSrc1Chs.value.toNat != expChs then
-      throw s!"{prefixMsg}: L2 src1ChanStride {wSrc1Chs.value} != expected {expChs}"
-    if wSrc1Row.value.toNat != expRow then
-      throw s!"{prefixMsg}: L2 src1RowStride {wSrc1Row.value} != expected {expRow}"
+    let minChs := 2 * alignUp w 8
+    let gotChs := wSrc1Chs.value.toNat
+    if gotChs < minChs || gotChs % 16 != 0 then
+      throw s!"{prefixMsg}: L2 src1ChanStride {gotChs} invalid (must be >= {minChs} and multiple of 16)"
+    let minRow := c * gotChs
+    let gotRow := wSrc1Row.value.toNat
+    if gotRow < minRow || gotRow % 16 != 0 then
+      throw s!"{prefixMsg}: L2 src1RowStride {gotRow} invalid (must be >= {minRow} and multiple of 16)"
+    let l2Bytes := alignUp (h * gotRow) vDmaLineBytes
     l2Accs := l2Accs.push { lo := srcL2Base, hi := srcL2Base + l2Bytes, isWrite := false, role := .src1L2 }
   else
     let wSrc1RowA ← requireDecodedWrite task.writes regSrc1RowBytesA "src1RowBytesA"
@@ -2724,15 +2721,19 @@ def verifyNeActTaskMulti
     ] "L2-resident NE act res" prefixMsg
     let wResChs ← requireDecodedWrite task.writes regResChanStride "resChanStride"
     let wResRow ← requireDecodedWrite task.writes regResRowStride "resRowStride"
-    let (expChs, expRow, l2Bytes) := vL2ResidentGeometry c h w
-    if wResChs.value.toNat != expChs then
-      throw s!"{prefixMsg}: L2 resChanStride {wResChs.value} != expected {expChs}"
-    if wResRow.value.toNat != expRow then
-      throw s!"{prefixMsg}: L2 resRowStride {wResRow.value} != expected {expRow}"
+    let minChs := 2 * alignUp w 8
+    let gotChs := wResChs.value.toNat
+    if gotChs < minChs || gotChs % 16 != 0 then
+      throw s!"{prefixMsg}: L2 resChanStride {gotChs} invalid (must be >= {minChs} and multiple of 16)"
+    let minRow := c * gotChs
+    let gotRow := wResRow.value.toNat
+    if gotRow < minRow || gotRow % 16 != 0 then
+      throw s!"{prefixMsg}: L2 resRowStride {gotRow} invalid (must be >= {minRow} and multiple of 16)"
+    let l2Bytes := alignUp (h * gotRow) vDmaLineBytes
     l2Accs := l2Accs.push { lo := resL2Base, hi := resL2Base + l2Bytes, isWrite := true, role := .resL2 }
   else
     let expDirect := vIsDirect target fat shMax w
-    if direct != expDirect then
+    if direct && !expDirect then
       throw s!"{prefixMsg}: resCfg direct={direct} disagrees with target/tiling direct={expDirect}"
     if direct then
       vCheckOmitted task.writes #[
@@ -2997,8 +2998,6 @@ def verifyPePoolTaskMulti
         if s.direction != .input then
           throw s!"{prefixMsg}: src1Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
         if s.n != 1 then throw s!"{prefixMsg}: single-batch input surface required"
-        if s.channels.toNat != cin then
-          throw s!"{prefixMsg}: Cin={cin} != input surface channels {s.channels}"
         pure (s.height.toNat, s.width.toNat, true, some (slot, tgt, off))
       | .scratch _ =>
         if slot != barSlotScratch then
@@ -3025,8 +3024,6 @@ def verifyPePoolTaskMulti
         if s.direction != .output then
           throw s!"{prefixMsg}: resBase BAR slot {slot} bound to non-output surface '{s.shortName}'"
         if s.n != 1 then throw s!"{prefixMsg}: single-batch output surface required"
-        if s.channels.toNat != cout || s.height.toNat != hout || s.width.toNat != wout then
-          throw s!"{prefixMsg}: output surface ({s.channels}x{s.height}x{s.width}) != pool output ({cout}x{hout}x{wout})"
         pure (some (slot, tgt, off))
       | .scratch _ =>
         if slot != barSlotScratch then
@@ -3049,10 +3046,11 @@ def verifyPePoolTaskMulti
     let gotChs := wSrc1Chs.value.toNat
     if gotChs < minChs || gotChs % 16 != 0 then
       throw s!"{prefixMsg}: L2 src1ChanStride {gotChs} invalid (must be >= {minChs} and multiple of 16)"
-    let expRow := cin * gotChs
-    if wSrc1Row.value.toNat != expRow then
-      throw s!"{prefixMsg}: L2 src1RowStride {wSrc1Row.value} != expected {expRow}"
-    let l2Bytes := alignUp (hinReg * expRow) vDmaLineBytes
+    let minRow := cin * gotChs
+    let gotRow := wSrc1Row.value.toNat
+    if gotRow < minRow || gotRow % 16 != 0 then
+      throw s!"{prefixMsg}: L2 src1RowStride {gotRow} invalid (must be >= {minRow} and multiple of 16)"
+    let l2Bytes := alignUp (hinReg * gotRow) vDmaLineBytes
     l2Accs := l2Accs.push { lo := srcBase, hi := srcBase + l2Bytes, isWrite := false, role := .src1L2 }
   else
     let wSrc1RowA ← requireDecodedWrite task.writes regSrc1RowBytesA "src1RowBytesA"
@@ -3079,15 +3077,19 @@ def verifyPePoolTaskMulti
     ] "L2-resident PE pool res" prefixMsg
     let wResChs ← requireDecodedWrite task.writes regResChanStride "resChanStride"
     let wResRow ← requireDecodedWrite task.writes regResRowStride "resRowStride"
-    let (expChs, expRow, l2Bytes) := vL2ResidentGeometry cout hout wout
-    if wResChs.value.toNat != expChs then
-      throw s!"{prefixMsg}: L2 resChanStride {wResChs.value} != expected {expChs}"
-    if wResRow.value.toNat != expRow then
-      throw s!"{prefixMsg}: L2 resRowStride {wResRow.value} != expected {expRow}"
+    let minChs := 2 * alignUp wout 8
+    let gotChs := wResChs.value.toNat
+    if gotChs < minChs || gotChs % 16 != 0 then
+      throw s!"{prefixMsg}: L2 resChanStride {gotChs} invalid (must be >= {minChs} and multiple of 16)"
+    let minRow := cout * gotChs
+    let gotRow := wResRow.value.toNat
+    if gotRow < minRow || gotRow % 16 != 0 then
+      throw s!"{prefixMsg}: L2 resRowStride {gotRow} invalid (must be >= {minRow} and multiple of 16)"
+    let l2Bytes := alignUp (hout * gotRow) vDmaLineBytes
     l2Accs := l2Accs.push { lo := resBase, hi := resBase + l2Bytes, isWrite := true, role := .resL2 }
   else
     let expDirect := vPePoolDirect target wout k
-    if direct != expDirect then
+    if direct && !expDirect then
       throw s!"{prefixMsg}: resCfg direct={direct} disagrees with {target.name} PE pool direct={expDirect} (Ow={wout}, k={k})"
     let expDrow := 2 * min (alignUp wout 8) (max stripW 32)
     if direct then
@@ -3340,8 +3342,6 @@ def verifyPeReduceTaskMulti
         if s.direction != .input then
           throw s!"{prefixMsg}: src1Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
         if s.n != 1 then throw s!"{prefixMsg}: single-batch input surface required"
-        if s.width.toNat != w || s.channels.toNat * s.height.toNat != sN * sC * sH * sD then
-          throw s!"{prefixMsg}: input surface ({s.channels}x{s.height}x{s.width}) incompatible with PE reduce ({sN}x{sC}x{sH}x{sD}x{w})"
         pure (some (slot, tgt, off))
       | .scratch _ =>
         if slot != barSlotScratch then
@@ -3367,8 +3367,6 @@ def verifyPeReduceTaskMulti
         if s.direction != .output then
           throw s!"{prefixMsg}: resBase BAR slot {slot} bound to non-output surface '{s.shortName}'"
         if s.n != 1 then throw s!"{prefixMsg}: single-batch output surface required"
-        if s.width.toNat != 1 || s.channels.toNat * s.height.toNat != sN * sC then
-          throw s!"{prefixMsg}: output surface ({s.channels}x{s.height}x{s.width}) incompatible with PE reduce output ({sN}x{sC}x1)"
         pure (some (slot, tgt, off))
       | .scratch _ =>
         if slot != barSlotScratch then
@@ -3752,8 +3750,6 @@ def verifyNePoolTaskMulti
         if s.direction != .input then
           throw s!"{prefixMsg}: src1Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
         if s.n != 1 then throw s!"{prefixMsg}: single-batch input surface required"
-        if s.channels.toNat != cin then
-          throw s!"{prefixMsg}: Cin={cin} != input surface channels {s.channels}"
         pure (s.height.toNat, s.width.toNat, true, some (slot, tgt, off))
       | .scratch _ =>
         if slot != barSlotScratch then
@@ -3780,8 +3776,6 @@ def verifyNePoolTaskMulti
         if s.direction != .output then
           throw s!"{prefixMsg}: resBase BAR slot {slot} bound to non-output surface '{s.shortName}'"
         if s.n != 1 then throw s!"{prefixMsg}: single-batch output surface required"
-        if s.channels.toNat != cout || s.height.toNat != hout || s.width.toNat != wout then
-          throw s!"{prefixMsg}: output surface ({s.channels}x{s.height}x{s.width}) != NE pool output ({cout}x{hout}x{wout})"
         pure (some (slot, tgt, off))
       | .scratch _ =>
         if slot != barSlotScratch then
@@ -3804,10 +3798,11 @@ def verifyNePoolTaskMulti
     let gotChs := wSrc1Chs.value.toNat
     if gotChs < minChs || gotChs % 16 != 0 then
       throw s!"{prefixMsg}: L2 src1ChanStride {gotChs} invalid (must be >= {minChs} and multiple of 16)"
-    let expRow := cin * gotChs
-    if wSrc1Row.value.toNat != expRow then
-      throw s!"{prefixMsg}: L2 src1RowStride {wSrc1Row.value} != expected {expRow}"
-    let l2Bytes := alignUp (hinReg * expRow) vDmaLineBytes
+    let minRow := cin * gotChs
+    let gotRow := wSrc1Row.value.toNat
+    if gotRow < minRow || gotRow % 16 != 0 then
+      throw s!"{prefixMsg}: L2 src1RowStride {gotRow} invalid (must be >= {minRow} and multiple of 16)"
+    let l2Bytes := alignUp (hinReg * gotRow) vDmaLineBytes
     l2Accs := l2Accs.push { lo := srcBase, hi := srcBase + l2Bytes, isWrite := false, role := .src1L2 }
   else
     let wSrc1RowA ← requireDecodedWrite task.writes regSrc1RowBytesA "src1RowBytesA"
@@ -3834,15 +3829,19 @@ def verifyNePoolTaskMulti
     ] "L2-resident NE pool res" prefixMsg
     let wResChs ← requireDecodedWrite task.writes regResChanStride "resChanStride"
     let wResRow ← requireDecodedWrite task.writes regResRowStride "resRowStride"
-    let (expChs, expRow, l2Bytes) := vL2ResidentGeometry cout hout wout
-    if wResChs.value.toNat != expChs then
-      throw s!"{prefixMsg}: L2 resChanStride {wResChs.value} != expected {expChs}"
-    if wResRow.value.toNat != expRow then
-      throw s!"{prefixMsg}: L2 resRowStride {wResRow.value} != expected {expRow}"
+    let minChs := 2 * alignUp wout 8
+    let gotChs := wResChs.value.toNat
+    if gotChs < minChs || gotChs % 16 != 0 then
+      throw s!"{prefixMsg}: L2 resChanStride {gotChs} invalid (must be >= {minChs} and multiple of 16)"
+    let minRow := cout * gotChs
+    let gotRow := wResRow.value.toNat
+    if gotRow < minRow || gotRow % 16 != 0 then
+      throw s!"{prefixMsg}: L2 resRowStride {gotRow} invalid (must be >= {minRow} and multiple of 16)"
+    let l2Bytes := alignUp (hout * gotRow) vDmaLineBytes
     l2Accs := l2Accs.push { lo := resBase, hi := resBase + l2Bytes, isWrite := true, role := .resL2 }
   else
     let expDirect := vIsDirect target fat shMax wout
-    if direct != expDirect then
+    if direct && !expDirect then
       throw s!"{prefixMsg}: resCfg direct={direct} disagrees with target/tiling direct={expDirect}"
     if direct then
       vCheckOmitted task.writes #[
@@ -4107,8 +4106,6 @@ def verifyNeChannelReduceTaskMulti
         if s.direction != .input then
           throw s!"{prefixMsg}: src1Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
         if s.n != 1 then throw s!"{prefixMsg}: single-batch input surface required"
-        if s.channels.toNat != cin || s.height.toNat != h || s.width.toNat != w then
-          throw s!"{prefixMsg}: input surface ({s.channels}x{s.height}x{s.width}) != ({cin}x{h}x{w})"
         pure (some (slot, tgt, off))
       | .scratch _ =>
         if slot != barSlotScratch then
@@ -4132,8 +4129,6 @@ def verifyNeChannelReduceTaskMulti
         if s.direction != .output then
           throw s!"{prefixMsg}: resBase BAR slot {slot} bound to non-output surface '{s.shortName}'"
         if s.n != 1 then throw s!"{prefixMsg}: single-batch output surface required"
-        if s.channels.toNat != 1 || s.height.toNat != h || s.width.toNat != w then
-          throw s!"{prefixMsg}: output surface ({s.channels}x{s.height}x{s.width}) != (1x{h}x{w})"
         pure (some (slot, tgt, off))
       | .scratch _ =>
         if slot != barSlotScratch then
@@ -4152,11 +4147,15 @@ def verifyNeChannelReduceTaskMulti
     vCheckOmitted task.writes #[
       (regSrc1RowBytesA, "src1RowBytesA"), (regSrc1RowBytesB, "src1RowBytesB")
     ] "L2-resident NE channel reduce src1" prefixMsg
-    let (expChs, expRow, l2Bytes) := vL2ResidentGeometry cin h w
-    if wSrc1Chs.value.toNat != expChs then
-      throw s!"{prefixMsg}: L2 src1ChanStride {wSrc1Chs.value} != expected {expChs}"
-    if wSrc1Row.value.toNat != expRow then
-      throw s!"{prefixMsg}: L2 src1RowStride {wSrc1Row.value} != expected {expRow}"
+    let minChs := 2 * alignUp w 8
+    let gotChs := wSrc1Chs.value.toNat
+    if gotChs < minChs || gotChs % 16 != 0 then
+      throw s!"{prefixMsg}: L2 src1ChanStride {gotChs} invalid (must be >= {minChs} and multiple of 16)"
+    let minRow := cin * gotChs
+    let gotRow := wSrc1Row.value.toNat
+    if gotRow < minRow || gotRow % 16 != 0 then
+      throw s!"{prefixMsg}: L2 src1RowStride {gotRow} invalid (must be >= {minRow} and multiple of 16)"
+    let l2Bytes := alignUp (h * gotRow) vDmaLineBytes
     l2Accs := l2Accs.push { lo := srcBase, hi := srcBase + l2Bytes, isWrite := false, role := .src1L2 }
   else
     let wSrc1RowA ← requireDecodedWrite task.writes regSrc1RowBytesA "src1RowBytesA"
@@ -4181,15 +4180,19 @@ def verifyNeChannelReduceTaskMulti
     ] "L2-resident NE channel reduce res" prefixMsg
     let wResChs ← requireDecodedWrite task.writes regResChanStride "resChanStride"
     let wResRow ← requireDecodedWrite task.writes regResRowStride "resRowStride"
-    let (expChs, expRow, l2Bytes) := vL2ResidentGeometry 1 h w
-    if wResChs.value.toNat != expChs then
-      throw s!"{prefixMsg}: L2 resChanStride {wResChs.value} != expected {expChs}"
-    if wResRow.value.toNat != expRow then
-      throw s!"{prefixMsg}: L2 resRowStride {wResRow.value} != expected {expRow}"
+    let minChs := 2 * alignUp w 8
+    let gotChs := wResChs.value.toNat
+    if gotChs < minChs || gotChs % 16 != 0 then
+      throw s!"{prefixMsg}: L2 resChanStride {gotChs} invalid (must be >= {minChs} and multiple of 16)"
+    let minRow := gotChs
+    let gotRow := wResRow.value.toNat
+    if gotRow < minRow || gotRow % 16 != 0 then
+      throw s!"{prefixMsg}: L2 resRowStride {gotRow} invalid (must be >= {minRow} and multiple of 16)"
+    let l2Bytes := alignUp (h * gotRow) vDmaLineBytes
     l2Accs := l2Accs.push { lo := resBase, hi := resBase + l2Bytes, isWrite := true, role := .resL2 }
   else
     let expDirect := vIsDirect target fat shMax w
-    if direct != expDirect then
+    if direct && !expDirect then
       throw s!"{prefixMsg}: resCfg direct={direct} disagrees with target/tiling direct={expDirect}"
     if direct then
       vCheckOmitted task.writes #[
@@ -5589,7 +5592,7 @@ def verifyL2LiveIntegrity (fps : Array VerifiedTaskFootprint) : Except String Un
         | none =>
           throw s!"S5 L2 integrity: task {i} {b.role.name} [{toHex b.lo}, {toHex b.hi}) has no prior L2 producer"
         | some (p, a) =>
-          if a.role != .resL2 || a.lo != b.lo || a.hi != b.hi then
+          if a.role != .resL2 || a.lo > b.lo || b.hi > a.hi then
             throw s!"S5 L2 integrity: task {i} {b.role.name} [{toHex b.lo}, {toHex b.hi}) was overwritten while live by task {p} {a.role.name} [{toHex a.lo}, {toHex a.hi})"
           for idx in [:resL2Spans.size] do
             let (rp, rlo, rhi, rlast?) := resL2Spans[idx]!
