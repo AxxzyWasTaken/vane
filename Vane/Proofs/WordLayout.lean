@@ -42,6 +42,64 @@ theorem alignUp_dvd (n m : Nat) (hm : m > 0) : alignUp n m % m = 0 := by
 -- 2. WordLayout well-formedness & kernel-clean encodeWord/decodeFieldChecked proofs
 -- ============================================================================
 
+theorem except_bind_ok {α β : Type} {x : Except String α} {f : α → Except String β} {v : β}
+    (h : (x >>= f) = .ok v) : ∃ a, x = .ok a ∧ f a = .ok v := by
+  cases x with
+  | error e => simp [bind, Except.bind] at h
+  | ok a => exact ⟨a, rfl, h⟩
+
+theorem except_if_err_ok {α : Type} {c : Prop} [Decidable c] {e : String}
+    {k : Except String α} {v : α}
+    (h : (if c then Except.error e else k) = .ok v) : ¬ c ∧ k = .ok v := by
+  by_cases hc : c
+  · simp [hc] at h
+  · simp [hc] at h
+    exact ⟨hc, h⟩
+
+theorem except_if_do_throw_ok {α β : Type} {c : Prop} [Decidable c] {e : String}
+    {t : β → Except String α} {k : Except String α} {v : α}
+    (h : (if c then (throw e >>= t) else k) = .ok v) : ¬ c ∧ k = .ok v := by
+  by_cases hc : c
+  · simp [hc, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+  · simp [hc] at h
+    exact ⟨hc, h⟩
+
+private theorem validateWordLayoutFields_name_irrel
+    (n1 n2 : String) (fixedMask : UInt32)
+    (fs : List BitField) (usedMask finalMask : UInt32) (seen : List String)
+    (h : validateWordLayoutFields n1 fixedMask fs usedMask seen = .ok finalMask) :
+    validateWordLayoutFields n2 fixedMask fs usedMask seen = .ok finalMask := by
+  induction fs generalizing usedMask seen with
+  | nil => simpa [validateWordLayoutFields] using h
+  | cons f rest ih =>
+    unfold validateWordLayoutFields at h ⊢
+    obtain ⟨h1, h⟩ := except_if_err_ok h
+    obtain ⟨h2, h⟩ := except_if_err_ok h
+    obtain ⟨h3, h⟩ := except_if_err_ok h
+    dsimp only at h ⊢
+    obtain ⟨h4, h⟩ := except_if_err_ok h
+    obtain ⟨h5, hrest⟩ := except_if_err_ok h
+    simp only [h1, h2, h3, h4, h5, ↓reduceIte]
+    exact ih _ _ hrest
+
+/-- `validateWordLayout` validity depends only on `fixedMask`, `fixedValue`, and `fields`,
+    not on the diagnostic `layout.name`. -/
+theorem validateWordLayout_isOk_of_name_irrel {l1 l2 : WordLayout}
+    (hfm : l1.fixedMask = l2.fixedMask)
+    (hfv : l1.fixedValue = l2.fixedValue)
+    (hfs : l1.fields = l2.fields)
+    (h : (validateWordLayout l1).isOk = true) :
+    (validateWordLayout l2).isOk = true := by
+  cases hok : validateWordLayout l1 with
+  | error e => rw [hok] at h; cases h
+  | ok m =>
+    unfold validateWordLayout at hok ⊢
+    obtain ⟨hfix, hfields⟩ := except_if_err_ok hok
+    rw [← hfm, ← hfv, ← hfs, ite_eq_right hfix,
+        validateWordLayoutFields_name_irrel l1.name l2.name l1.fixedMask l1.fields.toList
+          l1.fixedMask m [] hfields]
+    rfl
+
 theorem taskHeader0Layout_valid : (validateWordLayout taskHeader0Layout).isOk = true := by decide
 theorem taskHeader8Layout_valid : (validateWordLayout taskHeader8Layout).isOk = true := by decide
 theorem convCfgLayout_valid : (validateWordLayout convCfgLayout).isOk = true := by decide
@@ -59,17 +117,15 @@ theorem peCommonLayout_valid : (validateWordLayout peCommonLayout).isOk = true :
 theorem peTileLayout_valid : (validateWordLayout peTileLayout).isOk = true := by decide
 theorem peBcastLayout_valid : (validateWordLayout peBcastLayout).isOk = true := by decide
 theorem kernelStageLayout_valid : (validateWordLayout kernelStageLayout).isOk = true := by decide
-theorem dim16Layout_valid (name : String) : (validateWordLayout (dim16Layout name)).isOk = true := by
-  simp [validateWordLayout, dim16Layout, validateWordLayoutFields, BitField.mask, BitField.maskNat]; rfl
-theorem u32Layout_valid (name : String) : (validateWordLayout (u32Layout name)).isOk = true := by
-  simp [validateWordLayout, u32Layout, validateWordLayoutFields, BitField.mask, BitField.maskNat]; rfl
+theorem dim16Layout_valid (name : String) : (validateWordLayout (dim16Layout name)).isOk = true :=
+  validateWordLayout_isOk_of_name_irrel (l1 := dim16Layout "") rfl rfl rfl (by decide)
+theorem u32Layout_valid (name : String) : (validateWordLayout (u32Layout name)).isOk = true :=
+  validateWordLayout_isOk_of_name_irrel (l1 := u32Layout "") rfl rfl rfl (by decide)
 theorem scalarBiasLayout_valid : (validateWordLayout scalarBiasLayout).isOk = true := by decide
 theorem neScaleLayout_valid : (validateWordLayout neScaleLayout).isOk = true := by decide
 theorem src1DepLayout_valid : (validateWordLayout src1DepLayout).isOk = true := by decide
-theorem dmaFmtLayout_valid (name : String) : (validateWordLayout (dmaFmtLayout name)).isOk = true := by
-  simp [validateWordLayout, dmaFmtLayout, validateWordLayoutFields, BitField.mask, BitField.maskNat]
-  have h : ((4278190080 : UInt32) &&& (16777215 : UInt32)) = 0 := by decide
-  simp [h]; rfl
+theorem dmaFmtLayout_valid (name : String) : (validateWordLayout (dmaFmtLayout name)).isOk = true :=
+  validateWordLayout_isOk_of_name_irrel (l1 := dmaFmtLayout "") rfl rfl rfl (by decide)
 theorem resDepLayout_valid : (validateWordLayout resDepLayout).isOk = true := by decide
 theorem chunkSlotLayout_valid : (validateWordLayout chunkSlotLayout).isOk = true := by decide
 theorem out2Layout_valid : (validateWordLayout out2Layout).isOk = true := by decide
@@ -77,12 +133,10 @@ theorem taskHeader2Layout_valid : (validateWordLayout taskHeader2Layout).isOk = 
 theorem taskHeader8MultiLayout_valid : (validateWordLayout taskHeader8MultiLayout).isOk = true := by decide
 theorem resCfgMultiLayout_valid : (validateWordLayout resCfgMultiLayout).isOk = true := by decide
 theorem kernelStageMultiLayout_valid : (validateWordLayout kernelStageMultiLayout).isOk = true := by decide
-theorem portCfgMultiLayout_valid (name : String) : (validateWordLayout (portCfgMultiLayout name)).isOk = true := by
-  simp [validateWordLayout, portCfgMultiLayout, validateWordLayoutFields, BitField.mask, BitField.maskNat]
-  rfl
-theorem srcDepMultiLayout_valid (name : String) : (validateWordLayout (srcDepMultiLayout name)).isOk = true := by
-  simp [validateWordLayout, srcDepMultiLayout, validateWordLayoutFields, BitField.mask, BitField.maskNat]
-  rfl
+theorem portCfgMultiLayout_valid (name : String) : (validateWordLayout (portCfgMultiLayout name)).isOk = true :=
+  validateWordLayout_isOk_of_name_irrel (l1 := portCfgMultiLayout "") rfl rfl rfl (by decide)
+theorem srcDepMultiLayout_valid (name : String) : (validateWordLayout (srcDepMultiLayout name)).isOk = true :=
+  validateWordLayout_isOk_of_name_irrel (l1 := srcDepMultiLayout "") rfl rfl rfl (by decide)
 
 -- Kernel-clean BitVec / UInt32 bitwise algebra helpers (zero bv_decide, zero custom axioms)
 
@@ -99,6 +153,17 @@ theorem u32_bit_or (a b : UInt32) (i : Nat) (hi : i < 32) :
     (a ||| b).toBitVec[i] = (a.toBitVec[i] || b.toBitVec[i]) := by
   simp [UInt32.toBitVec_or, BitVec.getElem_or]
 
+theorem u32_bit_shiftLeft_of_lt (x : UInt32) (s i : Nat) (hs : s < 32) (hi : i < 32) (hlt : i < s) :
+    (x <<< s.toUInt32).toBitVec[i] = false := by
+  rw [BitVec.getElem_eq_testBit_toNat]
+  change (x <<< s.toUInt32).toNat.testBit i = false
+  have htoNatS : s.toUInt32.toNat = s := Nat.mod_eq_of_lt (by omega)
+  rw [UInt32.toNat_shiftLeft, htoNatS, Nat.mod_eq_of_lt hs]
+  change ((x.toNat <<< s) % 2 ^ 32).testBit i = false
+  rw [Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft]
+  have hnot : ¬ s ≤ i := Nat.not_le.mpr hlt
+  simp [hi, hnot]
+
 private theorem u32_bit_not (a : UInt32) (i : Nat) (hi : i < 32) :
     (~~~a).toBitVec[i] = !a.toBitVec[i] := by
   simp [UInt32.toBitVec_not, BitVec.getElem_not]
@@ -113,8 +178,9 @@ private theorem u32_and_eq_zero_of_subset {x m k : UInt32}
   have h1 := congrArg (fun u : UInt32 => u.toBitVec[i]) hsub
   have h2 := congrArg (fun u : UInt32 => u.toBitVec[i]) hdisj
   simp only [u32_bit_and _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi] at h1 h2 ⊢
-  cases hx : x.toBitVec[i] <;> cases hm : m.toBitVec[i] <;> cases hk : k.toBitVec[i] <;>
-    simp_all
+  revert h1 h2
+  cases x.toBitVec[i] <;> cases m.toBitVec[i] <;> cases k.toBitVec[i] <;>
+    intro h1 h2 <;> first | rfl | exact h1 | exact h2
 
 private theorem u32_or_subset {x y m1 m2 : UInt32}
     (hx : x &&& ~~~m1 = 0) (hy : y &&& ~~~m2 = 0) :
@@ -123,8 +189,10 @@ private theorem u32_or_subset {x y m1 m2 : UInt32}
   have h1 := congrArg (fun u : UInt32 => u.toBitVec[i]) hx
   have h2 := congrArg (fun u : UInt32 => u.toBitVec[i]) hy
   simp only [u32_bit_and _ _ i hi, u32_bit_or _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi] at h1 h2 ⊢
-  cases bx : x.toBitVec[i] <;> cases by' : y.toBitVec[i] <;>
-    cases bm1 : m1.toBitVec[i] <;> cases bm2 : m2.toBitVec[i] <;> simp_all
+  revert h1 h2
+  cases x.toBitVec[i] <;> cases y.toBitVec[i] <;>
+    cases m1.toBitVec[i] <;> cases m2.toBitVec[i] <;>
+    intro h1 h2 <;> first | rfl | exact h1 | exact h2
 
 private theorem u32_subset_trans {a b c : UInt32}
     (hab : a &&& ~~~b = 0) (hbc : b &&& ~~~c = 0) : a &&& ~~~c = 0 := by
@@ -132,7 +200,9 @@ private theorem u32_subset_trans {a b c : UInt32}
   have h1 := congrArg (fun u : UInt32 => u.toBitVec[i]) hab
   have h2 := congrArg (fun u : UInt32 => u.toBitVec[i]) hbc
   simp only [u32_bit_and _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi] at h1 h2 ⊢
-  cases ba : a.toBitVec[i] <;> cases bb : b.toBitVec[i] <;> cases bc : c.toBitVec[i] <;> simp_all
+  revert h1 h2
+  cases a.toBitVec[i] <;> cases b.toBitVec[i] <;> cases c.toBitVec[i] <;>
+    intro h1 h2 <;> first | rfl | exact h1 | exact h2
 
 private theorem u32_subset_or_left (a b : UInt32) : a &&& ~~~(a ||| b) = 0 := by
   apply u32_eq_of_bit_eq; intro i hi
@@ -148,7 +218,8 @@ private theorem u32_and_comm_zero {a b : UInt32} (h : a &&& b = 0) : b &&& a = 0
   apply u32_eq_of_bit_eq; intro i hi
   have h1 := congrArg (fun u : UInt32 => u.toBitVec[i]) h
   simp only [u32_bit_and _ _ i hi, u32_bit_zero i hi] at h1 ⊢
-  cases ba : a.toBitVec[i] <;> cases bb : b.toBitVec[i] <;> simp_all
+  revert h1
+  cases a.toBitVec[i] <;> cases b.toBitVec[i] <;> intro h1 <;> first | rfl | exact h1
 
 private theorem u32_and_or_eq_of_disj {w x k v : UInt32}
     (hw : w &&& k = v) (hx : x &&& k = 0) : (w ||| x) &&& k = v := by
@@ -156,13 +227,16 @@ private theorem u32_and_or_eq_of_disj {w x k v : UInt32}
   have h1 := congrArg (fun u : UInt32 => u.toBitVec[i]) hw
   have h2 := congrArg (fun u : UInt32 => u.toBitVec[i]) hx
   simp only [u32_bit_and _ _ i hi, u32_bit_or _ _ i hi, u32_bit_zero i hi] at h1 h2 ⊢
-  cases bw : w.toBitVec[i] <;> cases bx : x.toBitVec[i] <;> cases bk : k.toBitVec[i] <;> simp_all
+  revert h1 h2
+  cases w.toBitVec[i] <;> cases x.toBitVec[i] <;> cases k.toBitVec[i] <;>
+    intro h1 h2 <;> first | exact h1 | cases h2
 
 private theorem u32_and_self_of_subset {a m : UInt32} (h : a &&& ~~~m = 0) : a &&& m = a := by
   apply u32_eq_of_bit_eq; intro i hi
   have h1 := congrArg (fun u : UInt32 => u.toBitVec[i]) h
   simp only [u32_bit_and _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi] at h1 ⊢
-  cases ba : a.toBitVec[i] <;> cases bm : m.toBitVec[i] <;> simp_all
+  revert h1
+  cases a.toBitVec[i] <;> cases m.toBitVec[i] <;> intro h1 <;> first | rfl | exact h1.symm
 
 /-- Helper: `testBit` of `(1 <<< w) - 1` is `decide (i < w)`. -/
 theorem testBit_one_shift_sub_one (w i : Nat) :
@@ -195,15 +269,34 @@ private theorem bitfield_mask_toNat (f : BitField) (hhi : f.lo + f.width ≤ 32)
   change f.maskNat % 2 ^ 32 = f.maskNat
   exact Nat.mod_eq_of_lt (bitfield_maskNat_lt f hhi)
 
+private theorem bitfield_rawMask_toNat (f : BitField) (hhi : f.lo + f.width ≤ 32) :
+    ((((1 : Nat) <<< f.width) - 1).toUInt32).toNat = ((1 : Nat) <<< f.width) - 1 := by
+  have hmaskLt : ((1 : Nat) <<< f.width) - 1 < 2 ^ 32 := by
+    rw [Nat.shiftLeft_eq, Nat.one_mul]
+    have hpow : 2 ^ f.width ≤ 2 ^ 32 := Nat.pow_le_pow_right (by omega) (by omega)
+    omega
+  exact Nat.mod_eq_of_lt hmaskLt
+
+private theorem testBit_eq_false_of_and_mask_eq_zero {x : UInt32} {f : BitField} {i : Nat}
+    (hhi : f.lo + f.width ≤ 32) (hi : i < f.width) (hdisj : x &&& f.mask = 0) :
+    x.toNat.testBit (f.lo + i) = false := by
+  have h0 : (x &&& f.mask).toNat.testBit (f.lo + i) = false := by
+    rw [hdisj]; simp
+  rw [UInt32.toNat_and, bitfield_mask_toNat f hhi, Nat.testBit_and] at h0
+  have hmaskBit : f.maskNat.testBit (f.lo + i) = true := by
+    unfold BitField.maskNat
+    rw [Nat.testBit_shiftLeft]
+    simp [Nat.le_add_right, Nat.add_sub_cancel_left, testBit_one_shift_sub_one, hi]
+  rw [hmaskBit, Bool.and_true] at h0
+  exact h0
+
 /-- Every bit set in `val <<< f.lo` (for `val < 2^f.width`, `f.lo + f.width ≤ 32`) lies inside `f.mask`. -/
 private theorem val_shiftLeft_subset_mask (val : UInt32) (f : BitField)
     (hhi : f.lo + f.width ≤ 32) (hval : val.toNat < 2 ^ f.width) :
     (val <<< f.lo.toUInt32) &&& ~~~f.mask = 0 := by
   apply u32_eq_of_bit_eq; intro i hi
   simp only [u32_bit_and _ _ i hi, u32_bit_not _ i hi, u32_bit_zero i hi]
-  have htoNatLo : f.lo.toUInt32.toNat = f.lo := by
-    change f.lo % 2 ^ 32 = f.lo
-    exact Nat.mod_eq_of_lt (by omega)
+  have htoNatLo : f.lo.toUInt32.toNat = f.lo := Nat.mod_eq_of_lt (by omega)
   have hbitL : (val <<< f.lo.toUInt32).toBitVec[i] = (val <<< f.lo.toUInt32).toNat.testBit i := by
     rw [BitVec.getElem_eq_testBit_toNat]; rfl
   have hbitM : f.mask.toBitVec[i] = f.mask.toNat.testBit i := by
@@ -240,48 +333,24 @@ theorem decodeField_or_shift (rest val : UInt32) (f : BitField)
   apply UInt32.toNat_inj.mp
   apply Nat.eq_of_testBit_eq
   intro i
-  have hmaskLt : ((1 : Nat) <<< f.width) - 1 < 2 ^ 32 := by
-    rw [Nat.shiftLeft_eq, Nat.one_mul]
-    have hpow : 2 ^ f.width ≤ 2 ^ 32 := Nat.pow_le_pow_right (by omega) (by omega)
-    omega
-  have htoNatMask : ((((1 : Nat) <<< f.width) - 1).toUInt32).toNat = ((1 : Nat) <<< f.width) - 1 := by
-    change (((1 : Nat) <<< f.width) - 1) % 2 ^ 32 = _
-    exact Nat.mod_eq_of_lt hmaskLt
-  have htoNatLo : f.lo.toUInt32.toNat = f.lo := by
-    change f.lo % 2 ^ 32 = f.lo
-    exact Nat.mod_eq_of_lt (by omega)
-  have htoNatFullMask : f.mask.toNat = f.maskNat := bitfield_mask_toNat f hhi
+  have htoNatLo : f.lo.toUInt32.toNat = f.lo := Nat.mod_eq_of_lt (by omega)
   unfold decodeField
   rw [UInt32.toNat_and, UInt32.toNat_shiftRight, UInt32.toNat_or, UInt32.toNat_shiftLeft,
-      htoNatMask, htoNatLo, Nat.testBit_and, Nat.testBit_shiftRight, Nat.testBit_or,
+      bitfield_rawMask_toNat f hhi, htoNatLo, Nat.testBit_and, Nat.testBit_shiftRight, Nat.testBit_or,
       testBit_one_shift_sub_one]
   by_cases hi : i < f.width
   · simp only [hi, decide_true, Bool.and_true]
     have hloLt : f.lo < 32 := by omega
     rw [Nat.mod_eq_of_lt hloLt]
     have hloAdd : f.lo + i < 32 := by omega
-    have hrestZero : rest.toNat.testBit (f.lo + i) = false := by
-      have h0 : (rest &&& f.mask).toNat.testBit (f.lo + i) = false := by
-        rw [hdisj]; simp
-      rw [UInt32.toNat_and, htoNatFullMask, Nat.testBit_and] at h0
-      have hmaskBit : f.maskNat.testBit (f.lo + i) = true := by
-        unfold BitField.maskNat
-        rw [Nat.testBit_shiftLeft]
-        have hge : f.lo ≤ f.lo + i := by omega
-        have hsub : f.lo + i - f.lo = i := by omega
-        simp [hge, hsub, testBit_one_shift_sub_one, hi]
-      rw [hmaskBit, Bool.and_true] at h0
-      exact h0
-    rw [hrestZero, Bool.false_or]
+    rw [testBit_eq_false_of_and_mask_eq_zero hhi hi hdisj, Bool.false_or]
     have hmod2 : (val.toNat <<< f.lo) % 4294967296 = (val.toNat <<< f.lo) % 2 ^ 32 := rfl
     rw [hmod2, Nat.testBit_mod_two_pow]
-    simp only [hloAdd, decide_true, Bool.true_and, Nat.testBit_shiftLeft]
-    have hge : f.lo ≤ f.lo + i := by omega
-    have hsub : f.lo + i - f.lo = i := by omega
-    simp [hge, hsub]
+    simp only [hloAdd, decide_true, Bool.true_and, Nat.testBit_shiftLeft,
+      Nat.le_add_right, Nat.add_sub_cancel_left]
   · simp only [hi, decide_false, Bool.and_false]
     symm
-    exact testBit_eq_false_of_lt_two_pow hval (by omega)
+    exact testBit_eq_false_of_lt_two_pow hval (Nat.le_of_not_lt hi)
 
 /-- OR-ing bits disjoint from `f.mask` leaves `decodeField · f` unchanged. -/
 theorem decodeField_or_disjoint (w x : UInt32) (f : BitField)
@@ -290,61 +359,16 @@ theorem decodeField_or_disjoint (w x : UInt32) (f : BitField)
   apply UInt32.toNat_inj.mp
   apply Nat.eq_of_testBit_eq
   intro i
-  have hmaskLt : ((1 : Nat) <<< f.width) - 1 < 2 ^ 32 := by
-    rw [Nat.shiftLeft_eq, Nat.one_mul]
-    have hpow : 2 ^ f.width ≤ 2 ^ 32 := Nat.pow_le_pow_right (by omega) (by omega)
-    omega
-  have htoNatMask : ((((1 : Nat) <<< f.width) - 1).toUInt32).toNat = ((1 : Nat) <<< f.width) - 1 := by
-    change (((1 : Nat) <<< f.width) - 1) % 2 ^ 32 = _
-    exact Nat.mod_eq_of_lt hmaskLt
-  have htoNatLo : f.lo.toUInt32.toNat = f.lo := by
-    change f.lo % 2 ^ 32 = f.lo
-    exact Nat.mod_eq_of_lt (by omega)
-  have htoNatFullMask : f.mask.toNat = f.maskNat := bitfield_mask_toNat f hhi
+  have htoNatLo : f.lo.toUInt32.toNat = f.lo := Nat.mod_eq_of_lt (by omega)
   unfold decodeField
   rw [UInt32.toNat_and, UInt32.toNat_and, UInt32.toNat_shiftRight, UInt32.toNat_shiftRight,
-      UInt32.toNat_or, htoNatMask, htoNatLo, Nat.testBit_and, Nat.testBit_and,
+      UInt32.toNat_or, bitfield_rawMask_toNat f hhi, htoNatLo, Nat.testBit_and, Nat.testBit_and,
       Nat.testBit_shiftRight, Nat.testBit_shiftRight, Nat.testBit_or, testBit_one_shift_sub_one]
   by_cases hi : i < f.width
   · simp only [hi, decide_true, Bool.and_true]
     have hloLt : f.lo < 32 := by omega
-    rw [Nat.mod_eq_of_lt hloLt]
-    have hxZero : x.toNat.testBit (f.lo + i) = false := by
-      have h0 : (x &&& f.mask).toNat.testBit (f.lo + i) = false := by
-        rw [hdisj]; simp
-      rw [UInt32.toNat_and, htoNatFullMask, Nat.testBit_and] at h0
-      have hmaskBit : f.maskNat.testBit (f.lo + i) = true := by
-        unfold BitField.maskNat
-        rw [Nat.testBit_shiftLeft]
-        have hge : f.lo ≤ f.lo + i := by omega
-        have hsub : f.lo + i - f.lo = i := by omega
-        simp [hge, hsub, testBit_one_shift_sub_one, hi]
-      rw [hmaskBit, Bool.and_true] at h0
-      exact h0
-    rw [hxZero, Bool.or_false]
+    rw [Nat.mod_eq_of_lt hloLt, testBit_eq_false_of_and_mask_eq_zero hhi hi hdisj, Bool.or_false]
   · simp only [hi, decide_false, Bool.and_false]
-
-theorem except_bind_ok {α β : Type} {x : Except String α} {f : α → Except String β} {v : β}
-    (h : (x >>= f) = .ok v) : ∃ a, x = .ok a ∧ f a = .ok v := by
-  cases x with
-  | error e => simp [bind, Except.bind] at h
-  | ok a => exact ⟨a, rfl, h⟩
-
-theorem except_if_err_ok {α : Type} {c : Prop} [Decidable c] {e : String}
-    {k : Except String α} {v : α}
-    (h : (if c then Except.error e else k) = .ok v) : ¬ c ∧ k = .ok v := by
-  by_cases hc : c
-  · simp [hc] at h
-  · simp [hc] at h
-    exact ⟨hc, h⟩
-
-theorem except_if_do_throw_ok {α β : Type} {c : Prop} [Decidable c] {e : String}
-    {t : β → Except String α} {k : Except String α} {v : α}
-    (h : (if c then (throw e >>= t) else k) = .ok v) : ¬ c ∧ k = .ok v := by
-  by_cases hc : c
-  · simp [hc, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
-  · simp [hc] at h
-    exact ⟨hc, h⟩
 
 /-- Soundness of `validateWordLayoutFields`: extracts mask monotonicity, field bounds,
     disjointness from `usedMask` and `fixedMask`, and pairwise disjointness & name uniqueness. -/
@@ -521,23 +545,30 @@ private theorem validateEncodeValues_known
     | tail _ hmem =>
       exact ih (fname :: seen) hvRest q hmem
 
-private theorem findBitField_of_mem_pairwise
-    (fs : List BitField) (f : BitField)
-    (hpw : fs.Pairwise (fun a b => a.name ≠ b.name ∧ a.mask &&& b.mask = 0))
-    (hmem : f ∈ fs) :
-    findBitField? fs f.name = some f := by
-  induction fs with
+private theorem pairwise_map_name_of_fields {fs : List BitField}
+    (hpw : fs.Pairwise (fun a b => a.name ≠ b.name ∧ a.mask &&& b.mask = 0)) :
+    (fs.map BitField.name).Pairwise (· ≠ ·) := by
+  induction hpw with
+  | nil => exact List.Pairwise.nil
+  | @cons a tl ha _ ih =>
+    exact List.Pairwise.cons (fun _ hnm => by
+      obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hnm
+      exact (ha b hb).1) ih
+
+private theorem find?_eq_some_of_mem_nodup {α : Type} (key : α → String)
+    (xs : List α) (x : α)
+    (hnodup : (xs.map key).Pairwise (· ≠ ·)) (hmem : x ∈ xs) :
+    xs.find? (fun y => decide (key y = key x)) = some x := by
+  induction xs with
   | nil => cases hmem
   | cons hd tl ih =>
-    unfold findBitField?
+    have hpw := List.pairwise_cons.mp hnodup
     cases hmem with
-    | head =>
-      simp [List.find?]
+    | head => simp [List.find?]
     | tail _ htl =>
-      have hne : hd.name ≠ f.name := ((List.pairwise_cons.mp hpw).1 f htl).1
-      have hdec : decide (hd.name = f.name) = false := by simp [hne]
-      simp only [List.find?, hdec]
-      exact ih (List.pairwise_cons.mp hpw).2 htl
+      have hne : key hd ≠ key x := hpw.1 (key x) (List.mem_map_of_mem htl)
+      simp only [List.find?, decide_eq_false hne]
+      exact ih hpw.2 htl
 
 /-- General kernel-clean round-trip theorem on production `Vane.Register.encodeWord` and
     `Vane.Register.decodeFieldChecked`: for ANY `WordLayout`, any word successfully encoded by
@@ -571,7 +602,8 @@ theorem encodeWord_decodeFieldChecked
   dsimp only at hfName
   have hfindField : findBitField? layout.fields.toList fname = some f := by
     rw [← hfName]
-    exact findBitField_of_mem_pairwise layout.fields.toList f hpw hfMem
+    exact find?_eq_some_of_mem_nodup BitField.name layout.fields.toList f
+      (pairwise_map_name_of_fields hpw) hfMem
   obtain ⟨val', hfind', hdec⟩ := hwFields f hfMem
   rw [hfName, hfind] at hfind'
   cases hfind'
@@ -581,32 +613,179 @@ theorem encodeWord_decodeFieldChecked
     hfindField, hdec]
 
 -- ============================================================================
--- Concrete round-trip theorems on the REAL production WordLayout definitions
--- (zero shadow layouts, zero bv_decide, zero custom axioms)
+-- Generalized encodeWord / decodeFieldChecked round-trip infrastructure
 -- ============================================================================
 
 theorem u32_not_ge_of_lt {x k : UInt32} (h : x < k) : ¬ x.toNat ≥ k.toNat := by
   rw [UInt32.lt_iff_toNat_lt] at h
   omega
 
+theorem u32_toNat_lt {x k : UInt32} (h : x < k) : x.toNat < k.toNat :=
+  UInt32.lt_iff_toNat_lt.mp h
+
+/-- Raw bit-packing loop matching `encodeWordFields` when field names and bounds are verified. -/
+@[expose] def encodeWordRaw : List BitField → List (String × UInt32) → UInt32 → UInt32
+  | [], _, word => word
+  | f :: fs, (_, val) :: vs, word => encodeWordRaw fs vs (word ||| (val <<< f.lo.toUInt32))
+  | _, _, word => word
+
+/-- Right-associated conjunction of per-field width bounds `val.toNat < 2 ^ f.width`. -/
+@[expose] def ValuesInBounds : List BitField → List (String × UInt32) → Prop
+  | [], [] => True
+  | [f], [(_, val)] => val.toNat < 2 ^ f.width
+  | f :: f' :: fs, (_, val) :: v' :: vs =>
+    val.toNat < 2 ^ f.width ∧ ValuesInBounds (f' :: fs) (v' :: vs)
+  | _, _ => False
+
+/-- Right-associated conjunction of `decodeFieldChecked layout w fname = .ok val` over a field list. -/
+@[expose] def DecodeFieldsAll (layout : WordLayout) (w : UInt32) : List (String × UInt32) → Prop
+  | [] => True
+  | [(fname, val)] => decodeFieldChecked layout w fname = .ok val
+  | (fname, val) :: p :: rest =>
+    decodeFieldChecked layout w fname = .ok val ∧ DecodeFieldsAll layout w (p :: rest)
+
+private theorem validateEncodeValues_ok_of_nodup
+    (layoutName : String) (fields : List BitField)
+    (vals : List (String × UInt32)) (seen : List String)
+    (hknown : ∀ p ∈ vals, p.1 ∈ fields.map BitField.name)
+    (hdisj : ∀ p ∈ vals, p.1 ∉ seen)
+    (hnodup : (vals.map Prod.fst).Pairwise (· ≠ ·)) :
+    validateEncodeValues layoutName fields vals seen = .ok () := by
+  induction vals generalizing seen with
+  | nil => rfl
+  | cons p rest ih =>
+    rcases p with ⟨fname, val⟩
+    unfold validateEncodeValues
+    have hnotSeen : seen.any (fun nm => decide (nm = fname)) = false := by
+      cases h : seen.any (fun nm => decide (nm = fname)) with
+      | false => rfl
+      | true =>
+        obtain ⟨nm, hnm, heq⟩ := List.any_eq_true.mp h
+        exact absurd ((of_decide_eq_true heq) ▸ hnm) (hdisj (fname, val) List.mem_cons_self)
+    have hmemFields : fields.any (fun f => decide (f.name = fname)) = true := by
+      obtain ⟨f, hf, hfn⟩ := List.mem_map.mp (hknown (fname, val) List.mem_cons_self)
+      exact List.any_eq_true.mpr ⟨f, hf, decide_eq_true hfn⟩
+    simp only [hnotSeen, hmemFields, Bool.false_eq_true, ↓reduceIte, Bool.not_true]
+    have hpwCons := List.pairwise_cons.mp hnodup
+    exact ih (fname :: seen)
+      (fun q hq => hknown q (List.mem_cons_of_mem _ hq))
+      (fun q hq hqSeen => by
+        cases hqSeen with
+        | head => exact hpwCons.1 q.1 (List.mem_map_of_mem hq) rfl
+        | tail _ htl => exact hdisj q (List.mem_cons_of_mem _ hq) htl)
+      hpwCons.2
+
+private theorem encodeWordFields_eq_ok_of_bounds
+    (layoutName : String) (allVals : List (String × UInt32))
+    (hnodup : (allVals.map Prod.fst).Pairwise (· ≠ ·))
+    (fs : List BitField) (vs : List (String × UInt32)) (word : UInt32)
+    (hsub : ∀ p ∈ vs, p ∈ allVals)
+    (hnames : vs.map Prod.fst = fs.map BitField.name)
+    (hbounds : ValuesInBounds fs vs) :
+    encodeWordFields layoutName allVals fs word = .ok (encodeWordRaw fs vs word) := by
+  induction fs generalizing vs word with
+  | nil => cases vs with | nil => rfl | cons _ _ => cases hnames
+  | cons f rest ih =>
+    cases vs with
+    | nil => cases hnames
+    | cons p vrest =>
+      rcases p with ⟨fname, val⟩
+      injection hnames with hfn hnamesRest
+      have ⟨hvalLt, hboundsRest⟩ : val.toNat < 2 ^ f.width ∧ ValuesInBounds rest vrest := by
+        cases rest with
+        | nil => cases vrest with | nil => exact ⟨hbounds, trivial⟩ | cons _ _ => cases hnamesRest
+        | cons _ _ => cases vrest with | nil => cases hnamesRest | cons _ _ => exact hbounds
+      have hfind : allVals.find? (fun q => decide (q.1 = f.name)) = some (f.name, val) :=
+        find?_eq_some_of_mem_nodup Prod.fst allVals (f.name, val) hnodup
+          (hfn ▸ hsub (fname, val) List.mem_cons_self)
+      have hnotGe : ¬ val.toNat ≥ (1 : Nat) <<< f.width := by
+        rw [Nat.shiftLeft_eq, Nat.one_mul]
+        exact Nat.not_le.mpr hvalLt
+      unfold encodeWordFields encodeWordRaw
+      simp only [hfind, hnotGe, ↓reduceIte]
+      exact ih vrest (word ||| (val <<< f.lo.toUInt32))
+        (fun q hq => hsub q (List.mem_cons_of_mem _ hq)) hnamesRest hboundsRest
+
+private theorem values_nodup_of_valid
+    (layout : WordLayout) (values : Array (String × UInt32))
+    (hvalid : (validateWordLayout layout).isOk = true)
+    (hnames : values.toList.map Prod.fst = layout.fields.toList.map BitField.name) :
+    (values.toList.map Prod.fst).Pairwise (· ≠ ·) := by
+  cases hvl : validateWordLayout layout with
+  | error e => rw [hvl] at hvalid; cases hvalid
+  | ok finalMask =>
+    unfold validateWordLayout at hvl
+    obtain ⟨_, hvalFields⟩ := except_if_err_ok hvl
+    obtain ⟨_, _, hpw⟩ := validateWordLayoutFields_sound layout.name layout.fixedMask
+      layout.fields.toList layout.fixedMask finalMask [] hvalFields
+    exact hnames ▸ pairwise_map_name_of_fields hpw
+
+private theorem decodeFieldsAll_of_encodeWord
+    (layout : WordLayout) (values : Array (String × UInt32)) (w : UInt32)
+    (henc : encodeWord layout values = .ok w)
+    (hnodup : (values.toList.map Prod.fst).Pairwise (· ≠ ·)) :
+    ∀ vs : List (String × UInt32), (∀ p ∈ vs, p ∈ values.toList) → DecodeFieldsAll layout w vs
+  | [], _ => trivial
+  | [(fname, val)], hsub =>
+    encodeWord_decodeFieldChecked layout values w fname val henc
+      (find?_eq_some_of_mem_nodup Prod.fst values.toList (fname, val) hnodup
+        (hsub _ List.mem_cons_self))
+  | (fname, val) :: p :: rest, hsub =>
+    ⟨encodeWord_decodeFieldChecked layout values w fname val henc
+       (find?_eq_some_of_mem_nodup Prod.fst values.toList (fname, val) hnodup
+         (hsub _ List.mem_cons_self)),
+     decodeFieldsAll_of_encodeWord layout values w henc hnodup (p :: rest)
+       (fun q hq => hsub q (List.mem_cons_of_mem _ hq))⟩
+
+/-- Exact encoding theorem for any valid `WordLayout`: given matching field names and per-field
+    width bounds (`ValuesInBounds`), `encodeWord` succeeds and produces `encodeWordRaw`. -/
+theorem encodeWord_eq_ok_of_bounds
+    (layout : WordLayout) (values : Array (String × UInt32))
+    (hvalid : (validateWordLayout layout).isOk = true)
+    (hnames : values.toList.map Prod.fst = layout.fields.toList.map BitField.name)
+    (hbounds : ValuesInBounds layout.fields.toList values.toList) :
+    encodeWord layout values = .ok (encodeWordRaw layout.fields.toList values.toList layout.fixedValue) := by
+  cases hvl : validateWordLayout layout with
+  | error e => rw [hvl] at hvalid; cases hvalid
+  | ok finalMask =>
+    have hnodup := values_nodup_of_valid layout values hvalid hnames
+    have hvalVals : validateEncodeValues layout.name layout.fields.toList values.toList [] = .ok () :=
+      validateEncodeValues_ok_of_nodup layout.name layout.fields.toList values.toList []
+        (fun p hp => by rw [← hnames]; exact List.mem_map_of_mem hp)
+        (fun _ _ h => nomatch h) hnodup
+    unfold encodeWord
+    rw [hvl]
+    simp only [bind, Except.bind, hvalVals]
+    exact encodeWordFields_eq_ok_of_bounds layout.name values.toList hnodup
+      layout.fields.toList values.toList layout.fixedValue (fun _ h => h) hnames hbounds
+
+/-- Parameterized round-trip theorem for any valid `WordLayout`: given matching field names
+    and per-field width bounds (`ValuesInBounds`), `encodeWord` succeeds and every field
+    decodes back identically via `decodeFieldChecked`. -/
+theorem encodeWord_roundTrip_of_bounds
+    (layout : WordLayout) (values : Array (String × UInt32))
+    (hvalid : (validateWordLayout layout).isOk = true)
+    (hnames : values.toList.map Prod.fst = layout.fields.toList.map BitField.name)
+    (hbounds : ValuesInBounds layout.fields.toList values.toList) :
+    ∃ w, encodeWord layout values = .ok w ∧
+         DecodeFieldsAll layout w values.toList :=
+  let henc := encodeWord_eq_ok_of_bounds layout values hvalid hnames hbounds
+  let hnodup := values_nodup_of_valid layout values hvalid hnames
+  ⟨_, henc, decodeFieldsAll_of_encodeWord layout values _ henc hnodup values.toList (fun _ h => h)⟩
+
+-- ============================================================================
+-- Concrete round-trip theorems on the REAL production WordLayout definitions
+-- (zero shadow layouts, zero bv_decide, zero custom axioms)
+-- ============================================================================
+
 theorem neTile_roundTrip (ocg fat wu : UInt32)
     (hocg : ocg < 8) (hfat : fat < 2) (hwu : wu < 4) :
     ∃ w, encodeWord neTileLayout #[("ocg", ocg), ("fat", fat), ("WU", wu)] = .ok w ∧
          decodeFieldChecked neTileLayout w "ocg" = .ok ocg ∧
          decodeFieldChecked neTileLayout w "fat" = .ok fat ∧
-         decodeFieldChecked neTileLayout w "WU" = .ok wu := by
-  have h1 : ¬ ocg.toNat ≥ 8 := u32_not_ge_of_lt hocg
-  have h2 : ¬ fat.toNat ≥ 2 := u32_not_ge_of_lt hfat
-  have h3 : ¬ wu.toNat ≥ 4 := u32_not_ge_of_lt hwu
-  have henc : encodeWord neTileLayout #[("ocg", ocg), ("fat", fat), ("WU", wu)] =
-      .ok ((((0 : UInt32) ||| (ocg <<< 0)) ||| (fat <<< 3)) ||| (wu <<< 4)) := by
-    change (if ocg.toNat ≥ 8 then _ else if fat.toNat ≥ 2 then _ else if wu.toNat ≥ 4 then _ else _) = _
-    simp only [h1, h2, h3, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "ocg" ocg henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "fat" fat henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "WU" wu henc rfl⟩
+         decodeFieldChecked neTileLayout w "WU" = .ok wu :=
+  encodeWord_roundTrip_of_bounds neTileLayout _ neTileLayout_valid rfl
+    ⟨u32_toNat_lt hocg, u32_toNat_lt hfat, u32_toNat_lt hwu⟩
 
 theorem neOp_roundTrip (bias relu lut edgePad : UInt32)
     (hbias : bias < 2) (hrelu : relu < 2) (hlut : lut < 2) (he : edgePad < 2) :
@@ -614,55 +793,25 @@ theorem neOp_roundTrip (bias relu lut edgePad : UInt32)
          decodeFieldChecked neOpLayout w "biasInKernel" = .ok bias ∧
          decodeFieldChecked neOpLayout w "relu" = .ok relu ∧
          decodeFieldChecked neOpLayout w "lut" = .ok lut ∧
-         decodeFieldChecked neOpLayout w "edgePad" = .ok edgePad := by
-  have h1 : ¬ bias.toNat ≥ 2 := u32_not_ge_of_lt hbias
-  have h2 : ¬ relu.toNat ≥ 2 := u32_not_ge_of_lt hrelu
-  have h3 : ¬ lut.toNat ≥ 2 := u32_not_ge_of_lt hlut
-  have h4 : ¬ edgePad.toNat ≥ 2 := u32_not_ge_of_lt he
-  have henc : encodeWord neOpLayout #[("biasInKernel", bias), ("relu", relu), ("lut", lut), ("edgePad", edgePad)] =
-      .ok (((((0x00103c00 : UInt32) ||| (bias <<< 4)) ||| (relu <<< 16)) ||| (lut <<< 17)) ||| (edgePad <<< 18)) := by
-    change (if bias.toNat ≥ 2 then _ else if relu.toNat ≥ 2 then _ else if lut.toNat ≥ 2 then _ else if edgePad.toNat ≥ 2 then _ else _) = _
-    simp only [h1, h2, h3, h4, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "biasInKernel" bias henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "relu" relu henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "lut" lut henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "edgePad" edgePad henc rfl⟩
+         decodeFieldChecked neOpLayout w "edgePad" = .ok edgePad :=
+  encodeWord_roundTrip_of_bounds neOpLayout _ neOpLayout_valid rfl
+    ⟨u32_toNat_lt hbias, u32_toNat_lt hrelu, u32_toNat_lt hlut, u32_toNat_lt he⟩
 
 theorem neActOp_roundTrip (noShift relu lut : UInt32)
     (hns : noShift < 2) (hrelu : relu < 2) (hlut : lut < 2) :
     ∃ w, encodeWord neActOpLayout #[("noShift", noShift), ("relu", relu), ("lut", lut)] = .ok w ∧
          decodeFieldChecked neActOpLayout w "noShift" = .ok noShift ∧
          decodeFieldChecked neActOpLayout w "relu" = .ok relu ∧
-         decodeFieldChecked neActOpLayout w "lut" = .ok lut := by
-  have h1 : ¬ noShift.toNat ≥ 2 := u32_not_ge_of_lt hns
-  have h2 : ¬ relu.toNat ≥ 2 := u32_not_ge_of_lt hrelu
-  have h3 : ¬ lut.toNat ≥ 2 := u32_not_ge_of_lt hlut
-  have henc : encodeWord neActOpLayout #[("noShift", noShift), ("relu", relu), ("lut", lut)] =
-      .ok ((((0x00103c08 : UInt32) ||| (noShift <<< 2)) ||| (relu <<< 16)) ||| (lut <<< 17)) := by
-    change (if noShift.toNat ≥ 2 then _ else if relu.toNat ≥ 2 then _ else if lut.toNat ≥ 2 then _ else _) = _
-    simp only [h1, h2, h3, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "noShift" noShift henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "relu" relu henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "lut" lut henc rfl⟩
+         decodeFieldChecked neActOpLayout w "lut" = .ok lut :=
+  encodeWord_roundTrip_of_bounds neActOpLayout _ neActOpLayout_valid rfl
+    ⟨u32_toNat_lt hns, u32_toNat_lt hrelu, u32_toNat_lt hlut⟩
 
 theorem peTile_roundTrip (k m : UInt32) (hk : k < 16) (hm : m < 16) :
     ∃ w, encodeWord peTileLayout #[("k", k), ("m", m)] = .ok w ∧
          decodeFieldChecked peTileLayout w "k" = .ok k ∧
-         decodeFieldChecked peTileLayout w "m" = .ok m := by
-  have h1 : ¬ k.toNat ≥ 16 := u32_not_ge_of_lt hk
-  have h2 : ¬ m.toNat ≥ 16 := u32_not_ge_of_lt hm
-  have henc : encodeWord peTileLayout #[("k", k), ("m", m)] =
-      .ok (((0 : UInt32) ||| (k <<< 0)) ||| (m <<< 4)) := by
-    change (if k.toNat ≥ 16 then _ else if m.toNat ≥ 16 then _ else _) = _
-    simp only [h1, h2, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "k" k henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "m" m henc rfl⟩
+         decodeFieldChecked peTileLayout w "m" = .ok m :=
+  encodeWord_roundTrip_of_bounds peTileLayout _ peTileLayout_valid rfl
+    ⟨u32_toNat_lt hk, u32_toNat_lt hm⟩
 
 theorem peBcast_roundTrip (s1w s1h s1c s2w s2h s2c : UInt32)
     (h1w : s1w < 2) (h1h : s1h < 2) (h1c : s1c < 2)
@@ -676,92 +825,41 @@ theorem peBcast_roundTrip (s1w s1h s1c s2w s2h s2c : UInt32)
          decodeFieldChecked peBcastLayout w "src1C" = .ok s1c ∧
          decodeFieldChecked peBcastLayout w "src2W" = .ok s2w ∧
          decodeFieldChecked peBcastLayout w "src2H" = .ok s2h ∧
-         decodeFieldChecked peBcastLayout w "src2C" = .ok s2c := by
-  have c1 : ¬ s1w.toNat ≥ 2 := u32_not_ge_of_lt h1w
-  have c2 : ¬ s1h.toNat ≥ 2 := u32_not_ge_of_lt h1h
-  have c3 : ¬ s1c.toNat ≥ 2 := u32_not_ge_of_lt h1c
-  have c4 : ¬ s2w.toNat ≥ 2 := u32_not_ge_of_lt h2w
-  have c5 : ¬ s2h.toNat ≥ 2 := u32_not_ge_of_lt h2h
-  have c6 : ¬ s2c.toNat ≥ 2 := u32_not_ge_of_lt h2c
-  have henc : encodeWord peBcastLayout #[
-      ("src1W", s1w), ("src1H", s1h), ("src1C", s1c),
-      ("src2W", s2w), ("src2H", s2h), ("src2C", s2c)
-    ] = .ok (((((((0 : UInt32) ||| (s1w <<< 0)) ||| (s1h <<< 1)) ||| (s1c <<< 3)) |||
-      (s2w <<< 4)) ||| (s2h <<< 5)) ||| (s2c <<< 7)) := by
-    change (if s1w.toNat ≥ 2 then _ else if s1h.toNat ≥ 2 then _ else
-            if s1c.toNat ≥ 2 then _ else if s2w.toNat ≥ 2 then _ else
-            if s2h.toNat ≥ 2 then _ else if s2c.toNat ≥ 2 then _ else _) = _
-    simp only [c1, c2, c3, c4, c5, c6, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "src1W" s1w henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "src1H" s1h henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "src1C" s1c henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "src2W" s2w henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "src2H" s2h henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "src2C" s2c henc rfl⟩
+         decodeFieldChecked peBcastLayout w "src2C" = .ok s2c :=
+  encodeWord_roundTrip_of_bounds peBcastLayout _ peBcastLayout_valid rfl
+    ⟨u32_toNat_lt h1w, u32_toNat_lt h1h, u32_toNat_lt h1c,
+     u32_toNat_lt h2w, u32_toNat_lt h2h, u32_toNat_lt h2c⟩
 
 theorem resCfg_roundTrip (mode direct p : UInt32)
     (hmode : mode < 4) (hdir : direct < 2) (hp : p < 16) :
     ∃ w, encodeWord resCfgLayout #[("mode", mode), ("direct", direct), ("P", p)] = .ok w ∧
          decodeFieldChecked resCfgLayout w "mode" = .ok mode ∧
          decodeFieldChecked resCfgLayout w "direct" = .ok direct ∧
-         decodeFieldChecked resCfgLayout w "P" = .ok p := by
-  have h1 : ¬ mode.toNat ≥ 4 := u32_not_ge_of_lt hmode
-  have h2 : ¬ direct.toNat ≥ 2 := u32_not_ge_of_lt hdir
-  have h3 : ¬ p.toNat ≥ 16 := u32_not_ge_of_lt hp
-  have henc : encodeWord resCfgLayout #[("mode", mode), ("direct", direct), ("P", p)] =
-      .ok ((((0x00500070 : UInt32) ||| (mode <<< 0)) ||| (direct <<< 3)) ||| (p <<< 8)) := by
-    change (if mode.toNat ≥ 4 then _ else if direct.toNat ≥ 2 then _ else if p.toNat ≥ 16 then _ else _) = _
-    simp only [h1, h2, h3, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "mode" mode henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "direct" direct henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "P" p henc rfl⟩
+         decodeFieldChecked resCfgLayout w "P" = .ok p :=
+  encodeWord_roundTrip_of_bounds resCfgLayout _ resCfgLayout_valid rfl
+    ⟨u32_toNat_lt hmode, u32_toNat_lt hdir, u32_toNat_lt hp⟩
 
 theorem kernelStage_roundTrip (sparse stage : UInt32)
     (hsp : sparse < 2) (hst : stage < 256) :
     ∃ w, encodeWord kernelStageLayout #[("sparse", sparse), ("stage", stage)] = .ok w ∧
          decodeFieldChecked kernelStageLayout w "sparse" = .ok sparse ∧
-         decodeFieldChecked kernelStageLayout w "stage" = .ok stage := by
-  have h1 : ¬ sparse.toNat ≥ 2 := u32_not_ge_of_lt hsp
-  have h2 : ¬ stage.toNat ≥ 256 := u32_not_ge_of_lt hst
-  have henc : encodeWord kernelStageLayout #[("sparse", sparse), ("stage", stage)] =
-      .ok (((0x000002c0 : UInt32) ||| (sparse <<< 5)) ||| (stage <<< 16)) := by
-    change (if sparse.toNat ≥ 2 then _ else if stage.toNat ≥ 256 then _ else _) = _
-    simp only [h1, h2, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "sparse" sparse henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "stage" stage henc rfl⟩
+         decodeFieldChecked kernelStageLayout w "stage" = .ok stage :=
+  encodeWord_roundTrip_of_bounds kernelStageLayout _ kernelStageLayout_valid rfl
+    ⟨u32_toNat_lt hsp, u32_toNat_lt hst⟩
 
 theorem taskHeader0_roundTrip (taskId taskWords : UInt32)
     (hid : taskId < 65536) (hw : taskWords < 2048) :
     ∃ w, encodeWord taskHeader0Layout #[("taskId", taskId), ("taskWords", taskWords)] = .ok w ∧
          decodeFieldChecked taskHeader0Layout w "taskId" = .ok taskId ∧
-         decodeFieldChecked taskHeader0Layout w "taskWords" = .ok taskWords := by
-  have h1 : ¬ taskId.toNat ≥ 65536 := u32_not_ge_of_lt hid
-  have h2 : ¬ taskWords.toNat ≥ 2048 := u32_not_ge_of_lt hw
-  have henc : encodeWord taskHeader0Layout #[("taskId", taskId), ("taskWords", taskWords)] =
-      .ok (((0 : UInt32) ||| (taskId <<< 0)) ||| (taskWords <<< 16)) := by
-    change (if taskId.toNat ≥ 65536 then _ else if taskWords.toNat ≥ 2048 then _ else _) = _
-    simp only [h1, h2, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "taskId" taskId henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "taskWords" taskWords henc rfl⟩
+         decodeFieldChecked taskHeader0Layout w "taskWords" = .ok taskWords :=
+  encodeWord_roundTrip_of_bounds taskHeader0Layout _ taskHeader0Layout_valid rfl
+    ⟨u32_toNat_lt hid, u32_toNat_lt hw⟩
 
 theorem taskHeader8_roundTrip (ene : UInt32) (hene : ene < 8) :
     ∃ w, encodeWord taskHeader8Layout #[("ene", ene)] = .ok w ∧
-         decodeFieldChecked taskHeader8Layout w "ene" = .ok ene := by
-  have h1 : ¬ ene.toNat ≥ 8 := u32_not_ge_of_lt hene
-  have henc : encodeWord taskHeader8Layout #[("ene", ene)] =
-      .ok ((0x00000009 : UInt32) ||| (ene <<< 16)) := by
-    change (if ene.toNat ≥ 8 then _ else _) = _
-    simp only [h1, ↓reduceIte]
-    rfl
-  exact ⟨_, henc, encodeWord_decodeFieldChecked _ _ _ "ene" ene henc rfl⟩
+         decodeFieldChecked taskHeader8Layout w "ene" = .ok ene :=
+  encodeWord_roundTrip_of_bounds taskHeader8Layout _ taskHeader8Layout_valid rfl
+    (u32_toNat_lt hene)
 
 theorem neCommon_roundTrip (kind shPref shMin shMax f wide3x3 : UInt32)
     (hk : kind < 256) (hsp : shPref < 8) (hsmn : shMin < 8)
@@ -775,30 +873,10 @@ theorem neCommon_roundTrip (kind shPref shMin shMax f wide3x3 : UInt32)
          decodeFieldChecked neCommonLayout w "shMin" = .ok shMin ∧
          decodeFieldChecked neCommonLayout w "shMax" = .ok shMax ∧
          decodeFieldChecked neCommonLayout w "F" = .ok f ∧
-         decodeFieldChecked neCommonLayout w "wide3x3" = .ok wide3x3 := by
-  have h1 : ¬ kind.toNat ≥ 256 := u32_not_ge_of_lt hk
-  have h2 : ¬ shPref.toNat ≥ 8 := u32_not_ge_of_lt hsp
-  have h3 : ¬ shMin.toNat ≥ 8 := u32_not_ge_of_lt hsmn
-  have h4 : ¬ shMax.toNat ≥ 8 := u32_not_ge_of_lt hsmx
-  have h5 : ¬ f.toNat ≥ 8 := u32_not_ge_of_lt hf
-  have h6 : ¬ wide3x3.toNat ≥ 2 := u32_not_ge_of_lt hw
-  have henc : encodeWord neCommonLayout #[
-      ("kind", kind), ("shPref", shPref), ("shMin", shMin),
-      ("shMax", shMax), ("F", f), ("wide3x3", wide3x3)
-    ] = .ok (((((((0 : UInt32) ||| (kind <<< 0)) ||| (shPref <<< 8)) ||| (shMin <<< 12)) |||
-      (shMax <<< 16)) ||| (f <<< 19)) ||| (wide3x3 <<< 27)) := by
-    change (if kind.toNat ≥ 256 then _ else if shPref.toNat ≥ 8 then _ else
-            if shMin.toNat ≥ 8 then _ else if shMax.toNat ≥ 8 then _ else
-            if f.toNat ≥ 8 then _ else if wide3x3.toNat ≥ 2 then _ else _) = _
-    simp only [h1, h2, h3, h4, h5, h6, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "kind" kind henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "shPref" shPref henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "shMin" shMin henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "shMax" shMax henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "F" f henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "wide3x3" wide3x3 henc rfl⟩
+         decodeFieldChecked neCommonLayout w "wide3x3" = .ok wide3x3 :=
+  encodeWord_roundTrip_of_bounds neCommonLayout _ neCommonLayout_valid rfl
+    ⟨u32_toNat_lt hk, u32_toNat_lt hsp, u32_toNat_lt hsmn,
+     u32_toNat_lt hsmx, u32_toNat_lt hf, u32_toNat_lt hw⟩
 
 theorem convCfg_roundTrip (kw kh sx sy pl pt hx vy : UInt32)
     (hkw : kw < 64) (hkh : kh < 128) (hsx : sx < 4) (hsy : sy < 4)
@@ -814,34 +892,9 @@ theorem convCfg_roundTrip (kw kh sx sy pl pt hx vy : UInt32)
          decodeFieldChecked convCfgLayout w "pl" = .ok pl ∧
          decodeFieldChecked convCfgLayout w "pt" = .ok pt ∧
          decodeFieldChecked convCfgLayout w "hx" = .ok hx ∧
-         decodeFieldChecked convCfgLayout w "vy" = .ok vy := by
-  have h1 : ¬ kw.toNat ≥ 64 := u32_not_ge_of_lt hkw
-  have h2 : ¬ kh.toNat ≥ 128 := u32_not_ge_of_lt hkh
-  have h3 : ¬ sx.toNat ≥ 4 := u32_not_ge_of_lt hsx
-  have h4 : ¬ sy.toNat ≥ 4 := u32_not_ge_of_lt hsy
-  have h5 : ¬ pl.toNat ≥ 32 := u32_not_ge_of_lt hpl
-  have h6 : ¬ pt.toNat ≥ 64 := u32_not_ge_of_lt hpt
-  have h7 : ¬ hx.toNat ≥ 4 := u32_not_ge_of_lt hhx
-  have h8 : ¬ vy.toNat ≥ 4 := u32_not_ge_of_lt hvy
-  have henc : encodeWord convCfgLayout #[
-      ("kw", kw), ("kh", kh), ("sx", sx), ("sy", sy),
-      ("pl", pl), ("pt", pt), ("hx", hx), ("vy", vy)
-    ] = .ok (((((((((0 : UInt32) ||| (kw <<< 0)) ||| (kh <<< 6)) ||| (sx <<< 13)) ||| (sy <<< 15)) |||
-      (pl <<< 17)) ||| (pt <<< 22)) ||| (hx <<< 28)) ||| (vy <<< 30)) := by
-    change (if kw.toNat ≥ 64 then _ else if kh.toNat ≥ 128 then _ else
-            if sx.toNat ≥ 4 then _ else if sy.toNat ≥ 4 then _ else
-            if pl.toNat ≥ 32 then _ else if pt.toNat ≥ 64 then _ else
-            if hx.toNat ≥ 4 then _ else if vy.toNat ≥ 4 then _ else _) = _
-    simp only [h1, h2, h3, h4, h5, h6, h7, h8, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "kw" kw henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "kh" kh henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "sx" sx henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "sy" sy henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "pl" pl henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "pt" pt henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "hx" hx henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "vy" vy henc rfl⟩
+         decodeFieldChecked convCfgLayout w "vy" = .ok vy :=
+  encodeWord_roundTrip_of_bounds convCfgLayout _ convCfgLayout_valid rfl
+    ⟨u32_toNat_lt hkw, u32_toNat_lt hkh, u32_toNat_lt hsx, u32_toNat_lt hsy,
+     u32_toNat_lt hpl, u32_toNat_lt hpt, u32_toNat_lt hhx, u32_toNat_lt hvy⟩
 
 end Vane.Proofs
