@@ -1342,14 +1342,17 @@ def unpackCodeLSBAt (width : Nat) (bytes : ByteArray) (baseOff i : Nat) : UInt8 
   (go width 0).toUInt8
 
 /-- Shared bit-exact fp16 NE convolution pixel evaluator (pre-post-op) in hardware
-    `(ci, convPhaseTapSlots)` accumulation order, shared by `stepNeConv`, `DagAneDesc`, and `CoreFp16Sem`. -/
+    `(ci, convPhaseTapSlots)` accumulation order, shared by `stepNeConv`, `DagAneDesc`, and `CoreFp16Sem`.
+    When `edgePad = true`, out-of-bounds input coordinates clamp to `[0, hin - 1] × [0, win - 1]`
+    instead of reading `0x0000`. -/
 def evalNeConvPixel
     (hin win cinW kh kw sy sx pt pl : Nat)
     (isDw : Bool)
     (readIn : Nat → Nat → Nat → UInt16)
     (weightAt : Nat → Nat → Nat → UInt16)
     (biasAt : Nat → UInt16)
-    (oc oy ox : Nat) : UInt16 :=
+    (oc oy ox : Nat)
+    (edgePad : Bool := false) : UInt16 :=
   let tapSlots := convPhaseTapSlots kh kw sy sx
   let acc0 := biasToQ15 (biasAt oc)
   let acc := (List.range cinW).foldl (fun accCi ci =>
@@ -1363,7 +1366,13 @@ def evalNeConvPixel
         let iySigned : Int := (oy * sy + ky : Nat) - (pt : Int)
         let ixSigned : Int := (ox * sx + kx : Nat) - (pl : Int)
         let x : UInt16 :=
-          if 0 ≤ iySigned ∧ iySigned < (hin : Int) ∧ 0 ≤ ixSigned ∧ ixSigned < (win : Int) then
+          if edgePad then
+            if hin == 0 || win == 0 then 0x0000
+            else
+              let iy : Nat := if iySigned < 0 then 0 else min (hin - 1) iySigned.toNat
+              let ix : Nat := if ixSigned < 0 then 0 else min (win - 1) ixSigned.toNat
+              readIn inCh iy ix
+          else if 0 ≤ iySigned ∧ iySigned < (hin : Int) ∧ 0 ≤ ixSigned ∧ ixSigned < (win : Int) then
             readIn inCh iySigned.toNat ixSigned.toNat
           else
             0x0000
@@ -1372,13 +1381,13 @@ def evalNeConvPixel
   ) acc0
   q15ToFp16 acc
 
-/-- Expected `Win` register value for a convolution of width `w`, kernel `kw`, stride `sx`, pad `pl`, output `wo`. -/
-def convWinReg (w kw sx pl wo : Nat) : Nat :=
-  if sx == 1 then w else min w ((wo - 1) * sx + alignUp kw sx - pl)
+/-- Expected `Win` register value for a convolution of width `w`, kernel `kw`, stride `sx`, pad `pl`, query width `wo`. -/
+def convWinReg (w kw sx pl wo : Nat) (edgePad : Bool := false) : Nat :=
+  if sx == 1 || edgePad then w else min w ((wo - 1) * sx + alignUp kw sx - pl)
 
-/-- Expected `Hin` register value for a convolution of height `h`, kernel `kh`, stride `sy`, pad `pt`, output `ho`. -/
-def convHinReg (h kh sy pt ho : Nat) : Nat :=
-  if sy == 1 then h else min h ((ho - 1) * sy + alignUp kh sy - pt)
+/-- Expected `Hin` register value for a convolution of height `h`, kernel `kh`, stride `sy`, pad `pt`, query height `ho`. -/
+def convHinReg (h kh sy pt ho : Nat) (edgePad : Bool := false) : Nat :=
+  if sy == 1 || edgePad then h else min h ((ho - 1) * sy + alignUp kh sy - pt)
 
 /-- Maximum input rows buffered in L2 per output row tile of height `th` for an NE conv. -/
 def convInRows (kh kw h sy sx pt hout th : Nat) : Nat := Id.run do
@@ -1610,6 +1619,11 @@ def decodeSrcStage (ws : Array DecodedWrite) (isNeAct : Bool) (src : MemRegion)
     let size := (if isNeAct then th else if sh > 1 then th else 1) * row
     some <$> checkStageRange lo size label
 
+/-- Hardware-proven direct-mode NE L2 result ring-buffer footprint in bytes:
+    `2^(F + fat + WU + effOcg) * 512` (verified on M4 Air H16 & M5 Air H17). -/
+def neDirectResBytes (f fat wu effOcg : Nat) : Nat :=
+  ((1 : Nat) <<< (f + fat + wu + effOcg)) * 512
+
 /-- Decode the L2 staging range of a result port (`none` if L2-resident; `some [lo, hi)` if DMA). -/
 def decodeResStage (ws : Array DecodedWrite) (isNeAct : Bool) (dst : MemRegion)
     (c w th : Nat) (label : String) : Except String (Option L2Range) :=
@@ -1623,8 +1637,10 @@ def decodeResStage (ws : Array DecodedWrite) (isNeAct : Bool) (dst : MemRegion)
       if direct == 1 then
         if isNeAct then
           let f := (← decodeFieldChecked neCommonLayout (← reg ws regNeCommon "neCommon") "F").toNat
-          let fat := (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "fat").toNat
-          pure (((1 : Nat) <<< (f + fat)) * 512)
+          let neTile ← reg ws regNeTile "neTile"
+          let fat := (← decodeFieldChecked neTileLayout neTile "fat").toNat
+          let wu := (← decodeFieldChecked neTileLayout neTile "WU").toNat
+          pure (neDirectResBytes f fat wu 0)
         else
           let k := (← decodeFieldChecked peTileLayout (← reg ws regPeTile "peTile") "k").toNat
           let stripW := (1 : Nat) <<< k
@@ -1926,7 +1942,7 @@ def neConvRegs : List Nat := [
   regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
   regConvCfg, regDwGroups, regTH,
   regNeCommon, regNeTile, regTargetCfg,
-  regSrc1Cfg, regSrc2Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+  regCmpFlags, regSrc1Cfg, regSrc2Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
   regSrc1RowBytesA, regSrc1RowBytesB,
   regResCfg, regResBase, regResChanStride, regResRowStride, regResRowBytesA, regResRowBytesB,
   regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi,
@@ -1954,6 +1970,7 @@ structure DecodedNeConvKernel where
   lut? : Option LutTable
   neScale : UInt16
   quant? : Option DecodedNeConvQuant := none
+  edgePad : Bool := false
   deriving Repr, BEq, DecidableEq
 
 /-- Decode the 16-slot sparse mask vectors in `[vPos, bodyEnd)` recursively (total). -/
@@ -2036,9 +2053,14 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
   let perLaneScaleU32 ← decodeFieldChecked neOpQuantLayout neOpWord "perLaneScale"
   let reluU32 ← decodeFieldChecked neOpQuantLayout neOpWord "relu"
   let lutU32 ← decodeFieldChecked neOpQuantLayout neOpWord "lut"
+  let edgePadU32 ← decodeFieldChecked neOpQuantLayout neOpWord "edgePad"
   let base20U32 ← decodeFieldChecked neOpQuantLayout neOpWord "base20"
   if base20U32 != 1 then
     .error "NE conv quant: neOp base20 must be 1"
+  if edgePadU32 != 0 then
+    .error "NE conv quant: edgePad (neOp bit 18) is not supported for quantized weights"
+  if (ws.find? (·.byteAddr == regCmpFlags)).isSome then
+    .error "NE conv quant: cmpFlags (0x4100) is not supported for quantized weights"
   if reluU32 == 1 && lutU32 == 1 then
     .error "NE conv quant: cannot enable both relu and fused LUT"
   let isPal := wKind == wKindPal
@@ -2330,13 +2352,16 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
     }
 
 /-- Decode fp16 or quantized/palettized NE convolution registers and `__KERN_0` chunks,
-    verifying every replicated chunk matches bit-for-bit. -/
+    verifying every replicated chunk matches bit-for-bit. Supports phase-conv (`hx, vy ∈ {1, 2}`)
+    and edge-replicate padding (`edgePad` bit 18 paired with `cmpFlags = 8`) for fp16 weights. -/
 def decodeNeConvKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWrite)
     (taskId : Nat) (isLast : Bool) (cin cout kh kw sy sx : Nat) (isDw : Bool)
-    (f ocg fat wu : Nat) : Except String DecodedNeConvKernel := do
+    (f ocg fat wu : Nat) (hx : Nat := 1) (vy : Nat := 1) : Except String DecodedNeConvKernel := do
   let logNE := f + fat + wu
   if logNE > 4 then
     .error s!"NE conv: logNE={logNE} exceeds 4"
+  let phases := hx * vy
+  let isPhaseConv := phases > 1
   let neCfgWord ← reg ws regNeCfg "neCfg"
   let wKind ← decodeFieldChecked neCfgQuantLayout neCfgWord "wKind"
   let wWidth := (← decodeFieldChecked neCfgQuantLayout neCfgWord "wWidth").toNat
@@ -2349,11 +2374,21 @@ def decodeNeConvKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWri
   if h17Flag != (if info.target == .h17 && hasZPU32 == 0 then 1 else 0) then
     .error "NE conv: neCfg h17Flag does not match target"
   if !(wKind == wKindFp16 && wWidth == 8 && hasZPU32 == 0) then
+    if isPhaseConv then
+      .error s!"NE conv: phase-conv (hx={hx}, vy={vy}) requires fp16 weights"
     return ← decodeNeConvQuantKernel hwx info ws taskId isLast cin cout kh kw sy sx isDw
       f ocg fat wu wKind wWidth sparseU32 hasZPU32
   let isSparse := sparseU32 == 1
   if isSparse && sx == 1 && sy == 1 then
     .error "NE conv: sparse flag set on stride (1,1) convolution"
+  let effOcg := if isDw then 0 else ocg
+  if isPhaseConv then
+    if isSparse then
+      .error s!"NE conv: phase-conv (hx={hx}, vy={vy}) forbids sparse=1"
+    if !isDw && cout > ((1 : Nat) <<< (f + effOcg)) then
+      .error s!"NE conv: phase-conv dense Cout={cout} exceeds single-round coverage {(1 : Nat) <<< (f + effOcg)} (F={f}, ocg={effOcg})"
+    if ((1 : Nat) <<< effOcg) * phases > 16 then
+      .error s!"NE conv: phase-conv lanes (1 << {effOcg}) * {phases} exceeds hardware cap 16"
   let ksWord ← reg ws regKernelStage "kernelStage"
   if (← decodeFieldChecked kernelStageMultiLayout ksWord "sparse") != sparseU32 ||
      (← decodeFieldChecked kernelStageMultiLayout ksWord "kernEn") != 1 ||
@@ -2365,11 +2400,22 @@ def decodeNeConvKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWri
   let biasInKernelU32 ← decodeFieldChecked neOpLayout neOpWord "biasInKernel"
   let reluU32 ← decodeFieldChecked neOpLayout neOpWord "relu"
   let lutU32 ← decodeFieldChecked neOpLayout neOpWord "lut"
+  let edgePadU32 ← decodeFieldChecked neOpLayout neOpWord "edgePad"
   if reluU32 == 1 && lutU32 == 1 then
     .error "NE conv: cannot enable both relu and fused LUT"
   let biasInKernel := biasInKernelU32 == 1
   let isRelu := reluU32 == 1
   let hasLut := lutU32 == 1
+  let edgePad := edgePadU32 == 1
+  if edgePad then
+    if isSparse then
+      .error "NE conv: edgePad (neOp bit 18) requires sparse=0"
+    let cmpWord ← reg ws regCmpFlags "cmpFlags"
+    if cmpWord != cmpFlagsEdgePad then
+      .error s!"NE conv: edgePad requires cmpFlags={cmpFlagsEdgePad}, got {toHex cmpWord.toNat}"
+  else
+    if (ws.find? (·.byteAddr == regCmpFlags)).isSome then
+      .error "NE conv: unexpected cmpFlags register when edgePad=0"
   let neScaleVal ← decodeFieldChecked neScaleLayout (← reg ws regNeScale "neScale") "val"
   let neScaleBits := neScaleVal.toUInt16
   if !hasLut then
@@ -2378,7 +2424,7 @@ def decodeNeConvKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWri
   else
     if !neIsFiniteNorm neScaleBits then
       unsupported s!"NE conv fused LUT neScale {toHex neScaleBits.toNat} is not finite normalized fp16"
-  let scalarBiasMode := !isDw && cout == 1
+  let scalarBiasMode := !isDw && cout == 1 && (!isPhaseConv || !biasInKernel)
   let scalarBiasBits : UInt16 ←
     if scalarBiasMode then
       if biasInKernel then
@@ -2403,7 +2449,6 @@ def decodeNeConvKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWri
   if kernBaseOff % 64 != 0 then
     .error s!"NE conv: kernelBaseOff {kernBaseOff} is not 64-byte aligned"
   let kBytes ← readSlice hwx kSec.offset.toNat kSec.size.toNat
-  let effOcg := if isDw then 0 else ocg
   let groups := (1 : Nat) <<< f
   let rep := ((1 : Nat) <<< logNE) >>> f
   if rep == 0 || groups * rep > 16 then
@@ -2466,11 +2511,12 @@ def decodeNeConvKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWri
   let taps := kh * kw
   let tapSlots := convPhaseTapSlots kh kw sy sx
   let phaseTaps := tapSlots.size
-  let totalWeights := cout * cinW * taps
+  let totalLanes := cout * phases
+  let totalWeights := totalLanes * cinW * taps
   let mut weightsArr : Array UInt16 := Array.replicate totalWeights 0x0000
   let mut weightSeen : Array Bool := Array.replicate totalWeights false
-  let mut biasArr : Array UInt16 := Array.replicate cout (if scalarBiasMode then scalarBiasBits else 0x0000)
-  let mut biasSeen : Array Bool := Array.replicate cout (!biasInKernel)
+  let mut biasArr : Array UInt16 := Array.replicate totalLanes (if scalarBiasMode then scalarBiasBits else 0x0000)
+  let mut biasSeen : Array Bool := Array.replicate totalLanes (!biasInKernel)
   let mut lut? : Option LutTable := none
   for g in [:groups] do
     let blocks := convGroupBlocks isDw cout f effOcg g
@@ -2503,38 +2549,45 @@ def decodeNeConvKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWri
       for (o0, n) in blocks do
         if o0 + n > cout then
           throw s!"NE conv: output block [{o0}, {o0 + n}) exceeds Cout={cout}"
+        let nLanes := n * phases
         if biasInKernel then
-          if pos + 2 * n > chunkEnd then
+          if pos + 2 * nLanes > chunkEnd then
             throw s!"NE conv: bias block truncated in group {g}"
           for k in [:n] do
-            let oc := o0 + k
-            if biasSeen.getD oc true then
-              throw s!"NE conv: duplicate bias write for output channel {oc}"
-            let bv ← readU16LE kBytes (pos + 2 * k)
-            biasArr := biasArr.set! oc bv
-            biasSeen := biasSeen.set! oc true
-          pos := pos + 2 * n
+            for py in [:vy] do
+              for px in [:hx] do
+                let lane := ((o0 + k) * vy + py) * hx + px
+                let slotInBlk := (k * vy + py) * hx + px
+                if lane >= totalLanes || biasSeen.getD lane true then
+                  throw s!"NE conv: duplicate bias write for lane {lane}"
+                let bv ← readU16LE kBytes (pos + 2 * slotInBlk)
+                biasArr := biasArr.set! lane bv
+                biasSeen := biasSeen.set! lane true
+          pos := pos + 2 * nLanes
         if !isSparse then
           for ci in [:cinW] do
             for tpOpt in tapSlots do
-              if pos + 2 * n > chunkEnd then
+              if pos + 2 * nLanes > chunkEnd then
                 throw s!"NE conv: dense weight block truncated in group {g}"
               match tpOpt with
               | some tp =>
                 for k in [:n] do
-                  let oc := o0 + k
-                  let idx := (oc * cinW + ci) * taps + tp
-                  if idx >= totalWeights || weightSeen.getD idx true then
-                    throw s!"NE conv: invalid or duplicate dense weight index {idx}"
-                  let wv ← readU16LE kBytes (pos + 2 * k)
-                  weightsArr := weightsArr.set! idx wv
-                  weightSeen := weightSeen.set! idx true
+                  for py in [:vy] do
+                    for px in [:hx] do
+                      let lane := ((o0 + k) * vy + py) * hx + px
+                      let slotInBlk := (k * vy + py) * hx + px
+                      let idx := (lane * cinW + ci) * taps + tp
+                      if idx >= totalWeights || weightSeen.getD idx true then
+                        throw s!"NE conv: invalid or duplicate dense weight index {idx}"
+                      let wv ← readU16LE kBytes (pos + 2 * slotInBlk)
+                      weightsArr := weightsArr.set! idx wv
+                      weightSeen := weightSeen.set! idx true
               | none =>
-                for k in [:n] do
-                  let padW ← readU16LE kBytes (pos + 2 * k)
+                for sIdx in [:nLanes] do
+                  let padW ← readU16LE kBytes (pos + 2 * sIdx)
                   if padW != 0 then
                     throw s!"NE conv: non-zero padding word {toHex padW.toNat} in phase none-slot"
-              pos := pos + 2 * n
+              pos := pos + 2 * nLanes
         else
           let ev := alignUp n 2
           let expVecs := alignUp (cinW * phaseTaps * ev) 16 / 16
@@ -2568,7 +2621,7 @@ def decodeNeConvKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array DecodedWri
     .error "NE conv: incomplete bias coverage across kernel chunks"
   if hasLut && lut?.isNone then
     .error "NE conv: lut enabled but no LUT decoded"
-  pure { weights := weightsArr, bias := biasArr, relu := isRelu, lut? := lut?, neScale := neScaleBits }
+  pure { weights := weightsArr, bias := biasArr, relu := isRelu, lut? := lut?, neScale := neScaleBits, edgePad := edgePad }
 
 /-- Decode the 6 NE conv dimension registers `(Cin, Hin, Win, Cout, Hout, Wout)` and optional `BatchN = 1`. -/
 def decodeNeConvDims (ws : Array DecodedWrite) :
@@ -2585,11 +2638,11 @@ def decodeNeConvDims (ws : Array DecodedWrite) :
     if b.value != 1 then unsupported s!"NE conv batch N = {b.value}"
   pure (cin, hin, win, cout, hout, wout)
 
-/-- Decode `regConvCfg` (`0x0028`) into `(kh, kw, sy, sx, pt, pl)` and enforce the verified
-    hardware envelope (`1 ≤ kh ≤ 16`, `1 ≤ kw ≤ 8`, `sy, sx ∈ {1, 2}`, `hx = vy = 1`,
+/-- Decode `regConvCfg` (`0x0028`) into `(kh, kw, sy, sx, pt, pl, hx, vy)` and enforce the verified
+    hardware envelope (`1 ≤ kh ≤ 16`, `1 ≤ kw ≤ 8`, `sy, sx ∈ {1, 2}`, `hx, vy ∈ {1, 2}`,
     `pt < kh`, `pl < kw`, and H16 `kh == 2`/`kw == 2` overhang guards). -/
 def decodeNeConvCfg (ws : Array DecodedWrite) (hin win hout wout : Nat) :
-    Except String (Nat × Nat × Nat × Nat × Nat × Nat) := do
+    Except String (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) := do
   let wCfg ← reg ws regConvCfg "convCfg"
   let kw := (← decodeFieldChecked convCfgLayout wCfg "kw").toNat
   let kh := (← decodeFieldChecked convCfgLayout wCfg "kh").toNat
@@ -2603,15 +2656,17 @@ def decodeNeConvCfg (ws : Array DecodedWrite) (hin win hout wout : Nat) :
     unsupported s!"NE conv kernel size {kh}x{kw} outside 1..16 x 1..8"
   if (sx != 1 && sx != 2) || (sy != 1 && sy != 2) then
     unsupported s!"NE conv strides ({sy},{sx}) must each be 1 or 2"
-  if hx != 1 || vy != 1 then
-    unsupported s!"NE conv dilation ({vy},{hx}) != (1,1)"
+  if (hx != 1 && hx != 2) || (vy != 1 && vy != 2) then
+    unsupported s!"NE conv phase-conv factors (vy={vy}, hx={hx}) must each be 1 or 2"
+  if hout * vy > 65535 || wout * hx > 65535 then
+    .error s!"NE conv phase-conv output dims ({hout * vy}x{wout * hx}) exceed 65535"
   if pt >= kh || pl >= kw then
     .error s!"NE conv padding (pt={pt}, pl={pl}) >= kernel ({kh}x{kw})"
   if kh == 2 && pt == 0 && (hout - 1) * sy + 2 > hin then
     .error s!"NE conv kh=2 with pt=0 and bottom overhang forbidden on H16"
   if kw == 2 && pl == 0 && (wout - 1) * sx + 2 > win then
     .error s!"NE conv kw=2 with pl=0 and right overhang forbidden on H16"
-  pure (kh, kw, sy, sx, pt, pl)
+  pure (kh, kw, sy, sx, pt, pl, hx, vy)
 
 /-- Decode DMA L2 staging range for an NE conv source port (`none` if L2-resident). -/
 def decodeNeConvSrcStage (ws : Array DecodedWrite) (src : MemRegion)
@@ -2626,7 +2681,8 @@ def decodeNeConvSrcStage (ws : Array DecodedWrite) (src : MemRegion)
 
 /-- Decode DMA L2 staging range for an NE conv result port (`none` if L2-resident). -/
 def decodeNeConvResStage (ws : Array DecodedWrite) (dst : MemRegion)
-    (f effOcg fat th : Nat) (label : String) : Except String (Option L2Range) :=
+    (f effOcg fat th : Nat) (label : String) (hx : Nat := 1) (vy : Nat := 1) :
+    Except String (Option L2Range) :=
   match dst.target with
   | .l2 => pure none
   | _ => do
@@ -2635,10 +2691,11 @@ def decodeNeConvResStage (ws : Array DecodedWrite) (dst : MemRegion)
     let lo := (← reg ws regResBase s!"{label} L2 staging base").toNat
     let size ←
       if direct == 1 then
-        pure (((1 : Nat) <<< (f + effOcg + fat)) * 512)
+        let wu := (← decodeFieldChecked neTileLayout (← reg ws regNeTile "neTile") "WU").toNat
+        pure (neDirectResBytes f fat wu effOcg * (hx * vy))
       else
         let row := (← reg ws regResRowStride s!"{label} L2 staging row stride").toNat
-        pure (th * row)
+        pure (th * vy * row)
     some <$> checkStageRange lo size label
 
 /-- Collect intra-task L2 accesses for an NE conv task (resident ports + DMA staging writes). -/
@@ -2656,7 +2713,9 @@ def stepNeConv (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
   if let some w := ws.find? (fun w => !neConvRegs.contains w.byteAddr) then
     unsupported s!"register {toHex w.byteAddr} outside the NE conv register set"
   let (cin, hin, win, cout, hout, wout) ← decodeNeConvDims ws
-  let (kh, kw, sy, sx, pt, pl) ← decodeNeConvCfg ws hin win hout wout
+  let (kh, kw, sy, sx, pt, pl, hx, vy) ← decodeNeConvCfg ws hin win hout wout
+  let outH := hout * vy
+  let outW := wout * hx
   let th ← decodeTh ws hout
   if let some s2 := ws.find? (·.byteAddr == regSrc2Cfg) then
     if s2.value != src2CfgValue then unsupported "enabled second source port"
@@ -2682,17 +2741,17 @@ def stepNeConv (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
         .error "NE conv dwGroups forbidden on 1x1 stride-(1,1)"
       pure true
   let kern ← decodeNeConvKernel hwx info ws taskId (taskId + 1 == totalTasks)
-    cin cout kh kw sy sx isDw f ocg fat wu
+    cin cout kh kw sy sx isDw f ocg fat wu hx vy
   let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
     regSrc1Base regSrc1ChanStride regSrc1RowStride
     regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
     cin hin win "source port"
-  let dst ← decodeResMemPort info ws cout hout wout "result port"
-  checkSrcDstDisjoint src cin hin win dst cout hout wout "NE conv task"
+  let dst ← decodeResMemPort info ws cout outH outW "result port"
+  checkSrcDstDisjoint src cin hin win dst cout outH outW "NE conv task"
   let srcStage? ← decodeNeConvSrcStage ws src kh kw hin sy sx pt hout th "source port"
   let effOcg := if isDw then 0 else ocg
-  let dstStage? ← decodeNeConvResStage ws dst f effOcg fat th "result port"
-  checkIntraTaskL2 (neConvL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?)
+  let dstStage? ← decodeNeConvResStage ws dst f effOcg fat th "result port" hx vy
+  checkIntraTaskL2 (neConvL2Accesses src cin hin win dst cout outH outW srcStage? dstStage?)
   let srcBuf ← st.readBuf src.target
   let readOpt (ch y x : Nat) : Option UInt16 := srcBuf.getD (src.port.offset ch y x / 2) none
   if !allCoords cin hin win (fun ch y x => (readOpt ch y x).isSome) then
@@ -2700,23 +2759,29 @@ def stepNeConv (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
   let cinW := if isDw then 1 else cin
   let taps := kh * kw
   let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
-  let biasAt (oc : Nat) : UInt16 := kern.bias.getD oc 0x0000
+  let biasAt (lane : Nat) : UInt16 := kern.bias.getD lane 0x0000
   let st' ← match kern.quant? with
     | none =>
-      let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
-      st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+      let weightAt (lane ci tp : Nat) : UInt16 := kern.weights.getD ((lane * cinW + ci) * taps + tp) 0x0000
+      st.writeBuf dst.target dst.port cout outH outW fun oc oy ox =>
+        let qy := oy / vy
+        let py := oy % vy
+        let qx := ox / hx
+        let px := ox % hx
+        let lane := (oc * vy + py) * hx + px
         some (neConvPostOp kern.relu kern.lut? kern.neScale
-          (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
+          (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn
+            (fun _ ci tp => weightAt lane ci tp) (fun _ => biasAt lane) oc qy qx kern.edgePad))
     | some (.pal _ _ _) =>
       let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
-      st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+      st.writeBuf dst.target dst.port cout outH outW fun oc oy ox =>
         some (neConvPostOp kern.relu kern.lut? kern.neScale
           (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
     | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
       let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cinW + ci) * taps + tp) 0
       let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
       let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
-      st.writeBuf dst.target dst.port cout hout wout fun oc oy ox =>
+      st.writeBuf dst.target dst.port cout outH outW fun oc oy ox =>
         some (neConvPostOp kern.relu kern.lut? fp16OneBits.toUInt16
           (evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
             scalePexp biasShift false readIn codeAt zpAt scaleAt biasAt oc oy ox))
@@ -4010,12 +4075,13 @@ def decodeNeViewDims (ws : Array DecodedWrite) :
     .error s!"NE view: output dims ({cout}x{hout}x{wout}) != input dims ({c}x{h}x{w})"
   pure (batchN, c, h, w)
 
-/-- Decoded NE view control parameters `(transposeCW, f, ocg, fat, shMin, shMax, stripW, tmin)`. -/
+/-- Decoded NE view control parameters `(transposeCW, f, ocg, fat, wu, shMin, shMax, stripW, tmin)`. -/
 structure NeViewCtrl where
   transposeCW : Bool
   f : Nat
   ocg : Nat
   fat : Nat
+  wu : Nat
   shMin : Nat
   shMax : Nat
   stripW : Nat
@@ -4074,7 +4140,7 @@ def decodeNeViewCtrl (target : Target) (ws : Array DecodedWrite) (c w : Nat) :
     .error "NE view: neOp != neOpViewCopy"
   if (← reg ws regNeScale "neScale") != neScaleOne then
     .error "NE view: neScale != neScaleOne"
-  pure { transposeCW, f, ocg, fat, shMin, shMax, stripW, tmin }
+  pure { transposeCW, f, ocg, fat, wu, shMin, shMax, stripW, tmin }
 
 /-- Decode one 64B-aligned DMA view stride register, mirroring `verifyNeViewTaskMulti.checkViewStride`. -/
 def decodeNeViewDmaStride (ws : Array DecodedWrite) (dim addr : Nat) (nm dirLbl : String) :
@@ -4478,7 +4544,7 @@ def decodeNeViewDstStage (target : Target) (ws : Array DecodedWrite) (dst : NeVi
       .error s!"NE view: resCfg direct={direct} != expected {expDirect}"
     let lo := (← reg ws regResBase "NE view result L2 staging base").toNat
     if direct then
-      let size := ((1 : Nat) <<< (ctrl.f + ctrl.ocg + ctrl.fat)) * 512
+      let size := neDirectResBytes ctrl.f ctrl.fat ctrl.wu ctrl.ocg
       some <$> checkStageRange lo size "NE view result port"
     else
       let (rw, rch) := if ctrl.transposeCW then (c, w) else (w, c)
@@ -4576,9 +4642,11 @@ def decodeNeMatmulDims (ws : Array DecodedWrite) :
     .error s!"neMatmul: requires TH=1 (got {th})"
   pure (b, m, k, n)
 
-/-- Decoded NE MatMul control parameters `(f, shMax, stripW, scaleBits)`. -/
+/-- Decoded NE MatMul control parameters `(f, fat, wu, shMax, stripW, scaleBits)`. -/
 structure NeMatmulCtrl where
   f : Nat
+  fat : Nat
+  wu : Nat
   shMax : Nat
   stripW : Nat
   scaleBits : UInt16
@@ -4654,7 +4722,7 @@ def decodeNeMatmulCtrl (target : Target) (ws : Array DecodedWrite)
   let expH17Dyn : UInt32 := if target.profile.dynKernelStageBit && isDyn then 1 else 0
   if ksH17Dyn != expH17Dyn then
     .error s!"neMatmul: kernelStage h17Dyn={ksH17Dyn} != expected {expH17Dyn}"
-  pure { f, shMax, stripW, scaleBits := scaleVal.toUInt16 }
+  pure { f, fat, wu, shMax, stripW, scaleBits := scaleVal.toUInt16 }
 
 /-- Runtime dynamic-kernel port `A` (`[B, M, K]`) for an NE MatMul task (input surface or scratch). -/
 structure NeMatmulKernPort where
@@ -5089,7 +5157,7 @@ def decodeNeMatmulDstStage (target : Target) (ws : Array DecodedWrite) (dst : Ne
     if direct != expDirect then
       .error s!"neMatmul: resCfg direct={direct} != expected {expDirect}"
     let lo := (← reg ws regResBase "neMatmul res L2 staging base").toNat
-    let size := ((1 : Nat) <<< ctrl.f) * 512
+    let size := neDirectResBytes ctrl.f ctrl.fat ctrl.wu 0
     some <$> checkStageRange lo size "neMatmul result port"
 
 /-- Collect intra-task L2 accesses for an NE MatMul task. -/

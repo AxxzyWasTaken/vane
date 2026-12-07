@@ -100,14 +100,14 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
     runChecks parallel subChecks
   ))
 
-  -- 3. Positive: Weightless NE window pooling (7x7, 15x15, max/avg, s1/s2) + global pool fast-path
-  tasks := tasks.push (fun () => checkOk "m5b: nePool H16 & H17 (7x7, 15x15, max/avg, s1/s2) + global pool fast-path" (do
+  -- 3. Positive: Weightless NE window pooling (7x7, 15x8, 10x8, max/avg, s1/s2) + global pool fast-path
+  tasks := tasks.push (fun () => checkOk "m5b: nePool H16 & H17 (7x7, 15x8, 10x8, max/avg, s1/s2) + global pool fast-path" (do
     let cases : Array (PoolKind × TensorDims × Nat × Nat × Nat × Nat × PoolPad × Bool) := #[
       (.max, { c := 16, h := 16, w := 16 }, 7, 7, 1, 1, .same, false),
       (.avg, { c := 16, h := 16, w := 16 }, 7, 7, 2, 2, .same, false),
-      (.max, { c := 8, h := 32, w := 32 }, 15, 15, 2, 2, .valid, false),
-      (.avg, { c := 8, h := 32, w := 32 }, 15, 15, 2, 2, .same, false),
-      (.avg, { c := 8, h := 24, w := 24 }, 10, 10, 1, 1, .valid, true) -- even k=10 s1 valid
+      (.max, { c := 8, h := 32, w := 32 }, 15, 8, 2, 2, .valid, false),
+      (.avg, { c := 8, h := 32, w := 32 }, 15, 8, 2, 2, .same, false),
+      (.avg, { c := 8, h := 24, w := 24 }, 10, 8, 1, 1, .valid, true) -- even kh=10, kw=8 s1 valid
     ]
     for tgt in #[Target.h16, Target.h17] do
       for (op, dims, kh, kw, sh, sw, pad, excl) in cases do

@@ -133,6 +133,8 @@ structure ConvKernCacheKey where
   f : Nat
   fat : Nat
   ocg : Nat
+  hx : Nat := 1
+  vy : Nat := 1
   deriving BEq
 
 structure PreparedEmitTask where
@@ -194,7 +196,7 @@ private def buildPreparedEmitTasksWithP2 (mp : MachineProgram)
     let mut extProd? : Option Nat := none
 
     match mt.op, mt.tilePlan with
-    | .neConv _ _ _ _ _ _ _ _ weight bias act _ wgId _, .neConv cp lp? _ =>
+    | .neConv _ _ _ _ _ _ _ _ weight bias act _ wgId _ _ _ _, .neConv cp lp? _ =>
       let qFmt? : Option QuantFormat := match weight with | .quant q => some q.format | .fp16 _ => none
       let cKey : ConvKernCacheKey := {
         weightGroupId := wgId
@@ -210,6 +212,8 @@ private def buildPreparedEmitTasksWithP2 (mp : MachineProgram)
         f := cp.tiling.f
         fat := cp.tiling.fat
         ocg := cp.tiling.ocg
+        hx := cp.shape.hx
+        vy := cp.shape.vy
       }
       match weight with
       | .quant q =>
@@ -275,8 +279,8 @@ private def buildPreparedEmitTasksWithP2 (mp : MachineProgram)
           throw s!"internal error: P=2 conv task '{mt.name}' cannot write to L2-resident buffer"
         l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := true, role := .resL2 }
       | .dramScratch off _ =>
-        let sz := if cp.direct then ((1 : Nat) <<< (cp.tiling.f + effOcgConv sh cp.tiling + cp.tiling.fat)) * 512
-                  else cp.tiling.tileHeight * resRowStrideConv sh cp.tiling
+        let sz := if cp.direct then neDirectResBytes cp.tiling.f cp.tiling.fat cp.tiling.wu (effOcgConv sh cp.tiling) * sh.phases
+                  else cp.tiling.tileHeight * sh.vy * resRowStrideConv sh cp.tiling
         l2Accs := l2Accs.push { lo := cp.resStageBase, hi := cp.resStageBase + sz, isWrite := true, role := .resStage }
         match lookupTaskP2 p2Tasks i with
         | some p2 =>
@@ -290,8 +294,8 @@ private def buildPreparedEmitTasksWithP2 (mp : MachineProgram)
           let span := dramSpanDims sh.cout sh.outH sh.outW
           dramAccs := dramAccs.push { resource := .scratch, lo := off, hi := off + span, isWrite := true, port := .resDma, coverage := .dense off (off + span) }
       | .surface idx _ _ bOff win _ =>
-        let sz := if cp.direct then ((1 : Nat) <<< (cp.tiling.f + effOcgConv sh cp.tiling + cp.tiling.fat)) * 512
-                  else cp.tiling.tileHeight * resRowStrideConv sh cp.tiling
+        let sz := if cp.direct then neDirectResBytes cp.tiling.f cp.tiling.fat cp.tiling.wu (effOcgConv sh cp.tiling) * sh.phases
+                  else cp.tiling.tileHeight * sh.vy * resRowStrideConv sh cp.tiling
         l2Accs := l2Accs.push { lo := cp.resStageBase, hi := cp.resStageBase + sz, isWrite := true, role := .resStage }
         match lookupTaskP2 p2Tasks i with
         | some p2 =>
@@ -415,7 +419,7 @@ private def buildPreparedEmitTasksWithP2 (mp : MachineProgram)
         dramAccs := dramAccs.push { resource := .surface idx (surfNameAt allSurfs idx), lo := bOff + wOff, hi := bOff + wOff + ext, isWrite := false, port := .src1Dma }
 
       let drow := 2 * min (alignUp dims.w 8) (max stripW 32)
-      let szRes := if lp.direct then neActDirectResBytes lp.tiling.f lp.tiling.fat else lp.tiling.tileHeight * (dims.c * drow)
+      let szRes := if lp.direct then neActDirectResBytes lp.tiling.f lp.tiling.fat lp.tiling.wu else lp.tiling.tileHeight * (dims.c * drow)
       match resSt with
       | .l2 base bytes => l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := true, role := .resL2 }
       | .dramScratch off _ =>
@@ -493,7 +497,7 @@ private def buildPreparedEmitTasksWithP2 (mp : MachineProgram)
         l2Accs := l2Accs.push { lo := np.srcStageBase, hi := np.srcStageBase + sz, isWrite := true, role := .src1Stage }
         dramAccs := dramAccs.push { resource := .surface idx (surfNameAt allSurfs idx), lo := 0, hi := dramSpanDims dims.c dims.h dims.w, isWrite := false, port := .src1Dma }
       let drow := 2 * min (alignUp gw.out 8) (max stripW 32)
-      let resSz := if np.direct then neActDirectResBytes np.f np.fat else alignUp (np.tileHeight * dims.c * drow) dmaLineBytes
+      let resSz := if np.direct then neActDirectResBytes np.f np.fat np.wu else alignUp (np.tileHeight * dims.c * drow) dmaLineBytes
       let outSpan := dramSpanDims mt.outShape.c mt.outShape.h mt.outShape.w
       match resSt with
       | .l2 base bytes => l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := true, role := .resL2 }
@@ -519,7 +523,7 @@ private def buildPreparedEmitTasksWithP2 (mp : MachineProgram)
         l2Accs := l2Accs.push { lo := nc.srcStageBase, hi := nc.srcStageBase + sz, isWrite := true, role := .src1Stage }
         dramAccs := dramAccs.push { resource := .surface idx (surfNameAt allSurfs idx), lo := 0, hi := dramSpanDims dims.c dims.h dims.w, isWrite := false, port := .src1Dma }
       let drow := 2 * min (alignUp dims.w 8) (max stripW 32)
-      let resSz := if nc.direct then neActDirectResBytes nc.f nc.fat else alignUp (nc.tileHeight * drow) dmaLineBytes
+      let resSz := if nc.direct then neActDirectResBytes nc.f nc.fat nc.wu else alignUp (nc.tileHeight * drow) dmaLineBytes
       let outSpan := dramSpanDims mt.outShape.c mt.outShape.h mt.outShape.w
       match resSt with
       | .l2 base bytes => l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := true, role := .resL2 }
@@ -616,7 +620,7 @@ private def buildPreparedEmitTasksWithP2 (mp : MachineProgram)
 
       let yBatchSt := effTotalM * rowBN
       let dchs := 2 * min (alignUp nCols 8) (max stripW 32)
-      let szRes := if mmPlan.direct then ((1 : Nat) <<< mmPlan.tiling.f) * 512 else m * dchs
+      let szRes := if mmPlan.direct then neDirectResBytes mmPlan.tiling.f mmPlan.tiling.fat mmPlan.tiling.wu 0 else m * dchs
       match resSt with
       | .l2 base bytes => l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := true, role := .resL2 }
       | .dramScratch off _ =>
@@ -1018,7 +1022,7 @@ def computeSynchronization (pre : Array PreparedEmitTask)
     hasSrc2Dma := pre[i.val]!.hasSrc2Dma
   }
 
-  -- 1. Seed L2 handoff bits (or whole-task wait on PE2 L2 broadcast src1)
+  -- 1. Seed L2 handoff bits (or whole-task wait on PE2 L2 broadcast src1 or multi-batch producer)
   for i in [1 : n] do
     if let .l2 _ _ := pre[i]!.src1Storage then
       let isBcastSrc1 : Bool := match pre[i]!.task.tilePlan with
@@ -1026,7 +1030,7 @@ def computeSynchronization (pre : Array PreparedEmitTask)
         | _ => false
       if let some prod := pre[i]!.src1L2Producer? then
         let prodEng := pre[prod]!.task.engine
-        if isBcastSrc1 then
+        if isBcastSrc1 || pre[prod]!.task.isMultiBatch then
           if prodEng == .ne then syncs := syncs.set! i { syncs[i]! with src1WaitNe5 := true }
           else syncs := syncs.set! i { syncs[i]! with src1WaitPe22 := true }
         else if prodEng == .ne && latestEngineBefore pre .ne i == some prod then
@@ -1081,6 +1085,7 @@ def encodeNeConvQuantOpWord (biasInKernel isPalette perLaneScale isRelu : Bool)
     ("perLaneScale", if perLaneScale then 1 else 0),
     ("relu", if isRelu && !isLut then 1 else 0),
     ("lut", if isLut then 1 else 0),
+    ("edgePad", 0),
     ("base20", 1)
   ]
 
@@ -1286,6 +1291,7 @@ private def emitNeConvTask
 
   let sh := cp.shape
   let sparse := sh.isSparse
+  let hq := sh.outHq; let wq := sh.outWq
   let ho := sh.outH; let wo := sh.outW
   let chs := chsBytesConv sh cp.tiling
   let dchs := dchsBytesConv sh cp.tiling
@@ -1295,14 +1301,14 @@ private def emitNeConvTask
   let wWin ← encodeWord (dim16Layout "Win") #[("val", ← natToU32Checked sh.winReg "Win")]
   let wHin ← encodeWord (dim16Layout "Hin") #[("val", ← natToU32Checked sh.hinReg "Hin")]
   let cinU32 ← natToU32Checked sh.cin "Cin"
-  let wWout ← encodeWord (dim16Layout "Wout") #[("val", ← natToU32Checked wo "Wout")]
-  let wHout ← encodeWord (dim16Layout "Hout") #[("val", ← natToU32Checked ho "Hout")]
+  let wWout ← encodeWord (dim16Layout "Wout") #[("val", ← natToU32Checked wq "Wout")]
+  let wHout ← encodeWord (dim16Layout "Hout") #[("val", ← natToU32Checked hq "Hout")]
   let coutU32 ← natToU32Checked sh.cout "Cout"
   let wConvCfg ← encodeWord convCfgLayout #[
     ("kw", ← natToU32Checked sh.kw "kw"), ("kh", ← natToU32Checked sh.kh "kh"),
     ("sx", ← natToU32Checked sh.sx "sx"), ("sy", ← natToU32Checked sh.sy "sy"),
     ("pl", ← natToU32Checked sh.padLeft "pl"), ("pt", ← natToU32Checked sh.padTop "pt"),
-    ("hx", 1), ("vy", 1)
+    ("hx", ← natToU32Checked sh.hx "hx"), ("vy", ← natToU32Checked sh.vy "vy")
   ]
   let wTH ← encodeWord (dim16Layout "TH") #[("val", ← natToU32Checked cp.tiling.tileHeight "TH")]
 
@@ -1332,10 +1338,11 @@ private def emitNeConvTask
       let wOp ← encodeWord neOpLayout #[
         ("biasInKernel", if packed.biasInKernel then 1 else 0),
         ("relu", if act.isRelu && !hasLut then 1 else 0),
-        ("lut", if hasLut then 1 else 0)
+        ("lut", if hasLut then 1 else 0),
+        ("edgePad", if sh.edgePad then 1 else 0)
       ]
       let wSc ← encodeWord neScaleLayout #[("val", neScaleVal)]
-      let sb? ← if sh.effMode == .dense && sh.cout == 1 then
+      let sb? ← if sh.effMode == .dense && sh.cout == 1 && !packed.biasInKernel then
           some <$> encodeWord scalarBiasLayout #[("val", packed.scalarBiasBits.toUInt32)]
         else pure none
       pure (if wide3x3 then 1 else 0, wCfg, wOp, wSc, sb?, packed.slots)
@@ -1357,6 +1364,8 @@ private def emitNeConvTask
     { byteAddr := regNeCfg, value := wNeCfg }, { byteAddr := regNeOp, value := wNeOp },
     { byteAddr := regNeScale, value := wNeScale }, { byteAddr := regKernelStage, value := wKernStage }
   ]
+  if sh.edgePad then
+    plain := plain.push { byteAddr := regCmpFlags, value := cmpFlagsEdgePad }
   if sh.effMode == .depthwise then
     plain := plain.push { byteAddr := regDwGroups, value := ← encodeWord dwGroupsLayout #[("perGroupIn", 1)] }
   if isFirst then
@@ -2127,7 +2136,7 @@ def syncAndEmit (mp : MachineProgram) : Except String CompiledMachineProgram := 
       | _ => false
 
     let td ← match pt.task.op, pt.task.tilePlan with
-      | .neConv _ _ _ _ _ _ _ _ _ _ act _ _ _, .neConv cp _ _ =>
+      | .neConv _ _ _ _ _ _ _ _ _ _ act _ _ _ _ _ _, .neConv cp _ _ =>
         emitNeConvTask mp.target n kernelBarSlot mp.buffers pt sync act cp
       | .neAct kind _ _, _ =>
         emitNeActTask mp.target n kernelBarSlot mp.buffers pt sync kind

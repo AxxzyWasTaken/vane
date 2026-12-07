@@ -405,15 +405,6 @@ private theorem barResource_beq_self (a : BarResource) : (a == a) = true := by
   | scratch => rfl
   | kernel => rfl
 
-private theorem dramAccessPort_beq_self (a : DramAccessPort) : (a == a) = true := by
-  cases a <;> rfl
-
-private theorem l2AccessRole_beq_self (a : L2AccessRole) : (a == a) = true := by
-  cases a <;> rfl
-
-private theorem engine_beq_self (a : Engine) : (a == a) = true := by
-  cases a <;> rfl
-
 private theorem reachB_lt_size (tbl : Array (Array Bool)) (k p : Nat)
     (h : reachB tbl k p = true) : p < tbl.size := by
   unfold reachB at h
@@ -426,14 +417,6 @@ private theorem reachB_lt_size (tbl : Array (Array Bool)) (k p : Nat)
       have hnone : tbl[p]? = none := Array.getElem?_eq_none hge
       rw [hnone] at hget
       cases hget
-
-private theorem except_if_throw_bind_ok {α : Type} {c : Prop} [Decidable c] {e : String}
-    {k : Unit → Except String α} {v : α}
-    (h : ((if c then throw e else pure ()) >>= k) = .ok v) : ¬ c ∧ k () = .ok v := by
-  by_cases hc : c
-  · simp [hc, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
-  · simp [hc, pure, Except.pure, bind, Except.bind] at h
-    exact ⟨hc, h⟩
 
 /-- Intra-task BAR 3 scratch non-overlap soundness: whenever production `verifyProgramHazards`
     accepts a program `fps`, no two distinct BAR 3 scratch accesses in the same task (where at
@@ -452,7 +435,8 @@ theorem verifyProgramHazards_intraTask_scratch_disjoint
   dsimp only at hok
   obtain ⟨⟨⟩, _, hok⟩ := except_bind_ok hok
   obtain ⟨⟨⟩, _, hok⟩ := except_bind_ok hok
-  obtain ⟨⟨⟩, _, h4⟩ := except_bind_ok hok
+  obtain ⟨⟨⟩, _, hok⟩ := except_bind_ok hok
+  obtain ⟨⟨⟩, h4, _⟩ := except_bind_ok hok
   unfold verifyIntraTaskScratch at h4
   intro a b haRes hbRes hwr x hx
   have checkPair : ∀ p q, p < q → q < fps[i]!.dramAccesses.size →
@@ -544,22 +528,23 @@ theorem verifyProgramHazards_intraTask_scratch_disjoint
 @[expose] def L2Ordered (fps : Array VerifiedTaskFootprint) (k i : Nat)
     (a b : VerifiedL2Access) : Prop :=
   let ti := fps[i]!
+  let resNeedsR : Prop := a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)
   let handoff2 : Prop :=
-    a.isWrite = true ∧ a.role = .resL2 ∧
+    a.isWrite = true ∧ a.role = .resL2 ∧ ¬ resNeedsR ∧
     ((b.role = .src1L2 ∧ ti.sync.src1HandoffNe = true) ∨
      (b.role = .src2L2 ∧ ti.sync.src2HandoffNe = true)) ∧
     ∃ j, vLatestEngBefore fps .ne i = some j ∧ HappensBeforeL2Eq fps k j
   let handoff3 : Prop :=
-    a.isWrite = true ∧ a.role = .resL2 ∧
+    a.isWrite = true ∧ a.role = .resL2 ∧ ¬ resNeedsR ∧
     b.role = .src1L2 ∧
     ti.sync.src1HandoffPe = true ∧
     ∃ j, vLatestEngBefore fps .pe i = some j ∧ HappensBeforeL2Eq fps k j
   if ti.engine = .pe ∧ (b.role = .src2Stage ∨ b.role = .src2L2) then
     Src2WaitPe22Barrier fps k i ∨ Src2WaitNe5Barrier fps k i ∨ Src2KindBarrier fps k i ∨
       (b.role = .src2L2 ∧ handoff2)
-  else if b.role = .src1Stage ∧ a.role = .resStage then
+  else if b.role = .src1Stage ∧ resNeedsR then
     Src1WaitNe5Barrier fps k i ∨ Src1WaitPe22Barrier fps k i
-  else if a.role = .resStage then
+  else if resNeedsR then
     HappensBefore fps k i
   else
     HappensBeforeL2 fps k i ∨ handoff2 ∨ handoff3
@@ -756,48 +741,73 @@ private theorem vL2PairOrdered_sound (fps : Array VerifiedTaskFootprint)
   unfold vL2PairOrdered at h
   unfold L2Ordered
   dsimp only at h ⊢
+  have hResNeedsR_iff :
+      (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) = true ↔
+      (a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)) := by
+    constructor
+    · intro hr
+      simp only [Bool.or_eq_true, Bool.and_eq_true] at hr
+      rcases hr with h1 | ⟨h2, h3⟩
+      · exact Or.inl (l2AccessRole_beq_eq h1)
+      · exact Or.inr ⟨l2AccessRole_beq_eq h2, h3⟩
+    · intro hr
+      rcases hr with h1 | ⟨h2, h3⟩
+      · rw [h1]; rfl
+      · rw [h2, h3]; rfl
   have hHO2 :
       (a.isWrite && (a.role == .resL2) &&
+       !(a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) &&
        ((b.role == .src1L2 && fps[i]!.sync.src1HandoffNe) ||
         (b.role == .src2L2 && fps[i]!.sync.src2HandoffNe)) &&
        match vLatestEngBefore fps .ne i with
        | some j => k == j || reachB (buildHBReachTables fps).2 k j
        | none => false) = true →
       a.isWrite = true ∧ a.role = .resL2 ∧
+      ¬ (a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)) ∧
       ((b.role = .src1L2 ∧ fps[i]!.sync.src1HandoffNe = true) ∨
        (b.role = .src2L2 ∧ fps[i]!.sync.src2HandoffNe = true)) ∧
       ∃ j, vLatestEngBefore fps .ne i = some j ∧ HappensBeforeL2Eq fps k j := by
     intro h2
-    simp only [Bool.and_eq_true, Bool.or_eq_true] at h2
-    rcases h2 with ⟨⟨⟨haw, har⟩, ⟨hr1, h1⟩ | ⟨hr2, h2'⟩⟩, hmatch⟩
-    · cases hlat : vLatestEngBefore fps .ne i with
+    simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at h2
+    rcases h2 with ⟨⟨⟨⟨haw, har⟩, hnotr⟩, ⟨hr1, h1⟩ | ⟨hr2, h2'⟩⟩, hmatch⟩
+    · have hnr : ¬ (a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)) := fun h' => by
+        rw [hResNeedsR_iff.mpr h'] at hnotr; cases hnotr
+      cases hlat : vLatestEngBefore fps .ne i with
       | none => simp [hlat] at hmatch
       | some j =>
         simp only [hlat] at hmatch
         have hjLt := vLatestEngBefore_lt fps .ne i j hlat
-        exact ⟨haw, l2AccessRole_beq_eq har, Or.inl ⟨l2AccessRole_beq_eq hr1, h1⟩, j, rfl, hblEq_of_bool fps k j (by omega) hmatch⟩
-    · cases hlat : vLatestEngBefore fps .ne i with
+        exact ⟨haw, l2AccessRole_beq_eq har, hnr, Or.inl ⟨l2AccessRole_beq_eq hr1, h1⟩, j, rfl, hblEq_of_bool fps k j (by omega) hmatch⟩
+    · have hnr : ¬ (a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)) := fun h' => by
+        rw [hResNeedsR_iff.mpr h'] at hnotr; cases hnotr
+      cases hlat : vLatestEngBefore fps .ne i with
       | none => simp [hlat] at hmatch
       | some j =>
         simp only [hlat] at hmatch
         have hjLt := vLatestEngBefore_lt fps .ne i j hlat
-        exact ⟨haw, l2AccessRole_beq_eq har, Or.inr ⟨l2AccessRole_beq_eq hr2, h2'⟩, j, rfl, hblEq_of_bool fps k j (by omega) hmatch⟩
+        exact ⟨haw, l2AccessRole_beq_eq har, hnr, Or.inr ⟨l2AccessRole_beq_eq hr2, h2'⟩, j, rfl, hblEq_of_bool fps k j (by omega) hmatch⟩
   have hHO3 :
-      (a.isWrite && (a.role == .resL2) && (b.role == .src1L2) && fps[i]!.sync.src1HandoffPe &&
+      (a.isWrite && (a.role == .resL2) &&
+       !(a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) &&
+       (b.role == .src1L2) && fps[i]!.sync.src1HandoffPe &&
        match vLatestEngBefore fps .pe i with
        | some j => k == j || reachB (buildHBReachTables fps).2 k j
        | none => false) = true →
-      a.isWrite = true ∧ a.role = .resL2 ∧ b.role = .src1L2 ∧ fps[i]!.sync.src1HandoffPe = true ∧
+      a.isWrite = true ∧ a.role = .resL2 ∧
+      ¬ (a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)) ∧
+      b.role = .src1L2 ∧ fps[i]!.sync.src1HandoffPe = true ∧
       ∃ j, vLatestEngBefore fps .pe i = some j ∧ HappensBeforeL2Eq fps k j := by
     intro h3
-    simp only [Bool.and_eq_true] at h3
-    rcases h3 with ⟨⟨⟨⟨haw, har⟩, hrole⟩, hpe⟩, hmatch⟩
+    simp only [Bool.and_eq_true, Bool.not_eq_true'] at h3
+    rcases h3 with ⟨⟨⟨⟨⟨haw, har⟩, hnotr⟩, hrole⟩, hpe⟩, hmatch⟩
+    have hnr : ¬ (a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)) := fun h' => by
+      rw [hResNeedsR_iff.mpr h'] at hnotr; cases hnotr
     cases hlat : vLatestEngBefore fps .pe i with
     | none => simp [hlat] at hmatch
     | some j =>
       simp only [hlat] at hmatch
       have hjLt := vLatestEngBefore_lt fps .pe i j hlat
-      exact ⟨haw, l2AccessRole_beq_eq har, l2AccessRole_beq_eq hrole, hpe, j, rfl, hblEq_of_bool fps k j (by omega) hmatch⟩
+      exact ⟨haw, l2AccessRole_beq_eq har, hnr, l2AccessRole_beq_eq hrole, hpe, j, rfl, hblEq_of_bool fps k j (by omega) hmatch⟩
   by_cases hs2 : fps[i]!.engine = .pe ∧ (b.role = .src2Stage ∨ b.role = .src2L2)
   · have hs2B : (fps[i]!.engine == .pe && (b.role == .src2Stage || b.role == .src2L2)) = true := by
       rcases hs2 with ⟨he, hr | hr⟩ <;> rw [he, hr] <;> rfl
@@ -820,39 +830,42 @@ private theorem vL2PairOrdered_sound (fps : Array VerifiedTaskFootprint)
         · exact absurd ⟨engine_beq_eq he, Or.inr (l2AccessRole_beq_eq h2)⟩ hs2
     simp only [hs2]
     simp only [hs2B, Bool.false_eq_true, ↓reduceIte] at h
-    by_cases hst : b.role = .src1Stage ∧ a.role = .resStage
-    · have hstB : (b.role == .src1Stage && a.role == .resStage) = true := by
-        rw [hst.1, hst.2]; rfl
+    by_cases hst : b.role = .src1Stage ∧ (a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true))
+    · have hstB : (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) = true := by
+        rw [hst.1, hResNeedsR_iff.mpr hst.2]; rfl
       simp only [hst, ↓reduceIte]
       simp only [hstB, ↓reduceIte] at h
       simp only [Bool.or_eq_true] at h
       rcases h with hw5 | hw22
       · exact Or.inl (vSrc1Wait5_sound fps k i hi hw5)
       · exact Or.inr (vSrc1Wait22_sound fps k i hi hw22)
-    · have hstB : (b.role == .src1Stage && a.role == .resStage) = false := by
-        cases hc : (b.role == .src1Stage && a.role == .resStage) with
+    · have hstB : (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) = false := by
+        cases hc : (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) with
         | false => rfl
         | true =>
           simp only [Bool.and_eq_true] at hc
-          exact absurd ⟨l2AccessRole_beq_eq hc.1, l2AccessRole_beq_eq hc.2⟩ hst
-      simp only [hst]
+          exact absurd ⟨l2AccessRole_beq_eq hc.1, hResNeedsR_iff.mp hc.2⟩ hst
+      simp only [hst, ↓reduceIte]
       simp only [hstB, Bool.false_eq_true, ↓reduceIte] at h
-      by_cases hres : a.role = .resStage
-      · have hresB : (a.role == .resStage) = true := by rw [hres]; rfl
+      by_cases hres : a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)
+      · have hresB : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) = true :=
+          hResNeedsR_iff.mpr hres
         simp only [hres, ↓reduceIte]
         simp only [hresB, ↓reduceIte] at h
         exact (buildHBReachTables_hb_iff fps k i hi).mp h
-      · have hresB : (a.role == .resStage) = false := by
-          cases hc : (a.role == .resStage) with
+      · have hresB : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) = false := by
+          cases hc : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) with
           | false => rfl
-          | true => exact absurd (l2AccessRole_beq_eq hc) hres
-        simp only [hres, ↓reduceIte]
-        simp only [hresB, Bool.false_eq_true, ↓reduceIte] at h
-        simp only [Bool.or_eq_true] at h
-        rcases h with (hhbl | ho2) | ho3
-        · exact Or.inl ((buildHBReachTables_hbl_iff fps k i hi).mp hhbl)
-        · exact Or.inr (Or.inl (hHO2 ho2))
-        · exact Or.inr (Or.inr (hHO3 ho3))
+          | true => exact absurd (hResNeedsR_iff.mp hc) hres
+        split
+        · rename_i hc; exact absurd hc hres
+        · split at h
+          · rename_i hc; rw [hresB] at hc; cases hc
+          · simp only [Bool.or_eq_true] at h
+            rcases h with (hhbl | ho2) | ho3
+            · exact Or.inl ((buildHBReachTables_hbl_iff fps k i hi).mp hhbl)
+            · exact Or.inr (Or.inl (hHO2 ho2))
+            · exact Or.inr (Or.inr (hHO3 ho3))
 
 /-- Inter-task DRAM race-freedom soundness: whenever production `verifyProgramHazards` accepts
     a program `fps`, every pair of tasks `k < i < fps.size` with conflicting DRAM accesses
@@ -1532,5 +1545,205 @@ theorem verifyProgramHazards_scratch_coherence
       intro hne
       apply hMb2
       simp [hp, bne, hne]; rfl
+
+private theorem collectTaskScratchWriters_complete
+    (k : Nat) (b : VerifiedDramAccess) (accs : Array VerifiedDramAccess) :
+    ∀ rem j acc, rem = accs.size - j →
+      (∀ x ∈ acc.toList, x ∈ (collectTaskScratchWriters k b accs j acc).toList) ∧
+      (∀ ia, j ≤ ia → ia < accs.size →
+        let a := accs[ia]!
+        a.resource = .scratch → a.port = .resDma → a.isWrite = true →
+        vIntervalsOverlap a.lo a.hi b.lo b.hi = true →
+        (k, a) ∈ (collectTaskScratchWriters k b accs j acc).toList) := by
+  intro rem
+  induction rem with
+  | zero =>
+    intro j acc hrem
+    have hnot : ¬ j < accs.size := by omega
+    unfold collectTaskScratchWriters
+    simp only [hnot, ↓reduceDIte]
+    exact ⟨fun _ hx => hx, fun ia hle hlt => absurd (by omega) hnot⟩
+  | succ r ih =>
+    intro j acc hrem
+    have hj : j < accs.size := by omega
+    unfold collectTaskScratchWriters
+    simp only [hj, ↓reduceDIte]
+    let acc' :=
+      if accs[j].resource == .scratch && accs[j].port == .resDma &&
+         accs[j].isWrite && vIntervalsOverlap accs[j].lo accs[j].hi b.lo b.hi then
+        acc.push (k, accs[j])
+      else acc
+    have ⟨hMono, hComp⟩ := ih (j + 1) acc' (by omega)
+    constructor
+    · intro x hx
+      apply hMono
+      by_cases hc : (accs[j].resource == .scratch && accs[j].port == .resDma &&
+          accs[j].isWrite && vIntervalsOverlap accs[j].lo accs[j].hi b.lo b.hi) = true
+      · simp only [acc', hc, ↓reduceIte, Array.toList_push, List.mem_append]
+        exact Or.inl hx
+      · simp only [acc', hc, Bool.false_eq_true, ↓reduceIte]
+        exact hx
+    · intro ia hle hlt hRes hPort hWr hOv
+      by_cases hEq : ia = j
+      · subst hEq
+        have haEq : accs[ia]! = accs[ia] := getElem!_pos accs ia hj
+        have hc : (accs[ia].resource == .scratch && accs[ia].port == .resDma &&
+            accs[ia].isWrite && vIntervalsOverlap accs[ia].lo accs[ia].hi b.lo b.hi) = true := by
+          rw [← haEq, hRes, hPort, hWr, hOv]; rfl
+        apply hMono
+        simp only [acc', hc, ↓reduceIte, Array.toList_push, List.mem_append, List.mem_singleton]
+        exact Or.inr (by rw [haEq])
+      · exact hComp ia (by omega) hlt hRes hPort hWr hOv
+
+private theorem collectPriorScratchWriters_complete
+    (fps : Array VerifiedTaskFootprint) (b : VerifiedDramAccess) (hi : Nat) :
+    ∀ rem k acc, rem = hi - k →
+      (∀ x ∈ acc.toList, x ∈ (collectPriorScratchWriters fps b k hi acc).toList) ∧
+      (∀ p, k ≤ p → p < hi → ∀ a ∈ fps[p]!.dramAccesses.toList,
+        a.resource = .scratch → a.port = .resDma → a.isWrite = true →
+        vIntervalsOverlap a.lo a.hi b.lo b.hi = true →
+        (p, a) ∈ (collectPriorScratchWriters fps b k hi acc).toList) := by
+  intro rem
+  induction rem with
+  | zero =>
+    intro k acc hrem
+    have hnot : ¬ k < hi := by omega
+    unfold collectPriorScratchWriters
+    simp only [hnot, ↓reduceDIte]
+    exact ⟨fun _ hx => hx, fun p hle hlt => absurd (by omega) hnot⟩
+  | succ r ih =>
+    intro k acc hrem
+    have hk : k < hi := by omega
+    unfold collectPriorScratchWriters
+    simp only [hk, ↓reduceDIte]
+    have ⟨hTMono, hTComp⟩ := collectTaskScratchWriters_complete k b fps[k]!.dramAccesses
+      fps[k]!.dramAccesses.size 0 acc (by omega)
+    have ⟨hPMono, hPComp⟩ := ih (k + 1) (collectTaskScratchWriters k b fps[k]!.dramAccesses 0 acc) (by omega)
+    constructor
+    · intro x hx
+      exact hPMono x (hTMono x hx)
+    · intro p hle hlt a ha hRes hPort hWr hOv
+      by_cases hEq : p = k
+      · subst hEq
+        obtain ⟨ia, hia, haEq⟩ := List.mem_iff_getElem.mp ha
+        have haBang : fps[p]!.dramAccesses[ia]! = a := by
+          rw [getElem!_pos fps[p]!.dramAccesses ia (by simpa using hia)]
+          simpa using haEq
+        exact hPMono _ (haBang ▸ hTComp ia (Nat.zero_le ia) (by simpa using hia)
+          (haBang.symm ▸ hRes) (haBang.symm ▸ hPort) (haBang.symm ▸ hWr) (haBang.symm ▸ hOv))
+      · exact hPComp p (by omega) hlt a ha hRes hPort hWr hOv
+
+/-- BAR 3 scratch `depDist` freshness guaranteed directly by `verifyScratchReadIntegrity`:
+    for every BAR 3 scratch read `b` of task `i` and every earlier overlapping BAR 3 scratch
+    `resDma` writer `(p, a)` (`p < i`), `src1Dma` and `src2Dma` satisfy `depDist < i` and
+    `p ≤ i - 1 - depDist`. -/
+theorem verifyScratchReadIntegrity_depDist_fresh
+    (fps : Array VerifiedTaskFootprint)
+    (hok : verifyScratchReadIntegrity fps = .ok ())
+    (i : Nat) (hi : i < fps.size)
+    (b : VerifiedDramAccess) (hb : b ∈ fps[i]!.dramAccesses.toList)
+    (hbRes : b.resource = .scratch) (hbRd : b.isWrite = false)
+    (p : Nat) (hp : p < i)
+    (a : VerifiedDramAccess) (ha : a ∈ fps[p]!.dramAccesses.toList)
+    (haRes : a.resource = .scratch) (haPort : a.port = .resDma) (haWr : a.isWrite = true)
+    (hOv : vIntervalsOverlap a.lo a.hi b.lo b.hi = true) :
+    (b.port = .src1Dma → fps[i]!.sync.src1DepDist < i ∧ p ≤ i - 1 - fps[i]!.sync.src1DepDist) ∧
+    (b.port = .src2Dma → fps[i]!.sync.src2DepDist < i ∧ p ≤ i - 1 - fps[i]!.sync.src2DepDist) := by
+  unfold verifyScratchReadIntegrity at hok
+  obtain ⟨ib, hib, hbEq⟩ := List.mem_iff_getElem.mp hb
+  have hib' : ib < fps[i]!.dramAccesses.size := by simpa using hib
+  have hbBang : fps[i]!.dramAccesses[ib]! = b := by
+    rw [getElem!_pos fps[i]!.dramAccesses ib hib']
+    simpa using hbEq
+  have hiOk := checkRange_ok hok i (Nat.zero_le i) hi
+  have hibOk := checkRange_ok hiOk ib (Nat.zero_le ib) hib'
+  dsimp only at hibOk
+  rw [hbBang] at hibOk
+  have hbCond : (b.resource == .scratch && !b.isWrite) = true := by
+    rw [hbRes, hbRd]; rfl
+  change (if (b.resource == .scratch && !b.isWrite) = true then _ else _) = Except.ok () at hibOk
+  simp only [hbCond, ↓reduceIte] at hibOk
+  obtain ⟨_, hibOk⟩ := except_if_do_throw_ok hibOk
+  obtain ⟨_, hibOk⟩ := except_if_do_throw_ok hibOk
+  obtain ⟨_, hibOk⟩ := except_if_do_throw_ok hibOk
+  obtain ⟨_, hibOk⟩ := except_if_do_throw_ok hibOk
+  obtain ⟨_, hibOk⟩ := except_if_do_throw_ok hibOk
+  have hFreshChk :
+      checkRange 0 (collectPriorScratchWriters fps b 0 i #[]).size (fun idx => do
+        let (pw, _) := (collectPriorScratchWriters fps b 0 i #[])[idx]!
+        if b.port == .src1Dma && !(fps[i]!.sync.src1DepDist < i && pw <= i - 1 - fps[i]!.sync.src1DepDist) then
+          throw s!"S5 DRAM scratch coherence: task {i} src1Dma reading scratch [{toHex b.lo}, {toHex b.hi}) has stale src1DepDist={fps[i]!.sync.src1DepDist} vs overlapping writer task {pw}"
+        if b.port == .src2Dma && !(fps[i]!.sync.src2DepDist < i && pw <= i - 1 - fps[i]!.sync.src2DepDist) then
+          throw s!"S5 DRAM scratch coherence: task {i} src2Dma reading scratch [{toHex b.lo}, {toHex b.hi}) has stale src2DepDist={fps[i]!.sync.src2DepDist} vs overlapping writer task {pw}") = Except.ok () := by
+    cases hmb : fps[i]!.isMultiBatch with
+    | false =>
+      simp only [hmb, Bool.false_eq_true, ↓reduceIte] at hibOk
+      obtain ⟨⟨⟩, hChk, _⟩ := except_bind_ok hibOk
+      exact hChk
+    | true =>
+      simp only [hmb, ↓reduceIte] at hibOk
+      obtain ⟨_, hibOk⟩ := except_if_do_throw_ok hibOk
+      obtain ⟨_, hibOk⟩ := except_if_do_throw_ok hibOk
+      obtain ⟨⟨⟩, hChk, _⟩ := except_bind_ok hibOk
+      exact hChk
+  have hMem : (p, a) ∈ (collectPriorScratchWriters fps b 0 i #[]).toList :=
+    (collectPriorScratchWriters_complete fps b i i 0 #[] (by omega)).2 p (Nat.zero_le p) hp a ha haRes haPort haWr hOv
+  obtain ⟨idx, hidx, hIdxEq⟩ := List.mem_iff_getElem.mp hMem
+  have hidx' : idx < (collectPriorScratchWriters fps b 0 i #[]).size := by simpa using hidx
+  have hIdxBang : (collectPriorScratchWriters fps b 0 i #[])[idx]! = (p, a) := by
+    rw [getElem!_pos _ idx hidx']
+    simpa using hIdxEq
+  have hIdxOk := checkRange_ok hFreshChk idx (Nat.zero_le idx) hidx'
+  dsimp only at hIdxOk
+  rw [hIdxBang] at hIdxOk
+  dsimp only at hIdxOk
+  obtain ⟨hNot1, hIdxOk⟩ := except_if_do_throw_ok hIdxOk
+  have hNot2 : ¬ (b.port == .src2Dma && !(fps[i]!.sync.src2DepDist < i && p <= i - 1 - fps[i]!.sync.src2DepDist)) = true := by
+    intro h2
+    simp only [h2, ↓reduceIte, throw, throwThe, MonadExceptOf.throw] at hIdxOk
+    cases hIdxOk
+  constructor
+  · intro hPort
+    apply Classical.byContradiction
+    intro hCon
+    apply hNot1
+    have hF : (decide (fps[i]!.sync.src1DepDist < i) && decide (p ≤ i - 1 - fps[i]!.sync.src1DepDist)) = false := by
+      cases hc : (decide (fps[i]!.sync.src1DepDist < i) && decide (p ≤ i - 1 - fps[i]!.sync.src1DepDist)) with
+      | false => rfl
+      | true =>
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+        exact absurd hc hCon
+    simp [hPort, hF]; rfl
+  · intro hPort
+    apply Classical.byContradiction
+    intro hCon
+    apply hNot2
+    have hF : (decide (fps[i]!.sync.src2DepDist < i) && decide (p ≤ i - 1 - fps[i]!.sync.src2DepDist)) = false := by
+      cases hc : (decide (fps[i]!.sync.src2DepDist < i) && decide (p ≤ i - 1 - fps[i]!.sync.src2DepDist)) with
+      | false => rfl
+      | true =>
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+        exact absurd hc hCon
+    simp [hPort, hF]; rfl
+
+/-- BAR 3 scratch `depDist` freshness guaranteed directly by `verifyProgramHazards`. -/
+theorem verifyProgramHazards_scratch_depDist_fresh
+    (fps : Array VerifiedTaskFootprint)
+    (hok : verifyProgramHazards fps = .ok ())
+    (i : Nat) (hi : i < fps.size)
+    (b : VerifiedDramAccess) (hb : b ∈ fps[i]!.dramAccesses.toList)
+    (hbRes : b.resource = .scratch) (hbRd : b.isWrite = false)
+    (p : Nat) (hp : p < i)
+    (a : VerifiedDramAccess) (ha : a ∈ fps[p]!.dramAccesses.toList)
+    (haRes : a.resource = .scratch) (haPort : a.port = .resDma) (haWr : a.isWrite = true)
+    (hOv : vIntervalsOverlap a.lo a.hi b.lo b.hi = true) :
+    (b.port = .src1Dma → fps[i]!.sync.src1DepDist < i ∧ p ≤ i - 1 - fps[i]!.sync.src1DepDist) ∧
+    (b.port = .src2Dma → fps[i]!.sync.src2DepDist < i ∧ p ≤ i - 1 - fps[i]!.sync.src2DepDist) := by
+  unfold verifyProgramHazards at hok
+  dsimp only at hok
+  obtain ⟨⟨⟩, _, hok⟩ := except_bind_ok hok
+  obtain ⟨⟨⟩, _, hok⟩ := except_bind_ok hok
+  obtain ⟨⟨⟩, h3, _⟩ := except_bind_ok hok
+  exact verifyScratchReadIntegrity_depDist_fresh fps h3 i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
 
 end Vane.Proofs

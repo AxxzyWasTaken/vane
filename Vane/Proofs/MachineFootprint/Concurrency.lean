@@ -42,6 +42,11 @@ private theorem memTargetRes_eq_of_same_output {info : HwxInfo}
   rcases h2 with ⟨s2, hf2, rfl⟩
   rw [hf1] at hf2; cases hf2; rfl
 
+private theorem l2OpTouches_of_empty {fps : Array VerifiedTaskFootprint} {m : MicroOp}
+    {a : VerifiedL2Access} (h : l2OpTouches #[] m a) : l2OpTouches fps m a := by
+  cases ha : a.role <;> cases m <;> simp [l2OpTouches, ha] at h ⊢
+  cases h
+
 private theorem l2_disjoint_of_not_conflict
     {fps : Array VerifiedTaskFootprint} {m1 m2 : MicroOp}
     (ht1 : m1.task < fps.size) (ht2 : m2.task < fps.size) (hne : m1.task ≠ m2.task)
@@ -64,7 +69,8 @@ private theorem l2_disjoint_of_not_conflict
       rcases hW with rfl | rfl
       · exact Or.inl (haW.resolve_left (by decide))
       · exact Or.inr (hbW.resolve_left (by decide))
-    exact hNoConf (Or.inr ⟨hne, Or.inl ⟨ht1, ht2, a, haMem, b, hbMem, haT, hbT, hWrite, hOv⟩⟩)
+    exact hNoConf (Or.inr ⟨hne, Or.inl ⟨ht1, ht2, a, haMem, b, hbMem,
+      l2OpTouches_of_empty haT, l2OpTouches_of_empty hbT, hWrite, hOv⟩⟩)
 
 private theorem dram_disjoint_of_not_conflict
     {info : HwxInfo} {surfRes : ValidatedSurface → BarResource}
@@ -585,7 +591,7 @@ private theorem action_of_microStep
             dsimp only; rw [← hDt, hEqW]; cases s.prog.writeBuf dst.target dst.port c h w v <;> rfl
         · exact ⟨rfl, memPortWriter_wf hsDst hc0 hh0 hw0, hNeL2, hDstNoIn,
             touches_dramCovered_of_range (mf_port_base_ext_even hsDst) (hF8 hNeL2)⟩
-  | neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? =>
+  | neConv cin hin win cout hout wout kh kw sy sx pt pl isDw kern src dst srcStage? dstStage? hx vy =>
     rw [hOp] at hAt hW hF
     rcases hW with ⟨hcin0, hhin0, hwin0, hcout0, hhout0, hwout0, _, hsSrc, hsDst, _, _, _, _, hSrcNoOut, hDstNoIn, _⟩
     rcases hF with ⟨hF1, hF2, hF3, hF4, hF5, hF6⟩
@@ -610,7 +616,7 @@ private theorem action_of_microStep
         let cinW := if isDw then 1 else cin
         let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
         if oc < cout ∧ oy < hout ∧ ox < wout then
-          some (evalNeConvKernelPixel hin win cinW kh kw sy sx pt pl isDw kern readIn oc oy ox)
+          some (evalNeConvKernelPixel hin win cinW kh kw sy sx pt pl isDw kern readIn oc oy ox hx vy)
         else none
       cases hDt : dst.target with
       | l2 =>

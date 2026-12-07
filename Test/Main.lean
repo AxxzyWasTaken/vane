@@ -23,6 +23,15 @@ import Test.BackendStripDag
 import Test.CoreFuse
 import Test.CoreToHwx
 import Test.Verified
+import Test.DirectResStageFootprint
+import Test.PhaseConvEdgePad
+import Test.VerifyHardening
+import Test.VerifyLutQuantHardening
+import Test.MultiBatchL2Sync
+import Test.VerifyS5Hardening
+import Test.VerifyPeReduceViewHardening
+import Test.VerifyS8ParityHardening
+import Test.VerifyRelaxations
 
 public def main (args : List String) : IO UInt32 := do
   let mut parallel := true
@@ -69,7 +78,19 @@ public def main (args : List String) : IO UInt32 := do
     timedSuite "BackendStripDagTests.runBackendStripDagTests" (fun () => BackendStripDagTests.runBackendStripDagTests parallel),
     timedSuite "CoreToHwxTests.runCoreToHwxTests" (fun () => CoreToHwxTests.runCoreToHwxTests parallel),
     timedSuite "VerifiedTests.runVerifiedTests" (fun () => VerifiedTests.runVerifiedTests parallel),
+    timedSuite "DirectResStageFootprintTests.runDirectResStageFootprintTests" (fun () => DirectResStageFootprintTests.runDirectResStageFootprintTests parallel),
+    timedSuite "VerifyHardeningTests.runVerifyHardeningTests" (fun () => VerifyHardeningTests.runVerifyHardeningTests parallel),
+    timedSuite "VerifyLutQuantHardeningTests.runVerifyLutQuantHardeningTests" (fun () => VerifyLutQuantHardeningTests.runVerifyLutQuantHardeningTests parallel),
+    timedSuite "VerifyS5HardeningTests.runVerifyS5HardeningTests" (fun () => VerifyS5HardeningTests.runVerifyS5HardeningTests parallel),
     timedSuite "ConvNMTests.runConvNMTests" (fun () => ConvNMTests.runConvNMTests parallel),
+    timedSuite "PhaseConvEdgePadTests.runPhaseConvEdgePadTests" (fun () => PhaseConvEdgePadTests.runPhaseConvEdgePadTests parallel),
+    timedSuite "MultiBatchL2SyncTests.runMultiBatchL2SyncTests" (fun () => MultiBatchL2SyncTests.runMultiBatchL2SyncTests parallel),
+    timedSuite "VerifyPeReduceViewHardeningTests.runVerifyPeReduceViewHardeningTests"
+      (fun () => VerifyPeReduceViewHardeningTests.runVerifyPeReduceViewHardeningTests parallel),
+    timedSuite "VerifyS8ParityHardeningTests.runVerifyS8ParityHardeningTests"
+      (fun () => VerifyS8ParityHardeningTests.runVerifyS8ParityHardeningTests parallel),
+    timedSuite "VerifyRelaxationsTests.runVerifyRelaxationsTests"
+      (fun () => VerifyRelaxationsTests.runVerifyRelaxationsTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
   let results ← runSuites parallel suites

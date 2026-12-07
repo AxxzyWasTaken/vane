@@ -331,7 +331,8 @@ private theorem verifyHwxTasksWithFootprints_full
       · obtain ⟨⟨⟩, _, hAfter⟩ := ex_bind_mf hAfter; exact hAfter
       · exact hAfter
     dsimp -zeta only [jpHaz] at hAfter2
-    obtain ⟨⟨⟩, _, hPure⟩ := ex_bind_mf hAfter2
+    obtain ⟨⟨⟩, _, hAfter3⟩ := ex_bind_mf hAfter2
+    obtain ⟨⟨⟩, _, hPure⟩ := ex_bind_mf hAfter3
     simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPure
     exact hPure.2.symm
   have hSz : fps.size = tasks.size := by

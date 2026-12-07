@@ -114,10 +114,10 @@ def dagNodeStripRadius (hFull wFull : Nat) (nd : DagAneNode) : Except String Nat
              outDims.h == hFull && outDims.w == wFull)
       s!"strip DAG validator: binary node spatial dims mismatch ({hFull}x{wFull})"
     pure 0
-  | .neConv _ _ inDims outDims kh kw sy sx pt pl _ _ _ _ => do
+  | .neConv _ _ inDims outDims kh kw sy sx pt pl _ _ _ _ hx vy edgePad => do
     guardOk (inDims.h == hFull && inDims.w == wFull &&
              outDims.h == hFull && outDims.w == wFull &&
-             sy == 1 && sx == 1)
+             sy == 1 && sx == 1 && hx == 1 && vy == 1 && !edgePad)
       s!"strip DAG validator: neConv dims/stride ineligible for H-strip"
     if kh == 1 && kw == 1 && pt == 0 && pl == 0 then
       pure 0
@@ -357,10 +357,10 @@ def validateStripNodeTask (hwx : ByteArray) (info : HwxInfo) (out0 : ValidatedSu
     guardOk (mode == peCommonTwoSrcValue)
       s!"strip DAG validator (task {taskId}): expected two-source PE mode"
     validateDagTwoSrc info out0 ws binOp rev xStrip zStrip outStrip xReg zReg taskId
-  | .neConv inId _ inDims outDims kh kw sy sx pt pl isDw weights bias? act =>
+  | .neConv inId _ inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
     guardOk (inDims.h == hFull && inDims.w == wFull &&
              outDims.h == hFull && outDims.w == wFull &&
-             sy == 1 && sx == 1)
+             sy == 1 && sx == 1 && hx == 1 && vy == 1 && !edgePad)
       s!"strip DAG validator (task {taskId}): neConv dims/stride ineligible for H-strip"
     let is1x1 := kh == 1 && kw == 1 && pt == 0 && pl == 0
     let is3x3 := kh == 3 && kw == 3 && pt == 1 && pl == 1

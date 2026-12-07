@@ -319,11 +319,11 @@ theorem peDirectResBytes_dvd64 (outC drow th : Nat) :
   exact alignUp_dvd _ 64 (by omega)
 
 /-- Production `neActDirectResBytes` is always strictly positive (`>= 512` bytes). -/
-theorem neActDirectResBytes_pos (f fat : Nat) :
-    0 < neActDirectResBytes f fat := by
+theorem neActDirectResBytes_pos (f fat wu : Nat) :
+    0 < neActDirectResBytes f fat wu := by
   unfold neActDirectResBytes
   rw [Nat.shiftLeft_eq, Nat.one_mul]
-  have hpow : 0 < 2 ^ (f + fat) := Nat.two_pow_pos (f + fat)
+  have hpow : 0 < 2 ^ (f + fat + wu) := Nat.two_pow_pos (f + fat + wu)
   omega
 
 /-- Any PE tiling accepted by production `validatePeTiling` satisfies the core hardware safety bounds. -/
@@ -402,18 +402,19 @@ theorem conv3x3_strip_outH_and_inRows (mode : Conv3x3Mode) (h w cin cout pt pb t
     inRowsConv sh th = maxTileInRowsLinear h 1 pt sh.outH th (ceilDiv sh.outH th) := by
   intro sh
   have hout : sh.outH = h + pt + pb - 2 := by
-    simp only [sh, ConvSpec.outH, ConvSpec.is1x1, ConvSpec.kh, ConvSpec.kw, ConvSpec.sy, ConvSpec.sx]
+    simp only [sh, ConvSpec.outH, ConvSpec.outHq, ConvSpec.is1x1, ConvSpec.kh, ConvSpec.kw, ConvSpec.sy, ConvSpec.sx]
     have hp1 : decide (pt > 1) = false := decide_eq_false (by omega)
     have hp2 : decide (pb > 1) = false := decide_eq_false (by omega)
     have hp3 : decide (h + pt + pb < 3) = false := decide_eq_false (by omega)
-    simp only [Option.getD_none, hp1, hp2, hp3]
+    simp only [Option.getD_none, hp1, hp2, hp3, Nat.mul_one]
     rfl
   have houtPos : sh.outH ≥ 1 := by omega
   have hptEq : sh.padTop = pt := by
     simp [sh, ConvSpec.padTop, ConvSpec.is1x1, ConvSpec.kh, ConvSpec.kw, ConvSpec.sy, ConvSpec.sx]
+  have houtq : sh.outHq = sh.outH := by simp [sh, ConvSpec.outH]
   have hin : inRowsConv sh th = maxTileInRowsLinear h 1 pt sh.outH th (ceilDiv sh.outH th) := by
     have hptLe : decide (pt ≤ 1) = true := decide_eq_true hpt
-    simp only [inRowsConv, sh, hptEq, ConvSpec.is1x1, ConvSpec.kh, ConvSpec.kw, ConvSpec.sy, ConvSpec.sx,
+    simp only [inRowsConv, houtq, sh, hptEq, ConvSpec.is1x1, ConvSpec.kh, ConvSpec.kw, ConvSpec.sy, ConvSpec.sx,
       Option.getD_none, hptLe]
     exact inRows3x3_eq_max h 1 pt sh.outH th (Or.inl rfl) hpt hth houtPos
   exact ⟨hout, houtPos, hin⟩

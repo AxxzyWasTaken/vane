@@ -213,7 +213,7 @@ theorem chooseMatmulTaskPlan_legal
                 have hs1 := (findFreeOffset_sound _ _ _ _ hf1).1
                 have hs2 := (findFreeOffset_sound _ _ _ _ hf2).1
                 have ha1 := alignUp_ge (k * (2 * min (alignUp n 8) (max ((128 : Nat) >>> shPref) 32))) Vane.Program.dmaLineBytes
-                have ha2 := alignUp_ge (if decide (target.profile.directThreshold 0 shMax ≥ min 32 n) = true then ((1 : Nat) <<< ceilLog2 m) * 512 else m * (2 * min (alignUp n 8) (max ((128 : Nat) >>> shPref) 32))) Vane.Program.dmaLineBytes
+                have ha2 := alignUp_ge (if decide (target.profile.directThreshold 0 shMax ≥ min 32 n) = true then neDirectResBytes (ceilLog2 m) 0 0 0 else m * (2 * min (alignUp n 8) (max ((128 : Nat) >>> shPref) 32))) Vane.Program.dmaLineBytes
                 omega
           · obtain ⟨sb', hf1, hpl⟩ := Option.map_eq_some_iff.mp hpl
             simp only [Prod.mk.injEq] at hpl
@@ -225,7 +225,7 @@ theorem chooseMatmulTaskPlan_legal
             simp only [Prod.mk.injEq] at hpl
             rcases hpl with ⟨rfl, rfl, rfl⟩
             have hs1 := (findFreeOffset_sound _ _ _ _ hf1).1
-            have ha1 := alignUp_ge (if decide (target.profile.directThreshold 0 shMax ≥ min 32 n) = true then ((1 : Nat) <<< ceilLog2 m) * 512 else m * (2 * min (alignUp n 8) (max ((128 : Nat) >>> shPref) 32))) Vane.Program.dmaLineBytes
+            have ha1 := alignUp_ge (if decide (target.profile.directThreshold 0 shMax ≥ min 32 n) = true then neDirectResBytes (ceilLog2 m) 0 0 0 else m * (2 * min (alignUp n 8) (max ((128 : Nat) >>> shPref) 32))) Vane.Program.dmaLineBytes
             omega
           · simp only [Option.some.injEq, Prod.mk.injEq] at hpl
             rcases hpl with ⟨_, _, rfl⟩
@@ -261,7 +261,18 @@ theorem validateConvTiling_full_bounds
   unfold validateConvTiling at h
   obtain ⟨⟨⟩, hsaf, hpol⟩ := except_bind_ok h
   unfold validateConvSafety at hsaf
-  obtain ⟨⟨⟩, _, hsaf⟩ := except_bind_ok hsaf
+  obtain ⟨⟨⟩, hshOk, hsaf⟩ := except_bind_ok hsaf
+  have hvyPos : 1 ≤ sh.vy := by
+    unfold validateConvShape at hshOk
+    obtain ⟨_, hshOk⟩ := except_if_do_throw_ok hshOk
+    obtain ⟨_, hshOk⟩ := except_if_do_throw_ok hshOk
+    obtain ⟨_, hshOk⟩ := except_if_do_throw_ok hshOk
+    obtain ⟨_, hshOk⟩ := except_if_do_throw_ok hshOk
+    obtain ⟨_, hshOk⟩ := except_if_do_throw_ok hshOk
+    obtain ⟨_, hshOk⟩ := except_if_do_throw_ok hshOk
+    obtain ⟨hhv, _⟩ := except_if_do_throw_ok hshOk
+    simp only [Bool.or_eq_true, Bool.and_eq_true, bne_iff_ne, not_or, not_and] at hhv
+    omega
   obtain ⟨hLogNE, hsaf⟩ := except_if_err_ok hsaf
   obtain ⟨hFat, hsaf⟩ := except_if_err_ok hsaf
   obtain ⟨hFfat, hsaf⟩ := except_if_err_ok hsaf
@@ -282,6 +293,10 @@ theorem validateConvTiling_full_bounds
   obtain ⟨_, hpol⟩ := except_if_do_throw_ok hpol
   obtain ⟨_, hpol⟩ := except_if_do_throw_ok hpol
   obtain ⟨hthHo, _⟩ := except_if_do_throw_ok hpol
+  have hThOutH : t.tileHeight ≤ sh.outH := by
+    have hq : t.tileHeight ≤ sh.outHq := by omega
+    have hle : sh.outHq ≤ sh.outHq * sh.vy := Nat.le_mul_of_pos_right _ (by omega)
+    exact Nat.le_trans hq hle
   have hocgDw : sh.effMode = .depthwise → t.ocg = 0 := by
     intro hdw
     unfold validateConvOcgSafety at hocg
@@ -306,7 +321,7 @@ theorem validateConvTiling_full_bounds
     obtain ⟨hle, _⟩ := except_if_err_ok hcov
     omega
   exact ⟨by omega, by omega, by omega, by omega, hocgDw, hocgDense, hcov1x1,
-    by omega, by omega, by omega, by omega, by omega, by omega,
+    by omega, by omega, by omega, by omega, by omega, hThOutH,
     alignUp_dvd _ 64 (by omega), by omega⟩
 
 /-- Any tiling returned by production `chooseConvTiling` passes `validateConvTiling`. -/
@@ -381,9 +396,12 @@ theorem chooseTiling_conv1x1_legal
   have hk1 : sh.toConvSpec.is1x1 = true := rfl
   have hocg4 := hb.2.2.2.2.2.1 heff
   have hcov := hb.2.2.2.2.2.2.1 heff hk1
+  have houtH : sh.toConvSpec.outH = sh.h := by
+    simp [Conv1x1Shape.toConvSpec, ConvSpec.outH, ConvSpec.outHq, ConvSpec.is1x1,
+      ConvSpec.kh, ConvSpec.kw, ConvSpec.sy, ConvSpec.sx]
   exact ⟨hb.1, hb.2.1, hb.2.2.1, hb.2.2.2.1, hocg4, hcov,
     hb.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.2.2.1,
-    hb.2.2.2.2.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
+    hb.2.2.2.2.2.2.2.2.2.2.2.1, houtH ▸ hb.2.2.2.2.2.2.2.2.2.2.2.2.1, hb.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
 
 /-- Direct legality bridge for 3x3 conv tiling (`chooseConv3x3Tiling`): every `.ok t` satisfies
     `ocg` bounds, strip width, tile height, and `l2UseBytes3x3 ≤ 2 MiB`. -/

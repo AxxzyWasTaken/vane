@@ -476,12 +476,12 @@ private theorem array_foldl_congr {α β : Type} {arr : Array α} {f1 f2 : β �
   exact list_foldl_congr h
 
 theorem evalNeConvPixel_read_congr
-    {cin hin win cinW kh kw sy sx pt pl oc oy ox : Nat} {isDw : Bool}
+    {cin hin win cinW kh kw sy sx pt pl oc oy ox : Nat} {isDw edgePad : Bool}
     {r1 r2 : Nat → Nat → Nat → UInt16} {weightAt : Nat → Nat → Nat → UInt16} {biasAt : Nat → UInt16}
     (hDw : isDw = true → oc < cin) (hDense : isDw = false → cinW = cin)
     (heq : ∀ ch < cin, ∀ y < hin, ∀ x < win, r1 ch y x = r2 ch y x) :
-    evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw r1 weightAt biasAt oc oy ox =
-    evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw r2 weightAt biasAt oc oy ox := by
+    evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw r1 weightAt biasAt oc oy ox edgePad =
+    evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw r2 weightAt biasAt oc oy ox edgePad := by
   unfold evalNeConvPixel
   dsimp only
   congr 1
@@ -494,16 +494,30 @@ theorem evalNeConvPixel_read_congr
   | none => rfl
   | some tp =>
     dsimp only
-    split
-    · rename_i hB
-      have hCh : (if isDw = true then oc else ci) < cin := by
-        cases isDw
-        · simp only [Bool.false_eq_true, ↓reduceIte]; have := hDense rfl; omega
-        · simp only [↓reduceIte]; exact hDw rfl
-      have hY : (((oy * sy + tp / kw : Nat) : Int) - (pt : Int)).toNat < hin := by omega
-      have hX : (((ox * sx + tp % kw : Nat) : Int) - (pl : Int)).toNat < win := by omega
-      rw [heq _ hCh _ hY _ hX]
-    · rfl
+    have hCh : (if isDw = true then oc else ci) < cin := by
+      cases isDw
+      · simp only [Bool.false_eq_true, ↓reduceIte]; have := hDense rfl; omega
+      · simp only [↓reduceIte]; exact hDw rfl
+    cases edgePad with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      split
+      · rename_i hB
+        have hY : (((oy * sy + tp / kw : Nat) : Int) - (pt : Int)).toNat < hin := by omega
+        have hX : (((ox * sx + tp % kw : Nat) : Int) - (pl : Int)).toNat < win := by omega
+        rw [heq _ hCh _ hY _ hX]
+      · rfl
+    | true =>
+      simp only [↓reduceIte]
+      split
+      · rfl
+      · rename_i hPos
+        simp only [Bool.or_eq_true, beq_iff_eq, not_or] at hPos
+        have hY : (if (((oy * sy + tp / kw : Nat) : Int) - (pt : Int)) < 0 then 0 else min (hin - 1) ((((oy * sy + tp / kw : Nat) : Int) - (pt : Int)).toNat)) < hin := by
+          split <;> omega
+        have hX : (if (((ox * sx + tp % kw : Nat) : Int) - (pl : Int)) < 0 then 0 else min (win - 1) ((((ox * sx + tp % kw : Nat) : Int) - (pl : Int)).toNat)) < win := by
+          split <;> omega
+        rw [heq _ hCh _ hY _ hX]
 
 theorem evalPePoolPixel_read_congr
     {cin hin win kh kw sy sx pt pl ch oy ox : Nat} {kind : PePoolKind}
@@ -1958,7 +1972,7 @@ theorem writeBuf_nonL2_l2 {st st' : ProgState} {tgt : MemTarget}
     (∀ a s, src2.target ≠ .outputSurf a s) ∧
     (∀ a s, dst.target ≠ .inputSurf a s) ∧
     checkIntraTaskL2 (twoSrcL2Accesses src1 c1 h1 w1 src2 c2 h2 w2 dst c h w src1Stage? src2Stage? dstStage?) = .ok ()
-  | .neConv cin hin win cout hout wout _ _ _ _ _ _ isDw _ src dst srcStage? dstStage? =>
+  | .neConv cin hin win cout hout wout _ _ _ _ _ _ isDw _ src dst srcStage? dstStage? _ _ =>
     0 < cin ∧ 0 < hin ∧ 0 < win ∧ 0 < cout ∧ 0 < hout ∧ 0 < wout ∧
     (isDw = true → cin = cout) ∧
     mfPortStridesOk src.port cin hin win ∧ mfPortStridesOk dst.port cout hout wout ∧
@@ -2692,6 +2706,7 @@ theorem decodeResStage_props {ws : Array DecodedWrite} {isNe : Bool} {dst : MemR
              obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
              obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
              obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+             obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
              exact ⟨_, _, hOk⟩
            · obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
              obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
@@ -2719,8 +2734,8 @@ theorem decodeNeConvSrcStage_props {ws : Array DecodedWrite} {src : MemRegion}
        exact ⟨(fun hc => by cases hc), (fun r' hr' => by cases hr'; exact checkStageRange_props hchk)⟩)
 
 theorem decodeNeConvResStage_props {ws : Array DecodedWrite} {dst : MemRegion}
-    {f effOcg fat th : Nat} {lbl : String} {st? : Option L2Range}
-    (hOk : decodeNeConvResStage ws dst f effOcg fat th lbl = .ok st?) :
+    {f effOcg fat th hx vy : Nat} {lbl : String} {st? : Option L2Range}
+    (hOk : decodeNeConvResStage ws dst f effOcg fat th lbl hx vy = .ok st?) :
     (dst.target = .l2 → st? = none) ∧
     (∀ r, st? = some r → r.lo < r.hi) := by
   unfold decodeNeConvResStage at hOk
@@ -2732,7 +2747,9 @@ theorem decodeNeConvResStage_props {ws : Array DecodedWrite} {dst : MemRegion}
        obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
        have hFinal : ∃ lo sz, (some <$> checkStageRange lo sz lbl) = .ok st? := by
          split at hOk
-         · exact ⟨_, _, hOk⟩
+         · obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+           obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+           exact ⟨_, _, hOk⟩
          · obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
            exact ⟨_, _, hOk⟩
        obtain ⟨lo, sz, hMap⟩ := hFinal
@@ -3518,7 +3535,7 @@ theorem writeBuf_val_congr (st : ProgState) (tgt : MemTarget) (p : MemPort) (c h
     `role` (with `isWrite` if `needWrite`), touched by micro-op `m`. -/
 @[expose] def L2Covered (fp : VerifiedTaskFootprint) (m : MicroOp) (needWrite : Bool) (lo hi : Nat) : Prop :=
   ∃ a ∈ fp.l2Accesses.toList,
-    l2OpTouches m a ∧ (needWrite = false ∨ a.isWrite = true) ∧ a.lo ≤ lo ∧ hi ≤ a.hi
+    l2OpTouches #[] m a ∧ (needWrite = false ∨ a.isWrite = true) ∧ a.lo ≤ lo ∧ hi ≤ a.hi
 
 /-- Helper: a DRAM range `[lo, hi)` on `tgt` is contained in a verified DRAM access of `fp`
     performed by micro-op `m`. -/
@@ -3551,7 +3568,7 @@ theorem writeBuf_val_congr (st : ProgState) (tgt : MemTarget) (p : MemPort) (c h
     (dst.target = .l2 → L2Covered fp (.c t) true dst.port.base (dst.port.base + dst.port.extent c h w)) ∧
     (dst.target ≠ .l2 → DramCovered info surfRes fp t (.r t) true dst.target dst.port.base (dst.port.base + dst.port.extent c h w)) ∧
     (∀ r, dstStage? = some r → L2Covered fp (.c t) true r.lo r.hi)
-  | .neConv cin hin win cout hout wout _ _ _ _ _ _ _ _ src dst srcStage? dstStage? =>
+  | .neConv cin hin win cout hout wout _ _ _ _ _ _ _ _ src dst srcStage? dstStage? _ _ =>
     (src.target = .l2 → L2Covered fp (.s1 t) false src.port.base (src.port.base + src.port.extent cin hin win)) ∧
     (src.target ≠ .l2 → DramCovered info surfRes fp t (.s1 t) false src.target src.port.base (src.port.base + src.port.extent cin hin win)) ∧
     (∀ r, srcStage? = some r → L2Covered fp (.s1 t) true r.lo r.hi) ∧

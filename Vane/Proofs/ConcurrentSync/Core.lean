@@ -3,6 +3,7 @@ module
 public import Vane.Spec.ConcurrentMachine
 import all Vane.Verify
 import all Vane.Backend.SyncAndEmit
+import Vane.Proofs.ProofHelpers
 public import Vane.Proofs.Verify
 
 public section
@@ -43,6 +44,7 @@ open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine
 open Vane.Proofs
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- 1. MicroOp & Canonical Sequential Trace Properties
@@ -666,7 +668,7 @@ theorem concTrace_hb_all_before_r
 
 private theorem rDone_imp_l2AccessDone {fps : Array VerifiedTaskFootprint} {st : ConcState}
     (hInv : ConcInv fps st) {k : Nat} (hr : st.rDone k = true) (a : VerifiedL2Access) :
-    l2AccessDone st k a := by
+    l2AccessDone fps st k a := by
   unfold l2AccessDone
   split
   · exact hr
@@ -817,14 +819,20 @@ theorem concurrent_race_free
     · rename_i hs2
       have hCanS2 : canStartS2 fps st i := by
         rcases hs2.2 with hr | hr <;> simpa [l2AccessStartOp, canStartOp, hr] using hCan
-      rcases hOrd with hW22 | hW5 | hS2k | ⟨_, _, har, hHoDisj, j, hLat, hEq⟩
+      rcases hOrd with hW22 | hW5 | hS2k | ⟨_, _, har, hNotRes, hHoDisj, j, hLat, hEq⟩
       · exact rDone_imp_l2AccessDone hInv (src2WaitPe22_imp_rDone hInv hW22 hCanS2.2.2.1) a
       · exact rDone_imp_l2AccessDone hInv (src2WaitNe5_imp_rDone hInv hki hW5 hCanS2.2.2.1) a
       · rcases hS2k with ⟨hPrevPe, hhas, hkind, hdist, hEq⟩
         have hrPrev := hCanS2.2.2.2.2.1 ⟨hs2.1, hhas, hkind, hdist, by omega, hPrevPe⟩
         exact rDone_imp_l2AccessDone hInv (concInv_hbEq_of_rDone hInv hEq hrPrev) a
       · have hHo := hCanS2.2.2.2.1
-        unfold l2AccessDone; rw [har]
+        have hNotMb : fps[k]!.isMultiBatch = false := by
+          cases hmb : fps[k]!.isMultiBatch with
+          | false => rfl
+          | true => exact absurd (Or.inr ⟨har, hmb⟩) hNotRes
+        unfold l2AccessDone; rw [har, hNotMb]
+        simp only [show (L2AccessRole.resL2 == L2AccessRole.resStage) = false from rfl,
+          Bool.and_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
         rcases hHoDisj with ⟨hb1, _⟩ | ⟨_, h2⟩
         · rcases hs2.2 with h | h <;> (rw [hb1] at h; cases h)
         · have hLatC := hHo h2
@@ -842,11 +850,17 @@ theorem concurrent_race_free
         · have hReady := l2AccessStartOp_ready hCan hs2
           exact rDone_imp_l2AccessDone hInv (hb_imp_rDone_of_s1_or_c hInv hOrd hReady) a
         · rename_i haRes
-          have hNotRes : (a.role == .resStage) = false := by
-            cases har : a.role <;> first | exact absurd har haRes | rfl
+          have hNotRes : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) = false := by
+            cases har : a.role
+            case resStage => exact absurd (Or.inl har) haRes
+            case resL2 =>
+              cases hmb : fps[k]!.isMultiBatch
+              · rfl
+              · exact absurd (Or.inr ⟨har, hmb⟩) haRes
+            all_goals rfl
           unfold l2AccessDone
           simp only [hNotRes, Bool.false_eq_true, ↓reduceIte]
-          rcases hOrd with hHbl | ⟨_, _, hHo2Disj, j, hLat, hEq⟩ | ⟨_, _, hbS1L2, hHoPe, j, hLat, hEq⟩
+          rcases hOrd with hHbl | ⟨_, _, _, hHo2Disj, j, hLat, hEq⟩ | ⟨_, _, _, hbS1L2, hHoPe, j, hLat, hEq⟩
           · exact hbl_imp_cDone_of_s1_or_c hInv hHbl (l2AccessStartOp_ready hCan hs2)
           · rcases hHo2Disj with ⟨hb1, hHo1⟩ | ⟨hb2, hHo2⟩
             · have hCanS1 : canStartS1 fps st i := by simpa [l2AccessStartOp, canStartOp, hb1] using hCan
@@ -1288,7 +1302,7 @@ private theorem inOrder_trans {l : List MicroOp} {a b c : MicroOp}
 
 private theorem l2OpTouches_done_of_l2AccessDone {fps : Array VerifiedTaskFootprint} {st : ConcState}
     (hInv : ConcInv fps st) {k : Nat} {a : VerifiedL2Access} {m : MicroOp}
-    (hmTask : m.task = k) (hT : l2OpTouches m a) (hDone : l2AccessDone st k a) :
+    (hmTask : m.task = k) (hT : l2OpTouches fps m a) (hDone : l2AccessDone fps st k a) :
     microOpDone st m = true := by
   unfold l2AccessDone at hDone
   cases ha : a.role <;> cases m
@@ -1297,9 +1311,11 @@ private theorem l2OpTouches_done_of_l2AccessDone {fps : Array VerifiedTaskFootpr
   all_goals
     simp [MicroOp.task] at hmTask
     subst hmTask
-    simp only [ha, show (L2AccessRole.resStage == L2AccessRole.resStage) = true from rfl,
-      ↓reduceIte] at hDone
-    first
+    try simp only [ha, hT, show (L2AccessRole.resStage == L2AccessRole.resStage) = true from rfl,
+      show (L2AccessRole.resL2 == L2AccessRole.resL2) = true from rfl,
+      show (L2AccessRole.resL2 == L2AccessRole.resStage) = false from rfl,
+      Bool.true_or, Bool.false_or, Bool.true_and, Bool.and_true, ↓reduceIte] at hDone
+    (try split at hDone) <;> first
       | exact hDone
       | exact hInv.rImpC _ hDone
       | exact hInv.cImpS1 _ hDone
@@ -1311,7 +1327,7 @@ private theorem l2StartOp_le_touched {fps : Array VerifiedTaskFootprint}
     {tr : List MicroOp} {stEnd : ConcState}
     (hTr : ConcTrace fps initConcState tr stEnd)
     {i : Nat} {b : VerifiedL2Access} {m2 : MicroOp}
-    (hm2Task : m2.task = i) (hT2 : l2OpTouches m2 b) :
+    (hm2Task : m2.task = i) (hT2 : l2OpTouches fps m2 b) :
     l2AccessStartOp i b = m2 ∨ InOrder tr (l2AccessStartOp i b) m2 := by
   have hS1C : ∀ t, InOrder tr (.s1 t) (.c t) := fun t =>
     concTrace_inOrder_of_step_guard hTr fun _ _ _ _ _ hStep _ _ => by
@@ -1336,6 +1352,7 @@ private theorem l2StartOp_le_touched {fps : Array VerifiedTaskFootprint}
   · exact Or.inl rfl
   · exact Or.inr (hCR _)
   · exact Or.inl rfl
+  · exact Or.inr (hCR _)
 
 /-- Mazurkiewicz trace serializability: every complete concurrent execution trace of a
     verified program (`verifyProgramHazards fps = .ok ()` or `fps.size ≤ 1`, with
@@ -1557,12 +1574,6 @@ theorem byteMemSem_footprintRespecting
 -- 8. Deliverable 3.5: `compileAneProgram_verifyFootprints`
 -- ============================================================================
 
-private theorem except_bind_ok_cs {α β : Type} {x : Except String α} {f : α → Except String β} {b : β}
-    (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b := by
-  cases x with
-  | error e => simp [bind, Except.bind] at h
-  | ok a => exact ⟨a, rfl, h⟩
-
 private theorem checkRange_ok_cs {lo hi : Nat} {f : Nat → Except String Unit}
     (h : checkRange lo hi f = .ok ()) :
     ∀ i, lo ≤ i → i < hi → f i = .ok () := by
@@ -1595,141 +1606,143 @@ theorem verifyHwxTasksWithFootprints_props
     ExtProducersValid fps ∧
     verifyProgramHazards fps = .ok () := by
   unfold verifyHwxTasksWithFootprints at hOk
-  obtain ⟨textBytes, _, hOk⟩ := except_bind_ok_cs hOk
-  obtain ⟨tasks, _, hOk⟩ := except_bind_ok_cs hOk
+  obtain ⟨textBytes, _, hOk⟩ := except_bind_ok hOk
+  obtain ⟨tasks, _, hOk⟩ := except_bind_ok hOk
   -- Unpack `if tasks.size > vMaxTasks then throw ...`
+  extract_lets -underBinder +onlyGivenNames jpMax at hOk
+  have ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
+  dsimp -zeta only [jpMax] at hOk
+  -- Unpack `kernelBytes? ← match info.kernelSection with ...`
+  have hAfterKernel : ∃ (kBytes : Option ByteArray),
+      (do
+        let stLoop ← forIn tasks (0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, Array.mkEmpty tasks.size)
+          (fun task __s =>
+            let nConv := __s.1
+            let nAct := __s.2.1
+            let nView := __s.2.2.1
+            let nMatmul := __s.2.2.2.1
+            let nPe := __s.2.2.2.2.1
+            let nPePool := __s.2.2.2.2.2.1
+            let nPeReduce := __s.2.2.2.2.2.2.1
+            let nNePool := __s.2.2.2.2.2.2.2.1
+            let nNeChanRed := __s.2.2.2.2.2.2.2.2.1
+            let hasPriorNe := __s.2.2.2.2.2.2.2.2.2.1
+            let hasPriorPe := __s.2.2.2.2.2.2.2.2.2.2.1
+            let footprints := __s.2.2.2.2.2.2.2.2.2.2.2
+            match classifyTask task with
+            | .neConv => do
+              let fp ← verifyConvTaskMulti tasks.size hasPriorNe hasPriorPe info task kBytes
+              pure (ForInStep.yield (nConv + 1, nAct, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
+            | .neAct => do
+              let fp ← verifyNeActTaskMulti tasks.size hasPriorNe hasPriorPe info task kBytes
+              pure (ForInStep.yield (nConv, nAct + 1, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
+            | .neView => do
+              let fp ← verifyNeViewTaskMulti tasks.size hasPriorNe hasPriorPe info task
+              pure (ForInStep.yield (nConv, nAct, nView + 1, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
+            | .neMatmul => do
+              let fp ← verifyNeMatmulTaskMulti tasks.size hasPriorNe hasPriorPe info task
+              pure (ForInStep.yield (nConv, nAct, nView, nMatmul + 1, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
+            | .peOp => do
+              let fp ← verifyPeTaskMulti tasks.size hasPriorNe hasPriorPe info task
+              pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe + 1, nPePool, nPeReduce, nNePool, nNeChanRed, hasPriorNe, true, footprints.push fp))
+            | .pePool => do
+              let fp ← verifyPePoolTaskMulti tasks.size hasPriorNe hasPriorPe info task
+              pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool + 1, nPeReduce, nNePool, nNeChanRed, hasPriorNe, true, footprints.push fp))
+            | .peReduce => do
+              let fp ← verifyPeReduceTaskMulti tasks.size hasPriorNe hasPriorPe info task
+              pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool, nPeReduce + 1, nNePool, nNeChanRed, hasPriorNe, true, footprints.push fp))
+            | .nePool => do
+              let fp ← verifyNePoolTaskMulti tasks.size hasPriorNe hasPriorPe info task
+              pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool + 1, nNeChanRed, true, hasPriorPe, footprints.push fp))
+            | .neChannelReduce => do
+              let fp ← verifyNeChannelReduceTaskMulti tasks.size hasPriorNe hasPriorPe info task
+              pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed + 1, true, hasPriorPe, footprints.push fp))
+            | .unknown =>
+              throw s!"task {task.taskIndex}: unrecognized task kind (missing conv, NE activation, view, matmul, pooling/reduction, and PE configuration registers)")
+        let total := stLoop.1 + stLoop.2.1 + stLoop.2.2.1 + stLoop.2.2.2.1 + stLoop.2.2.2.2.1 + stLoop.2.2.2.2.2.1 + stLoop.2.2.2.2.2.2.1 + stLoop.2.2.2.2.2.2.2.1 + stLoop.2.2.2.2.2.2.2.2.1
+        let footprints := stLoop.2.2.2.2.2.2.2.2.2.2.2
+        if true && total == 0 then
+          throw "HWX contains no recognized tasks"
+        if true && (footprints.size != total || footprints.size != tasks.size) then
+          throw s!"internal error: footprint count {footprints.size} mismatches verified task count {total}/{tasks.size}"
+        if footprints.size == tasks.size && footprints.size > 0 then
+          verifyProgramHazards footprints
+        checkRange 0 footprints.size fun i =>
+          match footprints[i]!.extProducerTask with
+          | some p =>
+            if p < i then .ok ()
+            else .error s!"task {i}: extended header producerTaskId={p} must be < {i}"
+          | none => .ok ()
+        vCheckProgramRelocs (true || footprints.size == tasks.size) info footprints
+        pure (({
+          total := total
+          neConv := stLoop.1
+          neAct := stLoop.2.1
+          peOp := stLoop.2.2.2.2.1
+          pePool := stLoop.2.2.2.2.2.1
+          peReduce := stLoop.2.2.2.2.2.2.1
+          nePool := stLoop.2.2.2.2.2.2.2.1
+          neChannelReduce := stLoop.2.2.2.2.2.2.2.2.1
+          neView := stLoop.2.2.1
+          neMatmul := stLoop.2.2.2.1
+        } : TaskVerifySummary), footprints)) = .ok (summary, fps) := by
+    cases hk : info.kernelSection with
+    | none =>
+      rw [hk] at hOk
+      exact ⟨none, hOk⟩
+    | some kSec =>
+      rw [hk] at hOk
+      obtain ⟨kb, _, hOk⟩ := except_bind_ok hOk
+      exact ⟨kb, hOk⟩
+  obtain ⟨_, hOk⟩ := hAfterKernel
+  obtain ⟨stLoop, _, hOk⟩ := except_bind_ok hOk
   dsimp only at hOk
   split at hOk
   · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hOk
-  · -- Unpack `kernelBytes? ← match info.kernelSection with ...`
-    have hAfterKernel : ∃ (kBytes : Option ByteArray),
-        (do
-          let stLoop ← forIn tasks (0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, Array.mkEmpty tasks.size)
-            (fun task __s =>
-              let nConv := __s.1
-              let nAct := __s.2.1
-              let nView := __s.2.2.1
-              let nMatmul := __s.2.2.2.1
-              let nPe := __s.2.2.2.2.1
-              let nPePool := __s.2.2.2.2.2.1
-              let nPeReduce := __s.2.2.2.2.2.2.1
-              let nNePool := __s.2.2.2.2.2.2.2.1
-              let nNeChanRed := __s.2.2.2.2.2.2.2.2.1
-              let hasPriorNe := __s.2.2.2.2.2.2.2.2.2.1
-              let hasPriorPe := __s.2.2.2.2.2.2.2.2.2.2.1
-              let footprints := __s.2.2.2.2.2.2.2.2.2.2.2
-              match classifyTask task with
-              | .neConv => do
-                let fp ← verifyConvTaskMulti tasks.size hasPriorNe hasPriorPe info task kBytes
-                pure (ForInStep.yield (nConv + 1, nAct, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
-              | .neAct => do
-                let fp ← verifyNeActTaskMulti tasks.size hasPriorNe hasPriorPe info task kBytes
-                pure (ForInStep.yield (nConv, nAct + 1, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
-              | .neView => do
-                let fp ← verifyNeViewTaskMulti tasks.size hasPriorNe hasPriorPe info task
-                pure (ForInStep.yield (nConv, nAct, nView + 1, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
-              | .neMatmul => do
-                let fp ← verifyNeMatmulTaskMulti tasks.size hasPriorNe hasPriorPe info task
-                pure (ForInStep.yield (nConv, nAct, nView, nMatmul + 1, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
-              | .peOp => do
-                let fp ← verifyPeTaskMulti tasks.size hasPriorNe hasPriorPe info task
-                pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe + 1, nPePool, nPeReduce, nNePool, nNeChanRed, hasPriorNe, true, footprints.push fp))
-              | .pePool => do
-                let fp ← verifyPePoolTaskMulti tasks.size hasPriorNe hasPriorPe info task
-                pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool + 1, nPeReduce, nNePool, nNeChanRed, hasPriorNe, true, footprints.push fp))
-              | .peReduce => do
-                let fp ← verifyPeReduceTaskMulti tasks.size hasPriorNe hasPriorPe info task
-                pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool, nPeReduce + 1, nNePool, nNeChanRed, hasPriorNe, true, footprints.push fp))
-              | .nePool => do
-                let fp ← verifyNePoolTaskMulti tasks.size hasPriorNe hasPriorPe info task
-                pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool + 1, nNeChanRed, true, hasPriorPe, footprints.push fp))
-              | .neChannelReduce => do
-                let fp ← verifyNeChannelReduceTaskMulti tasks.size hasPriorNe hasPriorPe info task
-                pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed + 1, true, hasPriorPe, footprints.push fp))
-              | .unknown =>
-                throw s!"task {task.taskIndex}: unrecognized task kind (missing conv, NE activation, view, matmul, pooling/reduction, and PE configuration registers)")
-          let total := stLoop.1 + stLoop.2.1 + stLoop.2.2.1 + stLoop.2.2.2.1 + stLoop.2.2.2.2.1 + stLoop.2.2.2.2.2.1 + stLoop.2.2.2.2.2.2.1 + stLoop.2.2.2.2.2.2.2.1 + stLoop.2.2.2.2.2.2.2.2.1
-          let footprints := stLoop.2.2.2.2.2.2.2.2.2.2.2
-          if true && total == 0 then
-            throw "HWX contains no recognized tasks"
-          if true && (footprints.size != total || footprints.size != tasks.size) then
-            throw s!"internal error: footprint count {footprints.size} mismatches verified task count {total}/{tasks.size}"
-          if footprints.size == tasks.size && footprints.size > 0 then
-            verifyProgramHazards footprints
-          checkRange 0 footprints.size fun i =>
-            match footprints[i]!.extProducerTask with
-            | some p =>
-              if p < i then .ok ()
-              else .error s!"task {i}: extended header producerTaskId={p} must be < {i}"
-            | none => .ok ()
-          pure (({
-            total := total
-            neConv := stLoop.1
-            neAct := stLoop.2.1
-            peOp := stLoop.2.2.2.2.1
-            pePool := stLoop.2.2.2.2.2.1
-            peReduce := stLoop.2.2.2.2.2.2.1
-            nePool := stLoop.2.2.2.2.2.2.2.1
-            neChannelReduce := stLoop.2.2.2.2.2.2.2.2.1
-            neView := stLoop.2.2.1
-            neMatmul := stLoop.2.2.2.1
-          } : TaskVerifySummary), footprints)) = .ok (summary, fps) := by
-      cases hk : info.kernelSection with
-      | none =>
-        rw [hk] at hOk
-        exact ⟨none, hOk⟩
-      | some kSec =>
-        rw [hk] at hOk
-        obtain ⟨kb, _, hOk⟩ := except_bind_ok_cs hOk
-        exact ⟨kb, hOk⟩
-    obtain ⟨_, hOk⟩ := hAfterKernel
-    obtain ⟨stLoop, _, hOk⟩ := except_bind_ok_cs hOk
-    dsimp only at hOk
+  · rename_i hTotPos
     split at hOk
     · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hOk
-    · rename_i hTotPos
-      split at hOk
-      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hOk
-      · rename_i hSzMatch
-        simp only [Bool.true_and, Bool.or_eq_true, bne_iff_ne, beq_iff_eq, not_or,
-                   Classical.not_not] at hTotPos hSzMatch
-        have hGt0 : 0 < stLoop.2.2.2.2.2.2.2.2.2.2.2.size := by omega
-        have hCondHaz : (stLoop.2.2.2.2.2.2.2.2.2.2.2.size == tasks.size &&
-            stLoop.2.2.2.2.2.2.2.2.2.2.2.size > 0) = true := by
-          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]
-          exact ⟨hSzMatch.2, hGt0⟩
-        simp only [hCondHaz, ↓reduceIte] at hOk
-        obtain ⟨⟨⟩, hHaz, hOk⟩ := except_bind_ok_cs hOk
-        obtain ⟨⟨⟩, hExtChk, hPure⟩ := except_bind_ok_cs hOk
-        cases hPure
-        refine ⟨hSzMatch.1, ?_, hHaz⟩
-        intro i hi p hp
-        have hiOk := checkRange_ok_cs hExtChk i (Nat.zero_le i) hi
-        rw [hp] at hiOk
-        dsimp only at hiOk
-        split at hiOk
-        · assumption
-        · cases hiOk
+    · rename_i hSzMatch
+      simp only [Bool.true_and, Bool.or_eq_true, bne_iff_ne, beq_iff_eq, not_or,
+                 Classical.not_not] at hTotPos hSzMatch
+      have hGt0 : 0 < stLoop.2.2.2.2.2.2.2.2.2.2.2.size := by omega
+      have hCondHaz : (stLoop.2.2.2.2.2.2.2.2.2.2.2.size == tasks.size &&
+          stLoop.2.2.2.2.2.2.2.2.2.2.2.size > 0) = true := by
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]
+        exact ⟨hSzMatch.2, hGt0⟩
+      simp only [hCondHaz, ↓reduceIte] at hOk
+      obtain ⟨⟨⟩, hHaz, hOk⟩ := except_bind_ok hOk
+      obtain ⟨⟨⟩, hExtChk, hOk⟩ := except_bind_ok hOk
+      obtain ⟨⟨⟩, _, hPure⟩ := except_bind_ok hOk
+      cases hPure
+      refine ⟨hSzMatch.1, ?_, hHaz⟩
+      intro i hi p hp
+      have hiOk := checkRange_ok_cs hExtChk i (Nat.zero_le i) hi
+      rw [hp] at hiOk
+      dsimp only at hiOk
+      split at hiOk
+      · assumption
+      · cases hiOk
 
 private theorem syncAndEmit_verified (mp : Vane.Machine.MachineProgram) (cm : CompiledMachineProgram)
     (h : syncAndEmit mp = .ok cm) :
     verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
   unfold syncAndEmit at h
-  obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-  obtain ⟨_, _, h⟩ := except_bind_ok_cs h
+  obtain ⟨_, _, h⟩ := except_bind_ok h
+  obtain ⟨_, _, h⟩ := except_bind_ok h
   dsimp only at h
   split at h
-  · obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨emitted, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨summary, hVer, h⟩ := except_bind_ok_cs h
+  · obtain ⟨_, _, h⟩ := except_bind_ok h
+    obtain ⟨emitted, _, h⟩ := except_bind_ok h
+    obtain ⟨summary, hVer, h⟩ := except_bind_ok h
     split at h
     · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
     · cases h; exact hVer
-  · obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨emitted, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨summary, hVer, h⟩ := except_bind_ok_cs h
+  · obtain ⟨_, _, h⟩ := except_bind_ok h
+    obtain ⟨_, _, h⟩ := except_bind_ok h
+    obtain ⟨_, _, h⟩ := except_bind_ok h
+    obtain ⟨emitted, _, h⟩ := except_bind_ok h
+    obtain ⟨summary, hVer, h⟩ := except_bind_ok h
     split at h
     · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
     · cases h; exact hVer
@@ -1755,20 +1768,20 @@ private theorem finalizeAneCompile_cm_eq
       k = .ok (aneOut, cm) → cm = c := by
     intro _ hEq hOk
     rw [← hEq] at hOk
-    obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
-    obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
-    obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
+    obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
+    obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
+    obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
     split at hOk
-    · obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl
+    · obtain ⟨_, _, hOk⟩ := except_bind_ok hOk; cases hOk; rfl
     · split at hOk
-      · obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl
+      · obtain ⟨_, _, hOk⟩ := except_bind_ok hOk; cases hOk; rfl
       · split at hOk
-        · obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl
+        · obtain ⟨_, _, hOk⟩ := except_bind_ok hOk; cases hOk; rfl
         · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hOk
   by_cases h1 : (c.verifySummary.total == 1) = true
   · simp only [h1, ↓reduceIte] at h
-    obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨_, _, h⟩ := except_bind_ok_cs h
+    obtain ⟨_, _, h⟩ := except_bind_ok h
+    obtain ⟨_, _, h⟩ := except_bind_ok h
     exact hTail _ rfl h
   · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
     exact hTail _ rfl h
@@ -1781,7 +1794,7 @@ private theorem forIn_list_inv {α β : Type} (P : β → Prop)
   | [], init, res, hInit, h => by rw [List.forIn_nil] at h; cases h; exact hInit
   | x :: xs, init, res, hInit, h => by
     rw [List.forIn_cons] at h
-    obtain ⟨step, hfx, hRest⟩ := except_bind_ok_cs h
+    obtain ⟨step, hfx, hRest⟩ := except_bind_ok h
     cases step with
     | done b => cases hRest; exact hDone x init res hInit hfx
     | yield b => exact forIn_list_inv P f hStep hDone xs b res (hStep x init b hInit hfx) hRest
@@ -1800,16 +1813,16 @@ private theorem compileAneProgram_verified
     (h : compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm)) :
     verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
   unfold compileAneProgram at h
-  obtain ⟨aneSplit, _, h⟩ := except_bind_ok_cs h
+  obtain ⟨aneSplit, _, h⟩ := except_bind_ok h
   cases stripMode with
   | off =>
-    obtain ⟨mp, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨c, hSync, hFin⟩ := except_bind_ok_cs h
+    obtain ⟨mp, _, h⟩ := except_bind_ok h
+    obtain ⟨c, hSync, hFin⟩ := except_bind_ok h
     rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
   | fixed hOut =>
-    obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨mp, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨c, hSync, hFin⟩ := except_bind_ok_cs h
+    obtain ⟨_, _, h⟩ := except_bind_ok h
+    obtain ⟨mp, _, h⟩ := except_bind_ok h
+    obtain ⟨c, hSync, hFin⟩ := except_bind_ok h
     rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
   | auto =>
     dsimp only at h
@@ -1820,17 +1833,17 @@ private theorem compileAneProgram_verified
           finalizeAneCompile aneProg aneSplit c) = .ok (aneOut, cm) →
         verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
       intro _ hf
-      obtain ⟨mp, _, hf⟩ := except_bind_ok_cs hf
-      obtain ⟨c, hSync, hFin⟩ := except_bind_ok_cs hf
+      obtain ⟨mp, _, hf⟩ := except_bind_ok hf
+      obtain ⟨c, hSync, hFin⟩ := except_bind_ok hf
       rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
     split at h
     · split at h
-      · obtain ⟨c, hSync, hFin⟩ := except_bind_ok_cs h
+      · obtain ⟨c, hSync, hFin⟩ := except_bind_ok h
         rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified _ c hSync
       · split at h
         · split at h
           · split at h
-            · obtain ⟨loopRes, hLoop, hAfter⟩ := except_bind_ok_cs h
+            · obtain ⟨loopRes, hLoop, hAfter⟩ := except_bind_ok h
               have hInvLoop : ∀ res, loopRes.2 = some res →
                   verifyHwxTasksSummary res.2.hwx res.2.info true = .ok res.2.verifySummary :=
                 forIn_range_inv
@@ -1845,9 +1858,9 @@ private theorem compileAneProgram_verified
                       · rename_i res hAtt
                         cases hf
                         intro r hr; cases hr
-                        obtain ⟨_, _, hAtt⟩ := except_bind_ok_cs hAtt
-                        obtain ⟨mp, _, hAtt⟩ := except_bind_ok_cs hAtt
-                        obtain ⟨c, hSync, hPure⟩ := except_bind_ok_cs hAtt
+                        obtain ⟨_, _, hAtt⟩ := except_bind_ok hAtt
+                        obtain ⟨mp, _, hAtt⟩ := except_bind_ok hAtt
+                        obtain ⟨c, hSync, hPure⟩ := except_bind_ok hAtt
                         cases hPure
                         exact syncAndEmit_verified mp c hSync
                       · split at hf
@@ -1897,7 +1910,7 @@ private theorem compileAneProgram_verified
     · split at h
       · split at h
         · split at h
-          · obtain ⟨loopRes, hLoop, hAfter⟩ := except_bind_ok_cs h
+          · obtain ⟨loopRes, hLoop, hAfter⟩ := except_bind_ok h
             have hInvLoop : ∀ res, loopRes.2 = some res →
                 verifyHwxTasksSummary res.2.hwx res.2.info true = .ok res.2.verifySummary :=
               forIn_range_inv
@@ -1912,9 +1925,9 @@ private theorem compileAneProgram_verified
                     · rename_i res hAtt
                       cases hf
                       intro r hr; cases hr
-                      obtain ⟨_, _, hAtt⟩ := except_bind_ok_cs hAtt
-                      obtain ⟨mp, _, hAtt⟩ := except_bind_ok_cs hAtt
-                      obtain ⟨c, hSync, hPure⟩ := except_bind_ok_cs hAtt
+                      obtain ⟨_, _, hAtt⟩ := except_bind_ok hAtt
+                      obtain ⟨mp, _, hAtt⟩ := except_bind_ok hAtt
+                      obtain ⟨c, hSync, hPure⟩ := except_bind_ok hAtt
                       cases hPure
                       exact syncAndEmit_verified mp c hSync
                     · split at hf
@@ -1985,5 +1998,22 @@ theorem compileAneProgram_verifyFootprints
     obtain ⟨hSz, hExt, hHaz⟩ := verifyHwxTasksWithFootprints_props cm.hwx cm.info summary fps hFp
     exact ⟨summary, fps, rfl, hSz.trans (congrArg TaskVerifySummary.total hSum), hExt, fun _ => hHaz, hHaz⟩
 
+/-- Direct TCB soundness: `verifyScratchReadIntegrity fps = .ok ()` implies `ScratchDepDistFresh fps`. -/
+theorem verifyScratchReadIntegrity_implies_ScratchDepDistFresh
+    (fps : Array VerifiedTaskFootprint)
+    (hOk : verifyScratchReadIntegrity fps = .ok ()) :
+    ScratchDepDistFresh fps := by
+  intro i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
+  have ⟨h1, h2⟩ := verifyScratchReadIntegrity_depDist_fresh fps hOk i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
+  exact ⟨fun hp1 => (h1 hp1).2, fun hp2 => (h2 hp2).2⟩
+
+/-- Direct TCB soundness: `verifyProgramHazards fps = .ok ()` implies `ScratchDepDistFresh fps`. -/
+theorem verifyProgramHazards_implies_ScratchDepDistFresh
+    (fps : Array VerifiedTaskFootprint)
+    (hOk : verifyProgramHazards fps = .ok ()) :
+    ScratchDepDistFresh fps := by
+  intro i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
+  have ⟨h1, h2⟩ := verifyProgramHazards_scratch_depDist_fresh fps hOk i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
+  exact ⟨fun hp1 => (h1 hp1).2, fun hp2 => (h2 hp2).2⟩
 
 end Vane.Proofs

@@ -280,6 +280,9 @@ inductive AneOp where
       (tiling : Option ConvTilePlan := none)
       (weightGroupId : Nat := 0)
       (opLabel : String := "conv")
+      (hx : Nat := 1)
+      (vy : Nat := 1)
+      (edgePad : Bool := false)
   | neAct
       (kind : NeActKind)
       (tiling : Option NeActTilePlan := none)
@@ -301,10 +304,12 @@ inductive AneOp where
 namespace AneOp
 
 def pretty : AneOp → String
-  | .neConv kh kw sh sw pad mode cin cout w b act _ wg lbl =>
+  | .neConv kh kw sh sw pad mode cin cout w b act _ wg lbl hx vy edgePad =>
     let bStr := if b.isSome then "+bias" else ""
     let aStr := if act == .none then "" else s!"+{act.name}"
-    s!"ane.ne_conv[{lbl}]({kh}x{kw},s={sh}x{sw},pad={pad.name},{mode.name},{cin}->{cout},{w.pretty}{bStr}{aStr},wg={wg})"
+    let pStr := if hx > 1 || vy > 1 then s!",hx={hx},vy={vy}" else ""
+    let eStr := if edgePad then ",edge_pad" else ""
+    s!"ane.ne_conv[{lbl}]({kh}x{kw},s={sh}x{sw},pad={pad.name},{mode.name},{cin}->{cout},{w.pretty}{bStr}{aStr}{pStr}{eStr},wg={wg})"
   | .neAct kind _ wg =>
     s!"ane.ne_act({kind.pretty},wg={wg})"
   | .neMatmul heads m k n trA trB sc mOff totM =>
@@ -321,7 +326,7 @@ def usesKernel : AneOp → Bool
   | _ => false
 
 def opKindLabel : AneOp → String
-  | .neConv kh kw _ _ _ _ _ _ _ _ _ _ _ lbl =>
+  | .neConv kh kw _ _ _ _ _ _ _ _ _ _ _ lbl _ _ _ =>
     if !lbl.isEmpty then lbl
     else if kh == 1 && kw == 1 then "conv1x1"
     else s!"conv{kh}x{kw}"

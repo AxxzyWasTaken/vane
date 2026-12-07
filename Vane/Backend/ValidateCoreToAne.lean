@@ -62,14 +62,16 @@ def matchesCoreBinary (rel : List (ValueId × ValueId)) (aX aZ : ValueId)
 /-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` NE conv node under `rel`. -/
 def matchesCoreNeConv (rel : List (ValueId × ValueId)) (aIn : ValueId)
     (aInDims aOutDims : TensorDims) (aKh aKw aSy aSx aPt aPl : Nat) (aIsDw : Bool)
-    (aWeights : Array UInt16) (aBias? : Option (Array UInt16)) (aAct : ConvActDesc) :
+    (aWeights : Array UInt16) (aBias? : Option (Array UInt16)) (aAct : ConvActDesc)
+    (aHx : Nat := 1) (aVy : Nat := 1) (aEdgePad : Bool := false) :
     DagAneNode → Bool
-  | .neConv cIn' _ cInDims cOutDims cKh cKw cSy cSx cPt cPl cIsDw cWeights cBias? cAct =>
+  | .neConv cIn' _ cInDims cOutDims cKh cKw cSy cSx cPt cPl cIsDw cWeights cBias? cAct cHx cVy cEdgePad =>
     isRelated rel aIn cIn' &&
     cInDims == aInDims && cOutDims == aOutDims &&
     cKh == aKh && cKw == aKw && cSy == aSy && cSx == aSx &&
     cPt == aPt && cPl == aPl && cIsDw == aIsDw &&
-    cWeights == aWeights && cBias? == aBias? && cAct == aAct
+    cWeights == aWeights && cBias? == aBias? && cAct == aAct &&
+    cHx == aHx && cVy == aVy && cEdgePad == aEdgePad
   | _ => false
 
 /-- Check whether a CoreIR `DagAneNode` matches an `AneProgram` quantized NE conv node under `rel`. -/
@@ -269,12 +271,12 @@ def findMatchingCoreNodes (cnodes : List DagAneNode) (an : DagAneNode)
         .error s!"validateCoreToAne: no matching CoreIR binary node for op={repr aOp} dims={repr aOutDims} aneInputs=(%{aX}, %{aZ})"
       else
         .ok cOutIds
-  | .neConv aIn _ aInDims aOutDims aKh aKw aSy aSx aPt aPl aIsDw aWeights aBias? aAct =>
+  | .neConv aIn _ aInDims aOutDims aKh aKw aSy aSx aPt aPl aIsDw aWeights aBias? aAct aHx aVy aEdgePad =>
     let cOutIds :=
       (cnodes.filter (matchesCoreNeConv rel aIn aInDims aOutDims aKh aKw aSy aSx aPt aPl aIsDw
-        aWeights aBias? aAct)).map DagAneNode.outId
+        aWeights aBias? aAct aHx aVy aEdgePad)).map DagAneNode.outId
     if cOutIds.isEmpty then
-      .error s!"validateCoreToAne: no matching CoreIR neConv node ({aKh}x{aKw}, s={aSy}x{aSx}, p={aPt},{aPl}, dw={aIsDw}) dims={repr aOutDims} aneInput=%{aIn}"
+      .error s!"validateCoreToAne: no matching CoreIR neConv node ({aKh}x{aKw}, s={aSy}x{aSx}, p={aPt},{aPl}, dw={aIsDw}, hv={aHx}x{aVy}, ep={aEdgePad}) dims={repr aOutDims} aneInput=%{aIn}"
     else
       .ok cOutIds
   | .neConvQuant aIn _ aInDims aOutDims aKh aKw aPt aPl aQWeights aBias? aAct =>

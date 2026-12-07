@@ -480,7 +480,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
     let wResStg ← encodeWord resCfgLayout #[("mode", 2), ("direct", 0), ("P", 1)]
     if wResStg != 0x00500172 then throw s!"resCfg(staged)={toHex wResStg.toNat}"
 
-    let wOp ← encodeWord neOpLayout #[("biasInKernel", 1), ("relu", 1), ("lut", 0)]
+    let wOp ← encodeWord neOpLayout #[("biasInKernel", 1), ("relu", 1), ("lut", 0), ("edgePad", 0)]
     if wOp != 0x00113c10 then throw s!"neOp={toHex wOp.toNat}"
 
     let hdr ← encodeTaskHeader9 0 64 4

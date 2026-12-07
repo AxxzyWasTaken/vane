@@ -203,8 +203,10 @@ def checkHStripEligible (prog : AneProgram) : Except String (Nat × Nat × Array
     let nd := g.nodes[ni]!
     let outSh ← lookupShape shMap nd.outputs[0]!.1 nd.name
     let rad ← match nd.op with
-      | .neConv kh kw sh sw pad _ _ _ _ _ _ _ _ _ =>
-        if kh == 1 && kw == 1 && sh == 1 && sw == 1 then
+      | .neConv kh kw sh sw pad _ _ _ _ _ _ _ _ _ hx vy edgePad =>
+        if hx != 1 || vy != 1 || edgePad then
+          throw s!"spatial strip fusion ineligible: node '{nd.name}' phase-conv/edge-pad is not supported by spatial H-strip fusion"
+        else if kh == 1 && kw == 1 && sh == 1 && sw == 1 then
           if outSh.w != wFull then
             throw s!"spatial strip fusion ineligible: node '{nd.name}' width {outSh.w} != {wFull}"
           pure 0
@@ -364,13 +366,13 @@ def unrollHStripCascade (prog : AneProgram) (hFull : Nat) (radii : Array Nat)
       let stripOutSh : Shape4D := { origOutSh with h := outH }
 
       let newOp : AneOp := match nd.op with
-        | .neConv kh kw sh sw _ mode cin cout w b act til wgId lbl =>
+        | .neConv kh kw sh sw _ mode cin cout w b act til wgId lbl hx vy edgePad =>
           if kh == 1 && kw == 1 then
-            .neConv 1 1 sh sw .same mode cin cout w b act til wgId lbl
+            .neConv 1 1 sh sw .same mode cin cout w b act til wgId lbl hx vy edgePad
           else
             let pt := stripPadTop outLo
             let pb := stripPadBot outHi hFull
-            .neConv 3 3 sh sw (.strip pt pb) mode cin cout w b act til wgId lbl
+            .neConv 3 3 sh sw (.strip pt pb) mode cin cout w b act til wgId lbl hx vy edgePad
         | other => other
 
       let newInps : Array ValueId := nd.inputs.map fun iv =>
@@ -451,13 +453,13 @@ def buildSingleInteriorStripAne (prog : AneProgram) (hFull : Nat) (radii : Array
     let origOutSh ← lookupShape shMap nd.outputs[0]!.1 nd.name
     let stripOutSh : Shape4D := { origOutSh with h := outH }
     let newOp : AneOp := match nd.op with
-      | .neConv kh kw sh sw _ mode cin cout w b act til wgId lbl =>
+      | .neConv kh kw sh sw _ mode cin cout w b act til wgId lbl hx vy edgePad =>
         if kh == 1 && kw == 1 then
-          .neConv 1 1 sh sw .same mode cin cout w b act til wgId lbl
+          .neConv 1 1 sh sw .same mode cin cout w b act til wgId lbl hx vy edgePad
         else
           let pt := if outLo == 0 then 1 else 0
           let pb := if outHi == hFull then 1 else 0
-          .neConv 3 3 sh sw (.strip pt pb) mode cin cout w b act til wgId lbl
+          .neConv 3 3 sh sw (.strip pt pb) mode cin cout w b act til wgId lbl hx vy edgePad
       | other => other
     let newInps : Array ValueId := nd.inputs.map fun iv =>
       match lookupProd pm iv with
@@ -520,8 +522,8 @@ def checkRollingHaloChainEligible (prog : AneProgram) : Except String (Nat × Na
     if outSh.h != hFull || outSh.w != wFull then
       throw s!"rolling halo cascade: node '{nd.name}' changes spatial dims"
     let rad ← match nd.op with
-      | .neConv 1 1 1 1 .same _ _ _ _ _ _ _ _ _ => pure 0
-      | .neConv 3 3 1 1 .same _ _ _ _ _ _ _ _ _ => pure 1
+      | .neConv 1 1 1 1 .same _ _ _ _ _ _ _ _ _ 1 1 false => pure 0
+      | .neConv 3 3 1 1 .same _ _ _ _ _ _ _ _ _ 1 1 false => pure 1
       | .pe (.unary _) _ => pure 0
       | .neAct (.act _) _ _ => pure 0
       | _ => throw s!"rolling halo cascade: unsupported op on node '{nd.name}'"
@@ -641,10 +643,10 @@ def unrollRollingHaloCascade (prog : AneProgram) (hOut : Nat) : Except String An
             pure (stitchedVid, ({} : AneSurfaceWindow))
 
         let newOp : AneOp := match nd.op with
-          | .neConv 3 3 sh sw _ mode cin cout w b act til wgId lbl =>
+          | .neConv 3 3 sh sw _ mode cin cout w b act til wgId lbl hx vy edgePad =>
             let pt := stripPadTop y0
             let pb := stripPadBot y1 hFull
-            .neConv 3 3 sh sw (.strip pt pb) mode cin cout w b act til wgId lbl
+            .neConv 3 3 sh sw (.strip pt pb) mode cin cout w b act til wgId lbl hx vy edgePad
           | other => other
 
         let outVid := nextVid; nextVid := nextVid + 1
@@ -715,7 +717,7 @@ def checkWStripEligible (prog : AneProgram) : Except String (Nat × Nat) := do
     if outSh.h != 1 || outSh.w != wFull then
       throw s!"W-strip ineligible: node '{nd.name}' output shape ({outSh.h}x{outSh.w}) != (1x{wFull})"
     match nd.op with
-    | .neConv 1 1 1 1 .same _ _ _ _ _ _ _ _ _ => pure ()
+    | .neConv 1 1 1 1 .same _ _ _ _ _ _ _ _ _ 1 1 false => pure ()
     | .pe (.unary _) _ => pure ()
     | .pe (.binary _ _) _ =>
       let s1 ← lookupShape shMap nd.inputs[0]! nd.name

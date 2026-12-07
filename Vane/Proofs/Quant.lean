@@ -35,99 +35,44 @@ theorem neCfgQuant_roundTrip (wKind wWidth sparse dynKern hasZP h17Flag : UInt32
          decodeFieldChecked neCfgQuantLayout w "sparse" = .ok sparse ∧
          decodeFieldChecked neCfgQuantLayout w "dynKern" = .ok dynKern ∧
          decodeFieldChecked neCfgQuantLayout w "hasZP" = .ok hasZP ∧
-         decodeFieldChecked neCfgQuantLayout w "h17Flag" = .ok h17Flag := by
-  have h1 : ¬ wKind.toNat ≥ 16 := u32_not_ge_of_lt hk
-  have h2 : ¬ wWidth.toNat ≥ 16 := u32_not_ge_of_lt hw
-  have h3 : ¬ sparse.toNat ≥ 2 := u32_not_ge_of_lt hs
-  have h4 : ¬ dynKern.toNat ≥ 2 := u32_not_ge_of_lt hd
-  have h5 : ¬ hasZP.toNat ≥ 2 := u32_not_ge_of_lt hz
-  have h6 : ¬ h17Flag.toNat ≥ 2 := u32_not_ge_of_lt hh
-  have henc : encodeWord neCfgQuantLayout #[
-      ("wKind", wKind), ("wWidth", wWidth), ("sparse", sparse),
-      ("dynKern", dynKern), ("hasZP", hasZP), ("h17Flag", h17Flag)
-    ] = .ok (((((((0 : UInt32) ||| (wKind <<< 0)) ||| (wWidth <<< 4)) ||| (sparse <<< 8)) |||
-              (dynKern <<< 16)) ||| (hasZP <<< 24)) ||| (h17Flag <<< 28)) := by
-    change (if wKind.toNat ≥ 16 then _ else if wWidth.toNat ≥ 16 then _ else
-            if sparse.toNat ≥ 2 then _ else if dynKern.toNat ≥ 2 then _ else
-            if hasZP.toNat ≥ 2 then _ else if h17Flag.toNat ≥ 2 then _ else _) = _
-    simp only [h1, h2, h3, h4, h5, h6, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "wKind" wKind henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "wWidth" wWidth henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "sparse" sparse henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "dynKern" dynKern henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "hasZP" hasZP henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "h17Flag" h17Flag henc rfl⟩
+         decodeFieldChecked neCfgQuantLayout w "h17Flag" = .ok h17Flag :=
+  encodeWord_roundTrip_of_bounds neCfgQuantLayout _ neCfgQuantLayout_valid rfl
+    ⟨u32_toNat_lt hk, u32_toNat_lt hw, u32_toNat_lt hs,
+     u32_toNat_lt hd, u32_toNat_lt hz, u32_toNat_lt hh⟩
 
-theorem neOpQuant_roundTrip (biasInKernel unscaled perLaneScale relu lut base20 : UInt32)
+theorem neOpQuant_roundTrip (biasInKernel unscaled perLaneScale relu lut edgePad base20 : UInt32)
     (hb : biasInKernel < 2) (hu : unscaled < 16) (hp : perLaneScale < 2)
-    (hr : relu < 2) (hl : lut < 2) (h20 : base20 < 2) :
+    (hr : relu < 2) (hl : lut < 2) (he : edgePad < 2) (h20 : base20 < 2) :
     ∃ w, encodeWord neOpQuantLayout #[
             ("biasInKernel", biasInKernel), ("unscaled", unscaled), ("perLaneScale", perLaneScale),
-            ("relu", relu), ("lut", lut), ("base20", base20)
+            ("relu", relu), ("lut", lut), ("edgePad", edgePad), ("base20", base20)
           ] = .ok w ∧
          decodeFieldChecked neOpQuantLayout w "biasInKernel" = .ok biasInKernel ∧
          decodeFieldChecked neOpQuantLayout w "unscaled" = .ok unscaled ∧
          decodeFieldChecked neOpQuantLayout w "perLaneScale" = .ok perLaneScale ∧
          decodeFieldChecked neOpQuantLayout w "relu" = .ok relu ∧
          decodeFieldChecked neOpQuantLayout w "lut" = .ok lut ∧
-         decodeFieldChecked neOpQuantLayout w "base20" = .ok base20 := by
-  have h1 : ¬ biasInKernel.toNat ≥ 2 := u32_not_ge_of_lt hb
-  have h2 : ¬ unscaled.toNat ≥ 16 := u32_not_ge_of_lt hu
-  have h3 : ¬ perLaneScale.toNat ≥ 2 := u32_not_ge_of_lt hp
-  have h4 : ¬ relu.toNat ≥ 2 := u32_not_ge_of_lt hr
-  have h5 : ¬ lut.toNat ≥ 2 := u32_not_ge_of_lt hl
-  have h6 : ¬ base20.toNat ≥ 2 := u32_not_ge_of_lt h20
-  have henc : encodeWord neOpQuantLayout #[
-      ("biasInKernel", biasInKernel), ("unscaled", unscaled), ("perLaneScale", perLaneScale),
-      ("relu", relu), ("lut", lut), ("base20", base20)
-    ] = .ok (((((((0 : UInt32) ||| (biasInKernel <<< 4)) ||| (unscaled <<< 10)) |||
-              (perLaneScale <<< 14)) ||| (relu <<< 16)) ||| (lut <<< 17)) ||| (base20 <<< 20)) := by
-    change (if biasInKernel.toNat ≥ 2 then _ else if unscaled.toNat ≥ 16 then _ else
-            if perLaneScale.toNat ≥ 2 then _ else if relu.toNat ≥ 2 then _ else
-            if lut.toNat ≥ 2 then _ else if base20.toNat ≥ 2 then _ else _) = _
-    simp only [h1, h2, h3, h4, h5, h6, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "biasInKernel" biasInKernel henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "unscaled" unscaled henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "perLaneScale" perLaneScale henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "relu" relu henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "lut" lut henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "base20" base20 henc rfl⟩
+         decodeFieldChecked neOpQuantLayout w "edgePad" = .ok edgePad ∧
+         decodeFieldChecked neOpQuantLayout w "base20" = .ok base20 :=
+  encodeWord_roundTrip_of_bounds neOpQuantLayout _ neOpQuantLayout_valid rfl
+    ⟨u32_toNat_lt hb, u32_toNat_lt hu, u32_toNat_lt hp, u32_toNat_lt hr,
+     u32_toNat_lt hl, u32_toNat_lt he, u32_toNat_lt h20⟩
 
 theorem neScaleExt_roundTrip (val pexp : UInt32)
     (hv : val < 65536) (hp : pexp < 65536) :
     ∃ w, encodeWord neScaleExtLayout #[("val", val), ("pexp", pexp)] = .ok w ∧
          decodeFieldChecked neScaleExtLayout w "val" = .ok val ∧
-         decodeFieldChecked neScaleExtLayout w "pexp" = .ok pexp := by
-  have h1 : ¬ val.toNat ≥ 65536 := u32_not_ge_of_lt hv
-  have h2 : ¬ pexp.toNat ≥ 65536 := u32_not_ge_of_lt hp
-  have henc : encodeWord neScaleExtLayout #[("val", val), ("pexp", pexp)] =
-      .ok (((0 : UInt32) ||| (val <<< 0)) ||| (pexp <<< 16)) := by
-    change (if val.toNat ≥ 65536 then _ else if pexp.toNat ≥ 65536 then _ else _) = _
-    simp only [h1, h2, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "val" val henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "pexp" pexp henc rfl⟩
+         decodeFieldChecked neScaleExtLayout w "pexp" = .ok pexp :=
+  encodeWord_roundTrip_of_bounds neScaleExtLayout _ neScaleExtLayout_valid rfl
+    ⟨u32_toNat_lt hv, u32_toNat_lt hp⟩
 
 theorem scalarBiasExt_roundTrip (val biasShift : UInt32)
     (hv : val < 65536) (hs : biasShift < 65536) :
     ∃ w, encodeWord scalarBiasExtLayout #[("val", val), ("biasShift", biasShift)] = .ok w ∧
          decodeFieldChecked scalarBiasExtLayout w "val" = .ok val ∧
-         decodeFieldChecked scalarBiasExtLayout w "biasShift" = .ok biasShift := by
-  have h1 : ¬ val.toNat ≥ 65536 := u32_not_ge_of_lt hv
-  have h2 : ¬ biasShift.toNat ≥ 65536 := u32_not_ge_of_lt hs
-  have henc : encodeWord scalarBiasExtLayout #[("val", val), ("biasShift", biasShift)] =
-      .ok (((0 : UInt32) ||| (val <<< 0)) ||| (biasShift <<< 16)) := by
-    change (if val.toNat ≥ 65536 then _ else if biasShift.toNat ≥ 65536 then _ else _) = _
-    simp only [h1, h2, ↓reduceIte]
-    rfl
-  exact ⟨_, henc,
-    encodeWord_decodeFieldChecked _ _ _ "val" val henc rfl,
-    encodeWord_decodeFieldChecked _ _ _ "biasShift" biasShift henc rfl⟩
+         decodeFieldChecked scalarBiasExtLayout w "biasShift" = .ok biasShift :=
+  encodeWord_roundTrip_of_bounds scalarBiasExtLayout _ scalarBiasExtLayout_valid rfl
+    ⟨u32_toNat_lt hv, u32_toNat_lt hs⟩
 
 /-- `neCommon` bit 27 (`wide3x3`) helper clears bit 27 whenever `wide3x3` is false
     (H16, 1x1, linear, stride-2, depthwise, or `maxBlockSlots > 32768*rep`),
@@ -184,15 +129,10 @@ private theorem testBit_shifted_single_bit (x k j r : Nat) :
     ((((x >>> k) &&& 1) <<< j)).testBit r = (decide (r = j) && x.testBit k) := by
   rw [Nat.testBit_shiftLeft, Nat.testBit_and, Nat.testBit_shiftRight]
   by_cases h : r = j
-  · subst h
-    simp
+  · subst h; simp
   · by_cases hle : j ≤ r
-    · have hne : r - j ≠ 0 := by omega
-      have h1 : (1 : Nat).testBit (r - j) = false := by
-        have hlt : 1 < 2 ^ (r - j) := by
-          have : 2 ^ 1 ≤ 2 ^ (r - j) := Nat.pow_le_pow_right (by omega) (by omega)
-          omega
-        exact Nat.testBit_lt_two_pow hlt
+    · have h1 : (1 : Nat).testBit (r - j) = false :=
+        testBit_eq_false_of_lt_two_pow (w := 1) (by decide) (by omega)
       simp [h, hle, h1]
     · simp [h, hle]
 

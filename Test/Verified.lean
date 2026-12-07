@@ -1071,9 +1071,25 @@ public def runVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :=
     expectErrorContains "uncond-lowerCoreToAne" "outside the formally verified fp16 DAG subset"
       (Vane.Backend.LayoutSelect.lowerCoreToAne gPoolW10)
     -- 2) compileAneProgram with default args on raw unvalidated AneProgram
+    --    (kw=10 > 8 is now also rejected directly by Vane.Verify before finalizeAneCompile,
+    --     and neChannelReduce .mean with C=16385 > 16384 passes Vane.Verify and is rejected by finalizeAneCompile)
     let anePoolW10 ← Vane.Backend.LayoutSelect.lowerCoreToAneRaw gPoolW10 {}
-    expectErrorContains "uncond-compileAneProgram" "outside the formally verified fp16 DAG subset"
+    expectErrorContains "uncond-compileAneProgram-verify" "NE pool kernel (10x10) must be in 1..15 x 1..8"
       (compileAneProgram anePoolW10 .off false)
+    let gMeanBigC : SSAGraph CoreOp := {
+      target := .h16
+      inputs := #[(0, "x", mkTy 16385 1 16)]
+      nodes := #[{
+        name := "mean_bigc"
+        op := .reduce .mean #[1] true 0
+        inputs := #[0]
+        outputs := #[(1, mkTy 1 1 16)]
+      }]
+      outputs := #[1]
+    }
+    let aneMeanBigC ← Vane.Backend.LayoutSelect.lowerCoreToAneRaw gMeanBigC {}
+    expectErrorContains "uncond-compileAneProgram" "outside the formally verified fp16 DAG subset"
+      (compileAneProgram aneMeanBigC .off false)
     -- 3) compileGraph with default GraphSpec (no strict flag)
     let gSpecPoolW10 : GraphSpec := {
       target := .h16
@@ -1081,8 +1097,16 @@ public def runVerifiedTests (parallel : Bool := true) : IO (Array TestResult) :=
       nodes := #[{ id := "pool10", inputs := #["x"], op := .pool .max 10 10 2 2 .valid true }]
       outputs := #["pool10"]
     }
-    expectErrorContains "uncond-compileGraph" "outside the formally verified fp16 DAG subset"
+    expectErrorContains "uncond-compileGraph-verify" "NE pool kernel (10x10) must be in 1..15 x 1..8"
       (compileGraph gSpecPoolW10)
+    let gSpecMeanBigC : GraphSpec := {
+      target := .h16
+      inputs := #[{ name := "x", shape := { c := 16385, h := 1, w := 16 } }]
+      nodes := #[{ id := "mean_bigc", inputs := #["x"], op := .reduce .mean { reduceC := true } }]
+      outputs := #["mean_bigc"]
+    }
+    expectErrorContains "uncond-compileGraph" "outside the formally verified fp16 DAG subset"
+      (compileGraph gSpecMeanBigC)
     -- 4) compileOnnx with default LowerOptions (no strict flag)
     let onnxPoolW10 := pbWrapModel 17
       (pbGraph "pool_w10_uncond"

@@ -402,10 +402,21 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
               | none => parseConvAct reluFlag none {}
               | some (nm, p) => parseConvAct reluFlag (some nm) p
             let quantPaths? ← parseJsonQuantField nj ctx
-            pure (cin, cout, wRel, bRel?, act, quantPaths?, { c := cout, h := inDims.h, w := inDims.w : TensorDims })) with
+            let hx := (← jsonOptPosNat nj "hx" ctx).getD 1
+            let vy := (← jsonOptPosNat nj "vy" ctx).getD 1
+            let edgePad ← jsonOptBool nj "edge_pad" ctx
+            if isLinear && (hx != 1 || vy != 1 || edgePad) then
+              throw s!"{ctx} (linear): hx, vy, and edge_pad are not supported on linear ops"
+            let sh : ConvSpec := {
+              kernelSize := 1, mode := .dense, h := inDims.h, w := inDims.w,
+              cin := cin, cout := cout, stride := 1, pad := .same,
+              hx := hx, vy := vy, edgePad := edgePad
+            }
+            validateConvShape sh
+            pure (cin, cout, wRel, bRel?, act, quantPaths?, hx, vy, edgePad, { c := cout, h := sh.outH, w := sh.outW : TensorDims })) with
           | .ok v => pure v
           | .error e => IO.eprintln s!"error: {e}"; return 1
-        let (cin, cout, wRel, bRel?, act, quantPaths?, outDims) := parsed
+        let (cin, cout, wRel, bRel?, act, quantPaths?, hx, vy, edgePad, outDims) := parsed
         let wPath := resolveSpecRelPath specDir wRel
         let weightsBytes ← try IO.FS.readBinFile wPath catch e =>
           IO.eprintln s!"error: {ctx}: failed to read weights '{wPath}': {e}"; return 1
@@ -425,7 +436,7 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
             | .ok q? => pure q?
             | .error e => IO.eprintln s!"error: {e}"; return 1
         let op := if isLinear then NodeOp.linear cin cout weightsBytes biasBytes? act quantSpec?
-                  else NodeOp.conv1x1 cin cout weightsBytes biasBytes? act quantSpec?
+                  else NodeOp.conv1x1 cin cout weightsBytes biasBytes? act quantSpec? hx vy edgePad
         pure (op, outDims)
 
       | "conv3x3" =>
@@ -444,6 +455,9 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
             let padStr := (← jsonOptStr nj "pad" ctx).getD "same"
             let some padMode := PadMode.parse? padStr
               | throw s!"{ctx}: unknown conv3x3 pad '{padStr}'"
+            let hx := (← jsonOptPosNat nj "hx" ctx).getD 1
+            let vy := (← jsonOptPosNat nj "vy" ctx).getD 1
+            let edgePad ← jsonOptBool nj "edge_pad" ctx
             let wRel ← jsonReqStr nj "weights" ctx
             let bRel? ← jsonOptStr nj "bias" ctx
             let reluFlag ← jsonOptBool nj "relu" ctx
@@ -454,13 +468,14 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
             let quantPaths? ← parseJsonQuantField nj ctx
             let sh : ConvSpec := {
               kernelSize := 3, mode := mode, h := inDims.h, w := inDims.w,
-              cin := cin, cout := cout, stride := stride, pad := padMode
+              cin := cin, cout := cout, stride := stride, pad := padMode,
+              hx := hx, vy := vy, edgePad := edgePad
             }
             validateConvShape sh
-            pure (mode, cin, cout, stride, padMode, wRel, bRel?, act, quantPaths?, { c := cout, h := sh.outH, w := sh.outW : TensorDims })) with
+            pure (mode, cin, cout, stride, padMode, hx, vy, edgePad, wRel, bRel?, act, quantPaths?, { c := cout, h := sh.outH, w := sh.outW : TensorDims })) with
           | .ok v => pure v
           | .error e => IO.eprintln s!"error: {e}"; return 1
-        let (mode, cin, cout, stride, padMode, wRel, bRel?, act, quantPaths?, outDims) := parsed
+        let (mode, cin, cout, stride, padMode, hx, vy, edgePad, wRel, bRel?, act, quantPaths?, outDims) := parsed
         let wPath := resolveSpecRelPath specDir wRel
         let weightsBytes ← try IO.FS.readBinFile wPath catch e =>
           IO.eprintln s!"error: {ctx}: failed to read weights '{wPath}': {e}"; return 1
@@ -479,7 +494,68 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
                 (qp.palette?.map (resolveSpecRelPath specDir)) ctx with
             | .ok q? => pure q?
             | .error e => IO.eprintln s!"error: {e}"; return 1
-        pure (NodeOp.conv3x3 mode cin cout stride padMode weightsBytes biasBytes? act quantSpec?, outDims)
+        pure (NodeOp.conv3x3 mode cin cout stride padMode weightsBytes biasBytes? act quantSpec? hx vy edgePad, outDims)
+
+      | "conv" =>
+        let parsed ← match (do
+            if ndInputs.size != 1 then throw s!"{ctx} (conv): expected 1 input"
+            let some inDims := lookupShape ndInputs[0]!
+              | throw s!"{ctx} (conv): unknown input '{ndInputs[0]!}'"
+            let modeStr := (← jsonOptStr nj "mode" ctx).getD "dense"
+            let some mode := Conv3x3Mode.parse? modeStr
+              | throw s!"{ctx}: unknown conv mode '{modeStr}'"
+            let kh ← jsonReqPosNat nj "kh" ctx
+            let kw ← jsonReqPosNat nj "kw" ctx
+            let cin := (← jsonOptPosNat nj "cin" ctx).getD inDims.c
+            let cout ← match ← jsonOptPosNat nj "cout" ctx with
+              | some co => pure co
+              | none => if mode == Conv3x3Mode.depthwise then pure cin else throw s!"{ctx}: missing required field 'cout'"
+            let sy := (← jsonOptPosNat nj "sy" ctx).getD ((← jsonOptPosNat nj "stride" ctx).getD 1)
+            let sx := (← jsonOptPosNat nj "sx" ctx).getD ((← jsonOptPosNat nj "stride" ctx).getD 1)
+            let padStr := (← jsonOptStr nj "pad" ctx).getD "same"
+            let some padMode := PadMode.parse? padStr
+              | throw s!"{ctx}: unknown conv pad '{padStr}'"
+            let hx := (← jsonOptPosNat nj "hx" ctx).getD 1
+            let vy := (← jsonOptPosNat nj "vy" ctx).getD 1
+            let edgePad ← jsonOptBool nj "edge_pad" ctx
+            let wRel ← jsonReqStr nj "weights" ctx
+            let bRel? ← jsonOptStr nj "bias" ctx
+            let reluFlag ← jsonOptBool nj "relu" ctx
+            let actInfo? ← parseJsonActField nj ctx
+            let act ← match actInfo? with
+              | none => parseConvAct reluFlag none {}
+              | some (nm, p) => parseConvAct reluFlag (some nm) p
+            let quantPaths? ← parseJsonQuantField nj ctx
+            let sh : ConvSpec := {
+              kernelSize := max kh kw, mode := mode, h := inDims.h, w := inDims.w,
+              cin := cin, cout := cout, stride := max sy sx, pad := padMode,
+              kh? := some kh, kw? := some kw, sy? := some sy, sx? := some sx,
+              hx := hx, vy := vy, edgePad := edgePad
+            }
+            validateConvShape sh
+            pure (kh, kw, mode, cin, cout, sy, sx, padMode, hx, vy, edgePad, wRel, bRel?, act, quantPaths?, { c := cout, h := sh.outH, w := sh.outW : TensorDims })) with
+          | .ok v => pure v
+          | .error e => IO.eprintln s!"error: {e}"; return 1
+        let (kh, kw, mode, cin, cout, sy, sx, padMode, hx, vy, edgePad, wRel, bRel?, act, quantPaths?, outDims) := parsed
+        let wPath := resolveSpecRelPath specDir wRel
+        let weightsBytes ← try IO.FS.readBinFile wPath catch e =>
+          IO.eprintln s!"error: {ctx}: failed to read weights '{wPath}': {e}"; return 1
+        let biasBytes? ← match bRel? with
+          | none => pure none
+          | some bRel =>
+            let bPath := resolveSpecRelPath specDir bRel
+            try some <$> IO.FS.readBinFile bPath catch e =>
+              IO.eprintln s!"error: {ctx}: failed to read bias '{bPath}': {e}"; return 1
+        let quantSpec? ← match quantPaths? with
+          | none => pure none
+          | some qp =>
+            match ← loadQuantWeightSpecIO qp.format weightsBytes
+                (qp.scales?.map (resolveSpecRelPath specDir))
+                (qp.zeroPoints?.map (resolveSpecRelPath specDir))
+                (qp.palette?.map (resolveSpecRelPath specDir)) ctx with
+            | .ok q? => pure q?
+            | .error e => IO.eprintln s!"error: {e}"; return 1
+        pure (NodeOp.conv kh kw mode cin cout sy sx padMode weightsBytes biasBytes? act quantSpec? hx vy edgePad, outDims)
 
       | "pe" =>
         let parsed ← match (do

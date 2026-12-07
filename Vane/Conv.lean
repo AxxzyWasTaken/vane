@@ -120,10 +120,10 @@ def appendSparseStream (dst : ByteArray) (slots : Array (Option UInt16)) : Excep
 -- ============================================================================
 
 /-- Compute `neCommon` bit 27 (`wide3x3`): `true` iff 3x3, target supports wide3x3, `effMode == dense`,
-    `sx == 1 && sy == 1`, and `maxBlockSlots <= 32768 * rep`. -/
+    `sx == 1 && sy == 1`, not phase-conv, not edge-pad, and `maxBlockSlots <= 32768 * rep`. -/
 def computeWide3x3Conv (target : Target) (sh : ConvSpec) (t : Tiling) : Bool :=
   if sh.kh != 3 || sh.kw != 3 || !target.profile.supportsWide3x3 || sh.effMode != .dense ||
-     sh.sx != 1 || sh.sy != 1 then
+     sh.sx != 1 || sh.sy != 1 || sh.isPhaseConv || sh.edgePad then
     false
   else
     let rep := ((1 : Nat) <<< t.logNE) >>> t.f
@@ -135,12 +135,13 @@ private def resolveConvBias
     (sh : ConvSpec)
     (bias : Option ByteArray)
     (lutPayload? : Option LutPayload) : Except String (Option ByteArray × Bool × UInt16) := do
+  let totalLanes := sh.cout * sh.phases
   if let some b := bias then
-    let expectedBiasBytes := 2 * sh.cout
+    let expectedBiasBytes := 2 * totalLanes
     if b.size != expectedBiasBytes then
-      throw s!"bias byte size {b.size} != expected {expectedBiasBytes} (2 * Cout={sh.cout})"
+      throw s!"bias byte size {b.size} != expected {expectedBiasBytes} (2 * Cout={sh.cout} * phases={sh.phases})"
 
-  let scalarBiasMode := sh.effMode == .dense && sh.cout == 1
+  let scalarBiasMode := sh.effMode == .dense && sh.cout == 1 && !sh.isPhaseConv
   let shiftBits? := lutPayload?.bind (fun lp => lp.inputShiftBits)
 
   let effBias? ← match shiftBits? with
@@ -152,7 +153,7 @@ private def resolveConvBias
       match bias with
       | some b =>
         let mut shifted := ByteArray.emptyWithCapacity b.size
-        for o in [:sh.cout] do
+        for o in [:totalLanes] do
           let orig ← readU16LE b (2 * o)
           let updated := floatToF16CanonicalZero (f16ToFloat orig + shiftF)
           if (updated &&& 0x7c00) == 0x7c00 then
@@ -160,9 +161,9 @@ private def resolveConvBias
           shifted := pushU16LE shifted updated
         pure (some shifted)
       | none =>
-        -- Synthesize constant shift across all channels (scalarBias if dense Cout=1, kernel bias otherwise)
-        let mut synth := ByteArray.emptyWithCapacity (2 * sh.cout)
-        for _ in [:sh.cout] do
+        -- Synthesize constant shift across all lanes (scalarBias if non-phase dense Cout=1, kernel bias otherwise)
+        let mut synth := ByteArray.emptyWithCapacity (2 * totalLanes)
+        for _ in [:totalLanes] do
           synth := pushU16LE synth shiftBits
         pure (some synth)
 
@@ -178,7 +179,8 @@ private def resolveConvBias
   pure (effBias?, biasInKernel, scalarBiasBits)
 
 /-- Unified fp16 kernel weight, optional bias, and optional fused 128-byte LUT packer
-    for 1x1 dense, 3x3 dense stride-1, 3x3 depthwise stride-1, and 3x3 stride-2 sparse convolutions.
+    for 1x1 dense, 3x3 dense stride-1, 3x3 depthwise stride-1, 3x3 stride-2 sparse,
+    and NE phase-conv (`hx, vy ∈ {1, 2}`) convolutions.
     Enforces the hardware 64 KiB per-chunk size cap on every active chunk. -/
 def packConvKernelChunks
     (target : Target)
@@ -197,9 +199,10 @@ def packConvKernelChunks
 
   let cinW := sh.cinW
   let taps := sh.taps
-  let expectedWeightBytes := 2 * sh.cout * cinW * taps
+  let phases := sh.phases
+  let expectedWeightBytes := 2 * sh.cout * phases * cinW * taps
   if weights.size != expectedWeightBytes then
-    throw s!"weights byte size {weights.size} != expected {expectedWeightBytes} (2 * Cout={sh.cout} * cinW={cinW} * taps={taps})"
+    throw s!"weights byte size {weights.size} != expected {expectedWeightBytes} (2 * Cout={sh.cout} * phases={phases} * cinW={cinW} * taps={taps})"
 
   let groups := (1 : Nat) <<< tiling.f
   let rep := ((1 : Nat) <<< tiling.logNE) >>> tiling.f
@@ -219,15 +222,18 @@ def packConvKernelChunks
         | some lp => lp.bytes
         | none => ByteArray.empty
       if !sparse then
-        -- Dense uncompressed kernel encoding (unified phase-grouped layout; row-major when sx=sy=1)
+        -- Dense uncompressed kernel encoding (unified phase-grouped layout; lanes in (o, py, px) order)
         for (o0, n) in blocks do
           if biasInKernel then
             match effBias? with
             | some b =>
               for k in [:n] do
-                let bOff := 2 * (o0 + k)
-                chunk := chunk.push (← readU8 b bOff)
-                chunk := chunk.push (← readU8 b (bOff + 1))
+                for py in [:sh.vy] do
+                  for px in [:sh.hx] do
+                    let lane := ((o0 + k) * sh.vy + py) * sh.hx + px
+                    let bOff := 2 * lane
+                    chunk := chunk.push (← readU8 b bOff)
+                    chunk := chunk.push (← readU8 b (bOff + 1))
             | none =>
               throw "internal error: biasInKernel set without bias bytes"
           for ci in [:cinW] do
@@ -235,12 +241,14 @@ def packConvKernelChunks
               match tpOpt with
               | some tp =>
                 for k in [:n] do
-                  let o := o0 + k
-                  let wOff := 2 * ((o * cinW + ci) * taps + tp)
-                  chunk := chunk.push (← readU8 weights wOff)
-                  chunk := chunk.push (← readU8 weights (wOff + 1))
+                  for py in [:sh.vy] do
+                    for px in [:sh.hx] do
+                      let lane := ((o0 + k) * sh.vy + py) * sh.hx + px
+                      let wOff := 2 * ((lane * cinW + ci) * taps + tp)
+                      chunk := chunk.push (← readU8 weights wOff)
+                      chunk := chunk.push (← readU8 weights (wOff + 1))
               | none =>
-                for _ in [:n] do
+                for _ in [:n * phases] do
                   chunk := chunk.push 0
                   chunk := chunk.push 0
       else
