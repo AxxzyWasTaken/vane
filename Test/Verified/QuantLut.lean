@@ -441,14 +441,15 @@ public def quantLutStrictTasks (parallel : Bool := true) : Array (Unit → TestR
     expectErrorContains "qlut-tamper-machine-chunk-lut-mismatch" "differs from earlier group"
       (Machine.runProgram hwxMismatchLut infoMismatch inSurf4)
 
-    -- 5e. Invalid neScale on palette+LUT: NaN, Inf, non-zero pexp, and -0.0 (Machine rejects non-normed -0.0 too)
+    -- 5e. Invalid neScale on palette+LUT: NaN, Inf, non-zero pexp, and -0.0 (both Verify and Machine reject non-normed -0.0)
     let hwxPalInf ← patchReg cmP4.hwx cmP4.info 0 regNeScale 0x00007c00
-    verifyTamperedFails "qlut-tamper-pal-scale-inf" "must be finite fp16 for palette weights with fused LUT" hwxPalInf
+    verifyTamperedFails "qlut-tamper-pal-scale-inf" "must be finite normalized fp16 for palette weights with fused LUT" hwxPalInf
     let hwxPalNan ← patchReg cmP4.hwx cmP4.info 0 regNeScale 0x00007e00
-    verifyTamperedFails "qlut-tamper-pal-scale-nan" "must be finite fp16 for palette weights with fused LUT" hwxPalNan
+    verifyTamperedFails "qlut-tamper-pal-scale-nan" "must be finite normalized fp16 for palette weights with fused LUT" hwxPalNan
     let hwxPalPexp ← patchReg cmP4.hwx cmP4.info 0 regNeScale 0x00013dc5
     verifyTamperedFails "qlut-tamper-pal-scale-pexp" "neScale pexp (1) must be 0 for palette weights" hwxPalPexp
     let hwxPalNegZero ← patchReg cmP4.hwx cmP4.info 0 regNeScale 0x00008000
+    verifyTamperedFails "qlut-tamper-pal-scale-negzero" "must be finite normalized fp16 for palette weights with fused LUT" hwxPalNegZero
     let infoPalNegZero ← validateHwx hwxPalNegZero
     expectErrorContains "qlut-tamper-machine-pal-scale-negzero" "is not finite normalized fp16"
       (Machine.runProgram hwxPalNegZero infoPalNegZero inSurf4)

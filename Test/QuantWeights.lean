@@ -528,7 +528,7 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
     let badInfo ← validateHwx hwx2
     let _ ← verifyHwxTasks hwx2 badInfo (requireKnownTask := true)
     pure ()
-  ) "must be finite fp16 for palette weights with fused LUT")
+  ) "must be finite normalized fp16 for palette weights with fused LUT")
 
   -- Tamper 5a: 0x4904 0x3c00 (unscaled) left set on scaled int8
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 0x3c00 bits set on scaled int8 rejected" (do
@@ -590,30 +590,30 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
   -- Tamper 7a2: Integer 0x490c low 16 bits != 0 when biasInKernel=1 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x490c low 16 bits != 0 with biasInKernel=1 on int8 rejected" (do
     tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regScalarBias 0x00003c00
-  ) "scalarBias low 16 bits (0x3c00) must be 0 when biasInKernel=1")
+  ) "scalarBias low 16 bits (0x3c00) must be 0 for quantized weights")
 
   -- Tamper 7a3: Integer 0x490c low 16 bits != 0 when biasInKernel=0 and Cout != 1 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x490c low 16 bits != 0 with biasInKernel=0 and Cout=32 rejected" (do
     tamperM5aTaskReg baseU4H17.hwx baseU4H17.info 0 regScalarBias 0x00003c00
-  ) "scalarBias low 16 bits only allowed for Cout=1 when biasInKernel=0")
+  ) "scalarBias low 16 bits (0x3c00) must be 0 for quantized weights")
 
-  -- Tamper 7a4: Integer 0x490c non-finite low 16 bits when biasInKernel=0 and Cout=1 rejected
+  -- Tamper 7a4: Integer 0x490c non-zero low 16 bits when biasInKernel=0 and Cout=1 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: non-finite 0x490c scalarBias on Cout=1 bias-free int8 rejected" (do
     let cI8C1 ← compileConv1x1Quant .h17 { h := 8, w := 16, cin := 32, cout := 1 } {
       format := .int8, codes := mkQuantCodes 32 256 15, scales := #[0.0625]
     } none false
     tamperM5aTaskReg cI8C1.hwx cI8C1.info 0 regScalarBias f16QNaN.toUInt32
-  ) "scalarBias low 16 bits (0x7e00) must be finite fp16")
+  ) "scalarBias low 16 bits (0x7e00) must be 0 for quantized weights")
 
   -- Tamper 7b: 0x490c biasShift = 1 on pal4 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x490c biasShift=1 on pal4 rejected" (do
     tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regScalarBias 0x00010000
   ) "scalarBias biasShift (1) must be 0 for palette weights")
 
-  -- Tamper 7b1: 0x490c low 16 bits != 0 on pal4 when biasInKernel=1 or Cout != 1 rejected
+  -- Tamper 7b1: 0x490c low 16 bits != 0 on pal4 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x490c low 16 bits != 0 on pal4 Cout=32 rejected" (do
     tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regScalarBias 0x00003c00
-  ) "scalarBias low 16 bits (0x3c00) invalid for palette weights when biasInKernel=true or Cout=32")
+  ) "scalarBias low 16 bits (0x3c00) must be 0 for palette weights")
 
   -- Tamper 7c: 0x4910 != 0x3c00 on pal4 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4910 != 0x3c00 on pal4 rejected" (do
@@ -690,13 +690,13 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
       pure ()
     ) s!"block 0 per-lane scale[0] ({hexStr}) must be a finite positive fp16 value")
 
-  -- Tamper 8f: Non-finite scalarBias on Cout=1 bias-free pal4 rejected
+  -- Tamper 8f: Non-zero scalarBias on Cout=1 bias-free pal4 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: non-finite 0x490c scalarBias on Cout=1 pal4 rejected" (do
     let cPal1 ← compileConv1x1Quant .h17 { h := 8, w := 16, cin := 32, cout := 1 } {
       format := .pal 4, codes := mkQuantCodes 32 16 14, palette := mkQuantPalette 4
     } none false
     tamperM5aTaskReg cPal1.hwx cPal1.info 0 regScalarBias f16PosInf.toUInt32
-  ) "scalarBias low 16 bits (0x7c00) must be finite fp16")
+  ) "scalarBias low 16 bits (0x7c00) must be 0 for palette weights")
 
   -- Tamper 8g: Non-zero quantized chunk tail padding byte in __KERN_0 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: non-zero quantized chunk tail padding byte rejected" (do

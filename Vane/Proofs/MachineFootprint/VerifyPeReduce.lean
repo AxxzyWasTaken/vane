@@ -192,12 +192,11 @@ theorem verifyPeReduceTaskMulti_footprint
   have ⟨_, hVer⟩ := ex_throw_ite hVer
   have ⟨_, hVer⟩ := ex_throw_ite hVer
   dsimp -zeta only at hVer
+  obtain ⟨wPeOp, _, hVer⟩ := ex_bind_mf hVer -- wPeOp
   obtain ⟨⟨⟩, _, hVer⟩ := ex_bind_mf hVer -- validateWordBits
   extract_lets -underBinder +onlyGivenNames legalOp jpLeg at hVer
   have hVerL : jpLeg () = Except.ok fp := by
-    split at hVer
-    · obtain ⟨_, hE, _⟩ := ex_bind_mf hVer; cases hE
-    · exact hVer
+    exact (ex_throw_ite hVer).2
   dsimp -zeta only [jpLeg] at hVerL; clear hVer legalOp; try clear jpLeg
   extract_lets -underBinder +onlyGivenNames cmpW jpCmp at hVerL
   have hVerCmp : jpCmp () = Except.ok fp := by
@@ -205,29 +204,17 @@ theorem verifyPeReduceTaskMulti_footprint
     | none =>
       simp -zeta only [hcw] at hVerL
       split at hVerL
+      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVerL
       · split at hVerL
         · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVerL
-        · split at hVerL
-          · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVerL
-          · exact hVerL
-      · split at hVerL
-        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVerL
-        · split at hVerL
-          · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVerL
-          · exact hVerL
+        · exact hVerL
     | some wc =>
       simp -zeta only [hcw] at hVerL
       split at hVerL
+      · exact (ex_throw_ite hVerL).2
       · split at hVerL
         · exact (ex_throw_ite hVerL).2
-        · split at hVerL
-          · exact (ex_throw_ite hVerL).2
-          · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVerL
-      · split at hVerL
-        · exact (ex_throw_ite hVerL).2
-        · split at hVerL
-          · exact (ex_throw_ite hVerL).2
-          · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVerL
+        · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVerL
   dsimp -zeta only [jpCmp] at hVerCmp; clear hVerL; try clear cmpW jpCmp
   extract_lets -underBinder +onlyGivenNames jpEps at hVerCmp
   have hVerEps : jpEps () = Except.ok fp := by

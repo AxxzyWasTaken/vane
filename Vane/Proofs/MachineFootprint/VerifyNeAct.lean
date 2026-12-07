@@ -80,16 +80,15 @@ theorem verifyNeActTaskMulti_footprint
     cases hFirst : (task.taskIndex == 0) with
     | true =>
       simp -zeta only [hFirst, ↓reduceIte] at hVer1
-      obtain ⟨_, _, hVer1⟩ := ex_bind_mf hVer1
+      obtain ⟨_, _, hVer1_⟩ := ex_bind_mf hVer1; clear hVer1; revert hVer1_; intro hVer1
       exact (ex_throw_ite hVer1).2
     | false =>
       simp -zeta only [hFirst, Bool.false_eq_true, ↓reduceIte] at hVer1
-      obtain ⟨⟨⟩, _, hVer1⟩ := ex_bind_mf hVer1
+      obtain ⟨⟨⟩, _, hVer1_⟩ := ex_bind_mf hVer1; clear hVer1; revert hVer1_; intro hVer1
       exact hVer1
   dsimp -zeta only [jpS2Cfg] at hVer1b; clear hVer1; try clear jpS2Cfg
-  obtain ⟨wResCfg, hResCfgW, hVer1b⟩ := ex_bind_mf hVer1b
+  obtain ⟨wResCfg, ⟨resIsL2, direct⟩, hResCfgW, hResCfg, hVer1b_⟩ := ex_bind_2 hVer1b; clear hVer1b; revert hVer1b_; intro hVer1b
   have hfResCfg := myRequireDecodedWrite_ok hResCfgW; clear hResCfgW
-  obtain ⟨⟨resIsL2, direct⟩, hResCfg, hVer1b⟩ := ex_bind_mf hVer1b
   obtain ⟨mResV, dirU, hmResV, hDirU, hResIsL2, hDirectEq⟩ := myDecodeResPortCfg_ok hResCfg
   clear hResCfg
   -- Match dims, th, ports
@@ -118,77 +117,69 @@ theorem verifyNeActTaskMulti_footprint
       hResIsL2 (fun hne => (hResDmaEx hne).2.2.2) hVer2 (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
   dsimp -zeta only [jpResTgt] at hVer3; clear hVer2; try clear jpResTgt
   -- Step 6: skip NE act mode, input shift, kernelStage, standalone LUT (yielding `d0`)
-  obtain ⟨_, _, hVer3⟩ := ex_bind_mf hVer3 -- wNeOp
-  obtain ⟨noShiftBit, _, hVer3⟩ := ex_bind_mf hVer3
-  obtain ⟨_, _, hVer3⟩ := ex_bind_mf hVer3 -- reluBit
-  obtain ⟨lutBit, _, hVer3⟩ := ex_bind_mf hVer3
-  have ⟨_, hVer3⟩ := ex_throw_ite hVer3 -- relu && lut
-  obtain ⟨_, _, hVer3⟩ := ex_bind_mf hVer3 -- wNeScale
-  obtain ⟨_, _, hVer3⟩ := ex_bind_mf hVer3 -- neScaleVal
-  have ⟨_, hVer3⟩ := ex_throw_ite hVer3 -- !hasLut && neScaleVal != 1.0
-  dsimp -zeta only at hVer3
-  extract_lets -underBinder +onlyGivenNames jpShift at hVer3
+  obtain ⟨_, noShiftBit, _, lutBit, _, _, _, _, hVer3_⟩ := ex_bind_4 hVer3; clear hVer3; revert hVer3_; intro hVer3
+  have hVer3_ := (ex_throw_ite hVer3).2; clear hVer3; revert hVer3_; intro hVer3 -- relu && lut
+  obtain ⟨_, _, _, _, hVer3_⟩ := ex_bind_2 hVer3; clear hVer3; revert hVer3_; intro hVer3 -- wNeScale, neScaleVal
+  extract_lets -underBinder +onlyGivenNames jpScale at hVer3
+  have hVer3sc : jpScale () = Except.ok fp := by
+    split at hVer3
+    · exact (ex_throw_ite hVer3).2
+    · exact (ex_throw_ite hVer3).2
+  dsimp -zeta only [jpScale] at hVer3sc; clear hVer3; try clear jpScale
+  extract_lets -underBinder +onlyGivenNames jpShift at hVer3sc
   have hVer3s : jpShift () = Except.ok fp := by
     cases hNS : (noShiftBit == 0) with
     | true =>
-      simp -zeta only [hNS, ↓reduceIte] at hVer3
-      have ⟨_, hVer3⟩ := ex_throw_ite hVer3
-      obtain ⟨_, _, hVer3⟩ := ex_bind_mf hVer3
-      obtain ⟨_, _, hVer3⟩ := ex_bind_mf hVer3
-      have ⟨_, hVer3⟩ := ex_throw_ite hVer3
-      obtain ⟨_, _, hVer3⟩ := ex_bind_mf hVer3
-      obtain ⟨⟨⟩, _, hVer3⟩ := ex_bind_mf hVer3
-      exact hVer3
+      simp -zeta only [hNS, ↓reduceIte] at hVer3sc
+      have hVer3sc_ := (ex_throw_ite hVer3sc).2; clear hVer3sc; revert hVer3sc_; intro hVer3sc
+      obtain ⟨_, _, _, _, hVer3sc_⟩ := ex_bind_2 hVer3sc; clear hVer3sc; revert hVer3sc_; intro hVer3sc
+      have hVer3sc_ := (ex_throw_ite hVer3sc).2; clear hVer3sc; revert hVer3sc_; intro hVer3sc
+      obtain ⟨_, _, _, _, hVer3sc_⟩ := ex_bind_2 hVer3sc; clear hVer3sc; revert hVer3sc_; intro hVer3sc
+      exact (ex_throw_ite hVer3sc).2
     | false =>
-      simp -zeta only [hNS, Bool.false_eq_true, ↓reduceIte] at hVer3
-      obtain ⟨⟨⟩, _, hVer3⟩ := ex_bind_mf hVer3
-      exact hVer3
-  dsimp -zeta only [jpShift] at hVer3s; clear hVer3; try clear jpShift
-  obtain ⟨⟨⟩, _, hVer3s⟩ := ex_bind_mf hVer3s -- vVerifyKernelStageMulti
+      simp -zeta only [hNS, Bool.false_eq_true, ↓reduceIte] at hVer3sc
+      obtain ⟨⟨⟩, _, hVer3sc_⟩ := ex_bind_mf hVer3sc; clear hVer3sc; revert hVer3sc_; intro hVer3sc
+      exact hVer3sc
+  dsimp -zeta only [jpShift] at hVer3s; clear hVer3sc; try clear jpShift
+  obtain ⟨⟨⟩, _, hVer3s_⟩ := ex_bind_mf hVer3s; clear hVer3s; revert hVer3s_; intro hVer3s -- vVerifyKernelStageMulti
   extract_lets -underBinder +onlyGivenNames jpLut at hVer3s
   have hLutEx : ∃ d0 : Array VerifiedDramAccess, jpLut () d0 = Except.ok fp := by
     cases hL : (lutBit == 1) with
     | true =>
       simp -zeta only [hL, ↓reduceIte] at hVer3s
-      obtain ⟨_, _, hVer3s⟩ := ex_bind_mf hVer3s -- wNeCfg
-      have ⟨_, hVer3s⟩ := ex_throw_ite hVer3s
-      obtain ⟨_, _, hVer3s⟩ := ex_bind_mf hVer3s -- wLutCfg
-      obtain ⟨_, _, hVer3s⟩ := ex_bind_mf hVer3s -- lEn
-      obtain ⟨_, _, hVer3s⟩ := ex_bind_mf hVer3s -- lOn20
-      obtain ⟨_, _, hVer3s⟩ := ex_bind_mf hVer3s -- lTask
-      have ⟨_, hVer3s⟩ := ex_throw_ite hVer3s
-      obtain ⟨_, _, hVer3s⟩ := ex_bind_mf hVer3s -- wLutSize
-      have ⟨_, hVer3s⟩ := ex_throw_ite hVer3s
+      obtain ⟨_, _, hVer3s_⟩ := ex_bind_mf hVer3s; clear hVer3s; revert hVer3s_; intro hVer3s -- wNeCfg
+      have hVer3s_ := (ex_throw_ite hVer3s).2; clear hVer3s; revert hVer3s_; intro hVer3s
+      obtain ⟨_, _, _, _, _, _, _, _, hVer3s_⟩ := ex_bind_4 hVer3s; clear hVer3s; revert hVer3s_; intro hVer3s -- wLutCfg, lEn, lOn20, lTask
+      have hVer3s_ := (ex_throw_ite hVer3s).2; clear hVer3s; revert hVer3s_; intro hVer3s
+      obtain ⟨_, _, hVer3s_⟩ := ex_bind_mf hVer3s; clear hVer3s; revert hVer3s_; intro hVer3s -- wLutSize
+      have hVer3s_ := (ex_throw_ite hVer3s).2; clear hVer3s; revert hVer3s_; intro hVer3s
       obtain ⟨⟨_, lutTgt, _, _⟩, _, hVer3s⟩ := ex_bind_mf hVer3s -- resolveBasePair
       extract_lets -underBinder +onlyGivenNames jpKSec at hVer3s
       have hKSec : ∃ kSec, jpKSec kSec = Except.ok fp := by
         cases lutTgt with
         | kernel ks =>
           dsimp -zeta only at hVer3s
-          obtain ⟨_, hP, hVer3s⟩ := ex_bind_mf hVer3s; cases hP
+          obtain ⟨_, hP, hVer3s_⟩ := ex_bind_mf hVer3s; clear hVer3s; revert hVer3s_; intro hVer3s; cases hP
           exact ⟨ks, hVer3s⟩
         | _ => simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVer3s
       obtain ⟨kSec, hVer3s⟩ := hKSec
       dsimp -zeta only [jpKSec] at hVer3s
-      have ⟨_, hVer3s⟩ := ex_throw_ite hVer3s -- reloc
-      dsimp -zeta only at hVer3s
-      have ⟨_, hVer3s⟩ := ex_throw_ite hVer3s -- % 64
-      dsimp -zeta only at hVer3s
-      have ⟨_, hVer3s⟩ := ex_throw_ite_prop hVer3s -- <= kSec.size
-      dsimp -zeta only at hVer3s
+      have hVer3s_ := (ex_throw_ite hVer3s).2; clear hVer3s; revert hVer3s_; intro hVer3s; dsimp -zeta only at hVer3s
+      have hVer3s_ := (ex_throw_ite hVer3s).2; clear hVer3s; revert hVer3s_; intro hVer3s; dsimp -zeta only at hVer3s
+      have hVer3s_ := (ex_throw_ite_prop hVer3s).2; clear hVer3s; revert hVer3s_; intro hVer3s; dsimp -zeta only at hVer3s
       extract_lets -underBinder +onlyGivenNames jpKb at hVer3s
       have hKb : jpKb () = Except.ok fp := by
         cases kBytes? with
         | none => exact hVer3s
         | some kb =>
           dsimp -zeta only at hVer3s
-          obtain ⟨⟨⟩, _, hVer3s⟩ := ex_bind_mf hVer3s
+          obtain ⟨⟨⟩, _, hVer3s_⟩ := ex_bind_mf hVer3s; clear hVer3s; revert hVer3s_; intro hVer3s
           exact hVer3s
       dsimp -zeta only [jpKb] at hKb
       exact ⟨_, hKb⟩
     | false =>
       simp -zeta only [hL, Bool.false_eq_true, ↓reduceIte] at hVer3s
-      obtain ⟨⟨⟩, _, hVer3s⟩ := ex_bind_mf hVer3s
+      obtain ⟨⟨⟩, _, hVer3s_⟩ := ex_bind_mf hVer3s; clear hVer3s; revert hVer3s_; intro hVer3s
       exact ⟨dramAccs0, hVer3s⟩
   obtain ⟨d0, hVer4⟩ := hLutEx
   dsimp -zeta only [jpLut] at hVer4; clear hVer3s; try clear dramAccs0; try clear jpLut

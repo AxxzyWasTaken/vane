@@ -155,12 +155,38 @@ private def vCheckAllowedRegsAndBars
       throw s!"{prefixMsg}: missing Mach-O __KERN_0 relocation targeting payload offset {toHex off.toNat}"
   pure ()
 
+private def vNeNorm (u : UInt16) : UInt16 :=
+  if u == 0x8000 then 0x0000
+  else if (u &&& 0x7c00) == 0x7c00 then u &&& 0xfc00
+  else u
+
+private def vNeIsFiniteNorm (u : UInt16) : Bool :=
+  (u &&& 0x7c00) != 0x7c00 && vNeNorm u == u
+
+private def vF16Ord (u : UInt16) : Int :=
+  let mag : Int := (u &&& 0x7fff).toNat
+  if (u &&& 0x8000) != 0 then -mag else mag
+
 /-- Independently verify a 128-byte NE LUT table in `__KERN_0`: fits in bounds,
-    control words 41 (`k`) and 42 (`mode`) match hardware-documented modes/symmetry flags,
+    words `0..40` are normalized fp16 (`vNeNorm w == w`, rejecting `-0.0` and NaNs while
+    allowing `±Inf`), `lo <= hi`, `lo == hi → outLo == outHi`, control words 41 (`k`) and
+    42 (`mode`) match per-base hardware rules (and `lo >= 0` on `sqrt`/`rsqrt`/`log` bases),
     and reserved words `43..63` (byte offsets `0x56..0x7f`) are all zero. -/
 private def vVerifyLutBytes (kBytes : ByteArray) (lutStart : Nat) (label : String) : Except String Unit := do
   if lutStart + vLutBytes > kBytes.size then
     throw s!"{label}: 128-byte LUT range [{lutStart}, {lutStart + vLutBytes}) exceeds __KERN_0 size {kBytes.size}"
+  let lo ← readU16LE kBytes (lutStart + 2 * 0)
+  let hi ← readU16LE kBytes (lutStart + 2 * 1)
+  let outLo ← readU16LE kBytes (lutStart + 2 * 2)
+  let outHi ← readU16LE kBytes (lutStart + 2 * 3)
+  for wi in [:41] do
+    let w ← readU16LE kBytes (lutStart + 2 * wi)
+    if vNeNorm w != w then
+      throw s!"{label}: LUT word {wi} ({toHex w.toNat}) must be normalized fp16 (no -0.0 or NaN)"
+  if vF16Ord lo > vF16Ord hi then
+    throw s!"{label}: LUT lo ({toHex lo.toNat}) > hi ({toHex hi.toNat})"
+  if lo == hi && outLo != outHi then
+    throw s!"{label}: LUT lo == hi ({toHex lo.toNat}) with outLo ({toHex outLo.toNat}) != outHi ({toHex outHi.toNat})"
   let kWord ← readU16LE kBytes (lutStart + 2 * 41)
   let modeWord ← readU16LE kBytes (lutStart + 2 * 42)
   if (modeWord >>> 8) != 0 then
@@ -177,9 +203,16 @@ private def vVerifyLutBytes (kBytes : ByteArray) (lutStart : Nat) (label : Strin
     sym == 0x80 || sym == 0xa0 || sym == 0xc0
   if !validSym then
     throw s!"{label}: LUT mode word 42 ({toHex modeWord.toNat}) has unsupported symmetry flag {toHex sym.toNat}"
-  let validK := kWord <= 15 || (base == 0x01 && kWord == 0x40)
+  let validK :=
+    if base == 0x01 then kWord == 0x0040
+    else if base == 0x05 || base == 0x06 then kWord.toNat <= 4
+    else if base == 0x07 || base == 0x09 then kWord.toNat <= 5
+    else if base == 0x00 || base == 0x02 || base == 0x0a || base == 0x11 then kWord.toNat <= 15
+    else false
   if !validK then
     throw s!"{label}: LUT scale word 41 (k={toHex kWord.toNat}) invalid for base mode {toHex base.toNat}"
+  if (base == 0x05 || base == 0x06 || base == 0x09) && vF16Ord lo < vF16Ord 0x0000 then
+    throw s!"{label}: LUT base mode {toHex base.toNat} requires lo >= 0 (got {toHex lo.toNat})"
   for wi in [43 : 64] do
     let w ← readU16LE kBytes (lutStart + 2 * wi)
     if w != 0 then
@@ -1561,43 +1594,41 @@ def verifyConvTaskMulti
   else
     if unscaledBits != 0 then
       throw s!"{prefixMsg}: neOp unscaledBits ({toHex unscaledBits.toNat}) must be 0 for scaled integer weights (wKind={wKind})"
+  if !isFp16 && cout == 1 && perLaneScale then
+    throw s!"{prefixMsg}: Cout=1 requires perLaneScale=0 for quantized weights"
 
   let scalarBiasMode := isFp16 && !isDepthwise && cout == 1 && (!isPhaseConv || !biasInKernel)
   if isFp16 then
     if scalarBiasMode then
       let wScalarBias ← requireDecodedWrite task.writes regScalarBias "scalarBias"
-      validateWordBits scalarBiasLayout wScalarBias.value
+      let sbVal ← decodeFieldChecked scalarBiasLayout wScalarBias.value "val"
       if biasInKernel then
         throw s!"{prefixMsg}: dense Cout=1 uses scalarBias (0x490c) and must have biasInKernel=0"
+      if (sbVal.toUInt16 &&& 0x7c00) == 0x7c00 then
+        throw s!"{prefixMsg}: scalarBias ({toHex sbVal.toNat}) must be finite fp16"
     else
       if (findDecodedWrite task.writes regScalarBias).isSome then
         throw s!"{prefixMsg}: scalarBias (0x490c) must only be written when effMode == dense && Cout == 1 (and biasInKernel=0)"
   else if isPal then
-    -- Palette format: require explicit 0x490c (with biasShift=0) to prevent carry-over across tasks
+    -- Palette format: require explicit 0x490c (with val=0 and biasShift=0) to prevent carry-over across tasks
     let wScalarBias ← requireDecodedWrite task.writes regScalarBias "scalarBias"
     let sbVal ← decodeFieldChecked scalarBiasExtLayout wScalarBias.value "val"
     let sbShift ← decodeFieldChecked scalarBiasExtLayout wScalarBias.value "biasShift"
     if sbShift != 0 then
       throw s!"{prefixMsg}: scalarBias biasShift ({sbShift}) must be 0 for palette weights"
     if sbVal != 0 then
-      if biasInKernel || cout != 1 then
-        throw s!"{prefixMsg}: scalarBias low 16 bits ({toHex sbVal.toNat}) invalid for palette weights when biasInKernel={biasInKernel} or Cout={cout}"
-      if (sbVal.toUInt16 &&& 0x7c00) == 0x7c00 then
-        throw s!"{prefixMsg}: scalarBias low 16 bits ({toHex sbVal.toNat}) must be finite fp16"
+      throw s!"{prefixMsg}: scalarBias low 16 bits ({toHex sbVal.toNat}) must be 0 for palette weights"
   else
-    -- Scaled integer format: require explicit 0x490c (with biasShift in [0, 15]) to prevent carry-over across tasks
+    -- Scaled integer format: require explicit 0x490c (with val=0 and biasShift in [0, 15]) to prevent carry-over across tasks
     let wScalarBias ← requireDecodedWrite task.writes regScalarBias "scalarBias"
     let sbVal ← decodeFieldChecked scalarBiasExtLayout wScalarBias.value "val"
     let sbShift ← decodeFieldChecked scalarBiasExtLayout wScalarBias.value "biasShift"
     if sbShift.toNat > maxQuantBiasShift then
       throw s!"{prefixMsg}: scalarBias biasShift ({sbShift}) exceeds maximum {maxQuantBiasShift}"
-    if biasInKernel && sbVal != 0 then
-      throw s!"{prefixMsg}: scalarBias low 16 bits ({toHex sbVal.toNat}) must be 0 when biasInKernel=1"
-    if !biasInKernel && sbVal != 0 then
-      if cout != 1 then
-        throw s!"{prefixMsg}: scalarBias low 16 bits only allowed for Cout=1 when biasInKernel=0"
-      if (sbVal.toUInt16 &&& 0x7c00) == 0x7c00 then
-        throw s!"{prefixMsg}: scalarBias low 16 bits ({toHex sbVal.toNat}) must be finite fp16"
+    if !biasInKernel && sbShift != 0 then
+      throw s!"{prefixMsg}: scalarBias biasShift ({sbShift}) must be 0 when biasInKernel=0"
+    if sbVal != 0 then
+      throw s!"{prefixMsg}: scalarBias low 16 bits ({toHex sbVal.toNat}) must be 0 for quantized weights"
 
   let wNeScale ← requireDecodedWrite task.writes regNeScale "neScale"
   let neScaleVal ← decodeFieldChecked neScaleExtLayout wNeScale.value "val"
@@ -1605,8 +1636,12 @@ def verifyConvTaskMulti
   if isFp16 then
     if neScalePexp != 0 then
       throw s!"{prefixMsg}: neScale pexp ({neScalePexp}) must be 0 for fp16 weights"
-    if !hasLut && neScaleVal != fp16OneBits then
-      throw s!"{prefixMsg}: neScale {toHex neScaleVal.toNat} != expected fp16 1.0 ({toHex fp16OneBits.toNat})"
+    if !hasLut then
+      if neScaleVal != fp16OneBits then
+        throw s!"{prefixMsg}: neScale {toHex neScaleVal.toNat} != expected fp16 1.0 ({toHex fp16OneBits.toNat})"
+    else
+      if !vNeIsFiniteNorm neScaleVal.toUInt16 then
+        throw s!"{prefixMsg}: neScale {toHex neScaleVal.toNat} must be finite normalized fp16 for fp16 weights with fused LUT"
   else if isPal then
     if neScalePexp != 0 then
       throw s!"{prefixMsg}: neScale pexp ({neScalePexp}) must be 0 for palette weights"
@@ -1614,8 +1649,8 @@ def verifyConvTaskMulti
       if neScaleVal != fp16OneBits then
         throw s!"{prefixMsg}: neScale {toHex neScaleVal.toNat} != expected fp16 1.0 ({toHex fp16OneBits.toNat}) for palette weights"
     else
-      if (neScaleVal.toUInt16 &&& 0x7c00) == 0x7c00 then
-        throw s!"{prefixMsg}: neScale {toHex neScaleVal.toNat} must be finite fp16 for palette weights with fused LUT"
+      if !vNeIsFiniteNorm neScaleVal.toUInt16 then
+        throw s!"{prefixMsg}: neScale {toHex neScaleVal.toNat} must be finite normalized fp16 for palette weights with fused LUT"
   else if isInt then
     if neScalePexp.toNat > maxQuantScalePexp then
       throw s!"{prefixMsg}: neScale pexp ({neScalePexp}) exceeds maximum {maxQuantScalePexp}"
@@ -1664,6 +1699,8 @@ def verifyConvTaskMulti
   let taps := kh * kw
   let phaseTaps := alignUp kh sy * alignUp kw sx
   let mut activeChunks := 0
+  let mut primarySlots : Array (Option (Nat × Nat)) := Array.replicate 16 none
+  let mut firstLutStart? : Option (Nat × Nat) := none
 
   for s in [:16] do
     let slotW? := findDecodedWrite task.writes (regChunkSlot s)
@@ -1732,8 +1769,8 @@ def verifyConvTaskMulti
         let groupOuts := vGroupOuts blocks
         if !isSparse then
           let minBytes := alignUp (lutOverhead + 2 * groupOuts * phases * (cinW * phaseTaps + (if biasInKernel then 1 else 0))) vDmaLineBytes
-          if cSz < minBytes then
-            throw s!"{prefixMsg}: chunk slot {s} size {cSz}B < minimum required {minBytes}B for dense kernel"
+          if cSz != minBytes then
+            throw s!"{prefixMsg}: chunk slot {s} size {cSz}B != expected exact {minBytes}B (minimum required) for dense kernel"
         else
           let minBytes := alignUp (lutOverhead + 2 * (if biasInKernel then groupOuts else 0) + 3 * blocks.size) vDmaLineBytes
           if cSz < minBytes then
@@ -1741,6 +1778,37 @@ def verifyConvTaskMulti
           if let some kBytes := kernelBytes? then
             vVerifySparseChunkBytes kBytes (kernBaseOff + cOff + lutOverhead) (kernBaseOff + cOff + cSz)
               cinW phaseTaps blocks biasInKernel s!"{prefixMsg} chunk slot {s}"
+
+      if hasLut then
+        if let some kBytes := kernelBytes? then
+          let lutStart := kernBaseOff + cOff
+          match firstLutStart? with
+          | none =>
+            firstLutStart? := some (s, lutStart)
+          | some (s0, lutStart0) =>
+            if lutStart != lutStart0 then
+              if lutStart + vLutBytes > kBytes.size || lutStart0 + vLutBytes > kBytes.size then
+                throw s!"{prefixMsg}: chunk slot {s} fused LUT exceeds kernel byte buffer size {kBytes.size}"
+              for k in [:vLutBytes] do
+                if kBytes[lutStart + k]! != kBytes[lutStart0 + k]! then
+                  throw s!"{prefixMsg}: chunk slot {s} fused LUT differs from chunk slot {s0} at byte offset +{k}"
+
+      if target.profile.replicateKernelChunkSlots && rep > 1 then
+        let g := s / rep
+        if s % rep == 0 then
+          primarySlots := primarySlots.set! g (some (cOff, cSz))
+        else
+          let some (cOff0, cSz0) := primarySlots.getD g none
+            | throw s!"{prefixMsg}: replicated chunk slot {s} missing primary slot {g * rep}"
+          if cSz != cSz0 then
+            throw s!"{prefixMsg}: replicated chunk slot {s} size {cSz}B != primary slot {g * rep} size {cSz0}B"
+          if cOff != cOff0 then
+            if let some kBytes := kernelBytes? then
+              if kernBaseOff + cOff + cSz > kBytes.size || kernBaseOff + cOff0 + cSz0 > kBytes.size then
+                throw s!"{prefixMsg}: replicated chunk slot {s} exceeds kernel byte buffer size {kBytes.size}"
+              for k in [:cSz] do
+                if kBytes[kernBaseOff + cOff + k]! != kBytes[kernBaseOff + cOff0 + k]! then
+                  throw s!"{prefixMsg}: replicated chunk slot {s} bytes differ from primary slot {g * rep} at offset +{k}"
 
       dramAccs := dramAccs.push {
         resource := .kernel
@@ -2555,8 +2623,12 @@ def verifyNeActTaskMulti
 
   let wNeScale ← requireDecodedWrite task.writes regNeScale "neScale"
   let neScaleVal ← decodeFieldChecked neScaleLayout wNeScale.value "val"
-  if !hasLut && neScaleVal != fp16OneBits then
-    throw s!"{prefixMsg}: non-LUT neScale {toHex neScaleVal.toNat} != fp16 1.0 ({toHex fp16OneBits.toNat})"
+  if !hasLut then
+    if neScaleVal != fp16OneBits then
+      throw s!"{prefixMsg}: non-LUT neScale {toHex neScaleVal.toNat} != fp16 1.0 ({toHex fp16OneBits.toNat})"
+  else
+    if !vNeIsFiniteNorm neScaleVal.toUInt16 then
+      throw s!"{prefixMsg}: LUT neScale {toHex neScaleVal.toNat} must be finite normalized fp16"
 
   if noShiftBit == 0 then
     if !hasLut then
@@ -2565,7 +2637,9 @@ def verifyNeActTaskMulti
     if (← decodeFieldChecked neActShiftEnLayout wShiftEn.value "enable") != 1 then
       throw s!"{prefixMsg}: neActShiftEn (0x0050) must be 1 when noShift=0"
     let wBias ← requireDecodedWrite task.writes regScalarBias "scalarBias"
-    validateWordBits scalarBiasLayout wBias.value
+    let sbVal ← decodeFieldChecked scalarBiasLayout wBias.value "val"
+    if !vNeIsFiniteNorm sbVal.toUInt16 then
+      throw s!"{prefixMsg}: scalarBias ({toHex sbVal.toNat}) must be finite normalized fp16"
   else
     vCheckOmitted task.writes #[
       (regNeActShiftEn, "neActShiftEn"), (regScalarBias, "scalarBias")
@@ -3195,9 +3269,8 @@ def verifyPeReduceTaskMulti
     throw s!"{prefixMsg}: PE reduce multi-pass sC={sC} > 384 (sH={sH}, sD={sD}, W={w}, k={k})"
 
   -- Verify 0x4500 reduction opcode, 0x4100 compare flags, 0x450c eps, 0x4514 scale
-  let opVal : UInt32 := match findDecodedWrite task.writes regPeOp with
-    | some wr => wr.value
-    | none => 0
+  let wPeOp ← requireDecodedWrite task.writes regPeOp "peOp"
+  let opVal := wPeOp.value
   validateWordBits peReduceOpLayout opVal
   let legalOp :=
     opVal == 0x0000 || opVal == 0x0002 || opVal == 0x0003 || opVal == 0x0010 ||
