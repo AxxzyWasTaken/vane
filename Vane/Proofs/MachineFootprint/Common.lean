@@ -3535,7 +3535,7 @@ theorem writeBuf_val_congr (st : ProgState) (tgt : MemTarget) (p : MemPort) (c h
     `role` (with `isWrite` if `needWrite`), touched by micro-op `m`. -/
 @[expose] def L2Covered (fp : VerifiedTaskFootprint) (m : MicroOp) (needWrite : Bool) (lo hi : Nat) : Prop :=
   ∃ a ∈ fp.l2Accesses.toList,
-    l2OpTouches m a ∧ (needWrite = false ∨ a.isWrite = true) ∧ a.lo ≤ lo ∧ hi ≤ a.hi
+    l2OpTouches #[] m a ∧ (needWrite = false ∨ a.isWrite = true) ∧ a.lo ≤ lo ∧ hi ≤ a.hi
 
 /-- Helper: a DRAM range `[lo, hi)` on `tgt` is contained in a verified DRAM access of `fp`
     performed by micro-op `m`. -/

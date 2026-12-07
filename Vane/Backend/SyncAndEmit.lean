@@ -982,7 +982,7 @@ def computeSynchronization (pre : Array PreparedEmitTask)
     hasSrc2Dma := pre[i.val]!.hasSrc2Dma
   }
 
-  -- 1. Seed L2 handoff bits (or whole-task wait on PE2 L2 broadcast src1)
+  -- 1. Seed L2 handoff bits (or whole-task wait on PE2 L2 broadcast src1 or multi-batch producer)
   for i in [1 : n] do
     if let .l2 _ _ := pre[i]!.src1Storage then
       let isBcastSrc1 : Bool := match pre[i]!.task.tilePlan with
@@ -990,7 +990,7 @@ def computeSynchronization (pre : Array PreparedEmitTask)
         | _ => false
       if let some prod := pre[i]!.src1L2Producer? then
         let prodEng := pre[prod]!.task.engine
-        if isBcastSrc1 then
+        if isBcastSrc1 || pre[prod]!.task.isMultiBatch then
           if prodEng == .ne then syncs := syncs.set! i { syncs[i]! with src1WaitNe5 := true }
           else syncs := syncs.set! i { syncs[i]! with src1WaitPe22 := true }
         else if prodEng == .ne && latestEngineBefore pre .ne i == some prod then

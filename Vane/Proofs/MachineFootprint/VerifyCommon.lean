@@ -2396,7 +2396,7 @@ private theorem dram_covered_scratch {info : HwxInfo} {fp : VerifiedTaskFootprin
 private theorem l2_covered_of_mem {fp : VerifiedTaskFootprint} {m : MicroOp} {isW : Bool}
     {role : L2AccessRole} {lo0 hi0 lo hi : Nat}
     (hMem : { lo := lo0, hi := hi0, isWrite := isW, role := role } ∈ fp.l2Accesses.toList)
-    (hTouch : l2OpTouches m { lo := lo0, hi := hi0, isWrite := isW, role := role })
+    (hTouch : l2OpTouches #[] m { lo := lo0, hi := hi0, isWrite := isW, role := role })
     (hLo : lo0 ≤ lo) (hHi : hi ≤ hi0) :
     L2Covered fp m isW lo hi := by
   refine ⟨_, hMem, hTouch, ?_, hLo, hHi⟩
@@ -4241,10 +4241,10 @@ theorem vL2Src1_step
          if cStg1 w1 w2 = true then (throw eStg1 : Except String Unit) >>= fun _ => tail1 else tail1) = .ok fp) :
     ∃ (l2_1 : Array VerifiedL2Access),
       (src.target = .l2 →
-        ∃ a ∈ l2_1.toList, l2OpTouches (.s1 t) a ∧ a.lo ≤ src.port.base ∧
+        ∃ a ∈ l2_1.toList, l2OpTouches #[] (.s1 t) a ∧ a.lo ≤ src.port.base ∧
           src.port.base + src.port.extent c h w ≤ a.hi) ∧
       (∀ r, srcStage? = some r →
-        ∃ a ∈ l2_1.toList, l2OpTouches (.s1 t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
+        ∃ a ∈ l2_1.toList, l2OpTouches #[] (.s1 t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
       k () l2_1 = .ok fp := by
   cases hL2 : (m1V == portModeL2) with
   | true =>
@@ -4353,10 +4353,10 @@ theorem vL2Res_step
     ∃ (l2_2 : Array VerifiedL2Access),
       (∀ x ∈ l2_1.toList, x ∈ l2_2.toList) ∧
       (dst.target = .l2 →
-        ∃ a ∈ l2_2.toList, l2OpTouches (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ dst.port.base ∧
+        ∃ a ∈ l2_2.toList, l2OpTouches #[] (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ dst.port.base ∧
           dst.port.base + dst.port.extent c h w ≤ a.hi) ∧
       (∀ r, dstStage? = some r →
-        ∃ a ∈ l2_2.toList, l2OpTouches (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
+        ∃ a ∈ l2_2.toList, l2OpTouches #[] (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
       k () l2_2 = .ok fp := by
   cases hL2 : resIsL2 with
   | true =>

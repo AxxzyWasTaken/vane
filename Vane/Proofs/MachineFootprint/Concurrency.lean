@@ -42,6 +42,11 @@ private theorem memTargetRes_eq_of_same_output {info : HwxInfo}
   rcases h2 with ⟨s2, hf2, rfl⟩
   rw [hf1] at hf2; cases hf2; rfl
 
+private theorem l2OpTouches_of_empty {fps : Array VerifiedTaskFootprint} {m : MicroOp}
+    {a : VerifiedL2Access} (h : l2OpTouches #[] m a) : l2OpTouches fps m a := by
+  cases ha : a.role <;> cases m <;> simp [l2OpTouches, ha] at h ⊢
+  cases h
+
 private theorem l2_disjoint_of_not_conflict
     {fps : Array VerifiedTaskFootprint} {m1 m2 : MicroOp}
     (ht1 : m1.task < fps.size) (ht2 : m2.task < fps.size) (hne : m1.task ≠ m2.task)
@@ -64,7 +69,8 @@ private theorem l2_disjoint_of_not_conflict
       rcases hW with rfl | rfl
       · exact Or.inl (haW.resolve_left (by decide))
       · exact Or.inr (hbW.resolve_left (by decide))
-    exact hNoConf (Or.inr ⟨hne, Or.inl ⟨ht1, ht2, a, haMem, b, hbMem, haT, hbT, hWrite, hOv⟩⟩)
+    exact hNoConf (Or.inr ⟨hne, Or.inl ⟨ht1, ht2, a, haMem, b, hbMem,
+      l2OpTouches_of_empty haT, l2OpTouches_of_empty hbT, hWrite, hOv⟩⟩)
 
 private theorem dram_disjoint_of_not_conflict
     {info : HwxInfo} {surfRes : ValidatedSurface → BarResource}

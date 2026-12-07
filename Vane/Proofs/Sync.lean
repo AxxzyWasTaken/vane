@@ -907,7 +907,9 @@ theorem syncStateConverged_s3_s4_l2_slot_reuse_hbl
     show (L2AccessRole.resL2 == L2AccessRole.src1Stage) = false from rfl,
     show (L2AccessRole.resL2 == L2AccessRole.src1L2) = false from rfl,
     Bool.or_self, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.or_false] at hOrd
-  cases hARes : ((buildSyncFootprints pre syncs)[k]!.l2Accesses[ia]!.role == L2AccessRole.resStage) with
+  cases hARes : ((buildSyncFootprints pre syncs)[k]!.l2Accesses[ia]!.role == L2AccessRole.resStage ||
+      ((buildSyncFootprints pre syncs)[k]!.l2Accesses[ia]!.role == L2AccessRole.resL2 &&
+       (buildSyncFootprints pre syncs)[k]!.isMultiBatch)) with
   | true =>
     rw [hARes] at hOrd
     exact buildHBReachTables_hb_imp_hbl _ k i (by simpa only [↓reduceIte] using hOrd)
@@ -2521,14 +2523,14 @@ private theorem syncL2PairStep_progress
     exact src2Wait_or_cascade_progress pre initSyncs hInv k i hki hiLt hUnsat'.1.1.2 hUnsat'.1.1.1
   | false =>
     simp only [hPeS2, Bool.false_eq_true, ↓reduceIte] at hUnsat' ⊢
-    cases hStg : (b.role == .src1Stage && a.role == .resStage) with
+    cases hStg : (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) with
     | true =>
       simp only [hStg, ↓reduceIte] at hUnsat'
       simp only [Bool.or_eq_false_iff] at hUnsat'
       exact src1Wait_vSrc1_or_cascade_progress pre initSyncs hInv k i hki hiLt hUnsat'.1 hUnsat'.2
     | false =>
       simp only [hStg, Bool.false_eq_true, ↓reduceIte] at hUnsat'
-      cases hARes : (a.role == .resStage) with
+      cases hARes : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) with
       | true =>
         simp only [hARes, ↓reduceIte] at hUnsat'
         exact src1Wait_or_cascade_progress pre initSyncs hInv k i hki hiLt hUnsat'
@@ -3059,7 +3061,7 @@ private theorem cleanupFootprints_preserves_syncL2PairSatisfied
     syncL2PairSatisfied (cleanupFootprints fps) (buildHBReachTables fps).1 (buildHBReachTables fps).2
       (vLatestEngArrays fps).1[i]! (vLatestEngArrays fps).2[i]! k i a b = true := by
   unfold syncL2PairSatisfied vL2PairOrdered at hPair ⊢
-  rw [cleanupFootprints_getElem! fps i hi]
+  rw [cleanupFootprints_getElem! fps i hi, cleanupFootprints_getElem! fps k (by omega)]
   dsimp only at hPair ⊢
   let hbEq := fun x y => x == y || reachB (buildHBReachTables fps).1 x y
   have hS2K : vSrc2Kind (cleanupFootprints fps) hbEq k i = vSrc2Kind fps hbEq k i := by
@@ -3077,10 +3079,10 @@ private theorem cleanupFootprints_preserves_syncL2PairSatisfied
       rw [hS2Role, hNoS2] at hHo2
       simp [show (L2AccessRole.src2L2 == L2AccessRole.src1L2) = false from rfl] at hHo2
   · simp only [hB1, Bool.false_eq_true, ↓reduceIte] at hPair ⊢
-    by_cases hB2 : (b.role == .src1Stage && a.role == .resStage) = true
+    by_cases hB2 : (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) = true
     · simp only [hB2, ↓reduceIte] at hPair ⊢; exact hPair
     · simp only [hB2, Bool.false_eq_true, ↓reduceIte] at hPair ⊢
-      by_cases hB3 : (a.role == .resStage) = true
+      by_cases hB3 : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) = true
       · simp only [hB3, ↓reduceIte] at hPair ⊢; exact hPair
       · simp only [hB3, Bool.false_eq_true, ↓reduceIte] at hPair ⊢
         simp only [Bool.or_eq_true] at hPair ⊢
@@ -3463,7 +3465,7 @@ private def syncPhase1Step (pre : Array PreparedEmitTask) (i : Nat) (syncs : Arr
     match pre[i]!.src1L2Producer? with
     | some prod =>
       let prodEng := pre[prod]!.task.engine
-      if isBcastSrc1 then
+      if isBcastSrc1 || pre[prod]!.task.isMultiBatch then
         if prodEng == .ne then syncs.set! i { syncs[i]! with src1WaitNe5 := true }
         else syncs.set! i { syncs[i]! with src1WaitPe22 := true }
       else if prodEng == .ne && latestEngineBefore pre .ne i == some prod then

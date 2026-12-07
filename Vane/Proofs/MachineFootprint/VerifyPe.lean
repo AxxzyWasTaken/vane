@@ -44,8 +44,8 @@ private theorem pe_l2_src_step
     {eStg2 eStg3 eStg4 : DecodedWrite → DecodedWrite → String}
     {k : Unit → Array VerifiedL2Access → Except String VerifiedTaskFootprint}
     {fp : VerifiedTaskFootprint}
-    (hTouchL2 : ∀ lo hi, l2OpTouches opT { lo := lo, hi := hi, isWrite := false, role := roleL2 })
-    (hTouchStg : ∀ lo hi, l2OpTouches opT { lo := lo, hi := hi, isWrite := true, role := roleStg })
+    (hTouchL2 : ∀ lo hi, l2OpTouches #[] opT { lo := lo, hi := hi, isWrite := false, role := roleL2 })
+    (hTouchStg : ∀ lo hi, l2OpTouches #[] opT { lo := lo, hi := hi, isWrite := true, role := roleStg })
     (hfB : ws.find? (fun x => x.byteAddr == baseAddr) = some wBase)
     (hfC : ws.find? (fun x => x.byteAddr == chsAddr) = some wChs)
     (hfR : ws.find? (fun x => x.byteAddr == rowAddr) = some wRow)
@@ -85,10 +85,10 @@ private theorem pe_l2_src_step
     ∃ (l2Out : Array VerifiedL2Access),
       (∀ x ∈ l2In.toList, x ∈ l2Out.toList) ∧
       (src.target = .l2 →
-        ∃ a ∈ l2Out.toList, l2OpTouches opT a ∧ a.lo ≤ src.port.base ∧
+        ∃ a ∈ l2Out.toList, l2OpTouches #[] opT a ∧ a.lo ≤ src.port.base ∧
           src.port.base + src.port.extent c h w ≤ a.hi) ∧
       (∀ r, srcStage? = some r →
-        ∃ a ∈ l2Out.toList, l2OpTouches opT a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
+        ∃ a ∈ l2Out.toList, l2OpTouches #[] opT a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
       k () l2Out = .ok fp := by
   cases hL2 : (mV == portModeL2) with
   | true =>
@@ -198,10 +198,10 @@ private theorem pe_l2_res_step
     ∃ (l2Out : Array VerifiedL2Access),
       (∀ x ∈ l2In.toList, x ∈ l2Out.toList) ∧
       (dst.target = .l2 →
-        ∃ a ∈ l2Out.toList, l2OpTouches (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ dst.port.base ∧
+        ∃ a ∈ l2Out.toList, l2OpTouches #[] (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ dst.port.base ∧
           dst.port.base + dst.port.extent c h w ≤ a.hi) ∧
       (∀ r, dstStage? = some r →
-        ∃ a ∈ l2Out.toList, l2OpTouches (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
+        ∃ a ∈ l2Out.toList, l2OpTouches #[] (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
       kCont () l2Out = .ok fp := by
   cases hL2 : resIsL2 with
   | true =>

@@ -666,7 +666,7 @@ theorem concTrace_hb_all_before_r
 
 private theorem rDone_imp_l2AccessDone {fps : Array VerifiedTaskFootprint} {st : ConcState}
     (hInv : ConcInv fps st) {k : Nat} (hr : st.rDone k = true) (a : VerifiedL2Access) :
-    l2AccessDone st k a := by
+    l2AccessDone fps st k a := by
   unfold l2AccessDone
   split
   · exact hr
@@ -817,14 +817,20 @@ theorem concurrent_race_free
     · rename_i hs2
       have hCanS2 : canStartS2 fps st i := by
         rcases hs2.2 with hr | hr <;> simpa [l2AccessStartOp, canStartOp, hr] using hCan
-      rcases hOrd with hW22 | hW5 | hS2k | ⟨_, _, har, hHoDisj, j, hLat, hEq⟩
+      rcases hOrd with hW22 | hW5 | hS2k | ⟨_, _, har, hNotRes, hHoDisj, j, hLat, hEq⟩
       · exact rDone_imp_l2AccessDone hInv (src2WaitPe22_imp_rDone hInv hW22 hCanS2.2.2.1) a
       · exact rDone_imp_l2AccessDone hInv (src2WaitNe5_imp_rDone hInv hki hW5 hCanS2.2.2.1) a
       · rcases hS2k with ⟨hPrevPe, hhas, hkind, hdist, hEq⟩
         have hrPrev := hCanS2.2.2.2.2.1 ⟨hs2.1, hhas, hkind, hdist, by omega, hPrevPe⟩
         exact rDone_imp_l2AccessDone hInv (concInv_hbEq_of_rDone hInv hEq hrPrev) a
       · have hHo := hCanS2.2.2.2.1
-        unfold l2AccessDone; rw [har]
+        have hNotMb : fps[k]!.isMultiBatch = false := by
+          cases hmb : fps[k]!.isMultiBatch with
+          | false => rfl
+          | true => exact absurd (Or.inr ⟨har, hmb⟩) hNotRes
+        unfold l2AccessDone; rw [har, hNotMb]
+        simp only [show (L2AccessRole.resL2 == L2AccessRole.resStage) = false from rfl,
+          Bool.and_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
         rcases hHoDisj with ⟨hb1, _⟩ | ⟨_, h2⟩
         · rcases hs2.2 with h | h <;> (rw [hb1] at h; cases h)
         · have hLatC := hHo h2
@@ -842,11 +848,17 @@ theorem concurrent_race_free
         · have hReady := l2AccessStartOp_ready hCan hs2
           exact rDone_imp_l2AccessDone hInv (hb_imp_rDone_of_s1_or_c hInv hOrd hReady) a
         · rename_i haRes
-          have hNotRes : (a.role == .resStage) = false := by
-            cases har : a.role <;> first | exact absurd har haRes | rfl
+          have hNotRes : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) = false := by
+            cases har : a.role
+            case resStage => exact absurd (Or.inl har) haRes
+            case resL2 =>
+              cases hmb : fps[k]!.isMultiBatch
+              · rfl
+              · exact absurd (Or.inr ⟨har, hmb⟩) haRes
+            all_goals rfl
           unfold l2AccessDone
           simp only [hNotRes, Bool.false_eq_true, ↓reduceIte]
-          rcases hOrd with hHbl | ⟨_, _, hHo2Disj, j, hLat, hEq⟩ | ⟨_, _, hbS1L2, hHoPe, j, hLat, hEq⟩
+          rcases hOrd with hHbl | ⟨_, _, _, hHo2Disj, j, hLat, hEq⟩ | ⟨_, _, _, hbS1L2, hHoPe, j, hLat, hEq⟩
           · exact hbl_imp_cDone_of_s1_or_c hInv hHbl (l2AccessStartOp_ready hCan hs2)
           · rcases hHo2Disj with ⟨hb1, hHo1⟩ | ⟨hb2, hHo2⟩
             · have hCanS1 : canStartS1 fps st i := by simpa [l2AccessStartOp, canStartOp, hb1] using hCan
@@ -1288,7 +1300,7 @@ private theorem inOrder_trans {l : List MicroOp} {a b c : MicroOp}
 
 private theorem l2OpTouches_done_of_l2AccessDone {fps : Array VerifiedTaskFootprint} {st : ConcState}
     (hInv : ConcInv fps st) {k : Nat} {a : VerifiedL2Access} {m : MicroOp}
-    (hmTask : m.task = k) (hT : l2OpTouches m a) (hDone : l2AccessDone st k a) :
+    (hmTask : m.task = k) (hT : l2OpTouches fps m a) (hDone : l2AccessDone fps st k a) :
     microOpDone st m = true := by
   unfold l2AccessDone at hDone
   cases ha : a.role <;> cases m
@@ -1297,9 +1309,11 @@ private theorem l2OpTouches_done_of_l2AccessDone {fps : Array VerifiedTaskFootpr
   all_goals
     simp [MicroOp.task] at hmTask
     subst hmTask
-    simp only [ha, show (L2AccessRole.resStage == L2AccessRole.resStage) = true from rfl,
-      ↓reduceIte] at hDone
-    first
+    try simp only [ha, hT, show (L2AccessRole.resStage == L2AccessRole.resStage) = true from rfl,
+      show (L2AccessRole.resL2 == L2AccessRole.resL2) = true from rfl,
+      show (L2AccessRole.resL2 == L2AccessRole.resStage) = false from rfl,
+      Bool.true_or, Bool.false_or, Bool.true_and, Bool.and_true, ↓reduceIte] at hDone
+    (try split at hDone) <;> first
       | exact hDone
       | exact hInv.rImpC _ hDone
       | exact hInv.cImpS1 _ hDone
@@ -1311,7 +1325,7 @@ private theorem l2StartOp_le_touched {fps : Array VerifiedTaskFootprint}
     {tr : List MicroOp} {stEnd : ConcState}
     (hTr : ConcTrace fps initConcState tr stEnd)
     {i : Nat} {b : VerifiedL2Access} {m2 : MicroOp}
-    (hm2Task : m2.task = i) (hT2 : l2OpTouches m2 b) :
+    (hm2Task : m2.task = i) (hT2 : l2OpTouches fps m2 b) :
     l2AccessStartOp i b = m2 ∨ InOrder tr (l2AccessStartOp i b) m2 := by
   have hS1C : ∀ t, InOrder tr (.s1 t) (.c t) := fun t =>
     concTrace_inOrder_of_step_guard hTr fun _ _ _ _ _ hStep _ _ => by
@@ -1336,6 +1350,7 @@ private theorem l2StartOp_le_touched {fps : Array VerifiedTaskFootprint}
   · exact Or.inl rfl
   · exact Or.inr (hCR _)
   · exact Or.inl rfl
+  · exact Or.inr (hCR _)
 
 /-- Mazurkiewicz trace serializability: every complete concurrent execution trace of a
     verified program (`verifyProgramHazards fps = .ok ()` or `fps.size ≤ 1`, with

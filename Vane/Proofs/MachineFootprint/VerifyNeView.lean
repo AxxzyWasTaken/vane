@@ -70,10 +70,10 @@ private theorem neView_l2_src1_step
              isWrite := true, role := .src1Stage })) = .ok fp) :
     ∃ (l2_1 : Array VerifiedL2Access),
       (src.target = .l2 →
-        ∃ a ∈ l2_1.toList, l2OpTouches (.s1 t) a ∧ a.lo ≤ src.base ∧
+        ∃ a ∈ l2_1.toList, l2OpTouches #[] (.s1 t) a ∧ a.lo ≤ src.base ∧
           src.base + src.extent batchN c h w ≤ a.hi) ∧
       (∀ r, srcStage? = some r →
-        ∃ a ∈ l2_1.toList, l2OpTouches (.s1 t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
+        ∃ a ∈ l2_1.toList, l2OpTouches #[] (.s1 t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
       k () l2_1 = .ok fp := by
   cases hL2 : (m1V == portModeL2) with
   | true =>
@@ -180,10 +180,10 @@ private theorem neView_l2_res_step
     ∃ (l2_2 : Array VerifiedL2Access),
       (∀ x ∈ l2_1.toList, x ∈ l2_2.toList) ∧
       (dst.target = .l2 →
-        ∃ a ∈ l2_2.toList, l2OpTouches (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ dst.base ∧
+        ∃ a ∈ l2_2.toList, l2OpTouches #[] (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ dst.base ∧
           dst.base + dst.extent batchN outC h outW ≤ a.hi) ∧
       (∀ r, dstStage? = some r →
-        ∃ a ∈ l2_2.toList, l2OpTouches (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
+        ∃ a ∈ l2_2.toList, l2OpTouches #[] (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
       k () l2_2 = .ok fp := by
   cases hL2 : resIsL2 with
   | true =>
