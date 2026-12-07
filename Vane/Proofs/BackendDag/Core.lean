@@ -4,6 +4,7 @@ public import Vane.Backend.ValidateDag
 import all Vane.Pe
 import all Vane.Backend.ValidateDag
 import Vane.Proofs.BackendNeAct
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -28,6 +29,7 @@ open Vane.TaskStream
 open Vane.Hwx
 open Vane.Register
 open Vane.Verify
+open Vane.Proofs.ProofHelpers
 open Vane.Lut
 open Vane.Pe
 open Vane.Pool
@@ -57,11 +59,6 @@ private theorem alignUp_dvd {n a : Nat} (ha : 0 < a) : alignUp n a % a = 0 := by
   · have hdm := Nat.div_add_mod n a
     have hlt := Nat.mod_lt n ha
     rw [show n + (a - n % a) = a * (n / a + 1) by rw [Nat.mul_add, Nat.mul_one]; omega, Nat.mul_mod_right]
-
-private theorem mul_add_lt_mul {i n s r : Nat} (hi : i < n) (hr : r < s) :
-    i * s + r < n * s := by
-  have h1 : i * s + r < (i + 1) * s := by rw [Nat.add_mul, Nat.one_mul]; omega
-  exact Nat.lt_of_lt_of_le h1 (Nat.mul_le_mul_right _ hi)
 
 private theorem lt_of_div_lt {j s n : Nat} (hs : 0 < s) (h : j / s < n) : j < n * s := by
   have hdm := Nat.div_add_mod j s; rw [Nat.mul_comm] at hdm
@@ -277,8 +274,8 @@ theorem read_poisonRanges_disjoint :
 -- ============================================================================
 
 theorem except_bind_ok_dag {ε α β : Type} {x : Except ε α} {f : α → Except ε β} {b : β}
-    (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b := by
-  cases x with | error _ => cases h | ok a => exact ⟨a, rfl, h⟩
+    (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b :=
+  except_bind_ok h
 
 theorem guardOk_ok_dag {c : Bool} {msg : String} (h : guardOk c msg = .ok ()) : c = true := by
   unfold guardOk at h; cases c <;> first | rfl | cases h
@@ -348,22 +345,6 @@ theorem checkChainReg_sound_dag {ws : Array DecodedWrite} {addr : Nat}
         | false => simp [hwid] at h
         | true => simp [hveq, pure, Except.pure]
 
-private theorem ite_bind_err_elim {α : Type} {c : Bool} {e : String}
-    {k : Unit → Except String α} {r : α}
-    (h : (if c = true then (Except.error e >>= k) else k ()) = .ok r) :
-    c = false ∧ k () = .ok r := by
-  cases c with
-  | true => simp [bind, Except.bind] at h
-  | false => exact ⟨rfl, h⟩
-
-private theorem ite_prop_bind_err_elim {α : Type} {p : Prop} [Decidable p] {e : String}
-    {k : Unit → Except String α} {r : α}
-    (h : (if p then (Except.error e >>= k) else k ()) = .ok r) :
-    ¬p ∧ k () = .ok r := by
-  by_cases hp : p
-  · simp [hp, bind, Except.bind] at h
-  · exact ⟨hp, by simpa [hp] using h⟩
-
 private theorem opt_stride_bind_elim {α : Type} {o : Option DecodedWrite} {dim dflt : Nat}
     {err : String} {k : Nat → Except String α} {r : α}
     (h : (match o with
@@ -387,7 +368,7 @@ private theorem decodeDmaMemPort_props {info : HwxInfo} {ws : Array DecodedWrite
   cases hHi : ws.find? (·.byteAddr == hi) <;> simp only [hHi] at hOk; · cases hOk
   rename_i wLo wHi
   cases hSlot : wLo.barSlot <;> simp only [hSlot] at hOk; · cases hOk
-  have ⟨_, hOk⟩ := ite_bind_err_elim hOk
+  have ⟨_, hOk⟩ := except_ite_throw_ok hOk
   obtain ⟨row, hOk⟩ := opt_stride_bind_elim hOk
   obtain ⟨plane, hOk⟩ := opt_stride_bind_elim hOk
   obtain ⟨_, hStr, hOk⟩ := except_bind_ok_dag hOk
@@ -396,12 +377,12 @@ private theorem decodeDmaMemPort_props {info : HwxInfo} {ws : Array DecodedWrite
   cases bt with
   | surface s =>
     simp only [unsupported] at hOk
-    have ⟨_, hOk⟩ := ite_bind_err_elim hOk
-    have ⟨_, hOk⟩ := ite_prop_bind_err_elim hOk
+    have ⟨_, hOk⟩ := except_ite_throw_ok hOk
+    have ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
     cases hOk; exact ⟨hStrOk, fun hdir a sp => by subst hdir; simp⟩
   | scratch sc =>
-    have ⟨_, hOk⟩ := ite_bind_err_elim hOk
-    have ⟨_, hOk⟩ := ite_prop_bind_err_elim hOk
+    have ⟨_, hOk⟩ := except_ite_throw_ok hOk
+    have ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
     cases hOk; exact ⟨hStrOk, fun _ _ _ => by simp⟩
   | kernel _ | configZero => cases hOk
 
@@ -414,20 +395,20 @@ theorem decodeResMemPort_props_dag {info : HwxInfo} {ws : Array DecodedWrite}
   obtain ⟨mode, _, hOk⟩ := except_bind_ok_dag hOk
   obtain ⟨_, _, hOk⟩ := except_bind_ok_dag hOk
   simp only [unsupported] at hOk
-  have ⟨_, hOk⟩ := ite_bind_err_elim hOk
+  have ⟨_, hOk⟩ := except_ite_throw_ok hOk
   by_cases hmL2 : (mode == portModeL2) = true
   · simp only [hmL2, ↓reduceIte] at hOk
     obtain ⟨_, _, hOk⟩ := except_bind_ok_dag hOk
     obtain ⟨_, _, hOk⟩ := except_bind_ok_dag hOk
     obtain ⟨_, _, hOk⟩ := except_bind_ok_dag hOk
     obtain ⟨_, hStr, hOk⟩ := except_bind_ok_dag hOk
-    have ⟨_, hOk⟩ := ite_prop_bind_err_elim hOk
+    have ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
     cases hOk; exact ⟨checkStrides_elim hStr, fun _ _ => by simp⟩
   · simp only [hmL2, Bool.false_eq_true, ↓reduceIte] at hOk
     by_cases hmDma : (mode == portModeDma) = true
     · simp only [hmDma, ↓reduceIte] at hOk
       obtain ⟨_, _, hOk⟩ := except_bind_ok_dag hOk
-      have ⟨_, hOk⟩ := ite_bind_err_elim hOk
+      have ⟨_, hOk⟩ := except_ite_throw_ok hOk
       have ⟨hs, hni⟩ := decodeDmaMemPort_props hOk
       exact ⟨hs, hni rfl⟩
     · simp only [hmDma, Bool.false_eq_true, ↓reduceIte] at hOk; cases hOk
@@ -567,25 +548,6 @@ private theorem scaleRna_norm_bounds {m : Nat} (hm : m ≠ 0) :
     change 1024 ≤ (m + 2 ^ s / 2) / 2 ^ s ∧ (m + 2 ^ s / 2) / 2 ^ s ≤ 2048
     exact ⟨(Nat.le_div_iff_mul_le hsPos).mpr (by omega),
       Nat.le_of_lt_succ ((Nat.div_lt_iff_lt_mul hsPos).mpr (by omega))⟩
-
-private theorem nat_toUInt16_toNat (n : Nat) : n.toUInt16.toNat = n % 65536 :=
-  UInt16.toNat_ofNat
-
-private theorem nat_testBit_add_two_pow_mul {a b k : Nat} (ha : a < 2 ^ k) (i : Nat) :
-    (a + 2 ^ k * b).testBit i = if i < k then a.testBit i else b.testBit (i - k) := by
-  rw [Nat.testBit_eq_decide_div_mod_eq]
-  by_cases hi : i < k
-  · simp only [hi, ↓reduceIte, Nat.testBit_eq_decide_div_mod_eq]
-    have hpow : 2 ^ k = 2 ^ i * (2 * 2 ^ (k - i - 1)) := by
-      rw [← Nat.pow_succ', ← Nat.pow_add, show i + (k - i - 1 + 1) = k by omega]
-    have hmul : 2 ^ k * b = (2 * (2 ^ (k - i - 1) * b)) * 2 ^ i := by
-      rw [hpow]; simp only [Nat.mul_comm, Nat.mul_left_comm]
-    rw [hmul, Nat.add_mul_div_right _ _ (Nat.two_pow_pos i),
-      show (a / 2 ^ i + 2 * (2 ^ (k - i - 1) * b)) % 2 = (a / 2 ^ i) % 2 by omega]
-  · simp only [hi, ↓reduceIte, Nat.testBit_eq_decide_div_mod_eq]
-    have hpow : 2 ^ i = 2 ^ k * 2 ^ (i - k) := by rw [← Nat.pow_add, show k + (i - k) = i by omega]
-    rw [hpow, ← Nat.div_div_eq_div_mul, Nat.mul_comm (2 ^ k) b,
-      Nat.add_mul_div_right _ _ (Nat.two_pow_pos k), Nat.div_eq_of_lt ha, Nat.zero_add]
 
 private theorem nat_shiftLeft_or_eq_add {a b k : Nat} (hb : b < 2 ^ k) :
     (a <<< k) ||| b = a * 2 ^ k + b := by
@@ -1054,11 +1016,8 @@ theorem decodeResStage_none_of_l2 {ws : Array DecodedWrite} {isNeAct : Bool}
 theorem list_foldl_congr {α β : Type} {f g : β → α → β} :
     ∀ {xs : List α} {init : β},
       (∀ acc, ∀ x ∈ xs, f acc x = g acc x) →
-      xs.foldl f init = xs.foldl g init
-  | [], _, _ => rfl
-  | x :: rest, init, h => by
-    simp only [List.foldl_cons, h init x (List.mem_cons_self ..)]
-    exact list_foldl_congr fun acc y hy => h acc y (List.mem_cons_of_mem _ hy)
+      xs.foldl f init = xs.foldl g init :=
+  ProofHelpers.list_foldl_congr
 
 
 theorem writeRegion_preserves_disjoint (buf : Surface UInt16)
@@ -1476,20 +1435,20 @@ theorem decodeNeViewDmaStride_dvd_dag {ws : Array DecodedWrite} {dim addr sv : N
     cases hOk; simpa [bne_iff_ne] using hMod
 
 theorem ex_ite_err_dag {α : Type} {c : Bool} {e : String} {k : Except String α} {r : α}
-    (h : (if c = true then Except.error e else k) = .ok r) : c = false ∧ k = .ok r := by
-  cases c with | true => cases h | false => exact ⟨rfl, h⟩
+    (h : (if c = true then Except.error e else k) = .ok r) : c = false ∧ k = .ok r :=
+  except_ite_error_ok h
 
 theorem ex_ite_bind_err_dag {α : Type} {c : Bool} {e : String}
     {k : Unit → Except String α} {r : α}
     (h : (if c = true then (Except.error e >>= k) else k ()) = .ok r) :
     c = false ∧ k () = .ok r :=
-  ite_bind_err_elim h
+  except_ite_throw_ok h
 
 theorem ex_ite_prop_bind_err_dag {α : Type} {p : Prop} [Decidable p] {e : String}
     {k : Unit → Except String α} {r : α}
     (h : (if p then (Except.error e >>= k) else k ()) = .ok r) :
     ¬p ∧ k () = .ok r :=
-  ite_prop_bind_err_elim h
+  except_ite_prop_throw_ok h
 
 theorem decodeNeViewSrcPort_toMemRegion3D_props {info : HwxInfo} {ws : Array DecodedWrite}
     {c h w : Nat} {src : Machine.NeViewSrcPort}

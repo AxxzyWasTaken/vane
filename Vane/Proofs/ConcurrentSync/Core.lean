@@ -3,6 +3,7 @@ module
 public import Vane.Spec.ConcurrentMachine
 import all Vane.Verify
 import all Vane.Backend.SyncAndEmit
+import Vane.Proofs.ProofHelpers
 public import Vane.Proofs.Verify
 
 public section
@@ -43,6 +44,7 @@ open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine
 open Vane.Proofs
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- 1. MicroOp & Canonical Sequential Trace Properties
@@ -1572,19 +1574,6 @@ theorem byteMemSem_footprintRespecting
 -- 8. Deliverable 3.5: `compileAneProgram_verifyFootprints`
 -- ============================================================================
 
-private theorem except_bind_ok_cs {α β : Type} {x : Except String α} {f : α → Except String β} {b : β}
-    (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b := by
-  cases x with
-  | error e => simp [bind, Except.bind] at h
-  | ok a => exact ⟨a, rfl, h⟩
-
-private theorem except_ite_throw_prop_cs {α : Type} {p : Prop} [Decidable p]
-    {e : String} {k : Unit → Except String α} {r : α}
-    (h : (if p then throw e >>= k else k ()) = .ok r) : ¬ p ∧ k () = .ok r := by
-  by_cases hp : p
-  · simp [hp, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
-  · exact ⟨hp, by simpa [hp] using h⟩
-
 private theorem checkRange_ok_cs {lo hi : Nat} {f : Nat → Except String Unit}
     (h : checkRange lo hi f = .ok ()) :
     ∀ i, lo ≤ i → i < hi → f i = .ok () := by
@@ -1617,11 +1606,11 @@ theorem verifyHwxTasksWithFootprints_props
     ExtProducersValid fps ∧
     verifyProgramHazards fps = .ok () := by
   unfold verifyHwxTasksWithFootprints at hOk
-  obtain ⟨textBytes, _, hOk⟩ := except_bind_ok_cs hOk
-  obtain ⟨tasks, _, hOk⟩ := except_bind_ok_cs hOk
+  obtain ⟨textBytes, _, hOk⟩ := except_bind_ok hOk
+  obtain ⟨tasks, _, hOk⟩ := except_bind_ok hOk
   -- Unpack `if tasks.size > vMaxTasks then throw ...`
   extract_lets -underBinder +onlyGivenNames jpMax at hOk
-  have ⟨_, hOk⟩ := except_ite_throw_prop_cs hOk
+  have ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
   dsimp -zeta only [jpMax] at hOk
   -- Unpack `kernelBytes? ← match info.kernelSection with ...`
   have hAfterKernel : ∃ (kBytes : Option ByteArray),
@@ -1703,10 +1692,10 @@ theorem verifyHwxTasksWithFootprints_props
       exact ⟨none, hOk⟩
     | some kSec =>
       rw [hk] at hOk
-      obtain ⟨kb, _, hOk⟩ := except_bind_ok_cs hOk
+      obtain ⟨kb, _, hOk⟩ := except_bind_ok hOk
       exact ⟨kb, hOk⟩
   obtain ⟨_, hOk⟩ := hAfterKernel
-  obtain ⟨stLoop, _, hOk⟩ := except_bind_ok_cs hOk
+  obtain ⟨stLoop, _, hOk⟩ := except_bind_ok hOk
   dsimp only at hOk
   split at hOk
   · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hOk
@@ -1722,9 +1711,9 @@ theorem verifyHwxTasksWithFootprints_props
         simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]
         exact ⟨hSzMatch.2, hGt0⟩
       simp only [hCondHaz, ↓reduceIte] at hOk
-      obtain ⟨⟨⟩, hHaz, hOk⟩ := except_bind_ok_cs hOk
-      obtain ⟨⟨⟩, hExtChk, hOk⟩ := except_bind_ok_cs hOk
-      obtain ⟨⟨⟩, _, hPure⟩ := except_bind_ok_cs hOk
+      obtain ⟨⟨⟩, hHaz, hOk⟩ := except_bind_ok hOk
+      obtain ⟨⟨⟩, hExtChk, hOk⟩ := except_bind_ok hOk
+      obtain ⟨⟨⟩, _, hPure⟩ := except_bind_ok hOk
       cases hPure
       refine ⟨hSzMatch.1, ?_, hHaz⟩
       intro i hi p hp
@@ -1739,21 +1728,21 @@ private theorem syncAndEmit_verified (mp : Vane.Machine.MachineProgram) (cm : Co
     (h : syncAndEmit mp = .ok cm) :
     verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
   unfold syncAndEmit at h
-  obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-  obtain ⟨_, _, h⟩ := except_bind_ok_cs h
+  obtain ⟨_, _, h⟩ := except_bind_ok h
+  obtain ⟨_, _, h⟩ := except_bind_ok h
   dsimp only at h
   split at h
-  · obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨emitted, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨summary, hVer, h⟩ := except_bind_ok_cs h
+  · obtain ⟨_, _, h⟩ := except_bind_ok h
+    obtain ⟨emitted, _, h⟩ := except_bind_ok h
+    obtain ⟨summary, hVer, h⟩ := except_bind_ok h
     split at h
     · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
     · cases h; exact hVer
-  · obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨emitted, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨summary, hVer, h⟩ := except_bind_ok_cs h
+  · obtain ⟨_, _, h⟩ := except_bind_ok h
+    obtain ⟨_, _, h⟩ := except_bind_ok h
+    obtain ⟨_, _, h⟩ := except_bind_ok h
+    obtain ⟨emitted, _, h⟩ := except_bind_ok h
+    obtain ⟨summary, hVer, h⟩ := except_bind_ok h
     split at h
     · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
     · cases h; exact hVer
@@ -1779,20 +1768,20 @@ private theorem finalizeAneCompile_cm_eq
       k = .ok (aneOut, cm) → cm = c := by
     intro _ hEq hOk
     rw [← hEq] at hOk
-    obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
-    obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
-    obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk
+    obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
+    obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
+    obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
     split at hOk
-    · obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl
+    · obtain ⟨_, _, hOk⟩ := except_bind_ok hOk; cases hOk; rfl
     · split at hOk
-      · obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl
+      · obtain ⟨_, _, hOk⟩ := except_bind_ok hOk; cases hOk; rfl
       · split at hOk
-        · obtain ⟨_, _, hOk⟩ := except_bind_ok_cs hOk; cases hOk; rfl
+        · obtain ⟨_, _, hOk⟩ := except_bind_ok hOk; cases hOk; rfl
         · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hOk
   by_cases h1 : (c.verifySummary.total == 1) = true
   · simp only [h1, ↓reduceIte] at h
-    obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨_, _, h⟩ := except_bind_ok_cs h
+    obtain ⟨_, _, h⟩ := except_bind_ok h
+    obtain ⟨_, _, h⟩ := except_bind_ok h
     exact hTail _ rfl h
   · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
     exact hTail _ rfl h
@@ -1805,7 +1794,7 @@ private theorem forIn_list_inv {α β : Type} (P : β → Prop)
   | [], init, res, hInit, h => by rw [List.forIn_nil] at h; cases h; exact hInit
   | x :: xs, init, res, hInit, h => by
     rw [List.forIn_cons] at h
-    obtain ⟨step, hfx, hRest⟩ := except_bind_ok_cs h
+    obtain ⟨step, hfx, hRest⟩ := except_bind_ok h
     cases step with
     | done b => cases hRest; exact hDone x init res hInit hfx
     | yield b => exact forIn_list_inv P f hStep hDone xs b res (hStep x init b hInit hfx) hRest
@@ -1824,16 +1813,16 @@ private theorem compileAneProgram_verified
     (h : compileAneProgram aneProg stripMode allowW = .ok (aneOut, cm)) :
     verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
   unfold compileAneProgram at h
-  obtain ⟨aneSplit, _, h⟩ := except_bind_ok_cs h
+  obtain ⟨aneSplit, _, h⟩ := except_bind_ok h
   cases stripMode with
   | off =>
-    obtain ⟨mp, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨c, hSync, hFin⟩ := except_bind_ok_cs h
+    obtain ⟨mp, _, h⟩ := except_bind_ok h
+    obtain ⟨c, hSync, hFin⟩ := except_bind_ok h
     rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
   | fixed hOut =>
-    obtain ⟨_, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨mp, _, h⟩ := except_bind_ok_cs h
-    obtain ⟨c, hSync, hFin⟩ := except_bind_ok_cs h
+    obtain ⟨_, _, h⟩ := except_bind_ok h
+    obtain ⟨mp, _, h⟩ := except_bind_ok h
+    obtain ⟨c, hSync, hFin⟩ := except_bind_ok h
     rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
   | auto =>
     dsimp only at h
@@ -1844,17 +1833,17 @@ private theorem compileAneProgram_verified
           finalizeAneCompile aneProg aneSplit c) = .ok (aneOut, cm) →
         verifyHwxTasksSummary cm.hwx cm.info true = .ok cm.verifySummary := by
       intro _ hf
-      obtain ⟨mp, _, hf⟩ := except_bind_ok_cs hf
-      obtain ⟨c, hSync, hFin⟩ := except_bind_ok_cs hf
+      obtain ⟨mp, _, hf⟩ := except_bind_ok hf
+      obtain ⟨c, hSync, hFin⟩ := except_bind_ok hf
       rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified mp c hSync
     split at h
     · split at h
-      · obtain ⟨c, hSync, hFin⟩ := except_bind_ok_cs h
+      · obtain ⟨c, hSync, hFin⟩ := except_bind_ok h
         rw [finalizeAneCompile_cm_eq hFin]; exact syncAndEmit_verified _ c hSync
       · split at h
         · split at h
           · split at h
-            · obtain ⟨loopRes, hLoop, hAfter⟩ := except_bind_ok_cs h
+            · obtain ⟨loopRes, hLoop, hAfter⟩ := except_bind_ok h
               have hInvLoop : ∀ res, loopRes.2 = some res →
                   verifyHwxTasksSummary res.2.hwx res.2.info true = .ok res.2.verifySummary :=
                 forIn_range_inv
@@ -1869,9 +1858,9 @@ private theorem compileAneProgram_verified
                       · rename_i res hAtt
                         cases hf
                         intro r hr; cases hr
-                        obtain ⟨_, _, hAtt⟩ := except_bind_ok_cs hAtt
-                        obtain ⟨mp, _, hAtt⟩ := except_bind_ok_cs hAtt
-                        obtain ⟨c, hSync, hPure⟩ := except_bind_ok_cs hAtt
+                        obtain ⟨_, _, hAtt⟩ := except_bind_ok hAtt
+                        obtain ⟨mp, _, hAtt⟩ := except_bind_ok hAtt
+                        obtain ⟨c, hSync, hPure⟩ := except_bind_ok hAtt
                         cases hPure
                         exact syncAndEmit_verified mp c hSync
                       · split at hf
@@ -1921,7 +1910,7 @@ private theorem compileAneProgram_verified
     · split at h
       · split at h
         · split at h
-          · obtain ⟨loopRes, hLoop, hAfter⟩ := except_bind_ok_cs h
+          · obtain ⟨loopRes, hLoop, hAfter⟩ := except_bind_ok h
             have hInvLoop : ∀ res, loopRes.2 = some res →
                 verifyHwxTasksSummary res.2.hwx res.2.info true = .ok res.2.verifySummary :=
               forIn_range_inv
@@ -1936,9 +1925,9 @@ private theorem compileAneProgram_verified
                     · rename_i res hAtt
                       cases hf
                       intro r hr; cases hr
-                      obtain ⟨_, _, hAtt⟩ := except_bind_ok_cs hAtt
-                      obtain ⟨mp, _, hAtt⟩ := except_bind_ok_cs hAtt
-                      obtain ⟨c, hSync, hPure⟩ := except_bind_ok_cs hAtt
+                      obtain ⟨_, _, hAtt⟩ := except_bind_ok hAtt
+                      obtain ⟨mp, _, hAtt⟩ := except_bind_ok hAtt
+                      obtain ⟨c, hSync, hPure⟩ := except_bind_ok hAtt
                       cases hPure
                       exact syncAndEmit_verified mp c hSync
                     · split at hf

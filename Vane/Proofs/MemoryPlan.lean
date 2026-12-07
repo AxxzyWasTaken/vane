@@ -3,6 +3,7 @@ module
 public import Vane.Backend.MemoryPlan
 import all Vane.View
 import all Vane.Backend.MemoryPlan
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -19,6 +20,7 @@ open Vane.View
 open Vane.Ane
 open Vane.Machine
 open Vane.Backend.MemoryPlan
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- Pillar 2: L3 Memory Planner Soundness
@@ -30,22 +32,6 @@ private theorem alignUp_mod_64 (n : Nat) : alignUp n 64 % 64 = 0 := by
   split
   · exact beq_iff_eq.mp ‹_›
   · rw [← Nat.mod_add_mod, Nat.add_sub_of_le (Nat.le_of_lt (Nat.mod_lt n (Nat.zero_lt_succ 63)))]
-
-private theorem mul_mod_64 {a b : Nat} (hb : b % 64 = 0) : (a * b) % 64 = 0 := by
-  rw [Nat.mul_mod, hb, Nat.mul_zero]
-
-private theorem add_mod_64 {a b : Nat} (ha : a % 64 = 0) (hb : b % 64 = 0) : (a + b) % 64 = 0 := by
-  rw [Nat.add_mod, ha, hb]
-
-private theorem foldl_min_preserves {P : Nat → Prop} {xs : List Nat} {init : Nat}
-    (hinit : P init) (hxs : ∀ x ∈ xs, P x) : P (xs.foldl min init) := by
-  induction xs generalizing init with
-  | nil => exact hinit
-  | cons hd tl ih =>
-    refine ih ?_ (fun x hx => hxs x (List.mem_cons_of_mem _ hx))
-    by_cases h : init ≤ hd
-    · rwa [Nat.min_eq_left h]
-    · rw [Nat.min_eq_right (Nat.le_of_not_le h)]; exact hxs hd List.mem_cons_self
 
 private theorem le_topOf {ps : List PlacedBuf} {p : PlacedBuf} (hp : p ∈ ps) : p.hi ≤ topOf ps := by
   induction ps with
@@ -112,7 +98,7 @@ theorem placeAll_dvd_64 (firstFit : Bool) (bs : List LiveBuf) (acc : List Placed
         cases firstFit
         · exact topOf_dvd_64 _ hConf64
         · exact pickFirstFit_dvd_64 _ _ hConf64
-      exact ⟨hOff64, add_mod_64 hOff64 (hBs b List.mem_cons_self)⟩
+      exact ⟨hOff64, add_mod_zero_of_both hOff64 (hBs b List.mem_cons_self)⟩
     · exact hAcc p hOld
 
 /-- `Vane.Alloc.allocate` preserves 64-byte alignment of `base` and `hi` whenever every
@@ -169,9 +155,9 @@ theorem rolling_cascade_nonoverlapping_no_conflict (p1 p2 : PlacedBuf)
 theorem shape4D_strides_dvd_64 (s : Shape4D) :
     s.rowStride % 64 = 0 ∧ s.planeStride % 64 = 0 ∧ s.batchStride % 64 = 0 ∧ s.span % 64 = 0 := by
   have hr : s.rowStride % 64 = 0 := alignUp_mod_64 (2 * s.w)
-  have hp : s.planeStride % 64 = 0 := mul_mod_64 hr
-  have hb : s.batchStride % 64 = 0 := mul_mod_64 hp
-  exact ⟨hr, hp, hb, mul_mod_64 hb⟩
+  have hp : s.planeStride % 64 = 0 := mul_mod_zero_of_right hr
+  have hb : s.batchStride % 64 = 0 := mul_mod_zero_of_right hp
+  exact ⟨hr, hp, hb, mul_mod_zero_of_right hb⟩
 
 /-- A zero-copy C-axis subview `[c0, c0 + dc)` (`c0 + dc ≤ parent.c`) of a single-batch 4D buffer
     at `byteOffset = c0 * parent.planeStride` is 64B-aligned and lies strictly within
@@ -182,7 +168,7 @@ theorem subview_c_axis_within_parent (parent : Shape4D) (c0 dc : Nat)
     let sliceBytes := dc * parent.planeStride
     byteOff % 64 = 0 ∧ sliceBytes % 64 = 0 ∧ byteOff + sliceBytes ≤ parent.span := by
   have hp64 := (shape4D_strides_dvd_64 parent).2.1
-  refine ⟨mul_mod_64 hp64, mul_mod_64 hp64, ?_⟩
+  refine ⟨mul_mod_zero_of_right hp64, mul_mod_zero_of_right hp64, ?_⟩
   unfold Shape4D.span Shape4D.batchStride
   rw [hn, Nat.one_mul, ← Nat.add_mul]
   exact Nat.mul_le_mul_right parent.planeStride hBound
@@ -201,11 +187,11 @@ theorem surfaceDmaWindow_within_parent (win : SurfaceWindow) (c h w : Nat)
   simp only [surfaceDmaWindow]
   let rSt := alignUp (2 * w) 64
   have hRow64 : rSt % 64 = 0 := alignUp_mod_64 (2 * w)
-  have hPlane64 : (effFullH * rSt) % 64 = 0 := mul_mod_64 hRow64
-  refine ⟨mul_mod_64 hRow64, hRow64, hPlane64, ?_, ?_⟩
+  have hPlane64 : (effFullH * rSt) % 64 = 0 := mul_mod_zero_of_right hRow64
+  refine ⟨mul_mod_zero_of_right hRow64, hRow64, hPlane64, ?_, ?_⟩
   · split
     · rfl
-    · exact add_mod_64 (mul_mod_64 hPlane64) (mul_mod_64 hRow64)
+    · exact add_mod_zero_of_both (mul_mod_zero_of_right hPlane64) (mul_mod_zero_of_right hRow64)
   · split
     · rw [Nat.add_zero]
       exact Nat.mul_le_mul_right rSt
@@ -253,9 +239,9 @@ theorem resolveBufferStorageAux_aligned_64 (buffers : Array BufferStorage)
         · cases hRes; exact hbProp
       | dramScratch _ _ _ =>
         cases hRes
-        exact ⟨add_mod_64 hbProp.1 hAcc, hbProp.2⟩
+        exact ⟨add_mod_zero_of_both hbProp.1 hAcc, hbProp.2⟩
       | subview parent subOff _ _ =>
-        exact ih parent (accOff + subOff) _ res (add_mod_64 hAcc hbProp) hRes
+        exact ih parent (accOff + subOff) _ res (add_mod_zero_of_both hAcc hbProp) hRes
 
 /-- Byte span of a `BufferStorage` entry (physical size for root buffers, logical span for subviews). -/
 def storageByteSpan : BufferStorage → Nat
@@ -413,8 +399,8 @@ private theorem packOutputSlots_go_spec (shapes : Array Shape4D) (names : Array 
       rowStride := rSt, planeStride := pSt, batchStride := bSt
     }
     have hr64 : rSt % 64 = 0 := alignUp_mod_64 (2 * sh.w)
-    have hp64 : pSt % 64 = 0 := mul_mod_64 hr64
-    have hb64 : bSt % 64 = 0 := mul_mod_64 hp64
+    have hp64 : pSt % 64 = 0 := mul_mod_zero_of_right hr64
+    have hb64 : bSt % 64 = 0 := mul_mod_zero_of_right hp64
     have hsz64 : sz % 64 = 0 := alignUp_mod_64 (sh.n * bSt)
     have hSum' : packOffset + sz = (acc.push slot).foldl (fun a s => a + s.byteSize) 0 := by
       rw [← Array.foldl_toList, Array.toList_push, List.foldl_append, List.foldl_cons, List.foldl_nil,
@@ -422,7 +408,7 @@ private theorem packOutputSlots_go_spec (shapes : Array Shape4D) (names : Array 
     refine ih (i + 1) (packOffset + sz) (acc.push slot)
       ((Nat.succ_add_eq_add_succ i r).trans hrem)
       (by rw [Array.size_push, hsz])
-      (add_mod_64 hOff64 hsz64) hSum' (fun k hk => ?_) (fun a b ha hb hab => ?_)
+      (add_mod_zero_of_both hOff64 hsz64) hSum' (fun k hk => ?_) (fun a b ha hb hab => ?_)
     · by_cases hkl : k < acc.size
       · rw [Array.getElem_push_lt hkl]
         have hp := hPrev k hkl
@@ -666,7 +652,7 @@ theorem placeTempBuffers_aligned_64 (occupied : List Range) (sizes offs : List N
     obtain ⟨off, restOffs, hFind, hRest, rfl⟩ := placeTempBuffers_cons_some hOk
     have hOff64 := findFreeOffset_dvd_64 occupied (alignUp sz dmaLineBytes) l2CapacityBytes off hOcc hFind
     have hHi64 : ({ base := off, bytes := alignUp sz dmaLineBytes } : Range).hi % 64 = 0 :=
-      add_mod_64 hOff64 (alignUp_mod_64 sz)
+      add_mod_zero_of_both hOff64 (alignUp_mod_64 sz)
     have hRec := ih _ restOffs (fun r hr =>
       (List.mem_cons.mp hr).elim (fun h => h ▸ hHi64) (hOcc r)) hRest
     intro tr htr

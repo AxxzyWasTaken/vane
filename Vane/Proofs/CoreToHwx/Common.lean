@@ -1,6 +1,7 @@
 module
 
 public import Vane.Proofs.CoreToHwx.MatmulView
+import Vane.Proofs.ProofHelpers
 import Vane.Proofs.ViewSimplify
 
 public section
@@ -24,6 +25,7 @@ open Vane.Backend.ValidateCoreToAne
 open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Proofs
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- 1. CoreIR Semantic Laws for `coreFp16Sem`
@@ -435,10 +437,8 @@ theorem coreQuantEnvTyped_nil (qEnv : Env CoreQuantScalar) : CoreQuantEnvTyped [
 -- ============================================================================
 
 theorem except_bind_ok_c2a {α β : Type} {x : Except String α} {f : α → Except String β} {b : β}
-    (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b := by
-  cases x with
-  | error _ => simp [bind, Except.bind] at h
-  | ok a => exact ⟨a, rfl, h⟩
+    (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b :=
+  except_bind_ok h
 
 theorem parseDims4D_props {sh : Array Nat} {d : TensorDims}
     (h : parseDims4D? sh = some d) :
@@ -860,16 +860,6 @@ theorem flatIndex_4d (d : TensorDims) (ch r col : Nat) :
   simp only [flatIndex, shapeProd, flatIdx4D, Nat.mul_one, Nat.zero_mul, Nat.zero_add, Nat.add_zero]
   rw [Nat.add_assoc]
 
-private theorem mul_add_div_eq {a b c : Nat} (hc : c < b) : (a * b + c) / b = a := by
-  rw [Nat.add_comm, Nat.add_mul_div_right _ _ (by omega), Nat.div_eq_of_lt hc, Nat.zero_add]
-
-private theorem mul_add_mod_eq {a b c : Nat} (hc : c < b) : (a * b + c) % b = c := by
-  rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hc]
-
-private theorem mul_add_lt_mul {a b c d : Nat} (ha : a < d) (hc : c < b) : a * b + c < d * b :=
-  Nat.lt_of_lt_of_le (by rw [Nat.add_mul, Nat.one_mul]; omega : a * b + c < (a + 1) * b)
-    (Nat.mul_le_mul_right b ha)
-
 theorem unflatten_flatIdx4D (d : TensorDims) (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w) :
     unflatten [1, d.c, d.h, d.w] (flatIdx4D d ch.val r.val col.val) = [0, ch.val, r.val, col.val] := by
   have hremLt : r.val * d.w + col.val < d.h * d.w := mul_add_lt_mul r.isLt col.isLt
@@ -879,7 +869,7 @@ theorem unflatten_flatIdx4D (d : TensorDims) (ch : Fin d.c) (r : Fin d.h) (col :
     hflatEq ▸ mul_add_lt_mul ch.isLt hremLt
   simp only [unflatten, shapeProd, Nat.mul_one, Nat.div_one]
   rw [Nat.div_eq_of_lt hidxLt, Nat.mod_eq_of_lt hidxLt, hflatEq,
-    mul_add_div_eq hremLt, mul_add_mod_eq hremLt, mul_add_div_eq col.isLt, mul_add_mod_eq col.isLt]
+    mul_add_div hremLt, mul_add_mod hremLt, mul_add_div col.isLt, mul_add_mod col.isLt]
 
 theorem flatIndex_2d (c ch : Nat) :
     flatIndex [1, c] [0, ch] = flatIdx4D { c := c, h := 1, w := 1 } ch 0 0 := by
@@ -907,7 +897,7 @@ theorem unflatten_flatIdx4D_3d (h0 m0 k0 : Nat) (ch : Fin (h0 * m0)) (col : Fin 
     conv => lhs; rw [← hRec]
     rw [Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
   simp only [unflatten, shapeProd, Nat.mul_one, Nat.div_one, hFlat,
-    mul_add_div_eq hremLt, mul_add_mod_eq hremLt, mul_add_div_eq col.isLt, mul_add_mod_eq col.isLt]
+    mul_add_div hremLt, mul_add_mod hremLt, mul_add_div col.isLt, mul_add_mod col.isLt]
 
 /-- Pointwise correspondence between evaluated concat input `TensorVal`s, logical shape entries,
     and physical `Tensor`s. -/

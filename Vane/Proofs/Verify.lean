@@ -405,15 +405,6 @@ private theorem barResource_beq_self (a : BarResource) : (a == a) = true := by
   | scratch => rfl
   | kernel => rfl
 
-private theorem dramAccessPort_beq_self (a : DramAccessPort) : (a == a) = true := by
-  cases a <;> rfl
-
-private theorem l2AccessRole_beq_self (a : L2AccessRole) : (a == a) = true := by
-  cases a <;> rfl
-
-private theorem engine_beq_self (a : Engine) : (a == a) = true := by
-  cases a <;> rfl
-
 private theorem reachB_lt_size (tbl : Array (Array Bool)) (k p : Nat)
     (h : reachB tbl k p = true) : p < tbl.size := by
   unfold reachB at h
@@ -426,14 +417,6 @@ private theorem reachB_lt_size (tbl : Array (Array Bool)) (k p : Nat)
       have hnone : tbl[p]? = none := Array.getElem?_eq_none hge
       rw [hnone] at hget
       cases hget
-
-private theorem except_if_throw_bind_ok {α : Type} {c : Prop} [Decidable c] {e : String}
-    {k : Unit → Except String α} {v : α}
-    (h : ((if c then throw e else pure ()) >>= k) = .ok v) : ¬ c ∧ k () = .ok v := by
-  by_cases hc : c
-  · simp [hc, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
-  · simp [hc, pure, Except.pure, bind, Except.bind] at h
-    exact ⟨hc, h⟩
 
 /-- Intra-task BAR 3 scratch non-overlap soundness: whenever production `verifyProgramHazards`
     accepts a program `fps`, no two distinct BAR 3 scratch accesses in the same task (where at

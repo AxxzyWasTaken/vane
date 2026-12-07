@@ -3,6 +3,7 @@ module
 public import Vane.Proofs.BackendDag.Core
 import all Vane.Pool
 import all Vane.Backend.ValidateDag
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -28,6 +29,7 @@ open Vane.Pool
 open Vane.IR
 open Vane.Ane
 open Vane.Backend.ValidatePe
+open Vane.Proofs.ProofHelpers
 open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
 open Vane.Spec
@@ -288,23 +290,12 @@ private theorem peRedDstPort_coordOf_offset {p : PeRedDstPort} {sN sC n c : Nat}
         have ⟨hd1, hd2, hm2⟩ := stride2_div_mod (y := n) hc (hcsPos (by omega)) hOther
         rw [hd1, hd2, hm2]; simp [hn, hc]
 
-private theorem mul_eq_of_dim_one_or_eq {i dim s1 s2 : Nat}
-    (hi : i < dim) (h : dim = 1 ∨ s1 = s2) : i * s1 = i * s2 := by
-  rcases h with rfl | rfl
-  · have : i = 0 := by omega
-    subst this; simp
-  · rfl
-
 private theorem mul_eq_of_gt_one {i dim s1 s2 : Nat}
     (hi : i < dim) (h : dim > 1 → s1 = s2) : i * s1 = i * s2 := by
   by_cases h1 : dim > 1
   · rw [h h1]
   · have : i = 0 := by omega
     subst this; simp
-
-private theorem pred_mul_eq_of_dim_one_or_eq {dim s1 s2 : Nat}
-    (h : dim = 1 ∨ s1 = s2) : (dim - 1) * s1 = (dim - 1) * s2 := by
-  rcases h with rfl | rfl <;> simp
 
 private theorem grid_extent_64 {a b : Nat} (ha : 0 < a) (hb : 0 < b) :
     (a - 1) * (b * 64) + (b - 1) * 64 + 64 = a * b * 64 := by
@@ -470,7 +461,7 @@ private theorem peRed_dstExtent_eq {inDims outDims : TensorDims} {rc rh : Bool}
     rw [hRegEq]
     unfold PeRedDstPort.extent MemPort.extent
     simp only [hli, Bool.false_eq_true, ↓reduceIte, hOutW, hSurfRow1, hSurfPlane1, hChwExt]
-    rw [pred_mul_eq_of_dim_one_or_eq hCStr, pred_mul_eq_of_dim_one_or_eq hNStr,
+    rw [pred_mul_eq_of_eq_one_or_eq hCStr, pred_mul_eq_of_eq_one_or_eq hNStr,
       hsN, hsC, hOutC, hOutH]
     cases rc <;> cases rh <;> simp only [peReduceAxes, peRedOutDmaStride, hSurfRow1, hSurfPlane1]
     · by_cases hc1 : inDims.c = 1
@@ -515,8 +506,8 @@ private theorem peRed_srcOffset_match {inDims : TensorDims} {rc rh : Bool}
       srcReg.port.base + lC * srcReg.port.chanStride + lH * srcReg.port.rowStride + 2 * x := by
     intro lC lH; unfold MemPort.offset; cases srcReg.port.layout <;> dsimp only <;> omega
   dsimp only [PeRedSrcPort.offset]
-  rw [hSrcBase, mul_eq_of_dim_one_or_eq hn hSrcN, mul_eq_of_dim_one_or_eq hc hSrcC,
-    mul_eq_of_dim_one_or_eq hh hSrcH, mul_eq_of_dim_one_or_eq hd hSrcD]
+  rw [hSrcBase, mul_eq_of_eq_one_or_eq hn hSrcN, mul_eq_of_eq_one_or_eq hc hSrcC,
+    mul_eq_of_eq_one_or_eq hh hSrcH, mul_eq_of_eq_one_or_eq hd hSrcD]
   rw [hsN] at hn; rw [hsC] at hc; rw [hsH] at hh; rw [hsD] at hd
   cases rc <;> cases rh <;> simp only [peReduceAxes, peRedHwToIn, peRedAxisStride] at hn hc hh hd ⊢
   · by_cases hc1 : inDims.c = 1
@@ -580,7 +571,7 @@ private theorem peRed_outMap {inDims outDims : TensorDims} {rc rh : Bool}
       rw [hRegEq]
       simp only [MemPort.offset, PeRedDstPort.offset, hcol0, Nat.mul_zero, Nat.add_zero,
         hSurfRow1, hSurfPlane1]
-      rw [mul_eq_of_dim_one_or_eq hcLt hCStr, mul_eq_of_dim_one_or_eq hnLt hNStr]
+      rw [mul_eq_of_eq_one_or_eq hcLt hCStr, mul_eq_of_eq_one_or_eq hnLt hNStr]
       cases rc <;> cases rh <;> simp only [peRedOutToHW, peReduceAxes, peRedOutDmaStride,
         hSurfRow1, hSurfPlane1] at hchLt hrLt ⊢
       · by_cases hc1 : inDims.c = 1

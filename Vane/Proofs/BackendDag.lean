@@ -10,6 +10,7 @@ public import Vane.Spec.FrozenBackendDag
 import all Vane.Backend.SyncAndEmit
 import all Vane.Backend.ValidateDag
 import Vane.Proofs.BackendNeAct
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -48,6 +49,7 @@ open Vane.Backend.ValidateDag
 open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- 1. Private Monadic, Geometry, and `LiveStateMatch` Helpers
@@ -114,15 +116,6 @@ private theorem memPort_chw_offset_cSub (base cOff ch r col : Nat) (d : TensorDi
     (MemPort.mk .chw base (surfPlane d) (surfRow d)).offset ch r col =
     (MemPort.mk .chw (base + cOff * surfPlane d) (surfPlane d) (surfRow d)).offset (ch - cOff) r col := by
   rw [← memPort_chw_offset_cShift, show cOff + (ch - cOff) = ch by omega]
-
-private theorem pred_mul_add {a s : Nat} (ha : 0 < a) : (a - 1) * s + s = a * s := by
-  have h : (a - 1 + 1) * s = (a - 1) * s + s := by rw [Nat.add_mul, Nat.one_mul]
-  rw [Nat.sub_add_cancel ha] at h; exact h.symm
-
-private theorem mul_add_lt_mul {q n r s : Nat} (hq : q < n) (hr : r < s) :
-    q * s + r < n * s := by
-  have h1 : q * s + r < (q + 1) * s := by rw [Nat.add_mul, Nat.one_mul]; omega
-  exact Nat.lt_of_lt_of_le h1 (Nat.mul_le_mul_right s hq)
 
 private theorem mem_zip_right_of_len_eq {α β : Type} {xs : List α} {ys : List β}
     (hlen : xs.length = ys.length) {y : β} (hy : y ∈ ys) :
@@ -1399,15 +1392,6 @@ private theorem validateDagMatHwConcatRest_sound
 -- ============================================================================
 -- 3b. SOK Channel-Split Dense Conv Soundness (Pattern 1A & Pattern 1B)
 -- ============================================================================
-
-private theorem array_extract_getD {α : Type} (arr : Array α) (lo hi idx : Nat) (d : α)
-    (hHi : hi ≤ arr.size) (hIdx : idx < hi - lo) :
-    (arr.extract lo hi).getD idx d = arr.getD (lo + idx) d := by
-  have hSz : (arr.extract lo hi).size = hi - lo := by
-    rw [Array.size_extract]; omega
-  rw [Array.getD_eq_getD_getElem?, Array.getD_eq_getD_getElem?,
-    Array.getElem?_eq_getElem (by omega), Array.getElem?_eq_getElem (by omega)]
-  simp [Array.getElem_extract]
 
 /-- Every collected SOK output slice `(r, sd, c0)` is valid and matches the corresponding
     channel slice `[c0, c0 + sd.c)` of `fullOutT` in `st`. -/
@@ -3052,15 +3036,6 @@ private theorem initDagEnv_dom (desc : DagAneDesc) (xs : desc.Inputs) (k : Value
   have hToList : desc.inputs.toList = List.ofFn (fun i : Fin desc.inputs.size => desc.inputs[i]) := by
     apply List.ext_getElem <;> simp
   rw [hToList]; exact initEnv_dom_aux (fun i => desc.inputs[i]) xs k
-
-private theorem array_eq_singleton_of_size_one {α : Type} {a : Array α} {x : α}
-    (hSz : a.size = 1) (h0 : a[0]? = some x) : a = #[x] := by
-  cases a with
-  | mk l => cases l with
-    | nil => simp at hSz
-    | cons a t => cases t with
-      | nil => simp at h0; subst h0; rfl
-      | cons _ _ => simp at hSz
 
 private theorem init_dag_progState
     {info : HwxInfo} {out0 : ValidatedSurface} {inputs : Array DagAneInput}

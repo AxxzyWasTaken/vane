@@ -3,6 +3,7 @@ module
 public import Vane.Proofs.BackendDag.Core
 import all Vane.Backend.ValidateDag
 import Vane.Proofs.BackendNeAct
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -28,6 +29,7 @@ open Vane.Pool
 open Vane.IR
 open Vane.Ane
 open Vane.Backend.ValidatePe
+open Vane.Proofs.ProofHelpers
 open Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag
 open Vane.Backend.SyncAndEmit
@@ -46,18 +48,6 @@ private theorem except_bind_reqNone_ok {α β : Type} {o : Option α} {msg : α 
     (h : (requireNone o msg >>= k) = .ok r) : o = none ∧ k () = .ok r := by
   obtain ⟨_, ho, hk⟩ := except_bind_ok_dag h; exact ⟨requireNone_ok_dag ho, hk⟩
 
-private theorem ite_bool_error_ok {ε α : Type} {b : Bool} {e : ε} {k : Except ε α} {v : α}
-    (h : (if b = true then .error e else k) = .ok v) : b = false ∧ k = .ok v := by
-  cases b
-  · exact ⟨rfl, h⟩
-  · cases h
-
-private theorem ite_prop_error_ok {ε α : Type} {c : Prop} [Decidable c] {e : ε} {k : Except ε α} {v : α}
-    (h : (if c then .error e else k) = .ok v) : ¬c ∧ k = .ok v := by
-  by_cases hc : c
-  · simp [hc] at h
-  · simp only [hc, ↓reduceIte] at h; exact ⟨hc, h⟩
-
 private theorem ite_bounds_congr {a b : Prop} [Decidable a] [Decidable b]
     (hIff : a ↔ b) {α : Type} {x y d : α} (hVal : a → x = y) :
     (if a then x else d) = (if b then y else d) := by
@@ -71,19 +61,10 @@ private theorem and4_iff {a1 a2 b1 b2 c1 c2 d1 d2 : Prop}
   ⟨fun ⟨x1, x2, x3, x4⟩ => ⟨(h1.mp ⟨x1, x2⟩).1, (h1.mp ⟨x1, x2⟩).2, (h2.mp ⟨x3, x4⟩).1, (h2.mp ⟨x3, x4⟩).2⟩,
    fun ⟨x1, x2, x3, x4⟩ => ⟨(h1.mpr ⟨x1, x2⟩).1, (h1.mpr ⟨x1, x2⟩).2, (h2.mpr ⟨x3, x4⟩).1, (h2.mpr ⟨x3, x4⟩).2⟩⟩
 
-private theorem mul_add_lt_mul {a b c d : Nat} (ha : a < c) (hb : b < d) : a * d + b < c * d := by
-  have h : (a + 1) * d ≤ c * d := Nat.mul_le_mul_right d ha
-  rw [Nat.add_mul, Nat.one_mul] at h; omega
-
 private theorem alignUp_ge_pos {n k : Nat} (hk : 0 < k) : n ≤ alignUp n k := by
   unfold alignUp
   simp only [beq_false_of_ne (by omega : k ≠ 0), Bool.false_eq_true, ↓reduceIte]
   split <;> omega
-
-private theorem array_replicate_getD {α : Type} (n : Nat) (v : α) (i : Nat) :
-    (Array.replicate n v).getD i v = v := by
-  rw [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]
-  split <;> rfl
 
 theorem convPhaseTapSlots_mem_lt {kh kw sy sx tp : Nat}
     (hMem : some tp ∈ (convPhaseTapSlots kh kw sy sx).toList) :
@@ -98,10 +79,6 @@ theorem convPhaseTapSlots_mem_lt {kh kw sy sx tp : Nat}
     have ⟨hDiv, hMod⟩ := div_mod_linear (a := r * sy + p) hkx
     exact ⟨by rw [hDiv]; exact hky, by rw [hMod]; exact hkx, mul_add_lt_mul hky hkx⟩
   · cases hIf
-
-private theorem array_foldl_congr {α β : Type} {f g : β → α → β} {arr : Array α} {init : β}
-    (h : ∀ acc, ∀ x ∈ arr.toList, f acc x = g acc x) : arr.foldl f init = arr.foldl g init := by
-  rw [← Array.foldl_toList, ← Array.foldl_toList]; exact list_foldl_congr h
 
 /-- Congruence lemma for `evalNeConvPixel`, bridging cropped hardware extents (`hinReg`/`winReg`),
     `zeroNormF16` sparse weights, `ProgState` buffer reads, `Tensor UInt16`, and `TensorVal UInt16`. -/
@@ -710,13 +687,6 @@ theorem evalNeConvQuantIntPixel_congr
     have hP := hRead ci hci (tp / kw) hky (tp % kw) hkx h1 ((hInBounds _ hky _ hkx).mp h1)
     rw [Nat.mul_comm, Nat.div_add_mod] at hP; rw [hP]
 
-private theorem array_extract_getD {α : Type} (a : Array α) (start stop i : Nat) (d : α)
-    (hStop : stop ≤ a.size) (hi : i < stop - start) :
-    (a.extract start stop).getD i d = a.getD (start + i) d := by
-  have h1 : i < (a.extract start stop).size := by rw [Array.size_extract]; omega
-  simp only [Array.getD, h1, show start + i < a.size by omega, ↓reduceDIte]
-  exact Array.getElem_extract (by omega)
-
 private theorem computeBiasShiftExact_le (storedScales : Array UInt16) (scalePexp : Nat)
     (biasWords : Array UInt16) :
     Vane.Quant.computeBiasShiftExact storedScales scalePexp biasWords ≤ maxQuantBiasShift := by
@@ -744,10 +714,10 @@ theorem foldQuantBiasesExact_slice
       .ok (bShift, folded.extract cOff (cOff + dc)) := by
   intro scSlice
   unfold Vane.Quant.foldQuantBiasesExact at hFold; dsimp only at hFold
-  obtain ⟨hSzOk, hF1⟩ := ite_bool_error_ok hFold
-  obtain ⟨hPexpOk, hF2⟩ := ite_prop_error_ok hF1
-  obtain ⟨hScFin, hF3⟩ := ite_bool_error_ok hF2
-  obtain ⟨hBFin, hF4⟩ := ite_bool_error_ok hF3
+  obtain ⟨hSzOk, hF1⟩ := except_ite_error_ok hFold
+  obtain ⟨hPexpOk, hF2⟩ := except_ite_prop_error_ok hF1
+  obtain ⟨hScFin, hF3⟩ := except_ite_error_ok hF2
+  obtain ⟨hBFin, hF4⟩ := except_ite_error_ok hF3
   clear hFold hF1 hF2 hF3
   have hScSzCases : storedScales.size = 1 ∨ storedScales.size = biasWords.size := by
     simp only [Bool.and_eq_false_iff, bne_eq_false_iff_eq] at hSzOk; exact hSzOk

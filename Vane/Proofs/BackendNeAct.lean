@@ -3,6 +3,7 @@ module
 public import Vane.Spec.FrozenBackendNeAct
 import all Vane.Backend.SyncAndEmit
 import Vane.Proofs.BackendPe
+import Vane.Proofs.ProofHelpers
 public import Vane.Backend.ValidateNeAct
 
 public section
@@ -38,13 +39,11 @@ open Vane.Backend.ValidateNeAct
 open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- 1. Pure `UInt16`/`Int` Lemmas for `neNorm`, `f16Ord`, and `PwlLut.eval`
 -- ============================================================================
-
-private theorem u16_eq_of_toNat {a b : UInt16} (h : a.toNat = b.toNat) : a = b :=
-  UInt16.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h)
 
 private theorem u16_eq_zero_of_toNat {a : UInt16} (h : a.toNat = 0) : a = 0x0000 :=
   u16_eq_of_toNat h
@@ -325,32 +324,12 @@ theorem pwlLut_eval_eq_op {op : NeActOpDesc} {pwl : Machine.PwlLut}
 -- 1b. General 128-byte NE LUT (`ExtF16`, `LutTable.eval`, and PWL Reduction)
 -- ============================================================================
 
-private theorem nat_toUInt16_toNat_neact (n : Nat) : n.toUInt16.toNat = n % 65536 := rfl
-
-private theorem nat_testBit_add_two_pow_mul_neact {a b k : Nat} (ha : a < 2 ^ k) (i : Nat) :
-    (a + 2 ^ k * b).testBit i = if i < k then a.testBit i else b.testBit (i - k) := by
-  by_cases hi : i < k
-  · simp only [hi, ↓reduceIte, Nat.testBit_eq_decide_div_mod_eq]
-    have hpow : 2 ^ k = 2 ^ i * 2 ^ (k - i) := by
-      rw [← Nat.pow_add, Nat.add_sub_of_le (Nat.le_of_lt hi)]
-    have heven : 2 ^ (k - i) = 2 * 2 ^ (k - i - 1) := by
-      rw [Nat.mul_comm, ← Nat.pow_succ, show (k - i - 1).succ = k - i by omega]
-    have hdiv : (a + 2 ^ k * b) / 2 ^ i = a / 2 ^ i + 2 * (2 ^ (k - i - 1) * b) := by
-      rw [hpow, heven, show 2 ^ i * (2 * 2 ^ (k - i - 1)) * b = 2 ^ i * (2 * (2 ^ (k - i - 1) * b)) by
-        simp [Nat.mul_assoc], Nat.add_mul_div_left _ _ (Nat.two_pow_pos i)]
-    rw [hdiv, Nat.add_mul_mod_self_left]
-  · simp only [hi, ↓reduceIte, Nat.testBit_eq_decide_div_mod_eq]
-    have hpow : 2 ^ i = 2 ^ k * 2 ^ (i - k) := by
-      rw [← Nat.pow_add, Nat.add_sub_of_le (Nat.le_of_not_lt hi)]
-    rw [hpow, ← Nat.div_div_eq_div_mul, Nat.add_mul_div_left _ _ (Nat.two_pow_pos k),
-      Nat.div_eq_of_lt ha, Nat.zero_add]
-
 private theorem u16_or_disjoint_toNat {a b k : Nat} (ha : a < 2 ^ k) (hTot : a + 2 ^ k * b < 65536) :
     ((2 ^ k * b).toUInt16 ||| a.toUInt16).toNat = 2 ^ k * b + a := by
-  rw [UInt16.toNat_or, nat_toUInt16_toNat_neact, nat_toUInt16_toNat_neact,
+  rw [UInt16.toNat_or, nat_toUInt16_toNat, nat_toUInt16_toNat,
     Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
   apply Nat.eq_of_testBit_eq; intro i
-  rw [Nat.testBit_or, Nat.add_comm (2 ^ k * b) a, nat_testBit_add_two_pow_mul_neact ha]
+  rw [Nat.testBit_or, Nat.add_comm (2 ^ k * b) a, nat_testBit_add_two_pow_mul ha]
   by_cases hi : i < k
   · have hb0 : (2 ^ k * b).testBit i = false := by
       rw [Nat.mul_comm, ← Nat.shiftLeft_eq, Nat.testBit_shiftLeft]; simp [show ¬(k ≤ i) by omega]
@@ -364,13 +343,13 @@ private theorem u16_shl10_or {e f : Nat} (he : e < 32) (hf : f < 1024) :
     (e.toUInt16 <<< 10) ||| f.toUInt16 = (2 ^ 10 * e + f).toUInt16 := by
   have hSh : e.toUInt16 <<< 10 = (2 ^ 10 * e).toUInt16 := by
     apply u16_eq_of_toNat
-    rw [UInt16.toNat_shiftLeft, nat_toUInt16_toNat_neact, nat_toUInt16_toNat_neact,
+    rw [UInt16.toNat_shiftLeft, nat_toUInt16_toNat, nat_toUInt16_toNat,
       show (10 : UInt16).toNat % 16 = 10 by decide,
       Nat.mod_eq_of_lt (by omega : e < 65536), Nat.shiftLeft_eq,
       Nat.mul_comm e (2 ^ 10), Nat.mod_eq_of_lt (by omega : 2 ^ 10 * e < 65536)]
   rw [hSh]; apply u16_eq_of_toNat
   rw [u16_or_disjoint_toNat (show f < 2 ^ 10 by omega) (by omega),
-    nat_toUInt16_toNat_neact, Nat.mod_eq_of_lt (by omega)]
+    nat_toUInt16_toNat, Nat.mod_eq_of_lt (by omega)]
 
 private theorem u16_signBit_or_toNat (s : Bool) {body : Nat} (hb : body < 32768) :
     ((if s then (0x8000 : UInt16) else 0x0000) ||| body.toUInt16).toNat =
@@ -401,9 +380,9 @@ private theorem u16_xor_8000_toNat (u : UInt16) :
     dsimp [r, s]; split <;> omega
   rw [UInt16.toNat_xor, show (0x8000 : UInt16).toNat = 0 + 2 ^ 15 * 1 by decide, htgt, hu]
   apply Nat.eq_of_testBit_eq; intro k
-  rw [Nat.testBit_xor, nat_testBit_add_two_pow_mul_neact hr,
-    nat_testBit_add_two_pow_mul_neact (by decide : 0 < 2 ^ 15),
-    nat_testBit_add_two_pow_mul_neact hr]
+  rw [Nat.testBit_xor, nat_testBit_add_two_pow_mul hr,
+    nat_testBit_add_two_pow_mul (by decide : 0 < 2 ^ 15),
+    nat_testBit_add_two_pow_mul hr]
   by_cases hk : k < 15
   · simp [hk]
   · simp only [hk, ↓reduceIte]
@@ -1295,19 +1274,13 @@ instance : LawfulBEq Machine.LutTable where
 -- 2. Soundness of `validateSingleNeActHwx`
 -- ============================================================================
 
-private theorem except_bind_ok' {ε α β : Type} {x : Except ε α} {f : α → Except ε β} {b : β}
-    (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b := by
-  cases x with
-  | error _ => cases h
-  | ok a => exact ⟨a, rfl, h⟩
-
 private theorem guardOk_ok' {c : Bool} {msg : String} (h : guardOk c msg = .ok ()) : c = true := by
   unfold guardOk at h; cases c <;> first | rfl | cases h
 
 private theorem guard_bind_ok {β : Type} {c : Bool} {msg : String}
     {f : Unit → Except String β} {r : β}
     (h : (guardOk c msg >>= f) = .ok r) : c = true ∧ f () = .ok r := by
-  obtain ⟨_, hg, hf⟩ := except_bind_ok' h; exact ⟨guardOk_ok' hg, hf⟩
+  obtain ⟨_, hg, hf⟩ := except_bind_ok h; exact ⟨guardOk_ok' hg, hf⟩
 
 private theorem guardEq_bind_ok {α β : Type} [BEq α] [LawfulBEq α] {a b : α} {msg : String}
     {f : Unit → Except String β} {r : β}
@@ -1329,31 +1302,31 @@ private theorem validateSingleNeActHwx_sound_desc
         elem desc.dims y ch r col = some (desc.op.eval (x ch r col)) := by
   unfold validateSingleNeActHwx at hVal
   rw [hDesc] at hVal
-  obtain ⟨text, hSlice, hVal⟩ := except_bind_ok' hVal
-  obtain ⟨tasks, hDecode, hVal⟩ := except_bind_ok' hVal
-  obtain ⟨task, hT0, hVal⟩ := except_bind_ok' hVal; have hT0 := requireSome_ok' hT0
+  obtain ⟨text, hSlice, hVal⟩ := except_bind_ok hVal
+  obtain ⟨tasks, hDecode, hVal⟩ := except_bind_ok hVal
+  obtain ⟨task, hT0, hVal⟩ := except_bind_ok hVal; have hT0 := requireSome_ok' hT0
   obtain ⟨hTsz, hVal⟩ := guardEq_bind_ok hVal
   dsimp only at hVal
   obtain ⟨hNodupB, hVal⟩ := guard_bind_ok hVal
   obtain ⟨hCls', hVal⟩ := guard_bind_ok hVal
   have hCls : (classifyTask task != .neAct) = false := by simp [bne, hCls']
-  obtain ⟨dwW, hDwReg, hVal⟩ := except_bind_ok' hVal
-  obtain ⟨pgi, hDwDec, hVal⟩ := except_bind_ok' hVal
+  obtain ⟨dwW, hDwReg, hVal⟩ := except_bind_ok hVal
+  obtain ⟨pgi, hDwDec, hVal⟩ := except_bind_ok hVal
   obtain ⟨hPgi, hVal⟩ := guardEq_bind_ok hVal
-  obtain ⟨ncW, hNcReg, hVal⟩ := except_bind_ok' hVal
-  obtain ⟨kind, hKindDec, hVal⟩ := except_bind_ok' hVal
-  obtain ⟨wide, hWideDec, hVal⟩ := except_bind_ok' hVal
+  obtain ⟨ncW, hNcReg, hVal⟩ := except_bind_ok hVal
+  obtain ⟨kind, hKindDec, hVal⟩ := except_bind_ok hVal
+  obtain ⟨wide, hWideDec, hVal⟩ := except_bind_ok hVal
   obtain ⟨hNcOk, hVal⟩ := guard_bind_ok hVal
   simp only [Bool.and_eq_true, beq_iff_eq] at hNcOk
-  obtain ⟨ntW, hNtReg, hVal⟩ := except_bind_ok' hVal
-  obtain ⟨ocg, hOcgDec, hVal⟩ := except_bind_ok' hVal
+  obtain ⟨ntW, hNtReg, hVal⟩ := except_bind_ok hVal
+  obtain ⟨ocg, hOcgDec, hVal⟩ := except_bind_ok hVal
   obtain ⟨hOcg, hVal⟩ := guardEq_bind_ok hVal
-  obtain ⟨opW, hOpReg, hVal⟩ := except_bind_ok' hVal
-  obtain ⟨noSh, hNoShDec, hVal⟩ := except_bind_ok' hVal
-  obtain ⟨relu, hReluDec, hVal⟩ := except_bind_ok' hVal
-  obtain ⟨lut, hLutDec, hVal⟩ := except_bind_ok' hVal
-  obtain ⟨scW, hScReg, hVal⟩ := except_bind_ok' hVal
-  obtain ⟨scV, hScDec, hVal⟩ := except_bind_ok' hVal
+  obtain ⟨opW, hOpReg, hVal⟩ := except_bind_ok hVal
+  obtain ⟨noSh, hNoShDec, hVal⟩ := except_bind_ok hVal
+  obtain ⟨relu, hReluDec, hVal⟩ := except_bind_ok hVal
+  obtain ⟨lut, hLutDec, hVal⟩ := except_bind_ok hVal
+  obtain ⟨scW, hScReg, hVal⟩ := except_bind_ok hVal
+  obtain ⟨scV, hScDec, hVal⟩ := except_bind_ok hVal
   unfold Machine.runNeAct
   simp only [hSlice, hDecode, hT0, hTsz, hNodupB, hCls, hDwReg, hDwDec, hPgi, hNcReg, hKindDec,
     hWideDec, hNcOk.1, hNcOk.2, hNtReg, hOcgDec, hOcg, hOpReg, hNoShDec, hReluDec, hLutDec,
@@ -1384,7 +1357,7 @@ private theorem validateSingleNeActHwx_sound_desc
     obtain ⟨hSc, hVal⟩ := guard_bind_ok hVal
     simp only [Bool.and_eq_true, beq_iff_eq] at hSc
     rcases hSc with ⟨hScEq, hScFin⟩
-    obtain ⟨tbl, hLutDecTbl, hVal⟩ := except_bind_ok' hVal
+    obtain ⟨tbl, hLutDecTbl, hVal⟩ := except_bind_ok hVal
     obtain ⟨hTblEq, hValAfterTbl⟩ := guardEq_bind_ok hVal; subst hTblEq
     cases hSh : expShift? with
     | none =>
@@ -1397,11 +1370,11 @@ private theorem validateSingleNeActHwx_sound_desc
     | some expShift =>
       simp only [hSh] at hValAfterTbl
       obtain ⟨hNoSh, hValAfterTbl⟩ := guardEq_bind_ok hValAfterTbl
-      obtain ⟨seW, hSeReg, hValAfterTbl⟩ := except_bind_ok' hValAfterTbl
-      obtain ⟨seV, hSeDec, hValAfterTbl⟩ := except_bind_ok' hValAfterTbl
+      obtain ⟨seW, hSeReg, hValAfterTbl⟩ := except_bind_ok hValAfterTbl
+      obtain ⟨seV, hSeDec, hValAfterTbl⟩ := except_bind_ok hValAfterTbl
       obtain ⟨hSe1, hValAfterTbl⟩ := guardEq_bind_ok hValAfterTbl
-      obtain ⟨sbW, hSbReg, hValAfterTbl⟩ := except_bind_ok' hValAfterTbl
-      obtain ⟨sbV, hSbDec, hValAfterTbl⟩ := except_bind_ok' hValAfterTbl
+      obtain ⟨sbW, hSbReg, hValAfterTbl⟩ := except_bind_ok hValAfterTbl
+      obtain ⟨sbV, hSbDec, hValAfterTbl⟩ := except_bind_ok hValAfterTbl
       obtain ⟨hSb, hOne⟩ := guard_bind_ok hValAfterTbl
       simp only [Bool.and_eq_true, beq_iff_eq] at hSb
       rcases hSb with ⟨hSbEq, hSbFin⟩
@@ -1439,12 +1412,12 @@ private theorem finalizeAneCompile_neact_sound
   unfold finalizeAneCompile at h
   dsimp only at h
   split at h
-  · obtain ⟨_, _, h⟩ := except_bind_ok' h
-    obtain ⟨_, hVal, h⟩ := except_bind_ok' h
+  · obtain ⟨_, _, h⟩ := except_bind_ok h
+    obtain ⟨_, hVal, h⟩ := except_bind_ok h
     repeat
       first
         | (cases h; exact hVal)
-        | (obtain ⟨_, _, h⟩ := except_bind_ok' h)
+        | (obtain ⟨_, _, h⟩ := except_bind_ok h)
         | split at h
         | (simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h)
   · next hne =>
@@ -1452,7 +1425,7 @@ private theorem finalizeAneCompile_neact_sound
       repeat
         first
           | (cases h; rfl)
-          | (obtain ⟨_, _, h⟩ := except_bind_ok' h)
+          | (obtain ⟨_, _, h⟩ := except_bind_ok h)
           | split at h
           | (simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h)
     subst hCm; simp [htot] at hne
@@ -1466,14 +1439,14 @@ theorem compileAneProgram_neact_validated
     (htot : cm.verifySummary.total = 1) :
     validateSingleNeActHwx aneIn cm.hwx cm.info = .ok () := by
   unfold compileAneProgram at h
-  obtain ⟨_, _, h⟩ := except_bind_ok' h
+  obtain ⟨_, _, h⟩ := except_bind_ok h
   cases stripMode <;>
     (dsimp only at h
      repeat
        first
          | exact finalizeAneCompile_neact_sound h htot
          | (cases h; exact finalizeAneCompile_neact_sound ‹_› htot)
-         | (obtain ⟨_, _, h⟩ := except_bind_ok' h)
+         | (obtain ⟨_, _, h⟩ := except_bind_ok h)
          | split at h)
 
 /-- End-to-end soundness of C2's `compileAneProgram` for single-task standalone NE activations. -/

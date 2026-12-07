@@ -165,12 +165,6 @@ private theorem mod2_of_mod64 {n : Nat} (h : n % 64 = 0) : n % 2 = 0 := by
 private theorem two_mul_div_two {n : Nat} (h : n % 2 = 0) : 2 * (n / 2) = n := by
   have hdm := Nat.div_add_mod n 2; rw [h, Nat.add_zero] at hdm; exact hdm
 
-private theorem mul_mod_eq_zero {k s m : Nat} (hs : s % m = 0) : (k * s) % m = 0 := by
-  rw [Nat.mul_mod, hs, Nat.mul_zero, Nat.zero_mod]
-
-private theorem add_mod_eq_zero {a b m : Nat} (ha : a % m = 0) (hb : b % m = 0) : (a + b) % m = 0 := by
-  rw [Nat.add_mod, ha, hb, Nat.add_zero, Nat.zero_mod]
-
 private theorem mul2_add1_lt {a b : Nat} (h : a < b) : 2 * a + 1 < 2 * b := by
   have h1 : 2 * (a + 1) ≤ 2 * b := Nat.mul_le_mul_left 2 h
   rw [Nat.mul_add, Nat.mul_one] at h1
@@ -181,20 +175,6 @@ private theorem mul2_lt_mul2 {a b : Nat} (h : a < b) : 2 * a < 2 * b :=
 
 private theorem div2_lt_of_lt_even {a b : Nat} (ha : a % 2 = 0) (hb : b % 2 = 0) (hlt : a < b) : a / 2 < b / 2 :=
   Nat.lt_of_mul_lt_mul_left (by rw [two_mul_div_two ha, two_mul_div_two hb]; exact hlt)
-
-private theorem mul_add_lt_mul {a b n m : Nat} (ha : a < n) (hb : b < m) : a * m + b < n * m :=
-  Nat.lt_of_lt_of_le (Nat.add_lt_add_left hb _) (by rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right _ ha)
-
-private theorem nat_add_sub1_mul {a b : Nat} (ha : 0 < a) : b + (a - 1) * b = a * b := by
-  cases a with | zero => exact absurd ha (Nat.lt_irrefl 0) | succ _ => simp only [Nat.add_sub_cancel, Nat.succ_mul, Nat.add_comm]
-
-private theorem mul_eq_of_eq_one_or {n a b : Nat} (h : n = 1 ∨ a = b) : (n - 1) * a = (n - 1) * b := by
-  rcases h with rfl | rfl <;> simp
-
-private theorem coord_mul_eq_of_eq_one_or {i n a b : Nat} (hi : i < n) (h : n = 1 ∨ a = b) : i * a = i * b := by
-  rcases h with rfl | rfl
-  · cases Nat.lt_one_iff.mp hi; simp
-  · rfl
 
 private theorem alignUp64_add_mul64 (a m : Nat) (hm : m % 64 = 0) : alignUp (a + m) 64 = alignUp a 64 + m := by
   unfold alignUp; simp only [show (64 == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte]
@@ -371,9 +351,9 @@ private theorem neViewDstPort_coordOf_offset_dma {dst : NeViewDstPort} {batchN o
     dst.coordOf batchN outC h outW (dst.offset ni oc y ox) = some (ni, oc, y, ox) := by
   have hOffEv : dst.offset ni oc y ox % 2 = 0 := by
     unfold NeViewDstPort.offset
-    exact add_mod_eq_zero (add_mod_eq_zero (add_mod_eq_zero (add_mod_eq_zero (mod2_of_mod64 hBase)
-      (mul_mod_eq_zero (mod2_of_mod64 hNSt))) (mul_mod_eq_zero (mod2_of_mod64 hCSt)))
-      (mul_mod_eq_zero (mod2_of_mod64 hHSt))) (Nat.mul_mod_right 2 ox)
+    exact add_mod_zero_of_both (add_mod_zero_of_both (add_mod_zero_of_both (add_mod_zero_of_both (mod2_of_mod64 hBase)
+      (mul_mod_zero_of_right (mod2_of_mod64 hNSt))) (mul_mod_zero_of_right (mod2_of_mod64 hCSt)))
+      (mul_mod_zero_of_right (mod2_of_mod64 hHSt))) (Nat.mul_mod_right 2 ox)
   have hOffLt : dst.offset ni oc y ox + 1 < dst.base + dst.extent batchN outC h outW := by
     unfold NeViewDstPort.offset NeViewDstPort.extent; simp only [hDma, Bool.false_eq_true, ↓reduceIte]
     have hS : ni * dst.nStride + oc * dst.cStride + y * dst.hStride + (2 * ox + 1) <
@@ -407,7 +387,7 @@ private theorem neViewDstPort_disjoint_outside_dma {dst : NeViewDstPort} {batchN
         alignUp (2 * outW) 64 + ((h - 1) * dst.hStride + (outC - 1) * dst.cStride + (batchN - 1) * dst.nStride) := by
       unfold NeViewDstPort.extent; simp only [hDma, Bool.false_eq_true, ↓reduceIte]
       rw [Nat.add_assoc (2 * outW), Nat.add_assoc (2 * outW)]
-      exact alignUp64_add_mul64 _ _ (add_mod_eq_zero (add_mod_eq_zero (mul_mod_eq_zero hHSt) (mul_mod_eq_zero hCSt)) (mul_mod_eq_zero hNSt))
+      exact alignUp64_add_mul64 _ _ (add_mod_zero_of_both (add_mod_zero_of_both (mul_mod_zero_of_right hHSt) (mul_mod_zero_of_right hCSt)) (mul_mod_zero_of_right hNSt))
     have hSumOrd : let (da, sa, db, sb, dc, sc) := dst.orderedAxes batchN outC h
         (da - 1) * sa + (db - 1) * sb + (dc - 1) * sc =
           (h - 1) * dst.hStride + (outC - 1) * dst.cStride + (batchN - 1) * dst.nStride := by
@@ -451,7 +431,7 @@ private theorem read_writeNeViewDstRegion_same (buf : Surface UInt16) {dst : NeV
       (dst.offset ni oc y ox / 2) none = val ni oc y ox := by
   rcases neViewDstPort_coordOf_offset_dma hDma hBase hHSt hCSt hNSt hAx hni hoc hy hox with ⟨hEv, hLt, hCo⟩
   have hExtEv : (dst.base + dst.extent batchN outC h outW) % 2 = 0 :=
-    add_mod_eq_zero (mod2_of_mod64 hBase) (mod2_of_mod64 (by unfold NeViewDstPort.extent; simp only [hDma, Bool.false_eq_true, ↓reduceIte]; exact alignUp64_dvd _))
+    add_mod_zero_of_both (mod2_of_mod64 hBase) (mod2_of_mod64 (by unfold NeViewDstPort.extent; simp only [hDma, Bool.false_eq_true, ↓reduceIte]; exact alignUp64_dvd _))
   have hIdxLt := Nat.lt_of_lt_of_le (div2_lt_of_lt_even hEv hExtEv (Nat.lt_of_succ_lt hLt)) (Nat.le_max_right buf.size _)
   rw [Array.getD_eq_getD_getElem?]
   simp only [writeNeViewDstRegion, Array.getElem?_ofFn, hIdxLt, ↓reduceDIte, Option.getD_some, two_mul_div_two hEv, hCo]
@@ -481,10 +461,10 @@ private theorem canonChw_inWrittenRow_false_imp_disjoint {base : Nat} {d : Tenso
       have hExtEq : (canonChwPort base d).extent d.c d.h d.w = d.c * surfPlane d := by
         unfold canonChwPort MemPort.extent; dsimp only
         have hM64 : ((d.h - 1) * surfRow d + (d.c - 1) * surfPlane d) % 64 = 0 :=
-          add_mod_eq_zero (mul_mod_eq_zero hRowDvd) (mul_mod_eq_zero (mul_mod_eq_zero (k := d.h) hRowDvd))
+          add_mod_zero_of_both (mul_mod_zero_of_right hRowDvd) (mul_mod_zero_of_right (mul_mod_zero_of_right (a := d.h) hRowDvd))
         rw [Nat.add_assoc (2 * d.w), alignUp64_add_mul64 _ _ hM64]
         change surfRow d + ((d.h - 1) * surfRow d + (d.c - 1) * (d.h * surfRow d)) = d.c * (d.h * surfRow d)
-        rw [← Nat.add_assoc, nat_add_sub1_mul hdPos.2.1, nat_add_sub1_mul hdPos.1]
+        rw [← Nat.add_assoc, add_pred_mul hdPos.2.1, add_pred_mul hdPos.1]
       have hjLt : b - base < d.c * surfPlane d := hExtEq ▸ Nat.sub_lt_left_of_lt_add (Nat.not_lt.mp hlt) (Nat.not_le.mp hGe)
       have hchLt : (b - base) / surfPlane d < d.c := Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])
       have hyLt : (b - base) % surfPlane d / surfRow d < d.h :=
@@ -517,7 +497,7 @@ private theorem writeNeViewBuf_step_canonChw
   intro dstReg
   have hr64 : surfRow outDims % 64 = 0 := alignUp64_dvd _
   have hDstV : RegionValid dstReg outDims :=
-    ⟨hOutPos.1, hOutPos.2.1, hOutPos.2.2, ⟨hBase, hr64, mul_mod_eq_zero hr64, alignUp64_ge _, Nat.le_refl _⟩⟩
+    ⟨hOutPos.1, hOutPos.2.1, hOutPos.2.2, ⟨hBase, hr64, mul_mod_zero_of_right hr64, alignUp64_ge _, Nat.le_refl _⟩⟩
   have hReadSame : ∀ buf (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
       (writeNeViewDstRegion buf dst batchN outC h outW (dst.extent batchN outC h outW) val).getD
         (dstReg.port.offset ch.val r.val col.val / 2) none = some (outT ch r col) := fun buf ch r col => by
@@ -677,14 +657,14 @@ private theorem reshape_offset_match {base : Nat} {inDims outDims : TensorDims} 
     rcases div_mod_linear (a := q) (mul_add_lt_mul hs hCol) with ⟨hd1, hm1⟩
     rcases div_mod_linear (a := s) hCol with ⟨hd2, hm2⟩
     unfold NeViewSrcPort.offset canonChwPort MemPort.offset
-    rw [hBase, coord_mul_eq_of_eq_one_or ch.isLt hcSt, coord_mul_eq_of_eq_one_or r.isLt hhSt,
+    rw [hBase, mul_eq_of_eq_one_or_eq ch.isLt hcSt, mul_eq_of_eq_one_or_eq r.isLt hhSt,
       hFlatEq, hd1, hm1, hd2, hm2]
     simp only [Nat.zero_mul, Nat.add_zero, surfPlane]
     rw [Nat.add_assoc base, ← Nat.mul_assoc ch.val, ← Nat.add_mul,
       Nat.add_assoc base (q * _), ← Nat.mul_assoc q, ← Nat.add_mul, hRowEq]
   · have hLhs : src.offset 0 ch.val r.val col.val = base + 2 * flat := by
       unfold NeViewSrcPort.offset
-      rw [hBase, coord_mul_eq_of_eq_one_or ch.isLt hcSt, coord_mul_eq_of_eq_one_or r.isLt hhSt]
+      rw [hBase, mul_eq_of_eq_one_or_eq ch.isLt hcSt, mul_eq_of_eq_one_or_eq r.isLt hhSt]
       simp only [Nat.zero_mul, Nat.add_zero, flat]
       rw [Nat.add_mul, Nat.mul_add, Nat.mul_add,
         show ch.val * (2 * outDims.h * outDims.w) = 2 * (ch.val * outDims.h * outDims.w) by
@@ -937,9 +917,9 @@ private theorem dst_1ch_canonChw {dst : NeViewDstPort} {outDims : TensorDims} (h
   refine ⟨?_, fun ch r col => ?_⟩
   · unfold NeViewDstPort.extent canonChwPort MemPort.extent
     simp only [hDma, Bool.false_eq_true, ↓reduceIte, Nat.sub_self, Nat.zero_mul, Nat.add_zero]
-    rw [mul_eq_of_eq_one_or hCSt, mul_eq_of_eq_one_or hHSt]
+    rw [pred_mul_eq_of_eq_one_or_eq hCSt, pred_mul_eq_of_eq_one_or_eq hHSt]
   · unfold NeViewDstPort.offset canonChwPort MemPort.offset; simp only [Nat.zero_mul, Nat.add_zero]
-    rw [coord_mul_eq_of_eq_one_or ch.isLt hCSt, coord_mul_eq_of_eq_one_or r.isLt hHSt]
+    rw [mul_eq_of_eq_one_or_eq ch.isLt hCSt, mul_eq_of_eq_one_or_eq r.isLt hHSt]
 
 private theorem dst_nch_canonChw {dst : NeViewDstPort} {outDims : TensorDims} (hDma : dst.isL2 = false)
     (hNSt : outDims.c = 1 ∨ dst.nStride = surfPlane outDims) (hCSt : outDims.h = 1 ∨ dst.cStride = surfRow outDims) :
@@ -949,9 +929,9 @@ private theorem dst_nch_canonChw {dst : NeViewDstPort} {outDims : TensorDims} (h
   refine ⟨?_, fun ch r col => ?_⟩
   · unfold NeViewDstPort.extent canonChwPort MemPort.extent
     simp only [hDma, Bool.false_eq_true, ↓reduceIte, Nat.sub_self, Nat.zero_mul, Nat.add_zero]
-    rw [mul_eq_of_eq_one_or hNSt, mul_eq_of_eq_one_or hCSt]
+    rw [pred_mul_eq_of_eq_one_or_eq hNSt, pred_mul_eq_of_eq_one_or_eq hCSt]
   · unfold NeViewDstPort.offset canonChwPort MemPort.offset; simp only [Nat.zero_mul, Nat.add_zero]
-    rw [coord_mul_eq_of_eq_one_or ch.isLt hNSt, coord_mul_eq_of_eq_one_or r.isLt hCSt]
+    rw [mul_eq_of_eq_one_or_eq ch.isLt hNSt, mul_eq_of_eq_one_or_eq r.isLt hCSt]
 
 private theorem transpose_plain_branch
     {inDims outDims : TensorDims} {perm : Array Nat} {src : NeViewSrcPort} {dst : NeViewDstPort}
@@ -980,7 +960,7 @@ private theorem transpose_plain_branch
         src.offset 0 ch.val r.val col.val = src.base + ic.val * surfPlane inDims + iy.val * surfRow inDims + 2 * ix.val ∧
         TransposeOutT inDims outDims perm t ch r col = t ic iy ix := fun ch r col => by
     unfold NeViewSrcPort.offset; simp only [Nat.zero_mul, Nat.add_zero]
-    rw [coord_mul_eq_of_eq_one_or ch.isLt hSrcSt.1, coord_mul_eq_of_eq_one_or r.isLt hSrcSt.2]
+    rw [mul_eq_of_eq_one_or_eq ch.isLt hSrcSt.1, mul_eq_of_eq_one_or_eq r.isLt hSrcSt.2]
     clear hSrcSt hDstSt hExtEq hDstOff hCanonRead hNorm hDstDma
     have hZ : ∀ {k n : Nat}, k < n → n = 1 → k = 0 := fun hk hn => Nat.lt_one_iff.mp (hn ▸ hk)
     rcases hPermCases with rfl | rfl | rfl | rfl | rfl | rfl
@@ -1025,13 +1005,13 @@ private theorem src_off_nch {src : NeViewSrcPort} {d1 d2 s1 s2 a b x : Nat}
     (ha : a < d1) (hb : b < d2) (h1 : d1 = 1 ∨ src.nStride = s1) (h2 : d2 = 1 ∨ src.cStride = s2) :
     src.offset a b 0 x = src.base + a * s1 + b * s2 + 2 * x := by
   unfold NeViewSrcPort.offset; simp only [Nat.zero_mul, Nat.add_zero]
-  rw [coord_mul_eq_of_eq_one_or ha h1, coord_mul_eq_of_eq_one_or hb h2]
+  rw [mul_eq_of_eq_one_or_eq ha h1, mul_eq_of_eq_one_or_eq hb h2]
 
 private theorem src_off_1ch {src : NeViewSrcPort} {d1 d2 s1 s2 a b x : Nat}
     (ha : a < d1) (hb : b < d2) (h1 : d1 = 1 ∨ src.cStride = s1) (h2 : d2 = 1 ∨ src.hStride = s2) :
     src.offset 0 a b x = src.base + a * s1 + b * s2 + 2 * x := by
   unfold NeViewSrcPort.offset; simp only [Nat.zero_mul, Nat.add_zero]
-  rw [coord_mul_eq_of_eq_one_or ha h1, coord_mul_eq_of_eq_one_or hb h2]
+  rw [mul_eq_of_eq_one_or_eq ha h1, mul_eq_of_eq_one_or_eq hb h2]
 
 private theorem tmode_nch_branch {inDims outDims : TensorDims} {perm : Array Nat}
     {src : NeViewSrcPort} {dst : NeViewDstPort} {srcBuf : Surface UInt16} {t : Tensor UInt16 inDims}
@@ -1325,7 +1305,7 @@ theorem validateDagMatmulTr_sound
         cases cols with
         | zero => exact absurd hPos.2.2 (Nat.lt_irrefl 0)
         | succ b => simp only [Nat.add_sub_cancel, Nat.succ_mul]; rw [Nat.add_comm b (a * (b + 1)), ← Nat.add_assoc, Nat.add_sub_cancel]
-    rw [mul_eq_of_eq_one_or hDstSt.1, mul_eq_of_eq_one_or hDstSt.2,
+    rw [pred_mul_eq_of_eq_one_or_eq hDstSt.1, pred_mul_eq_of_eq_one_or_eq hDstSt.2,
       Nat.add_assoc (2 * rows), ← Nat.mul_assoc (heads - 1), ← Nat.add_mul, hSub]
   have hMatchProp : ∀ (ch : Fin outDims.c) (r : Fin outDims.h) (col : Fin outDims.w),
       ∃ ni oc y ox, ni < heads ∧ oc < (if ctrl.transposeCW = true then cols else rows) ∧
@@ -1339,7 +1319,7 @@ theorem validateDagMatmulTr_sound
     refine ⟨bi, ci, 0, col.val, hbi, hOutCW.1.symm ▸ hci, Nat.zero_lt_one, hOutCW.2.symm ▸ col.isLt, ?_, ?_⟩
     · unfold NeViewDstPort.offset canonChwPort MemPort.offset
       simp only [Nat.lt_one_iff.mp r.isLt, Nat.zero_mul, Nat.add_zero, hOutPlane]
-      rw [coord_mul_eq_of_eq_one_or hbi hDstSt.2, coord_mul_eq_of_eq_one_or hci hDstSt.1,
+      rw [mul_eq_of_eq_one_or_eq hbi hDstSt.2, mul_eq_of_eq_one_or_eq hci hDstSt.1,
         ← show bi * cols + ci = ch.val by simp only [bi, ci]; rw [Nat.mul_comm, Nat.div_add_mod],
         Nat.add_mul, Nat.mul_assoc, Nat.add_assoc dst.base]
     · dsimp only [outT]; rcases hTMode' with hT | ⟨hR1, hC1⟩

@@ -2,6 +2,7 @@ module
 
 public import Vane.IR.Rewrite
 public import Vane.IR.Passes.DCE
+import Vane.Proofs.ProofHelpers
 import Vane.Proofs.WordLayout
 
 public section
@@ -23,21 +24,8 @@ private theorem list_getD_eq {α : Type} (l : List α) (i : Nat) (d : α) (h : i
   simp [List.getD, h]
 
 theorem list_nodup_getElem_inj {α : Type} {l : List α} (hnd : l.Nodup)
-    {i j : Nat} (hi : i < l.length) (hj : j < l.length) (heq : l[i] = l[j]) : i = j := by
-  induction l generalizing i j with
-  | nil => simp at hi
-  | cons x xs ih =>
-    rw [List.nodup_cons] at hnd
-    match i, j with
-    | 0, 0 => rfl
-    | 0, j' + 1 =>
-      simp only [List.getElem_cons_zero, List.getElem_cons_succ] at heq
-      exact absurd (heq ▸ List.getElem_mem (by simpa using hj)) hnd.1
-    | i' + 1, 0 =>
-      simp only [List.getElem_cons_zero, List.getElem_cons_succ] at heq
-      exact absurd (heq.symm ▸ List.getElem_mem (by simpa using hi)) hnd.1
-    | i' + 1, j' + 1 =>
-      exact congrArg Nat.succ (ih hnd.2 (by simpa using hi) (by simpa using hj) (by simpa using heq))
+    {i j : Nat} (hi : i < l.length) (hj : j < l.length) (heq : l[i] = l[j]) : i = j :=
+  ProofHelpers.list_nodup_getElem_inj hnd hi hj heq
 
 private theorem list_nodup_of_getElem_inj {α : Type} {l : List α}
     (hinj : ∀ i j (hi : i < l.length) (hj : j < l.length), l[i] = l[j] → i = j) : l.Nodup := by

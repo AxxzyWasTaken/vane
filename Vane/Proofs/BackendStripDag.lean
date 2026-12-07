@@ -4,6 +4,7 @@ public import Vane.Spec.FrozenStripE2E
 import all Vane.Backend.SyncAndEmit
 import all Vane.Backend.ValidateDag
 import Vane.Proofs.CoreIR
+import Vane.Proofs.ProofHelpers
 import Vane.Proofs.BackendDag
 import Vane.Proofs.BackendNeAct
 import Vane.Proofs.BackendWStripDag
@@ -58,6 +59,7 @@ open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine
 open Vane.Spec.MachineMicroOp
 open Vane.Proofs
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- 1. Row-Band Geometry, Strip Coverage & Multi-Channel Frame Preservation
@@ -229,13 +231,6 @@ private theorem surfaceOf_getD_stripInputPort (s : ValidatedSurface) (fullD : Te
 -- 2. Strip-Slice 1x1 & 3x3 `neConv` Exact Equivalence
 -- ============================================================================
 
-private theorem array_foldl_congr_sd {α β : Type} {f g : β → α → β}
-    {arr : Array α} {init : β}
-    (h : ∀ acc, ∀ x ∈ arr.toList, f acc x = g acc x) :
-    arr.foldl f init = arr.foldl g init := by
-  rw [← Array.foldl_toList, ← Array.foldl_toList]
-  exact list_foldl_congr h
-
 private theorem strip_halo_row_bridge
     {hFull outLo outHi inLo inHi kh kw pt pl oy ky : Nat}
     (hOutBounds : outLo < outHi ∧ outHi ≤ hFull)
@@ -312,7 +307,7 @@ theorem strip_neConv_eval_eq
   intro stripPt tSlice readLocal readGlobal
   unfold evalNeConvPixel; dsimp only; congr 1
   apply list_foldl_congr; intro accCi ci _
-  apply array_foldl_congr_sd; intro accTp tpOpt htpMem
+  apply array_foldl_congr; intro accTp tpOpt htpMem
   cases tpOpt with
   | none => rfl
   | some tp =>
@@ -1185,17 +1180,6 @@ private theorem evalDagNodes_preserves_lookup_sd :
       exact evalDagNodes_preserves_lookup_sd hrest hD' hEv k val
         (by unfold lookupDagVal; simp [beq_eq_false_iff_ne.mpr hNe, hl])
 
-private theorem filter_singleton_of_size_one_head {α : Type} {a : Array α} {x : α}
-    (hSz : a.size = 1) (h0 : a[0]? = some x) : a = #[x] := by
-  cases a with
-  | mk l =>
-    cases l with
-    | nil => simp at hSz
-    | cons hd tl =>
-      cases tl with
-      | nil => simp at h0; subst h0; rfl
-      | cons _ _ => simp at hSz
-
 private theorem all_inputSurf_size_eq
     {info : HwxInfo} {inputs : Array DagAneInput}
     {xs : (i : Fin inputs.size) → Tensor UInt16 inputs[i].dims}
@@ -1417,7 +1401,7 @@ private theorem validateStripDagHwx_sound_desc
   obtain ⟨inMap, hInMap, hVal⟩ := except_bind_ok_dag hVal
   obtain ⟨radii, _, hLoop⟩ := except_bind_ok_dag hVal
   have hOutsEq : info.surfaces.filter (·.direction == .output) = #[out0] :=
-    filter_singleton_of_size_one_head hOutSz hOut0
+    array_eq_singleton_of_size_one hOutSz hOut0
   have ⟨hSpans, hInMapMem⟩ := initStripInputMap_props desc.outDims.h desc.outDims.w hInMap
   have hInNdList : ((info.surfaces.filter (·.direction == .input)).toList.map (·.sect.addr)).Nodup := by
     simpa using of_decide_eq_true hInNdB
@@ -1460,20 +1444,6 @@ theorem validateStripDagHwx_sound
 -- ============================================================================
 -- 4B. Multi-Output Packed Spatial H-Strip Soundness (`validateMultiStripDagHwx_sound`)
 -- ============================================================================
-
-private theorem forIn_list_except_yield_sd {α : Type} {f : α → Except String (ForInStep Unit)}
-    (hYield : ∀ x s, f x = .ok s → s = .yield ()) :
-    ∀ (l : List α),
-      forIn (m := Except String) l () (fun x _ => f x) = .ok () →
-      ∀ x ∈ l, f x = .ok (.yield ())
-  | [], _, _, hm => nomatch hm
-  | a :: rest, h, x, hm => by
-    rw [List.forIn_cons] at h
-    obtain ⟨step, hFa, hRest⟩ := except_bind_ok_dag h
-    obtain rfl := hYield a step hFa
-    rcases List.mem_cons.mp hm with rfl | hm'
-    · exact hFa
-    · exact forIn_list_except_yield_sd hYield rest hRest x hm'
 
 private theorem checkL2Pairwise_elim_sd {a : L2Access} :
     ∀ {xs : List L2Access},
@@ -1850,19 +1820,6 @@ private def MultiOutputBandMatch (out0 : ValidatedSurface) (outputs : Array DagA
         (r.val < y0 ∨ ((lookupDagVal vEnvCur outputs[oi].id).isSome = true ∧ r.val < y1)) →
         elemAt outputs[oi].dims (packedOutOffset outputs oi.val) y ch r col = some (t ch r col)
 
-private theorem list_nodup_getElem_inj_sd {α : Type} :
-    ∀ {l : List α}, l.Nodup → ∀ {i j : Nat} (hi : i < l.length) (hj : j < l.length), l[i] = l[j] → i = j
-  | [], _, _, _, hi, _, _ => nomatch hi
-  | _ :: _, _, 0, 0, _, _, _ => rfl
-  | _ :: _, hNd, 0, _ + 1, _, hj, hEq => by
-    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hEq
-    exact False.elim ((List.nodup_cons.mp hNd).1 (hEq ▸ List.getElem_mem (by simp at hj; omega)))
-  | _ :: _, hNd, _ + 1, 0, hi, _, hEq => by
-    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hEq
-    exact False.elim ((List.nodup_cons.mp hNd).1 (hEq.symm ▸ List.getElem_mem (by simp at hi; omega)))
-  | _ :: _, hNd, _ + 1, _ + 1, hi, hj, hEq =>
-    congrArg (· + 1) (list_nodup_getElem_inj_sd (List.nodup_cons.mp hNd).2 (by simp at hi; omega) (by simp at hj; omega) hEq)
-
 /-- Updating `MultiOutputBandMatch` after a task writes `outT` for output slot `oi` on `[y0, y1)`
     through any region `wDst` `memRegionEquiv` to `outputStripSurfRegionAt out0 outSpec.dims slotOff y0`. -/
 private theorem multiOutputBandMatch_after_write
@@ -1958,7 +1915,7 @@ private theorem multiOutputBandMatch_after_write
       hY01 (by omega) hDstV hEquiv hOutSlot
     unfold elemAt; rw [hOutPres.2.2 y y' hy hy' _ hEvenB hCoord hRow]
     have hIdNe : outId ≠ outputs[j].id := fun hEq => hjEq <|
-      list_nodup_getElem_inj_sd hOutNd (i := j.val) (j := oi) (by simp) (by simp [hOiLt])
+      list_nodup_getElem_inj hOutNd (i := j.val) (j := oi) (by simp) (by simp [hOiLt])
         (by simp [hSpecEq, hIdEq, hEq])
     have hPrevCond : r.val < y0 ∨ ((lookupDagVal vEnvCur outputs[j].id).isSome = true ∧ r.val < y1) := by
       rcases hCond with h | ⟨hSome, h1⟩
@@ -2268,7 +2225,7 @@ private theorem multiStrip_unpack_header
   rw [← Array.forIn_toList] at hOutsLoop
   have hAllOutsHW : ∀ oi : Fin desc.outputs.size,
       desc.outputs[oi].dims.h = out0Spec.dims.h ∧ desc.outputs[oi].dims.w = out0Spec.dims.w := by
-    have hAll := forIn_list_except_yield_sd (fun _ _ h => by obtain ⟨_, h⟩ := guard_bind h; cases h; rfl)
+    have hAll := forIn_list_except_yield (fun _ _ h => by obtain ⟨_, h⟩ := guard_bind h; cases h; rfl)
       desc.outputs.toList hOutsLoop
     intro oi
     obtain ⟨hg, _⟩ := guard_bind (hAll desc.outputs[oi] (Array.getElem_mem_toList oi.isLt))
@@ -2295,7 +2252,7 @@ private theorem multiStrip_unpack_header
   obtain ⟨radii, _, hLoop⟩ := except_bind_ok_dag hAfterSpan
   exact ⟨out0Spec, text, tasks, out0, inMap, radii, hOutGe1, hFullOk.1, beq_iff_eq.mp hSCountEqB,
     of_decide_eq_true hOutNdB, hAllOutsHW, hSlice, hDecode, by simpa using hTGeB, beq_iff_eq.mp hInSzB,
-    filter_singleton_of_size_one_head (beq_iff_eq.mp hOutSzB) hOut0, hInNdB, hOutNdSB, hInMap, hLoop⟩
+    array_eq_singleton_of_size_one (beq_iff_eq.mp hOutSzB) hOut0, hInNdB, hOutNdSB, hInMap, hLoop⟩
 
 /-- Reusable Translation Validator soundness theorem for multi-output packed spatially H-stripped
     (`stripAxis = 2`, `stripCount > 1`, `outputs.size ≥ 1`) DAGs (`validateMultiStripDagHwx`). -/

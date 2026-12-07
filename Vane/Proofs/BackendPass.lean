@@ -8,6 +8,7 @@ public import Vane.Backend.Cascade
 import all Vane.View
 import all Vane.Backend.ChannelSplit
 import all Vane.Backend.Cascade
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -21,6 +22,7 @@ open Vane.IR
 open Vane.Ane
 open Vane.Backend.ChannelSplit
 open Vane.Backend.Cascade
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- Pillar 1: L1/L2 Semantic & Structural Preservation
@@ -29,29 +31,6 @@ open Vane.Backend.Cascade
 -- ============================================================================
 -- 1A. HighOp → CoreOp Decompose Well-Formedness & SSA Monotonicity
 -- ============================================================================
-
-private theorem foldl_ge_init {α : Type} (step : Nat → α → Nat)
-    (hStep : ∀ acc x, acc ≤ step acc x) (xs : List α) (init : Nat) :
-    init ≤ xs.foldl step init := by
-  induction xs generalizing init with
-  | nil => exact Nat.le_refl _
-  | cons x rest ih => exact Nat.le_trans (hStep init x) (ih _)
-
-private theorem foldl_ge_of_mem {α : Type} (step : Nat → α → Nat)
-    (hMono : ∀ acc x, acc ≤ step acc x) {xs : List α} {y : α} {b : Nat}
-    (hy : y ∈ xs) (hb : ∀ acc, b ≤ step acc y) (init : Nat) :
-    b ≤ xs.foldl step init := by
-  induction xs generalizing init with
-  | nil => cases hy
-  | cons x rest ih =>
-    rcases List.mem_cons.mp hy with rfl | hmem
-    · exact Nat.le_trans (hb init) (foldl_ge_init step hMono rest _)
-    · exact ih hmem _
-
-private theorem foldl_max_ge_mem {α : Type} (f : α → Nat) (xs : List α) (init : Nat) :
-    ∀ x ∈ xs, f x ≤ xs.foldl (fun acc y => max acc (f y)) init :=
-  fun _ hx => foldl_ge_of_mem (fun acc y => max acc (f y))
-    (fun _ _ => Nat.le_max_left _ _) hx (fun _ => Nat.le_max_right _ _) init
 
 /-- Every `ValueId` defined in an `SSAGraph` is strictly smaller than `g.nextValueId`. -/
 theorem nextValueId_gt_allDefinedIds {Op : Type} (g : SSAGraph Op) :
@@ -64,18 +43,18 @@ theorem nextValueId_gt_allDefinedIds {Op : Type} (g : SSAGraph Op) :
   have hNodeMono : ∀ acc (nd : IRNode Op),
       acc ≤ nd.outputs.foldl (fun a o => max a (o.1 + 1)) acc := fun acc nd => by
     rw [← Array.foldl_toList]
-    exact foldl_ge_init _ (fun _ _ => Nat.le_max_left _ _) nd.outputs.toList acc
+    exact list_foldl_ge_init _ (fun _ _ => Nat.le_max_left _ _) nd.outputs.toList acc
   rcases List.mem_append.mp hv with hIn | hNd
   · obtain ⟨e, he, rfl⟩ := List.mem_map.mp hIn
     exact Nat.lt_of_succ_le <| Nat.le_trans
-      (foldl_max_ge_mem (fun x => x.1 + 1) g.inputs.toList 0 e he)
-      (foldl_ge_init _ hNodeMono g.nodes.toList _)
+      (list_foldl_max_ge_mem (fun x => x.1 + 1) g.inputs.toList 0 he)
+      (list_foldl_ge_init _ hNodeMono g.nodes.toList _)
   · obtain ⟨nd, hnd, ho⟩ := List.mem_flatMap.mp hNd
     unfold IRNode.outputIds at ho
     obtain ⟨o, hoMem, rfl⟩ := List.mem_map.mp ho
-    exact Nat.lt_of_succ_le <| foldl_ge_of_mem _ hNodeMono hnd (fun acc => by
+    exact Nat.lt_of_succ_le <| list_foldl_ge_of_mem _ hNodeMono hnd (fun acc => by
       rw [← Array.foldl_toList]
-      exact foldl_max_ge_mem (fun x => x.1 + 1) nd.outputs.toList acc o hoMem) _
+      exact list_foldl_max_ge_mem (fun x => x.1 + 1) nd.outputs.toList acc hoMem) _
 
 /-- Any `ValueId ≥ g.nextValueId` is guaranteed fresh (absent from `g.allDefinedIds`). -/
 theorem fresh_id_not_mem_allDefinedIds {Op : Type} (g : SSAGraph Op) (vid : ValueId)
@@ -1530,12 +1509,6 @@ private theorem mul_lt_of_lt_ceilDiv (a b s : Nat) (hb : b > 0) (hs : s < ceilDi
   rw [Nat.succ_mul] at h1
   omega
 
-private theorem linear_lt_mul {a A b B : Nat} (ha : a < A) (hb : b < B) :
-    a * B + b < A * B := by
-  have h1 := Nat.mul_le_mul_right B (Nat.succ_le_of_lt ha)
-  rw [Nat.succ_mul] at h1
-  omega
-
 private theorem sumSizes_append (xs ys : List Nat) :
     sumSizes (xs ++ ys) = sumSizes xs + sumSizes ys := by
   induction xs with
@@ -1673,7 +1646,7 @@ theorem opWeightGroupId_le_maxExisting (g : SSAGraph AneOp) :
   intro nd hnd
   unfold maxExistingWeightGroupId
   rw [← Array.foldl_toList]
-  exact foldl_max_ge_mem (fun n => opWeightGroupId n.op) g.nodes.toList 0 nd hnd
+  exact list_foldl_max_ge_mem (fun n => opWeightGroupId n.op) g.nodes.toList 0 hnd
 
 /-- Fresh SOK `weightGroupId` allocation (`maxExistingWeightGroupId g + 1 + si`) is strictly
     greater than every pre-existing `weightGroupId` in `g`, strictly non-zero, and injective
@@ -1733,8 +1706,8 @@ private theorem unflatten_4d_eq (C H W c y x : Nat) (hc : c < C) (hy : y < H) (h
     unflatten [1, C, H, W] (c * (H * W) + y * W + x) = [0, c, y, x] := by
   have hW : W > 0 := by omega
   have hHW : H * W > 0 := Nat.mul_pos (by omega) hW
-  have hYW : y * W + x < H * W := linear_lt_mul hy hx
-  have hAll : c * (H * W) + (y * W + x) < C * (H * W) := linear_lt_mul hc hYW
+  have hYW : y * W + x < H * W := mul_add_lt_mul hy hx
+  have hAll : c * (H * W) + (y * W + x) < C * (H * W) := mul_add_lt_mul hc hYW
   simp only [unflatten, shapeProd, Nat.mul_one, Nat.add_assoc,
     Nat.div_eq_of_lt hAll, Nat.mod_eq_of_lt hAll,
     show (c * (H * W) + (y * W + x)) / (H * W) = c by
@@ -1797,7 +1770,7 @@ theorem sok_evalConcat_shape_and_elements {α : Type} (h w cout : Nat)
       rw [hDcsiEq] at hhi; omega
     have hInLt : (c - c0) * (h * w) + y * w + x < shapeProd (t0 :: rest)[si].shape := by
       rw [hTsi]; simp only [shapeProd, Nat.mul_one, Nat.one_mul, Nat.add_assoc]
-      exact linear_lt_mul hLoc (linear_lt_mul hy hx)
+      exact mul_add_lt_mul hLoc (mul_add_lt_mul hy hx)
     refine ⟨si, hsi, hlo, hhi, hInLt, ?_⟩
     dsimp only
     rw [show unflatten _ (c * (h * w) + y * w + x) = [0, c, y, x] by rw [hOutShape]; exact unflatten_4d_eq cout h w c y x hc hy hx]
