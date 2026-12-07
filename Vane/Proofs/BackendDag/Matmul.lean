@@ -19,23 +19,8 @@ against `Vane.Spec.Machine.stepNeMatmul`:
 
 namespace Vane.Proofs
 
-open Vane.Binary
-open Vane.Float16
-open Vane.TaskStream
-open Vane.Hwx
-open Vane.Register
-open Vane.Verify
-open Vane.Lut
-open Vane.Pe
-open Vane.Pool
-open Vane.IR
-open Vane.Proofs.ProofHelpers
-open Vane.Ane
-open Vane.Backend.ValidatePe
-open Vane.Backend.ValidateNeAct
-open Vane.Backend.ValidateDag
-open Vane.Spec
-open Vane.Spec.Machine
+open Vane.Binary Vane.TaskStream Vane.Hwx Vane.Register Vane.Verify Vane.Pe Vane.IR
+open Vane.Proofs.ProofHelpers Vane.Backend.ValidatePe Vane.Backend.ValidateDag Vane.Spec Vane.Spec.Machine
 
 -- ============================================================================
 -- 1. `evalNeMatmulCell` Normalization, Congruence & Arithmetic/Monad Helpers
@@ -43,74 +28,100 @@ open Vane.Spec.Machine
 
 theorem neNorm_evalNeMatmulCell (k : Nat) (scaleBits : UInt16)
     (readA readB : Nat → UInt16) :
-    neNorm (evalNeMatmulCell k scaleBits readA readB) = evalNeMatmulCell k scaleBits readA readB := by
-  unfold evalNeMatmulCell
-  exact neNorm_nePoolScaleMul _ _
+    neNorm (evalNeMatmulCell k scaleBits readA readB) = evalNeMatmulCell k scaleBits readA readB :=
+  neNorm_nePoolScaleMul _ _
 
 private theorem evalNeMatmulCell_congr {k : Nat} {scaleBits : UInt16}
     {readA1 readA2 readB1 readB2 : Nat → UInt16}
-    (hA : ∀ ki < k, readA1 ki = readA2 ki)
-    (hB : ∀ ki < k, readB1 ki = readB2 ki) :
+    (hA : ∀ ki < k, readA1 ki = readA2 ki) (hB : ∀ ki < k, readB1 ki = readB2 ki) :
     evalNeMatmulCell k scaleBits readA1 readB1 = evalNeMatmulCell k scaleBits readA2 readB2 := by
   unfold evalNeMatmulCell
-  have hFold :
-      List.foldl (fun acc ki => macAdd acc (macProd (readA1 ki) (readB1 ki)))
-        { val := 0, posInf := false, negInf := false } (List.range k) =
-      List.foldl (fun acc ki => macAdd acc (macProd (readA2 ki) (readB2 ki)))
-        { val := 0, posInf := false, negInf := false } (List.range k) :=
-    list_foldl_congr fun _ ki hki => by
-      have hlt : ki < k := List.mem_range.mp hki
-      rw [hA ki hlt, hB ki hlt]
-  rw [hFold]
+  rw [list_foldl_congr fun _ ki hki => by
+    have hlt := List.mem_range.mp hki; rw [hA ki hlt, hB ki hlt]]
 
-private theorem mod64_of_mod_alignUp64 {x w : Nat} (h : x % alignUp (2 * w) 64 = 0) :
-    x % 64 = 0 := by
-  have hdm := Nat.div_add_mod x (alignUp (2 * w) 64)
-  rw [h, Nat.add_zero] at hdm; rw [← hdm, Nat.mul_comm]; exact mul_mod_zero_of_right (alignUp64_dvd _)
+private theorem mod_eq_zero_of_dvd_mod {x d k : Nat} (hk : d % k = 0) (hx : x % d = 0) :
+    x % k = 0 := by
+  have hdm := Nat.div_add_mod x d; rw [hx, Nat.add_zero] at hdm
+  rw [← hdm, Nat.mul_comm]; exact mul_mod_zero_of_right hk
 
-private theorem alignUp64_add_mul64_mm (a m : Nat) (hm : m % 64 = 0) :
+private theorem two_mul_div_two {x : Nat} (h : x % 2 = 0) : 2 * (x / 2) = x := by
+  have hdm := Nat.div_add_mod x 2; rwa [h, Nat.add_zero] at hdm
+
+private theorem two_mul_add_one_lt {x n m : Nat} (hx : x < n) (hm : 2 * n ≤ m) : 2 * x + 1 < m :=
+  Nat.lt_of_lt_of_le (Nat.lt_succ_self _) (Nat.le_trans (Nat.mul_le_mul_left 2 hx) hm)
+
+private theorem lt_two_mul_of_div2_lt {xb n : Nat} (h : xb / 2 < n) : xb < 2 * n := by
+  rw [← Nat.div_add_mod xb 2, Nat.mul_comm 2 (xb / 2), Nat.mul_comm 2 n]
+  exact mul_add_lt_mul h (Nat.mod_lt xb Nat.two_pos)
+
+private theorem div_lt_of_lt_mul_comm {x a b : Nat} (h : x < a * b) : x / b < a :=
+  Nat.div_lt_of_lt_mul (Nat.mul_comm a b ▸ h)
+
+private theorem div_mul_add_mod (x b : Nat) : x / b * b + x % b = x :=
+  Nat.mul_comm b (x / b) ▸ Nat.div_add_mod x b
+
+private theorem chw_flat_offset (base bi m mi row x : Nat) :
+    base + (bi * m + mi) * row + x = base + bi * (m * row) + mi * row + x := by
+  rw [Nat.add_mul, Nat.mul_assoc, ← Nat.add_assoc]
+
+private theorem chw_row_shift_offset (base m0 bi totalM mi row x : Nat) :
+    base + m0 * row + bi * (totalM * row) + mi * row + x =
+    base + (bi * totalM + (m0 + mi)) * row + x := by
+  rw [Nat.add_mul, Nat.add_mul, Nat.mul_assoc,
+    Nat.add_left_comm (bi * (totalM * row)) (m0 * row)]
+  simp only [Nat.add_assoc]
+
+private theorem alignUp64_add_mul64 (a m : Nat) (hm : m % 64 = 0) :
     alignUp (a + m) 64 = alignUp a 64 + m := by
+  have hmod : (a + m) % 64 = a % 64 := by rw [Nat.add_mod, hm, Nat.add_zero, Nat.mod_mod]
   unfold alignUp
-  simp only [show (64 == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte,
-    show (a + m) % 64 = a % 64 by omega]
-  split <;> omega
+  simp only [show (64 == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte, hmod]
+  split
+  · rfl
+  · exact Nat.add_right_comm a m (64 - a % 64)
 
 private theorem canonChw_h1_extent {base c w : Nat} (hc : 0 < c) :
     (MemPort.mk .chw base (alignUp (2 * w) 64) (alignUp (2 * w) 64)).extent c 1 w =
       c * alignUp (2 * w) 64 := by
   unfold MemPort.extent; dsimp only
   simp only [Nat.sub_self, Nat.zero_mul, Nat.add_zero]
-  rw [alignUp64_add_mul64_mm _ _ (mul_mod_zero_of_right (alignUp64_dvd _))]
-  cases c with | zero => omega | succ c' => simp [Nat.succ_mul, Nat.add_comm]
+  rw [alignUp64_add_mul64 _ _ (mul_mod_zero_of_right (alignUp64_dvd _)), add_pred_mul hc]
 
-private theorem ex_ite_bool_val_k {α β : Type} {c : Bool} {e : String} {v : α}
-    {k : α → Except String β} {r : β}
-    (h : (if c = true then (Except.error e >>= k) else (pure v >>= k)) = .ok r) :
-    c = false ∧ k v = .ok r := by
-  cases c with
-  | true => simp only [bind, Except.bind] at h; cases h
-  | false => simp only [Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure] at h; exact ⟨rfl, h⟩
+private theorem except_ok_bind {ε α β : Type} {x : Except ε α} {a : α} {f : α → Except ε β}
+    (hx : x = .ok a) : (x >>= f) = f a := by
+  rw [hx]; rfl
 
-private theorem ex_ite_prop_val_k {α β : Type} {p : Prop} [Decidable p] {e : String} {v : α}
-    {k : α → Except String β} {r : β}
-    (h : (if p then (Except.error e >>= k) else (pure v >>= k)) = .ok r) :
-    ¬p ∧ k v = .ok r := by
-  by_cases hp : p
-  · simp only [hp, ↓reduceIte, bind, Except.bind] at h; cases h
-  · simp only [hp, ↓reduceIte, bind, Except.bind, pure, Except.pure] at h; exact ⟨hp, h⟩
+private theorem bind_guard_ok {α : Type} {c : Bool} {msg : String}
+    {k : Unit → Except String α} {r : α}
+    (h : (guardOk c msg >>= k) = .ok r) : c = true ∧ k () = .ok r := by
+  obtain ⟨_, hc, hr⟩ := except_bind_ok h; exact ⟨guardOk_ok_dag hc, hr⟩
+
+private theorem bind_reqNone_ok {α β : Type} {o : Option α} {msg : α → String}
+    {k : Unit → Except String β} {r : β}
+    (h : (requireNone o msg >>= k) = .ok r) : o = none ∧ k () = .ok r := by
+  obtain ⟨_, ho, hr⟩ := except_bind_ok h; exact ⟨requireNone_ok_dag ho, hr⟩
+
+private theorem ex_ite_bool_val_mem {α β : Type} {c : Bool} {e : String} {v : α}
+    {k : α → Except String β} {r : β} {P : α → Prop}
+    (h : (if c = true then (Except.error e >>= k) else (pure v >>= k)) = .ok r)
+    (hp : c = false → P v) : ∃ x, P x ∧ k x = .ok r := by
+  cases c with | true => cases h | false => exact ⟨v, hp rfl, h⟩
+
+private theorem ex_ite_prop_val_mem {α β : Type} {p : Prop} [Decidable p] {e : String} {v : α}
+    {k : α → Except String β} {r : β} {P : α → Prop}
+    (h : (if p then (Except.error e >>= k) else (pure v >>= k)) = .ok r)
+    (hp : ¬p → P v) : ∃ x, P x ∧ k x = .ok r := by
+  by_cases h' : p
+  · simp only [h', ↓reduceIte] at h; cases h
+  · simp only [h', ↓reduceIte] at h; exact ⟨v, hp h', h⟩
 
 private theorem ex_ite_1_3_ok {β : Type} {c : Bool}
     {a b1 b2 b3 : Except String Unit} {k : Unit → Except String β} {r : β}
     (h : (if c = true then a >>= k else b1 >>= fun _ => b2 >>= fun _ => b3 >>= k) = .ok r) :
     ((c = true ∧ a = .ok ()) ∨ (c = false ∧ b1 = .ok () ∧ b2 = .ok () ∧ b3 = .ok ())) ∧ k () = .ok r := by
   cases c with
-  | true =>
-    obtain ⟨⟨⟩, ha, hk⟩ := except_bind_ok_dag h; exact ⟨Or.inl ⟨rfl, ha⟩, hk⟩
-  | false =>
-    obtain ⟨⟨⟩, h1, h⟩ := except_bind_ok_dag h
-    obtain ⟨⟨⟩, h2, h⟩ := except_bind_ok_dag h
-    obtain ⟨⟨⟩, h3, hk⟩ := except_bind_ok_dag h
-    exact ⟨Or.inr ⟨rfl, h1, h2, h3⟩, hk⟩
+  | true => obtain ⟨⟨⟩, ha, hk⟩ := except_bind_ok h; exact ⟨Or.inl ⟨rfl, ha⟩, hk⟩
+  | false => obtain ⟨⟨⟩, ⟨⟩, ⟨⟩, h1, h2, h3, hk⟩ := except_bind_3 h; exact ⟨Or.inr ⟨rfl, h1, h2, h3⟩, hk⟩
 
 -- ============================================================================
 -- 2. `NeMatmulDstPort` Decoding, Coord-Inverse, Disjointness & Write Lemmas
@@ -129,137 +140,133 @@ def NeMatmulDstPortValid (dst : NeMatmulDstPort) (_b m n : Nat) : Prop :=
     alignUp (2 * n) 64 ≤ dst.mStride ∧ dst.mStride % 64 = 0 ∧
     m * dst.mStride ≤ dst.nStride ∧ dst.nStride % 64 = 0
 
+private theorem ex_ite2_err_elim {α : Type} {c1 c2 : Bool} {t1 t2 : Except String α} {e : String} {r : α}
+    (h : (if c1 = true then t1 else if c2 = true then t2 else Except.error e) = .ok r) :
+    (c1 = true ∧ t1 = .ok r) ∨ (c1 = false ∧ c2 = true ∧ t2 = .ok r) := by
+  cases c1 with
+  | true => exact Or.inl ⟨rfl, h⟩
+  | false => cases c2 with | true => exact Or.inr ⟨rfl, rfl, h⟩ | false => cases h
+
 private theorem decodeNeMatmulDstPort_valid {info : HwxInfo} {ws : Array DecodedWrite}
     {b m n : Nat} {dst : NeMatmulDstPort}
     (hOk : decodeNeMatmulDstPort info ws b m n = .ok dst) :
     NeMatmulDstPortValid dst b m n := by
   unfold decodeNeMatmulDstPort at hOk
-  obtain ⟨_, _, hOk⟩ := except_bind_ok_dag hOk
-  obtain ⟨mode, _, hOk⟩ := except_bind_ok_dag hOk
-  obtain ⟨_, _, hOk⟩ := except_bind_ok_dag hOk
-  have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk
-  cases hModeL2 : (mode == portModeL2) with
-  | true =>
-    simp only [hModeL2, ↓reduceIte] at hOk
-    have ⟨_, hOk⟩ := ex_ite_prop_bind_err_dag hOk
-    obtain ⟨wBase, _, hOk⟩ := except_bind_ok_dag hOk
-    have ⟨hBaseModB, hOk⟩ := ex_ite_bind_err_dag hOk
-    have hBaseMod : wBase.toNat % 64 = 0 := by simpa [bne_iff_ne] using hBaseModB
-    split at hOk
-    all_goals
-      first | (have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk) | (have ⟨_, hOk⟩ := ex_ite_prop_bind_err_dag hOk)
-      cases hRow : ws.find? (·.byteAddr == regResRowStride) <;> simp only [hRow] at hOk
-      all_goals
-        repeat have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk
-        have ⟨_, hOk⟩ := ex_ite_prop_bind_err_dag hOk
-        cases hOk; exact ⟨hBaseMod, fun _ _ => by simp, rfl, rfl, rfl⟩
-  | false =>
-    simp only [hModeL2, Bool.false_eq_true, ↓reduceIte] at hOk
-    cases hModeDma : (mode == portModeDma) with
-    | false => simp only [hModeDma, Bool.false_eq_true, ↓reduceIte, unsupported] at hOk; cases hOk
-    | true =>
-      simp only [hModeDma, ↓reduceIte] at hOk
-      obtain ⟨_, _, hOk⟩ := except_bind_ok_dag hOk
-      have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk
-      cases hLo : ws.find? (·.byteAddr == regResBaseLo) with | none => simp [hLo] at hOk | some wLo =>
-      cases hHi : ws.find? (·.byteAddr == regResBaseHi) with | none => simp [hLo, hHi] at hOk | some wHi =>
-      cases hSl : wLo.barSlot with | none => simp [hLo, hHi, hSl] at hOk | some slot =>
-      simp only [hLo, hHi, hSl] at hOk
-      have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk
-      have ⟨hBaseModB, hOk⟩ := ex_ite_bind_err_dag hOk
-      have hBaseMod : ((wHi.value.toNat <<< 32) ||| wLo.value.toNat) % 64 = 0 := by
-        simpa [bne_iff_ne] using hBaseModB
-      cases hDr : ws.find? (·.byteAddr == regResDmaRowStride) <;> simp only [hDr] at hOk
-      all_goals
-        try have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk
-        cases hwp : ws.find? (·.byteAddr == regResDmaPlaneStride) <;> simp only [hwp] at hOk
-        all_goals
-          first
-          | (have ⟨hPlF, hOk⟩ := ex_ite_bool_val_k hOk
-             simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not, bne_eq_false_iff_eq, Nat.not_lt] at hPlF)
-          | (have ⟨_, hOk⟩ := ex_ite_prop_val_k hOk)
-          cases hwn : ws.find? (·.byteAddr == regResDmaNStride) <;> simp only [hwn] at hOk
-          all_goals
-            first
-            | (have ⟨hNF, hOk⟩ := ex_ite_bool_val_k hOk
-               simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not, bne_eq_false_iff_eq, Nat.not_lt] at hNF)
-            | (have ⟨_, hOk⟩ := ex_ite_prop_val_k hOk)
-            obtain ⟨bt, _, hOk⟩ := except_bind_ok_dag hOk
-            cases bt with
-            | surface _ | scratch _ =>
-              try simp only [unsupported] at hOk
-              repeat have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk
-              have ⟨_, hOk⟩ := ex_ite_prop_bind_err_dag hOk
-              cases hOk
-              refine ⟨hBaseMod, fun _ _ => by simp, by simp, ?_, ?_, ?_, ?_⟩ <;>
-                first
-                | exact hPlF.1 | exact hPlF.2 | exact hNF.1 | exact Nat.le_refl _ | exact alignUp64_dvd _
-                | exact mul_mod_zero_of_right hPlF.2 | exact mul_mod_zero_of_right (alignUp64_dvd _)
-                | exact mod64_of_mod_alignUp64 hNF.2
-            | kernel _ => simp only [unsupported] at hOk; cases hOk
-            | configZero => cases hOk
+  obtain ⟨_, mode, _, _, _, _, hOk⟩ := except_bind_3 hOk
+  obtain ⟨_, hOk⟩ := except_ite_throw_ok hOk
+  rcases ex_ite2_err_elim hOk with ⟨_, hOk⟩ | ⟨_, _, hOk⟩
+  · obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
+    obtain ⟨wBase, _, hOk⟩ := except_bind_ok hOk
+    obtain ⟨hBaseModB, hOk⟩ := except_ite_throw_ok hOk
+    have hOk := by
+      dsimp only at hOk; split at hOk
+      · exact (except_ite_throw_ok hOk).2
+      · exact (except_ite_prop_throw_ok hOk).2
+    have hOk := by
+      split at hOk
+      · exact (except_ite_throw_ok hOk).2
+      · exact hOk
+    obtain ⟨_, _, hOk⟩ := except_ite_throw_2 hOk
+    obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
+    cases hOk
+    exact ⟨bne_eq_false_iff_eq.mp hBaseModB, (fun _ _ h => by cases h), rfl, rfl, rfl⟩
+  · obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
+    obtain ⟨_, hOk⟩ := except_ite_throw_ok hOk
+    dsimp only at hOk
+    split at hOk; case h_2 => cases hOk
+    split at hOk; case h_2 => cases hOk
+    split at hOk; case h_2 => cases hOk
+    obtain ⟨_, hBaseModB, hOk⟩ := except_ite_throw_2 hOk
+    have hBaseMod := bne_eq_false_iff_eq.mp hBaseModB
+    have hOk := by
+      split at hOk
+      · exact (except_ite_throw_ok hOk).2
+      · exact hOk
+    have hPl := by
+      split at hOk
+      · exact ex_ite_bool_val_mem (P := fun ps => alignUp (2 * n) 64 ≤ ps ∧ ps % 64 = 0) hOk fun hc => by
+          simpa only [Bool.or_eq_false_iff, decide_eq_false_iff_not, bne_eq_false_iff_eq, Nat.not_lt] using hc
+      · exact ex_ite_prop_val_mem (P := fun ps => alignUp (2 * n) 64 ≤ ps ∧ ps % 64 = 0) hOk
+          fun _ => ⟨Nat.le_refl _, alignUp64_dvd _⟩
+    rcases hPl with ⟨outPlaneSt, ⟨hPlGe, hPl64⟩, hOk⟩
+    have hN := by
+      split at hOk
+      · exact ex_ite_bool_val_mem (P := fun ns => m * outPlaneSt ≤ ns ∧ ns % 64 = 0) hOk fun hc => by
+          simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not, bne_eq_false_iff_eq, Nat.not_lt] at hc
+          exact ⟨hc.1, mod_eq_zero_of_dvd_mod (alignUp64_dvd _) hc.2⟩
+      · exact ex_ite_prop_val_mem (P := fun ns => m * outPlaneSt ≤ ns ∧ ns % 64 = 0) hOk
+          fun _ => ⟨Nat.le_refl _, mul_mod_zero_of_right hPl64⟩
+    rcases hN with ⟨outNSt, ⟨hNGe, hN64⟩, hOk⟩
+    obtain ⟨bt, _, hOk⟩ := except_bind_ok hOk
+    cases bt with
+    | surface _ =>
+      obtain ⟨_, _, hOk⟩ := except_ite_throw_2 hOk
+      obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
+      cases hOk
+      exact ⟨hBaseMod, (fun _ _ h => by cases h), (fun h => by cases h), hPlGe, hPl64, hNGe, hN64⟩
+    | scratch _ =>
+      obtain ⟨_, hOk⟩ := except_ite_throw_ok hOk
+      obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
+      cases hOk
+      exact ⟨hBaseMod, (fun _ _ h => by cases h), (fun h => by cases h), hPlGe, hPl64, hNGe, hN64⟩
+    | kernel _ => cases hOk
+    | configZero => cases hOk
 
 private theorem decodeNeMatmulSrcPort_l2 {info : HwxInfo} {ws : Array DecodedWrite}
     {b k n : Nat} {src : NeMatmulSrcPort}
     (hOk : decodeNeMatmulSrcPort info ws b k n = .ok src) (hL2 : src.isL2 = true) :
     src.target = .l2 ∧ src.nStride = k * src.kStride := by
   unfold decodeNeMatmulSrcPort at hOk
-  obtain ⟨_, _, hOk⟩ := except_bind_ok_dag hOk
-  obtain ⟨mode, _, hOk⟩ := except_bind_ok_dag hOk
-  obtain ⟨_, _, hOk⟩ := except_bind_ok_dag hOk
-  have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk
-  cases hM : (mode == portModeL2) with
-  | true =>
-    simp only [hM, ↓reduceIte] at hOk
-    have ⟨_, hOk⟩ := ex_ite_prop_bind_err_dag hOk
-    obtain ⟨_, _, hOk⟩ := except_bind_ok_dag hOk
-    have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk
-    split at hOk
-    all_goals
-      first | (have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk) | (have ⟨_, hOk⟩ := ex_ite_prop_bind_err_dag hOk)
-      cases hRow : ws.find? (·.byteAddr == regSrc1RowStride) <;> simp only [hRow] at hOk
-      all_goals
-        repeat have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk
-        have ⟨_, hOk⟩ := ex_ite_prop_bind_err_dag hOk
-        cases hOk; exact ⟨rfl, rfl⟩
-  | false =>
-    simp only [hM, Bool.false_eq_true, ↓reduceIte] at hOk
-    cases hD : (mode == portModeDma) with
-    | false => simp only [hD, Bool.false_eq_true, ↓reduceIte, unsupported] at hOk; cases hOk
-    | true =>
-      simp only [hD, ↓reduceIte] at hOk
-      obtain ⟨_, _, hOk⟩ := except_bind_ok_dag hOk
-      have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk
-      cases hLo : ws.find? (·.byteAddr == regSrc1BaseLo) with | none => simp [hLo] at hOk | some wLo =>
-      cases hHi : ws.find? (·.byteAddr == regSrc1BaseHi) with | none => simp [hLo, hHi] at hOk | some wHi =>
-      cases hSl : wLo.barSlot with | none => simp [hLo, hHi, hSl] at hOk | some slot =>
-      simp only [hLo, hHi, hSl] at hOk
-      have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk
-      have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk
-      cases hSr : ws.find? (·.byteAddr == regSrc1DmaRowStride) <;> simp only [hSr] at hOk
-      all_goals
-        try have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk
-        cases hwp : ws.find? (·.byteAddr == regSrc1DmaPlaneStride) <;> simp only [hwp] at hOk
-        all_goals
-          first | (have ⟨_, hOk⟩ := ex_ite_bool_val_k hOk) | (have ⟨_, hOk⟩ := ex_ite_prop_val_k hOk)
-          cases hwn : ws.find? (·.byteAddr == regSrc1DmaNStride) <;> simp only [hwn] at hOk
-          all_goals
-            first | (have ⟨_, hOk⟩ := ex_ite_bool_val_k hOk) | (have ⟨_, hOk⟩ := ex_ite_prop_val_k hOk)
-            obtain ⟨bt, _, hOk⟩ := except_bind_ok_dag hOk
-            cases bt with
-            | surface _ | scratch _ =>
-              try simp only [unsupported] at hOk
-              repeat have ⟨_, hOk⟩ := ex_ite_bind_err_dag hOk
-              have ⟨_, hOk⟩ := ex_ite_prop_bind_err_dag hOk
-              cases hOk; simp at hL2
-            | kernel _ => simp only [unsupported] at hOk; cases hOk
-            | configZero => cases hOk
-
-private theorem decodeNeMatmulDstStage_none_of_l2 {target : Target} {ws : Array DecodedWrite}
-    {dst : NeMatmulDstPort} {m n : Nat} {ctrl : NeMatmulCtrl} {r? : Option L2Range}
-    (hOk : decodeNeMatmulDstStage target ws dst m n ctrl = .ok r?)
-    (hL2 : dst.target = .l2) : r? = none := by
-  unfold decodeNeMatmulDstStage at hOk; rw [hL2] at hOk; cases hOk; rfl
+  obtain ⟨_, mode, _, _, _, _, hOk⟩ := except_bind_3 hOk
+  obtain ⟨_, hOk⟩ := except_ite_throw_ok hOk
+  rcases ex_ite2_err_elim hOk with ⟨_, hOk⟩ | ⟨_, _, hOk⟩
+  · obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
+    obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
+    obtain ⟨_, hOk⟩ := except_ite_throw_ok hOk
+    have hOk := by
+      dsimp only at hOk; split at hOk
+      · exact (except_ite_throw_ok hOk).2
+      · exact (except_ite_prop_throw_ok hOk).2
+    have hOk := by
+      split at hOk
+      · exact (except_ite_throw_ok hOk).2
+      · exact hOk
+    obtain ⟨_, _, hOk⟩ := except_ite_throw_2 hOk
+    obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
+    cases hOk; exact ⟨rfl, rfl⟩
+  · obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
+    obtain ⟨_, hOk⟩ := except_ite_throw_ok hOk
+    dsimp only at hOk
+    split at hOk; case h_2 => cases hOk
+    split at hOk; case h_2 => cases hOk
+    split at hOk; case h_2 => cases hOk
+    obtain ⟨_, _, hOk⟩ := except_ite_throw_2 hOk
+    have hOk := by
+      split at hOk
+      · exact (except_ite_throw_ok hOk).2
+      · exact hOk
+    have hPl := by
+      split at hOk
+      · exact ex_ite_bool_val_mem (P := fun _ => True) hOk fun _ => trivial
+      · exact ex_ite_prop_val_mem (P := fun _ => True) hOk fun _ => trivial
+    rcases hPl with ⟨_, _, hOk⟩
+    have hN := by
+      split at hOk
+      · exact ex_ite_bool_val_mem (P := fun _ => True) hOk fun _ => trivial
+      · exact ex_ite_prop_val_mem (P := fun _ => True) hOk fun _ => trivial
+    rcases hN with ⟨_, _, hOk⟩
+    obtain ⟨bt, _, hOk⟩ := except_bind_ok hOk
+    cases bt with
+    | surface _ =>
+      obtain ⟨_, _, hOk⟩ := except_ite_throw_2 hOk
+      obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
+      cases hOk; cases hL2
+    | scratch _ =>
+      obtain ⟨_, hOk⟩ := except_ite_throw_ok hOk
+      obtain ⟨_, hOk⟩ := except_ite_prop_throw_ok hOk
+      cases hOk; cases hL2
+    | kernel _ => cases hOk
+    | configZero => cases hOk
 
 private theorem neMatmulDstPort_even_and_bounds {dst : NeMatmulDstPort} {b m n bi mi ni : Nat}
     (hV : NeMatmulDstPortValid dst b m n)
@@ -269,7 +276,8 @@ private theorem neMatmulDstPort_even_and_bounds {dst : NeMatmulDstPort} {b m n b
     dst.offset bi mi ni + 1 < dst.base + dst.extent b m n ∧
     dst.coordOf b m n (dst.offset bi mi ni) = some (bi, mi, ni) := by
   rcases hV with ⟨hBase64, _, hMode⟩
-  have hStrides : dst.mStride % 2 = 0 ∧ dst.nStride % 2 = 0 ∧
+  have hBase2 : dst.base % 2 = 0 := mod_eq_zero_of_dvd_mod rfl hBase64
+  have ⟨hm2, hn2, hmGe, hnGe, hExt2, hOffLt⟩ : dst.mStride % 2 = 0 ∧ dst.nStride % 2 = 0 ∧
       2 * n ≤ dst.mStride ∧ m * dst.mStride ≤ dst.nStride ∧
       dst.extent b m n % 2 = 0 ∧
       bi * dst.nStride + mi * dst.mStride + 2 * ni + 1 < dst.extent b m n := by
@@ -277,45 +285,67 @@ private theorem neMatmulDstPort_even_and_bounds {dst : NeMatmulDstPort} {b m n b
     | true =>
       simp only [hL2, ↓reduceIte] at hMode
       rcases hMode with ⟨_, hmSt, hnSt⟩
-      have hGe8 := alignUp8_ge_dag n
-      have hExtGe := alignUp64_ge (b * (m * (2 * alignUp n 8)))
-      have hExt64 := alignUp64_dvd (b * (m * (2 * alignUp n 8)))
-      have h1 : mi * dst.mStride + (2 * ni + 1) < m * dst.mStride := mul_add_lt_mul hmi (by omega)
-      have h2 : bi * (m * dst.mStride) + (mi * dst.mStride + 2 * ni + 1) < b * (m * dst.mStride) :=
-        mul_add_lt_mul hbi (by omega)
-      have hm2 : dst.mStride % 2 = 0 := by omega
-      refine ⟨hm2, hnSt ▸ mul_mod_zero_of_right hm2, by omega, by omega,
-        by unfold NeMatmulDstPort.extent; simp [hL2]; omega, ?_⟩
-      unfold NeMatmulDstPort.extent; simp only [hL2, ↓reduceIte]
-      rw [hnSt]; rw [hmSt] at h2 ⊢; omega
+      have hm2 : dst.mStride % 2 = 0 := hmSt ▸ Nat.mul_mod_right 2 _
+      have hmGe : 2 * n ≤ dst.mStride := hmSt ▸ Nat.mul_le_mul_left 2 (alignUp8_ge_dag n)
+      have h2 := mul_add_lt_mul hbi (mul_add_lt_mul hmi (two_mul_add_one_lt hni hmGe))
+      refine ⟨hm2, hnSt ▸ mul_mod_zero_of_right hm2, hmGe, hnSt ▸ Nat.le_refl _,
+        by unfold NeMatmulDstPort.extent; simp only [hL2, ↓reduceIte]; exact mod_eq_zero_of_dvd_mod rfl (alignUp64_dvd _),
+        by unfold NeMatmulDstPort.extent; simp only [hL2, ↓reduceIte]
+           rw [hnSt, ← hmSt, Nat.add_assoc, Nat.add_assoc]; exact Nat.lt_of_lt_of_le h2 (alignUp64_ge _)⟩
     | false =>
       simp only [hL2, Bool.false_eq_true, ↓reduceIte] at hMode
-      rcases hMode with ⟨_, hmGe, hm64, hnGe, hn64⟩
-      have hRowGe := alignUp64_ge (2 * n)
-      have hRow64 := alignUp64_dvd (2 * n)
-      have h1 : bi * dst.nStride ≤ (b - 1) * dst.nStride := Nat.mul_le_mul_right _ (by omega)
-      have h2 : mi * dst.mStride ≤ (m - 1) * dst.mStride := Nat.mul_le_mul_right _ (by omega)
-      have ha := mul_mod_zero_of_right (a := b - 1) (show dst.nStride % 2 = 0 by omega)
-      have hb := mul_mod_zero_of_right (a := m - 1) (show dst.mStride % 2 = 0 by omega)
-      refine ⟨by omega, by omega, by omega, hnGe, ?_, ?_⟩ <;>
-        (unfold NeMatmulDstPort.extent; simp only [hL2, Bool.false_eq_true, ↓reduceIte]; omega)
-  rcases hStrides with ⟨hm2, hn2, hmGe, hnGe, hExt2, hOffLt⟩
-  have hOffEv : dst.offset bi mi ni % 2 = 0 := by
-    unfold NeMatmulDstPort.offset
-    have ha := mul_mod_zero_of_right (a := bi) hn2
-    have hb := mul_mod_zero_of_right (a := mi) hm2
-    omega
-  refine ⟨hOffEv, by omega, by unfold NeMatmulDstPort.offset; omega, ?_⟩
-  unfold NeMatmulDstPort.coordOf NeMatmulDstPort.offset
-  have hNotLt : ¬(dst.base + bi * dst.nStride + mi * dst.mStride + 2 * ni < dst.base) := by omega
-  have hSub : dst.base + bi * dst.nStride + mi * dst.mStride + 2 * ni - dst.base =
-      bi * dst.nStride + (mi * dst.mStride + 2 * ni) := by omega
+      rcases hMode with ⟨_, hmGe64, hm64, hnGe, hn64⟩
+      have hm2 : dst.mStride % 2 = 0 := mod_eq_zero_of_dvd_mod rfl hm64
+      have hn2 : dst.nStride % 2 = 0 := mod_eq_zero_of_dvd_mod rfl hn64
+      refine ⟨hm2, hn2, Nat.le_trans (alignUp64_ge _) hmGe64, hnGe,
+        by unfold NeMatmulDstPort.extent; simp only [hL2, Bool.false_eq_true, ↓reduceIte]
+           exact add_mod_zero_of_both
+             (add_mod_zero_of_both (mul_mod_zero_of_right hn2) (mul_mod_zero_of_right hm2))
+             (mod_eq_zero_of_dvd_mod rfl (alignUp64_dvd _)),
+        by unfold NeMatmulDstPort.extent; simp only [hL2, Bool.false_eq_true, ↓reduceIte]
+           rw [Nat.add_assoc]
+           exact Nat.add_lt_add_of_le_of_lt
+             (Nat.add_le_add (Nat.mul_le_mul_right _ (Nat.le_sub_one_of_lt hbi))
+               (Nat.mul_le_mul_right _ (Nat.le_sub_one_of_lt hmi)))
+             (two_mul_add_one_lt hni (alignUp64_ge _))⟩
+  have h2niLt : 2 * ni < dst.mStride := Nat.lt_of_succ_lt (two_mul_add_one_lt hni hmGe)
   have hRem1Lt : mi * dst.mStride + 2 * ni < dst.nStride :=
-    Nat.lt_of_lt_of_le (mul_add_lt_mul hmi (by omega)) hnGe
-  have ⟨hDivN, hModN⟩ := div_mod_linear (a := bi) hRem1Lt
-  have ⟨hDivM, hModM⟩ := div_mod_linear (a := mi) (show 2 * ni < dst.mStride by omega)
-  simp only [hNotLt, ↓reduceIte, hSub, hDivN, hModN, hDivM, hModM, hbi, hmi, hni,
-    Nat.mul_mod_right, Nat.mul_div_cancel_left _ (by omega : 0 < 2), and_self]
+    Nat.lt_of_lt_of_le (mul_add_lt_mul hmi h2niLt) hnGe
+  refine ⟨by unfold NeMatmulDstPort.offset
+             exact add_mod_zero_of_both (add_mod_zero_of_both (add_mod_zero_of_both hBase2
+               (mul_mod_zero_of_right hn2)) (mul_mod_zero_of_right hm2)) (Nat.mul_mod_right 2 ni),
+    add_mod_zero_of_both hBase2 hExt2,
+    by unfold NeMatmulDstPort.offset; simp only [Nat.add_assoc]
+       exact Nat.add_lt_add_left (by simpa only [Nat.add_assoc] using hOffLt) _,
+    by unfold NeMatmulDstPort.coordOf NeMatmulDstPort.offset
+       have hNotLt : ¬(dst.base + bi * dst.nStride + mi * dst.mStride + 2 * ni < dst.base) :=
+         Nat.not_lt.mpr (by simp only [Nat.add_assoc]; exact Nat.le_add_right _ _)
+       have hSub : dst.base + bi * dst.nStride + mi * dst.mStride + 2 * ni - dst.base =
+           bi * dst.nStride + (mi * dst.mStride + 2 * ni) := by
+         simp only [Nat.add_assoc, Nat.add_sub_cancel_left]
+       simp only [hNotLt, ↓reduceIte, hSub, mul_add_div hRem1Lt, mul_add_mod hRem1Lt,
+         mul_add_div h2niLt, mul_add_mod h2niLt, hbi, hmi, hni,
+         Nat.mul_mod_right, Nat.mul_div_cancel_left _ Nat.two_pos, and_self]⟩
+
+private theorem neMatmulDstPort_dma_outside_of_not_in_row {dst : NeMatmulDstPort} {b m n byteOff : Nat}
+    (hDma : dst.isL2 = false) (hNotLt : ¬(byteOff < dst.base))
+    (hNo : ¬((byteOff - dst.base) / dst.nStride < b ∧
+      (byteOff - dst.base) % dst.nStride / dst.mStride < m ∧
+      (byteOff - dst.base) % dst.nStride % dst.mStride < alignUp (2 * n) 64)) :
+    dst.coordOf b m n byteOff = none ∧ dst.inWrittenRow b m n byteOff = false := by
+  refine ⟨?_, ?_⟩
+  · unfold NeMatmulDstPort.coordOf; simp only [hNotLt, ↓reduceIte]
+    split
+    · rename_i hc
+      exact absurd ⟨hc.1, hc.2.1, Nat.lt_of_lt_of_le (lt_two_mul_of_div2_lt hc.2.2.2) (alignUp64_ge _)⟩ hNo
+    · rfl
+  · unfold NeMatmulDstPort.inWrittenRow
+    simp only [hNotLt, hDma, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+    by_cases h1 : (byteOff - dst.base) / dst.nStride < b
+    · by_cases h2 : (byteOff - dst.base) % dst.nStride / dst.mStride < m
+      · exact Or.inr (fun h3 => hNo ⟨h1, h2, h3⟩)
+      · exact Or.inl (Or.inr h2)
+    · exact Or.inl (Or.inl h1)
 
 private theorem neMatmulDstPort_disjoint_outside {dst : NeMatmulDstPort} {b m n byteOff : Nat}
     (hV : NeMatmulDstPortValid dst b m n)
@@ -324,108 +354,82 @@ private theorem neMatmulDstPort_disjoint_outside {dst : NeMatmulDstPort} {b m n 
   by_cases hlt : byteOff < dst.base
   · simp [NeMatmulDstPort.coordOf, NeMatmulDstPort.inWrittenRow, hlt]
   · have hge : dst.base + dst.extent b m n ≤ byteOff := hDisj.resolve_left hlt
+    have hExtLe : dst.extent b m n ≤ byteOff - dst.base := Nat.le_sub_of_add_le' hge
     rcases hV with ⟨_, _, hMode⟩
-    have hj := Nat.div_add_mod (byteOff - dst.base) dst.nStride
-    have hrem := Nat.div_add_mod ((byteOff - dst.base) % dst.nStride) dst.mStride
-    rw [Nat.mul_comm dst.nStride] at hj
-    rw [Nat.mul_comm dst.mStride] at hrem
+    have hj := div_mul_add_mod (byteOff - dst.base) dst.nStride
+    have hrem := div_mul_add_mod ((byteOff - dst.base) % dst.nStride) dst.mStride
     cases hL2 : dst.isL2 with
     | true =>
-      simp only [hL2, ↓reduceIte] at hMode
-      rcases hMode with ⟨_, hmSt, hnSt⟩
-      have hGe8 := alignUp8_ge_dag n
-      have hExtGe := alignUp64_ge (b * (m * (2 * alignUp n 8)))
-      have hInRowF : dst.inWrittenRow b m n byteOff = false := by
-        unfold NeMatmulDstPort.inWrittenRow
-        simp only [hlt, hL2, ↓reduceIte, decide_eq_false_iff_not]; omega
-      refine ⟨?_, hInRowF⟩
+      simp only [hL2, ↓reduceIte] at hMode; rcases hMode with ⟨_, hmSt, hnSt⟩
+      refine ⟨?_, by unfold NeMatmulDstPort.inWrittenRow
+                     simp only [hlt, hL2, ↓reduceIte, decide_eq_false_iff_not]; exact Nat.not_lt.mpr hge⟩
       unfold NeMatmulDstPort.coordOf; simp only [hlt, ↓reduceIte]
       split
       · rename_i hc; rcases hc with ⟨hbi, hmi, _, hni⟩
-        have h1 : (byteOff - dst.base) % dst.nStride < m * dst.mStride := by
-          rw [← hrem]; exact mul_add_lt_mul hmi (by omega)
-        have h2 : byteOff - dst.base < b * dst.nStride := by
-          rw [← hj]; exact mul_add_lt_mul hbi (by omega)
-        unfold NeMatmulDstPort.extent at hge; simp only [hL2, ↓reduceIte] at hge
-        rw [hnSt, hmSt] at h2; omega
+        have hxb : (byteOff - dst.base) % dst.nStride % dst.mStride < dst.mStride :=
+          Nat.lt_of_lt_of_le (lt_two_mul_of_div2_lt hni) (hmSt ▸ Nat.mul_le_mul_left 2 (alignUp8_ge_dag n))
+        have h1 : (byteOff - dst.base) % dst.nStride < dst.nStride := by
+          have := mul_add_lt_mul hmi hxb; rwa [hrem, ← hnSt] at this
+        have h2 : byteOff - dst.base < b * dst.nStride := by rw [← hj]; exact mul_add_lt_mul hbi h1
+        unfold NeMatmulDstPort.extent at hExtLe; simp only [hL2, ↓reduceIte] at hExtLe
+        rw [hnSt, hmSt] at h2
+        exact absurd (Nat.lt_of_le_of_lt (Nat.le_trans (alignUp64_ge _) hExtLe) h2) (Nat.lt_irrefl _)
       · rfl
     | false =>
-      simp only [hL2, Bool.false_eq_true, ↓reduceIte] at hMode
-      rcases hMode with ⟨_, hmGe, _, hnGe, _⟩
-      have hRowGe := alignUp64_ge (2 * n)
-      have hNo : ¬((byteOff - dst.base) / dst.nStride < b ∧
-          (byteOff - dst.base) % dst.nStride / dst.mStride < m ∧
-          (byteOff - dst.base) % dst.nStride % dst.mStride < alignUp (2 * n) 64) := by
-        rintro ⟨hbi, hmi, hxb⟩
-        have h1 : (byteOff - dst.base) / dst.nStride * dst.nStride ≤ (b - 1) * dst.nStride :=
-          Nat.mul_le_mul_right _ (by omega)
-        have h2 : (byteOff - dst.base) % dst.nStride / dst.mStride * dst.mStride ≤ (m - 1) * dst.mStride :=
-          Nat.mul_le_mul_right _ (by omega)
-        unfold NeMatmulDstPort.extent at hge; simp only [hL2, Bool.false_eq_true, ↓reduceIte] at hge
-        omega
-      constructor
-      · unfold NeMatmulDstPort.coordOf; simp only [hlt, ↓reduceIte]
-        split
-        · rename_i hc; exact absurd ⟨hc.1, hc.2.1, by omega⟩ hNo
-        · rfl
-      · unfold NeMatmulDstPort.inWrittenRow
-        simp only [hlt, hL2, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_false_iff,
-          decide_eq_false_iff_not]
-        by_cases h1 : (byteOff - dst.base) / dst.nStride < b
-        · by_cases h2 : (byteOff - dst.base) % dst.nStride / dst.mStride < m
-          · exact Or.inr (fun h3 => hNo ⟨h1, h2, h3⟩)
-          · exact Or.inl (Or.inr h2)
-        · exact Or.inl (Or.inl h1)
+      refine neMatmulDstPort_dma_outside_of_not_in_row hL2 hlt ?_
+      rintro ⟨hbi, hmi, hxb⟩
+      unfold NeMatmulDstPort.extent at hExtLe; simp only [hL2, Bool.false_eq_true, ↓reduceIte] at hExtLe
+      have hltJ : byteOff - dst.base < (b - 1) * dst.nStride + (m - 1) * dst.mStride + alignUp (2 * n) 64 := by
+        rw [← hj, ← hrem, ← Nat.add_assoc]
+        exact Nat.add_lt_add_of_le_of_lt
+          (Nat.add_le_add (Nat.mul_le_mul_right _ (Nat.le_sub_one_of_lt hbi))
+            (Nat.mul_le_mul_right _ (Nat.le_sub_one_of_lt hmi))) hxb
+      exact Nat.lt_irrefl _ (Nat.lt_of_le_of_lt hExtLe hltJ)
 
 private theorem read_writeNeMatmulDstRegion_same (buf : Surface UInt16) {dst : NeMatmulDstPort}
-    {b m n bi mi ni : Nat}
-    (hV : NeMatmulDstPortValid dst b m n)
-    (hbi : bi < b) (hmi : mi < m) (hni : ni < n)
-    (val : Nat → Nat → Nat → Option UInt16) :
+    {b m n bi mi ni : Nat} (hV : NeMatmulDstPortValid dst b m n)
+    (hbi : bi < b) (hmi : mi < m) (hni : ni < n) (val : Nat → Nat → Nat → Option UInt16) :
     (writeNeMatmulDstRegion buf dst b m n (dst.extent b m n) val).getD (dst.offset bi mi ni / 2) none =
       val bi mi ni := by
   have ⟨hEv, hExtEv, hLt, hCo⟩ := neMatmulDstPort_even_and_bounds hV hbi hmi hni
-  have hIdxLt : dst.offset bi mi ni / 2 < max buf.size ((dst.base + dst.extent b m n) / 2) := by omega
-  have hMul : 2 * (dst.offset bi mi ni / 2) = dst.offset bi mi ni := by omega
+  have hIdxLt : dst.offset bi mi ni / 2 < max buf.size ((dst.base + dst.extent b m n) / 2) :=
+    Nat.lt_of_lt_of_le
+      (Nat.div_lt_of_lt_mul (by rw [two_mul_div_two hExtEv]; exact Nat.lt_of_succ_lt hLt))
+      (Nat.le_max_right _ _)
   rw [Array.getD_eq_getD_getElem?]
   simp only [writeNeMatmulDstRegion, Array.getElem?_ofFn, hIdxLt, ↓reduceDIte, Option.getD_some,
-    hMul, hCo]
+    two_mul_div_two hEv, hCo]
 
 private theorem read_writeNeMatmulDstRegion_outside_cell (buf : Surface UInt16)
-    {dst : NeMatmulDstPort} {b m n byteOff : Nat}
-    (hbEv : byteOff % 2 = 0)
-    (hCo : dst.coordOf b m n byteOff = none)
-    (hRow : dst.inWrittenRow b m n byteOff = false)
+    {dst : NeMatmulDstPort} {b m n byteOff : Nat} (hbEv : byteOff % 2 = 0)
+    (hCo : dst.coordOf b m n byteOff = none) (hRow : dst.inWrittenRow b m n byteOff = false)
     (val : Nat → Nat → Nat → Option UInt16) :
     (writeNeMatmulDstRegion buf dst b m n (dst.extent b m n) val).getD (byteOff / 2) none =
       buf.getD (byteOff / 2) none := by
-  have hMul : 2 * (byteOff / 2) = byteOff := by omega
   rw [Array.getD_eq_getD_getElem?]
   by_cases hlt : byteOff / 2 < max buf.size ((dst.base + dst.extent b m n) / 2)
   · simp only [writeNeMatmulDstRegion, Array.getElem?_ofFn, hlt, ↓reduceDIte, Option.getD_some,
-      hMul, hCo, hRow, Bool.false_eq_true, ↓reduceIte]
+      two_mul_div_two hbEv, hCo, hRow, Bool.false_eq_true, ↓reduceIte]
   · simp only [writeNeMatmulDstRegion, Array.getElem?_ofFn, hlt, ↓reduceDIte, Option.getD_none]
-    rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]; rfl
+    rw [Array.getD_eq_getD_getElem?,
+      Array.getElem?_eq_none (Nat.le_trans (Nat.le_max_left _ _) (Nat.le_of_not_lt hlt))]; rfl
 
 private theorem read_writeNeMatmulDstRegion_disjoint (buf : Surface UInt16)
     {dst : NeMatmulDstPort} {b m n byteOff : Nat}
-    (hV : NeMatmulDstPortValid dst b m n)
-    (hbEv : byteOff % 2 = 0)
+    (hV : NeMatmulDstPortValid dst b m n) (hbEv : byteOff % 2 = 0)
     (hDisj : byteOff < dst.base ∨ dst.base + dst.extent b m n ≤ byteOff)
     (val : Nat → Nat → Nat → Option UInt16) :
     (writeNeMatmulDstRegion buf dst b m n (dst.extent b m n) val).getD (byteOff / 2) none =
-      buf.getD (byteOff / 2) none := by
-  have ⟨hCo, hRow⟩ := neMatmulDstPort_disjoint_outside hV hDisj
-  exact read_writeNeMatmulDstRegion_outside_cell buf hbEv hCo hRow val
+      buf.getD (byteOff / 2) none :=
+  let ⟨hCo, hRow⟩ := neMatmulDstPort_disjoint_outside hV hDisj
+  read_writeNeMatmulDstRegion_outside_cell buf hbEv hCo hRow val
 
 /-- Key inter-slice preservation lemma: a DMA matmul slice writing rows `[m0, m0 + m)` of every
     head into `parentBase` preserves any earlier row `row' < m0` of ANY head `bi' < heads`,
     even when `heads ≥ 2` and `byteOff` falls inside `[dst.base, dst.base + dst.extent)`. -/
 private theorem neMatmulDstPort_disjoint_earlier_row {dst : NeMatmulDstPort}
     {heads m n m0 totalM parentBase bi' row' col' : Nat}
-    (hV : NeMatmulDstPortValid dst heads m n)
-    (hDma : dst.isL2 = false)
-    (hBase : dst.base = parentBase + m0 * alignUp (2 * n) 64)
+    (hDma : dst.isL2 = false) (hBase : dst.base = parentBase + m0 * alignUp (2 * n) 64)
     (hMSt : m = 1 ∨ dst.mStride = alignUp (2 * n) 64)
     (hNSt : heads = 1 ∨ dst.nStride = totalM * alignUp (2 * n) 64)
     (hmPos : 0 < m) (hBound : m0 + m ≤ totalM)
@@ -435,69 +439,41 @@ private theorem neMatmulDstPort_disjoint_earlier_row {dst : NeMatmulDstPort}
     dst.coordOf heads m n byteOff = none ∧ dst.inWrittenRow heads m n byteOff = false := by
   intro rowBN byteOff
   have hRowGe : 2 * n ≤ rowBN := alignUp64_ge _
-  have hRowPos : 0 < rowBN := by omega
-  rcases hV with ⟨_, _, hMode⟩
-  simp only [hDma, Bool.false_eq_true, ↓reduceIte] at hMode
-  rcases hMode with ⟨_, hmGe, _, _, _⟩
+  have h2colLt : 2 * col' < rowBN := Nat.lt_of_succ_lt (two_mul_add_one_lt hcol' hRowGe)
   by_cases hbi0 : bi' = 0
   · have hlt : byteOff < dst.base := by
-      dsimp only [byteOff, rowBN]
-      rw [hbi0, Nat.zero_mul, Nat.zero_add, hBase]
-      have := mul_add_lt_mul hrow' (show 2 * col' < alignUp (2 * n) 64 by omega)
-      omega
+      dsimp only [byteOff, rowBN]; rw [hbi0, Nat.zero_mul, Nat.zero_add, hBase, Nat.add_assoc]
+      exact Nat.add_lt_add_left (mul_add_lt_mul hrow' h2colLt) _
     simp [NeMatmulDstPort.coordOf, NeMatmulDstPort.inWrittenRow, hlt]
-  · have hNStEq : dst.nStride = totalM * rowBN := hNSt.resolve_left (by omega)
-    have hGeBase : dst.base ≤ byteOff := by
-      dsimp only [byteOff, rowBN]; rw [hBase]
-      have h2 : totalM ≤ bi' * totalM := Nat.le_mul_of_pos_left totalM (by omega)
-      have h3 : m0 * alignUp (2 * n) 64 ≤ (bi' * totalM + row') * alignUp (2 * n) 64 :=
-        Nat.mul_le_mul_right _ (by omega)
-      omega
-    have hNotLt : ¬(byteOff < dst.base) := by omega
-    have hjEq : byteOff - dst.base =
-        (bi' - 1) * (totalM * rowBN) + ((totalM - m0 + row') * rowBN + 2 * col') := by
-      have h1 : bi' * totalM = (bi' - 1) * totalM + totalM := by
-        cases bi' with | zero => omega | succ b' => simp [Nat.succ_mul]
-      have h2 : (bi' * totalM + row') * rowBN =
-          m0 * rowBN + ((bi' - 1) * (totalM * rowBN) + (totalM - m0 + row') * rowBN) := by
-        rw [← Nat.mul_assoc (bi' - 1), ← Nat.add_mul, ← Nat.add_mul]
-        congr 1; omega
-      dsimp only [byteOff]; rw [h2, hBase]; dsimp only [rowBN]; omega
-    have hRem1Lt : (totalM - m0 + row') * rowBN + 2 * col' < totalM * rowBN :=
-      mul_add_lt_mul (by omega) (by omega)
+  · have hNStEq : dst.nStride = totalM * rowBN :=
+      hNSt.resolve_left fun h1 => hbi0 (Nat.lt_one_iff.mp (h1 ▸ hbi'))
+    have hm0Le : m0 ≤ totalM := Nat.le_trans (Nat.le_add_right m0 m) hBound
+    have hIdxEq : bi' * totalM + row' = m0 + ((bi' - 1) * totalM + (totalM - m0 + row')) := by
+      symm
+      rw [Nat.add_left_comm m0, ← Nat.add_assoc m0, Nat.add_sub_of_le hm0Le,
+        ← Nat.add_assoc, pred_mul_add (Nat.pos_of_ne_zero hbi0)]
+    have hByteEq : byteOff =
+        dst.base + ((bi' - 1) * (totalM * rowBN) + ((totalM - m0 + row') * rowBN + 2 * col')) := by
+      dsimp only [byteOff, rowBN]
+      rw [hIdxEq, Nat.add_mul, Nat.add_mul, ← Nat.mul_assoc, hBase]; simp only [Nat.add_assoc]
+    have hNotLt : ¬(byteOff < dst.base) := Nat.not_lt.mpr (hByteEq ▸ Nat.le_add_right _ _)
+    have hRowRemLt : totalM - m0 + row' < totalM :=
+      calc totalM - m0 + row' < totalM - m0 + m0 := Nat.add_lt_add_left hrow' _
+        _ = totalM := Nat.sub_add_cancel hm0Le
     have hModN : (byteOff - dst.base) % dst.nStride = (totalM - m0 + row') * rowBN + 2 * col' := by
-      rw [hNStEq, hjEq]; exact (div_mod_linear (a := bi' - 1) hRem1Lt).2
-    have hNo : ¬((byteOff - dst.base) % dst.nStride / dst.mStride < m ∧
-        (byteOff - dst.base) % dst.nStride % dst.mStride < rowBN) := by
-      rw [hModN]
-      rcases hMSt with rfl | hMEq
-      · rintro ⟨hdiv, hmod⟩
-        have hdiv0 : ((totalM - m0 + row') * rowBN + 2 * col') / dst.mStride = 0 := Nat.lt_one_iff.mp hdiv
-        have hdm := Nat.div_add_mod ((totalM - m0 + row') * rowBN + 2 * col') dst.mStride
-        have hml := Nat.mod_lt ((totalM - m0 + row') * rowBN + 2 * col') (Nat.lt_of_lt_of_le hRowPos hmGe)
-        rw [hdiv0, Nat.mul_zero, Nat.zero_add] at hdm
-        rw [Nat.mod_eq_of_lt (by omega)] at hmod
-        have hGeRow : rowBN ≤ (totalM - m0 + row') * rowBN := Nat.le_mul_of_pos_left rowBN (by omega)
-        omega
-      · rintro ⟨hdiv, _⟩
-        rw [hMEq, (div_mod_linear (a := totalM - m0 + row') (show 2 * col' < rowBN by omega)).1] at hdiv
-        omega
-    constructor
-    · unfold NeMatmulDstPort.coordOf; simp only [hNotLt, ↓reduceIte]
-      split
-      · rename_i hc; exact absurd ⟨hc.2.1, by omega⟩ hNo
-      · rfl
-    · unfold NeMatmulDstPort.inWrittenRow
-      simp only [hNotLt, hDma, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_false_iff,
-        decide_eq_false_iff_not]
-      by_cases h2 : (byteOff - dst.base) % dst.nStride / dst.mStride < m
-      · exact Or.inr (fun h3 => hNo ⟨h2, h3⟩)
-      · exact Or.inl (Or.inr h2)
-
-private theorem readBuf_poisonL2_of_ne {st : ProgState} {stages : List L2Range} {t : MemTarget}
-    (hne : t ≠ .l2) :
-    ({ st with l2 := poisonRanges st.l2 stages } : ProgState).readBuf t = st.readBuf t := by
-  cases t with | l2 => exact absurd rfl hne | inputSurf _ _ | outputSurf _ _ | scratch _ => rfl
+      rw [hNStEq, hByteEq, Nat.add_sub_cancel_left, mul_add_mod (mul_add_lt_mul hRowRemLt h2colLt)]
+    refine neMatmulDstPort_dma_outside_of_not_in_row hDma hNotLt fun ⟨_, h2, h3⟩ => ?_
+    rw [hModN] at h2 h3
+    have hMLeRem : m ≤ totalM - m0 + row' :=
+      Nat.le_trans (Nat.le_sub_of_add_le' hBound) (Nat.le_add_right _ _)
+    rcases hMSt with rfl | hMEq
+    · have hdm := Nat.div_add_mod ((totalM - m0 + row') * rowBN + 2 * col') dst.mStride
+      rw [Nat.lt_one_iff.mp h2, Nat.mul_zero, Nat.zero_add] at hdm; rw [hdm] at h3
+      exact Nat.lt_irrefl _ (Nat.lt_of_le_of_lt
+        (Nat.le_trans (Nat.le_mul_of_pos_left rowBN (Nat.lt_of_lt_of_le hmPos hMLeRem))
+          (Nat.le_add_right _ _)) h3)
+    · rw [hMEq, mul_add_div h2colLt] at h2
+      exact Nat.lt_irrefl _ (Nat.lt_of_le_of_lt hMLeRem h2)
 
 /-- Shared buffer-write, output-preservation, and live-region frame lemma for any
     `ProgState.writeNeMatmulBuf` step followed by L2 stage poisoning. -/
@@ -530,58 +506,47 @@ private theorem writeNeMatmulBuf_effects
           r.disjoint { lo := liveReg.port.base, hi := liveReg.port.base + liveReg.port.extent liveD.c liveD.h liveD.w } = true) →
       RegionMatches st1 liveReg liveD liveT) := by
   intro st1
-  have hPresBuf : ∀ (buf : Surface UInt16) (liveReg : MemRegion) (liveD : TensorDims)
-      (liveT : Tensor UInt16 liveD),
-      RegionValid liveReg liveD →
-      (∀ (ch : Fin liveD.c) (r : Fin liveD.h) (col : Fin liveD.w),
-        buf.getD (liveReg.port.offset ch.val r.val col.val / 2) none = some (liveT ch r col)) →
-      (boundReg.port.base + boundReg.port.extent boundD.c boundD.h boundD.w ≤ liveReg.port.base ∨
-        liveReg.port.base + liveReg.port.extent liveD.c liveD.h liveD.w ≤ boundReg.port.base) →
-      ∀ (ch : Fin liveD.c) (r : Fin liveD.h) (col : Fin liveD.w),
-        (writeNeMatmulDstRegion buf dst heads m n (dst.extent heads m n) val).getD
-          (liveReg.port.offset ch.val r.val col.val / 2) none = some (liveT ch r col) := by
-    intro buf liveReg liveD liveT hLiveV hElem hDisjRange ch r col
-    have hbEv := memPort_offset_even hLiveV.2.2.2 ch.val r.val col.val
-    have ⟨hbLo, hbHi⟩ := memPort_offset_bounds hLiveV.2.2.2 ch.isLt r.isLt col.isLt
-    have hDisjB : liveReg.port.offset ch.val r.val col.val < dst.base ∨
-        dst.base + dst.extent heads m n ≤ liveReg.port.offset ch.val r.val col.val := by omega
-    rw [read_writeNeMatmulDstRegion_disjoint buf hDstV hbEv hDisjB]
-    exact hElem ch r col
   rcases hOuts with ⟨y0, hy0⟩
+  have hFrameOf :
+      (∀ liveTgt buf, st.readBuf liveTgt = .ok buf →
+        stRaw.readBuf liveTgt = .ok buf ∨
+        (targetsAlias dst.target liveTgt = true ∧
+          stRaw.readBuf liveTgt = .ok (writeNeMatmulDstRegion buf dst heads m n (dst.extent heads m n) val))) →
+      ∀ liveReg liveD liveT, RegionValid liveReg liveD → RegionMatches st liveReg liveD liveT →
+        regionDisjointFromWrite boundReg boundD liveReg liveD = true →
+        (liveReg.target = .l2 → ∀ r ∈ stages,
+          r.disjoint { lo := liveReg.port.base, hi := liveReg.port.base + liveReg.port.extent liveD.c liveD.h liveD.w } = true) →
+        RegionMatches st1 liveReg liveD liveT := by
+    intro hReadFrame liveReg liveD liveT hLiveV ⟨buf, hRead, hElem⟩ hDisj hStDisj
+    apply regionMatches_poisonL2 hLiveV _ hStDisj
+    rcases hReadFrame liveReg.target buf hRead with hSame | ⟨hAlias, hWrit⟩
+    · exact ⟨buf, hSame, hElem⟩
+    · unfold regionDisjointFromWrite at hDisj; rw [← hTgt] at hDisj
+      simp only [hAlias, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.or_eq_true, decide_eq_true_eq] at hDisj
+      refine ⟨_, hWrit, fun ch r col => ?_⟩
+      have hbEv := memPort_offset_even hLiveV.2.2.2 ch.val r.val col.val
+      have ⟨hbLo, hbHi⟩ := memPort_offset_bounds hLiveV.2.2.2 ch.isLt r.isLt col.isLt
+      have hDisjB := hDisj.elim
+        (fun h => Or.inr (Nat.le_trans hRange.2 (Nat.le_trans h hbLo)))
+        (fun h => Or.inl (Nat.lt_of_lt_of_le (Nat.lt_of_succ_lt hbHi) (Nat.le_trans h hRange.1)))
+      rw [read_writeNeMatmulDstRegion_disjoint buf hDstV hbEv hDisjB]
+      exact hElem ch r col
   cases ht : dst.target with
   | inputSurf a sp => exact absurd ht (hDstV.2.1 a sp)
   | l2 =>
     unfold ProgState.writeNeMatmulBuf at hWb; rw [ht] at hWb; cases hWb
-    refine ⟨⟨y0, hy0⟩, rfl, fun _ => rfl, fun y' hy' => Or.inl ⟨fun _ _ => by simp, hy'⟩,
-      ⟨st.l2, rfl, rfl⟩, ?_⟩
-    intro liveReg liveD liveT hLiveV hLiveM hDisj hStDisj
-    apply regionMatches_poisonL2 hLiveV _ hStDisj
-    rcases hLiveM with ⟨buf, hRead, hElem⟩
-    cases hlt : liveReg.target with
-    | inputSurf _ _ | outputSurf _ _ | scratch _ =>
-      exact ⟨buf, by simpa [ProgState.readBuf, hlt] using hRead, hElem⟩
-    | l2 =>
-      simp only [ProgState.readBuf, hlt, Except.ok.injEq] at hRead; subst hRead
-      unfold regionDisjointFromWrite at hDisj
-      simp only [← hTgt, ht, hlt, targetsAlias, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-        Bool.or_eq_true, decide_eq_true_eq] at hDisj
-      exact ⟨_, by dsimp only [ProgState.readBuf]; rw [hlt], hPresBuf st.l2 liveReg liveD liveT hLiveV hElem hDisj⟩
-  | scratch scSz =>
+    refine ⟨⟨y0, hy0⟩, rfl, fun _ => rfl, fun y' hy' => Or.inl ⟨(fun _ _ h => by cases h), hy'⟩,
+      ⟨st.l2, rfl, rfl⟩, hFrameOf fun liveTgt buf hRead => ?_⟩
+    cases liveTgt with
+    | l2 => cases hRead; exact Or.inr ⟨by rw [ht]; rfl, rfl⟩
+    | inputSurf _ _ | outputSurf _ _ | scratch _ => exact Or.inl hRead
+  | scratch _ =>
     unfold ProgState.writeNeMatmulBuf at hWb; rw [ht] at hWb; cases hWb
-    refine ⟨⟨y0, by simp [st1, hy0]⟩, rfl, fun _ => rfl, fun y' hy' => Or.inl ⟨fun _ _ => by simp, hy'⟩,
-      ⟨st.scratch, rfl, rfl⟩, ?_⟩
-    intro liveReg liveD liveT hLiveV hLiveM hDisj hStDisj
-    apply regionMatches_poisonL2 hLiveV _ hStDisj
-    rcases hLiveM with ⟨buf, hRead, hElem⟩
-    cases hlt : liveReg.target with
-    | inputSurf _ _ | outputSurf _ _ | l2 =>
-      exact ⟨buf, by simpa [ProgState.readBuf, hlt] using hRead, hElem⟩
-    | scratch sc2 =>
-      simp only [ProgState.readBuf, hlt, Except.ok.injEq] at hRead; subst hRead
-      unfold regionDisjointFromWrite at hDisj
-      simp only [← hTgt, ht, hlt, targetsAlias, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-        Bool.or_eq_true, decide_eq_true_eq] at hDisj
-      exact ⟨_, by dsimp only [ProgState.readBuf]; rw [hlt], hPresBuf st.scratch liveReg liveD liveT hLiveV hElem hDisj⟩
+    refine ⟨⟨y0, hy0⟩, rfl, fun _ => rfl, fun y' hy' => Or.inl ⟨(fun _ _ h => by cases h), hy'⟩,
+      ⟨st.scratch, rfl, rfl⟩, hFrameOf fun liveTgt buf hRead => ?_⟩
+    cases liveTgt with
+    | scratch _ => cases hRead; exact Or.inr ⟨by rw [ht]; rfl, rfl⟩
+    | inputSurf _ _ | outputSurf _ _ | l2 => exact Or.inl hRead
   | outputSurf addr sp =>
     simp only [ht, beq_iff_eq] at hOutMatch; subst hOutMatch
     have hAny : (#[(out0, y0)] : Array (ValidatedSurface × Surface UInt16)).any
@@ -592,24 +557,16 @@ private theorem writeNeMatmulBuf_effects
     subst hWb
     refine ⟨⟨_, rfl⟩, rfl, fun hne => absurd rfl (hne _ _),
       fun y' hy' => Or.inr ⟨sp, rfl, by rw [hy0] at hy'; have hEq : y0 = y' := (by simpa using hy'); rw [← hEq]⟩,
-      ⟨y0, by simp [ProgState.readBuf, hy0], by simp [ProgState.readBuf]⟩, ?_⟩
-    intro liveReg liveD liveT hLiveV hLiveM hDisj hStDisj
-    apply regionMatches_poisonL2 hLiveV _ hStDisj
-    rcases hLiveM with ⟨buf, hRead, hElem⟩
-    cases hlt : liveReg.target with
-    | inputSurf _ _ | l2 | scratch _ =>
-      exact ⟨buf, by simpa [ProgState.readBuf, hlt] using hRead, hElem⟩
-    | outputSurf a2 sp2 =>
+      ⟨y0, by simp [ProgState.readBuf, hy0], by simp [ProgState.readBuf]⟩, hFrameOf fun liveTgt buf hRead => ?_⟩
+    cases liveTgt with
+    | inputSurf _ _ | l2 | scratch _ => exact Or.inl hRead
+    | outputSurf a2 _ =>
       by_cases ha : a2 = out0.sect.addr
       · subst ha
-        simp only [ProgState.readBuf, hlt, hy0, beq_self_eq_true, Array.find?_singleton,
+        simp only [ProgState.readBuf, hy0, beq_self_eq_true, Array.find?_singleton,
           ↓reduceIte, Except.ok.injEq] at hRead; subst hRead
-        unfold regionDisjointFromWrite at hDisj
-        simp only [← hTgt, ht, hlt, targetsAlias, beq_self_eq_true, Bool.not_true,
-          Bool.false_eq_true, ↓reduceIte, Bool.or_eq_true, decide_eq_true_eq] at hDisj
-        exact ⟨_, by dsimp only [ProgState.readBuf]; rw [hlt]; simp only [Array.find?_singleton, beq_self_eq_true, ↓reduceIte],
-          hPresBuf y0 liveReg liveD liveT hLiveV hElem hDisj⟩
-      · simp only [ProgState.readBuf, hlt, hy0, Array.find?_singleton,
+        exact Or.inr ⟨by simp [ht, targetsAlias], by simp [ProgState.readBuf]⟩
+      · simp only [ProgState.readBuf, hy0, Array.find?_singleton,
           beq_eq_false_iff_ne.mpr (Ne.symm ha)] at hRead
         cases hRead
 
@@ -656,43 +613,26 @@ theorem validateDagNeMatmulRaw_sound
       Machine.stepNeMatmul info totalTasks taskId ws st =
         .ok { stRaw with l2 := poisonRanges stRaw.l2 stages } := by
   intro cellVal
-  rcases hPos with ⟨hHPos, hMPos, hKPos, hNPos, hM0B⟩
+  rcases hPos with ⟨_, _, _, _, hM0B⟩
   unfold validateDagNeMatmulRaw at hVal
-  obtain ⟨_, hKnown, hVal1⟩ := except_bind_ok_dag hVal; have hKnown := requireNone_ok_dag hKnown
-  obtain ⟨_, hReloc, hVal2⟩ := except_bind_ok_dag hVal1; have hReloc := requireNone_ok_dag hReloc
-  obtain ⟨⟨db, dm, dk, dn⟩, hDims, hVal3⟩ := except_bind_ok_dag hVal2; dsimp only at hVal3
-  obtain ⟨_, hDimsEq, hVal4⟩ := except_bind_ok_dag hVal3
-  have hDimsEq := guardOk_ok_dag hDimsEq
+  obtain ⟨hKnown, hVal⟩ := bind_reqNone_ok hVal
+  obtain ⟨hReloc, hVal⟩ := bind_reqNone_ok hVal
+  obtain ⟨⟨db, dm, dk, dn⟩, hDims, hVal⟩ := except_bind_ok hVal; dsimp only at hVal
+  obtain ⟨hDimsEq, hVal⟩ := bind_guard_ok hVal
   simp only [Bool.and_eq_true, beq_iff_eq] at hDimsEq
-  rcases hDimsEq with ⟨⟨⟨hdb, hdm⟩, hdk⟩, hdn⟩
-  subst db dm dk dn
-  obtain ⟨ctrl, hCtrl, hVal⟩ := except_bind_ok_dag hVal4
-  obtain ⟨_, hScEq, hVal⟩ := except_bind_ok_dag hVal
-  have hScEq : ctrl.scaleBits = scaleBits := beq_iff_eq.mp (guardOk_ok_dag hScEq)
-  obtain ⟨_, hSrc2, hVal⟩ := except_bind_ok_dag hVal
-  have hSrc2Val : ∀ s2, ws.find? (·.byteAddr == regSrc2Cfg) = some s2 → s2.value = src2CfgValue := by
-    intro s2 hs2; unfold checkDisabledSrc2 at hSrc2; simp only [hs2] at hSrc2
-    exact beq_iff_eq.mp (guardOk_ok_dag hSrc2)
-  obtain ⟨kern, hDecKern, hVal⟩ := except_bind_ok_dag hVal
-  obtain ⟨src, hDecSrc, hVal⟩ := except_bind_ok_dag hVal
-  obtain ⟨dst', hDecDst, hVal⟩ := except_bind_ok_dag hVal
-  obtain ⟨_, _, hVal⟩ := except_bind_ok_dag hVal
-  obtain ⟨_, hCanonA, hVal⟩ := except_bind_ok_dag hVal; have hCanonA := guardOk_ok_dag hCanonA
-  obtain ⟨_, hKernMatch, hVal⟩ := except_bind_ok_dag hVal
-  have hKernMatch := guardOk_ok_dag hKernMatch
+  rcases hDimsEq with ⟨⟨⟨hdb, hdm⟩, hdk⟩, hdn⟩; subst db dm dk dn
+  obtain ⟨ctrl, hCtrl, hVal⟩ := except_bind_ok hVal
+  obtain ⟨hScEqB, hVal⟩ := bind_guard_ok hVal
+  have hScEq : ctrl.scaleBits = scaleBits := beq_iff_eq.mp hScEqB
+  obtain ⟨_, kern, src, dst', hSrc2, hDecKern, hDecSrc, hDecDst, hVal⟩ := except_bind_4 hVal
+  obtain ⟨_, hVal⟩ := bind_guard_ok hVal
+  obtain ⟨hCanonA, hVal⟩ := bind_guard_ok hVal
+  obtain ⟨hKernMatch, hVal⟩ := bind_guard_ok hVal
   simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hKernMatch
   have hKernTgt : kern.target = aReg.target := memTarget_eq_of_beq (by simpa using hKernMatch.1.1.1)
-  have hKernBase : kern.base = aReg.port.base + m0 * surfRow { c := heads * totalM, h := 1, w := k } :=
-    hKernMatch.1.1.2
-  have hKernChunk : kern.chunkSize = surfRow { c := heads * totalM, h := 1, w := k } := hKernMatch.1.2
-  have hKernBatch : heads = 1 ∨ kern.batchStride = totalM * surfRow { c := heads * totalM, h := 1, w := k } :=
-    hKernMatch.2
   obtain ⟨hSrcCond, hTail⟩ := ex_ite_1_3_ok hVal
-  obtain ⟨_, hOutMatch, hTail⟩ := except_bind_ok_dag hTail; have hOutMatch := guardOk_ok_dag hOutMatch
-  obtain ⟨_, hDisj, hTail⟩ := except_bind_ok_dag hTail
-  obtain ⟨srcStage?, hDecSrcSt, hTail⟩ := except_bind_ok_dag hTail
-  obtain ⟨dstStage?, hDecDstSt, hTail⟩ := except_bind_ok_dag hTail
-  obtain ⟨_, hL2Ok, hPure⟩ := except_bind_ok_dag hTail
+  obtain ⟨hOutMatch, hTail⟩ := bind_guard_ok hTail
+  obtain ⟨_, srcStage?, dstStage?, _, hDisj, hDecSrcSt, hDecDstSt, hL2Ok, hPure⟩ := except_bind_4 hTail
   cases hPure
   have ⟨bBuf, hReadB, hElemB⟩ :
       ∃ bBuf, st.readBuf src.target = .ok bBuf ∧
@@ -708,52 +648,44 @@ theorem validateDagNeMatmulRaw_sound
       refine ⟨bBuf, by rw [hSrcTgt, ← hbTgt]; exact hReadB0, fun bi ki ni => ?_⟩
       have hOff : src.offset bi.val ki.val ni.val = bReg.port.offset (bi.val * k + ki.val) 0 ni.val := by
         unfold NeMatmulSrcPort.offset MemPort.offset
-        rw [hL2Match.1.2, hSrcNSt,
-          mul_eq_of_eq_one_or_eq (mul_add_lt_mul bi.isLt ki.isLt) hL2Match.2,
-          Nat.zero_mul, Nat.add_zero, Nat.add_mul, Nat.mul_assoc]
-        omega
+        rw [hL2Match.1.2, hSrcNSt, mul_eq_of_eq_one_or_eq (mul_add_lt_mul bi.isLt ki.isLt) hL2Match.2,
+          Nat.zero_mul, Nat.add_zero, chw_flat_offset]
       rw [hOff]; exact hElemB0 ⟨bi.val * k + ki.val, _⟩ ⟨0, Nat.zero_lt_one⟩ ni
-    · have hCanonB := guardOk_ok_dag hCanonB
-      have hSrcMatch := guardOk_ok_dag hSrcMatch
+    · have hSrcMatch := guardOk_ok_dag hSrcMatch
       simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hSrcMatch
       have hSrcTgt : src.target = bReg.target := memTarget_eq_of_beq (by simpa using hSrcMatch.1.1.1)
-      rcases memRegionEquiv_regionMatches (memRegionEquiv_symm hCanonB) hBM with ⟨bBuf, hReadB0, hElemB0⟩
-      refine ⟨bBuf, by rw [hSrcTgt]; exact hReadB0, fun bi ki ni => ?_⟩
+      rcases memRegionEquiv_regionMatches (memRegionEquiv_symm (guardOk_ok_dag hCanonB)) hBM with ⟨bBuf, hReadB0, hElemB0⟩
+      refine ⟨bBuf, hSrcTgt ▸ hReadB0, fun bi ki ni => ?_⟩
       have hOff : src.offset bi.val ki.val ni.val =
           ({ layout := .chw, base := bReg.port.base,
              chanStride := surfRow { c := heads * k, h := 1, w := n },
              rowStride := surfRow { c := heads * k, h := 1, w := n } } : MemPort).offset
             (bi.val * k + ki.val) 0 ni.val := by
         unfold NeMatmulSrcPort.offset MemPort.offset; dsimp only
-        rw [hSrcMatch.1.1.2,
-          mul_eq_of_eq_one_or_eq bi.isLt hSrcMatch.2,
-          mul_eq_of_eq_one_or_eq ki.isLt hSrcMatch.1.2,
-          Nat.zero_mul, Nat.add_zero, Nat.add_mul, Nat.mul_assoc]
-        omega
+        rw [hSrcMatch.1.1.2, mul_eq_of_eq_one_or_eq bi.isLt hSrcMatch.2,
+          mul_eq_of_eq_one_or_eq ki.isLt hSrcMatch.1.2, Nat.zero_mul, Nat.add_zero, chw_flat_offset]
       rw [hOff]; exact hElemB0 ⟨bi.val * k + ki.val, _⟩ ⟨0, Nat.zero_lt_one⟩ ni
   have hDstV := decodeNeMatmulDstPort_valid hDecDst
   rcases memRegionEquiv_regionMatches (memRegionEquiv_symm hCanonA) hAM with ⟨aBuf, hReadA0, hElemA0⟩
-  have hReadA : st.readBuf kern.target = .ok aBuf := by rw [hKernTgt]; exact hReadA0
+  have hReadA : st.readBuf kern.target = .ok aBuf := hKernTgt ▸ hReadA0
   have hElemA : ∀ (bi : Fin heads) (mi : Fin m) (ki : Fin k),
       aBuf.getD (kern.offset bi.val mi.val ki.val / 2) none =
-        some (ta ⟨bi.val * totalM + (m0 + mi.val), mul_add_lt_mul bi.isLt (by omega)⟩ ⟨0, Nat.zero_lt_one⟩ ki) := by
-    intro bi mi ki
+        some (ta ⟨bi.val * totalM + (m0 + mi.val),
+          mul_add_lt_mul bi.isLt (Nat.lt_of_lt_of_le (Nat.add_lt_add_left mi.isLt m0) hM0B)⟩
+          ⟨0, Nat.zero_lt_one⟩ ki) := fun bi mi ki => by
     have hOff : kern.offset bi.val mi.val ki.val =
         ({ layout := .chw, base := aReg.port.base,
            chanStride := surfRow { c := heads * totalM, h := 1, w := k },
            rowStride := surfRow { c := heads * totalM, h := 1, w := k } } : MemPort).offset
           (bi.val * totalM + (m0 + mi.val)) 0 ki.val := by
       unfold NeMatmulKernPort.offset MemPort.offset; dsimp only
-      rw [hKernBase, hKernChunk, mul_eq_of_eq_one_or_eq bi.isLt hKernBatch,
-        Nat.zero_mul, Nat.add_zero, Nat.add_mul, Nat.add_mul, Nat.mul_assoc]
-      omega
+      rw [hKernMatch.1.1.2, hKernMatch.1.2, mul_eq_of_eq_one_or_eq bi.isLt hKernMatch.2,
+        Nat.zero_mul, Nat.add_zero, chw_row_shift_offset]
     rw [hOff]; exact hElemA0 ⟨bi.val * totalM + (m0 + mi.val), _⟩ ⟨0, Nat.zero_lt_one⟩ ki
   have hAllA : allCoords heads m k (fun bi mi ki => (aBuf.getD (kern.offset bi mi ki / 2) none).isSome) = true :=
-    allCoords_true_dag heads m k _ fun bi hbi mi hmi ki hki => by
-      rw [hElemA ⟨bi, hbi⟩ ⟨mi, hmi⟩ ⟨ki, hki⟩]; rfl
+    allCoords_true_dag heads m k _ fun bi hbi mi hmi ki hki => by rw [hElemA ⟨bi, hbi⟩ ⟨mi, hmi⟩ ⟨ki, hki⟩]; rfl
   have hAllB : allCoords heads k n (fun bi ki ni => (bBuf.getD (src.offset bi ki ni / 2) none).isSome) = true :=
-    allCoords_true_dag heads k n _ fun bi hbi ki hki ni hni => by
-      rw [hElemB ⟨bi, hbi⟩ ⟨ki, hki⟩ ⟨ni, hni⟩]; rfl
+    allCoords_true_dag heads k n _ fun bi hbi ki hki ni hni => by rw [hElemB ⟨bi, hbi⟩ ⟨ki, hki⟩ ⟨ni, hni⟩]; rfl
   have hWbEq :
       st.writeNeMatmulBuf dst heads m n (fun bi mi ni =>
         some (evalNeMatmulCell k ctrl.scaleBits
@@ -766,30 +698,24 @@ theorem validateDagNeMatmulRaw_sound
             (fun ki => (aBuf.getD (kern.offset bi mi ki / 2) none).getD 0x0000)
             (fun ki => (bBuf.getD (src.offset bi ki ni / 2) none).getD 0x0000))) =
         writeNeMatmulDstRegion buf dst heads m n (dst.extent heads m n)
-          (fun bi mi ni => some (cellVal bi mi ni)) := by
-      intro buf; unfold writeNeMatmulDstRegion; congr 1; funext i
+          (fun bi mi ni => some (cellVal bi mi ni)) := fun buf => by
+      unfold writeNeMatmulDstRegion; apply congrArg (Array.ofFn (n := _)); funext i
       cases hCo : dst.coordOf heads m n (2 * i.val) with
       | none => rfl
       | some triple =>
         rcases triple with ⟨bi, mi, ni⟩
         have hBounds : bi < heads ∧ mi < m ∧ ni < n := by
           unfold NeMatmulDstPort.coordOf at hCo
-          split at hCo
+          split at hCo; · cases hCo
+          dsimp only at hCo; split at hCo
+          · rename_i hc; cases hCo; exact ⟨hc.1, hc.2.1, hc.2.2.2⟩
           · cases hCo
-          · dsimp only at hCo
-            split at hCo
-            · rename_i hc; cases hCo; exact ⟨hc.1, hc.2.1, hc.2.2.2⟩
-            · cases hCo
-        dsimp only [cellVal]
-        rw [dite_eq_left_of_eq_true (eq_true hBounds), hScEq]
-        congr 1
-        exact evalNeMatmulCell_congr
+        dsimp only [cellVal]; rw [dite_eq_left_of_eq_true (eq_true hBounds), hScEq]
+        exact congrArg some (evalNeMatmulCell_congr
           (fun ki hki => by rw [hElemA ⟨bi, hBounds.1⟩ ⟨mi, hBounds.2.1⟩ ⟨ki, hki⟩]; simp [hki])
-          (fun ki hki => by rw [hElemB ⟨bi, hBounds.1⟩ ⟨ki, hki⟩ ⟨ni, hBounds.2.2⟩]; simp [hki])
+          (fun ki hki => by rw [hElemB ⟨bi, hBounds.1⟩ ⟨ki, hki⟩ ⟨ni, hBounds.2.2⟩]; simp [hki]))
     unfold ProgState.writeNeMatmulBuf
-    cases dst.target with
-    | inputSurf _ _ => rfl
-    | outputSurf _ _ | l2 | scratch _ => simp only [hRegEq]
+    cases dst.target with | inputSurf _ _ => rfl | outputSurf _ _ | l2 | scratch _ => simp only [hRegEq]
   have ⟨stRaw, hWb⟩ : ∃ stRaw, st.writeNeMatmulBuf dst heads m n (fun bi mi ni => some (cellVal bi mi ni)) = .ok stRaw := by
     rcases hOuts with ⟨y0, hy0⟩
     cases ht : dst.target with
@@ -803,15 +729,13 @@ theorem validateDagNeMatmulRaw_sound
   have hDstStageDisj : dst.target = .l2 → ∀ r ∈ srcStage?.toList ++ dstStage?.toList,
       r.disjoint { lo := dst.base, hi := dst.base + dst.extent heads m n } = true := by
     intro hL2 r hr
-    have hDstNone := decodeNeMatmulDstStage_none_of_l2 hDecDstSt hL2
-    subst hDstNone
-    simp only [Option.toList_none, List.append_nil] at hr
+    have hDstNone : dstStage? = none := by unfold decodeNeMatmulDstStage at hDecDstSt; rw [hL2] at hDecDstSt; cases hDecDstSt; rfl
+    subst hDstNone; simp only [Option.toList_none, List.append_nil] at hr
     cases hss : srcStage? with
     | none => simp [hss] at hr
     | some s =>
       simp only [hss, Option.toList_some, List.mem_singleton] at hr; subst hr
-      have hSplit :
-          neMatmulL2Accesses src dst heads m k n (some r) none =
+      have hSplit : neMatmulL2Accesses src dst heads m k n (some r) none =
           ((match src.target with
             | .l2 => [{ range := { lo := src.base, hi := src.base + src.extent heads k n }, isWrite := false }]
             | _ => []) ++ [L2Access.mk r true]) ++
@@ -822,16 +746,23 @@ theorem validateDagNeMatmulRaw_sound
         (List.mem_singleton_self _) (Or.inl rfl)
   refine ⟨hDstV, hOutMatch, hDstStageDisj, stRaw, hWb, ?_⟩
   unfold Machine.stepNeMatmul
-  cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
-  | none =>
-    simp only [hKnown, hReloc, hDims, hCtrl, hDecKern, hDecSrc, hDecDst, hDisj, hDecSrcSt,
-      hDecDstSt, hL2Ok, hReadA, hAllA, hReadB, hAllB, Bool.not_true, Bool.false_eq_true,
-      ↓reduceIte, bind, Except.bind, pure, Except.pure, hWbEq, hWb]
-  | some s2 =>
-    have hv := hSrc2Val s2 hs2
-    simp only [hKnown, hReloc, hDims, hCtrl, hv, bne_self_eq_false, hDecKern, hDecSrc, hDecDst,
-      hDisj, hDecSrcSt, hDecDstSt, hL2Ok, hReadA, hAllA, hReadB, hAllB, Bool.not_true,
-      Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure, hWbEq, hWb]
+  rw [hKnown]; dsimp only; rw [hReloc]; dsimp only
+  rw [except_ok_bind hDims, except_ok_bind hCtrl]
+  cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg)
+  · dsimp only
+    rw [except_ok_bind hDecKern, except_ok_bind hDecSrc, except_ok_bind hDecDst,
+      except_ok_bind hDisj, except_ok_bind hDecSrcSt, except_ok_bind hDecDstSt,
+      except_ok_bind hL2Ok, except_ok_bind hReadA, hAllA, Bool.not_true, ite_eq_right Bool.false_ne_true,
+      except_ok_bind hReadB, hAllB, Bool.not_true, ite_eq_right Bool.false_ne_true,
+      hWbEq, except_ok_bind hWb]; rfl
+  · rename_i s2
+    unfold checkDisabledSrc2 at hSrc2; rw [hs2] at hSrc2
+    dsimp only; rw [beq_iff_eq.mp (guardOk_ok_dag hSrc2), bne_self_eq_false, ite_eq_right Bool.false_ne_true,
+      except_ok_bind hDecKern, except_ok_bind hDecSrc, except_ok_bind hDecDst,
+      except_ok_bind hDisj, except_ok_bind hDecSrcSt, except_ok_bind hDecDstSt,
+      except_ok_bind hL2Ok, except_ok_bind hReadA, hAllA, Bool.not_true, ite_eq_right Bool.false_ne_true,
+      except_ok_bind hReadB, hAllB, Bool.not_true, ite_eq_right Bool.false_ne_true,
+      hWbEq, except_ok_bind hWb]; rfl
 
 -- ============================================================================
 -- 4. `validateDagNeMatmulSingle_sound`
@@ -848,18 +779,14 @@ private theorem canonChw_h1_inWrittenRow_false_imp_disjoint {base c w b : Nat}
     by_cases hGe : base + (MemPort.mk .chw base (alignUp (2 * w) 64) (alignUp (2 * w) 64)).extent c 1 w ≤ b
     · exact hGe
     · exfalso
-      have hRowW := alignUp64_ge (2 * w)
-      have hRowPos : 0 < alignUp (2 * w) 64 := by omega
-      have hExtEq := canonChw_h1_extent (base := base) (w := w) hcPos
+      have hRowPos : 0 < alignUp (2 * w) 64 :=
+        Nat.lt_of_lt_of_le (Nat.mul_pos Nat.two_pos hwPos) (alignUp64_ge _)
       have hchLt : (b - base) / alignUp (2 * w) 64 < c :=
-        Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
+        div_lt_of_lt_mul_comm (canonChw_h1_extent hcPos ▸ Nat.sub_lt_left_of_lt_add (Nat.le_of_not_lt hlt) (Nat.lt_of_not_le hGe))
       have hremLt : (b - base) % alignUp (2 * w) 64 < alignUp (2 * w) 64 := Nat.mod_lt _ hRowPos
-      have hdiv0 := Nat.div_eq_of_lt hremLt
-      have hmod0 := Nat.mod_eq_of_lt hremLt
-      have hNotGe : ¬(b ≥ base + (MemPort.mk .chw base (alignUp (2 * w) 64) (alignUp (2 * w) 64)).extent c 1 w) := by omega
       unfold MemPort.inWrittenRow at hRowF
-      simp only [hlt, hNotGe, hchLt, hdiv0, hmod0, Nat.zero_lt_one, hremLt,
-        decide_true, Bool.and_self] at hRowF
+      simp only [hlt, hGe, hchLt, Nat.div_eq_of_lt hremLt, Nat.mod_eq_of_lt hremLt,
+        Nat.zero_lt_one, hremLt, decide_true, Bool.and_self] at hRowF
       cases hRowF
 
 theorem validateDagNeMatmulSingle_sound
@@ -910,33 +837,13 @@ theorem validateDagNeMatmulSingle_sound
   intro outDims outT
   rcases hPos with ⟨hHPos, hMPos, hKPos, hNPos⟩
   unfold validateDagNeMatmulSingle at hVal
-  obtain ⟨⟨dst, stages'⟩, hRaw, hAfter⟩ := except_bind_ok_dag hVal; dsimp only at hAfter
+  obtain ⟨⟨dst, stages'⟩, hRaw, hAfter⟩ := except_bind_ok hVal; dsimp only at hAfter
   obtain ⟨hDstPortV, hOutMatch, hDstStageDisj, stRaw, hWb, hStepRaw⟩ :=
-    validateDagNeMatmulRaw_sound ⟨hHPos, hMPos, hKPos, hNPos, by omega⟩ hOuts hAM hBM hRaw
-  let cellVal : Nat → Nat → Nat → UInt16 := fun bi mi ni =>
-    if h : bi < heads ∧ mi < m ∧ ni < n then
-      evalNeMatmulCell k scaleBits
-        (fun ki => if hki : ki < k then ta ⟨bi * m + (0 + mi), mul_add_lt_mul h.1 (by omega)⟩ ⟨0, Nat.zero_lt_one⟩ ⟨ki, hki⟩ else 0x0000)
-        (fun ki => if hki : ki < k then tb ⟨bi * k + ki, mul_add_lt_mul h.1 hki⟩ ⟨0, Nat.zero_lt_one⟩ ⟨ni, h.2.2⟩ else 0x0000)
-    else 0x0000
-  have hCellEq : ∀ (outCh : Fin outDims.c) (r : Fin outDims.h) (ni : Fin outDims.w),
-      cellVal (outCh.val / m) (outCh.val % m) ni.val = outT outCh r ni := by
-    intro outCh r ni
-    have hbi : outCh.val / m < heads := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact outCh.isLt)
-    have hmi : outCh.val % m < m := Nat.mod_lt _ hMPos
-    have hni : ni.val < n := ni.isLt
-    simp only [cellVal, outT, hbi, hmi, hni, and_self, ↓reduceDIte]
-    exact evalNeMatmulCell_congr
-      (fun ki hki => by simp only [hki, ↓reduceDIte, Nat.zero_add])
-      (fun ki hki => by simp only [hki, ↓reduceDIte, Fin.eta])
-  have hOutNorm : TensorNormed outDims outT := fun _ _ _ => neNorm_evalNeMatmulCell _ _ _ _
-  have hOutPos : 0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w :=
-    ⟨Nat.mul_pos hHPos hMPos, Nat.zero_lt_one, hNPos⟩
-  -- Unify L2 vs DMA destination geometry
-  have ⟨hDstV, hTgtEq, hBaseEq, hExtEq, hOffEq, hOutPresDisj⟩ :
-      RegionValid dstReg outDims ∧
-      dst.target = dstReg.target ∧
-      dstReg.port.base = dst.base ∧
+    validateDagNeMatmulRaw_sound ⟨hHPos, hMPos, hKPos, hNPos, by rw [Nat.zero_add]; exact Nat.le_refl m⟩
+      hOuts hAM hBM hRaw
+  have hOutCPos : 0 < outDims.c := Nat.mul_pos hHPos hMPos
+  have ⟨hDstV, hTgtEq, hBaseEq, hExtEq, hOffEq, hOutPresDisj, hStEq⟩ :
+      RegionValid dstReg outDims ∧ dst.target = dstReg.target ∧ dstReg.port.base = dst.base ∧
       dst.extent heads m n = dstReg.port.extent outDims.c outDims.h outDims.w ∧
       (∀ (outCh : Fin outDims.c) (r : Fin outDims.h) (ni : Fin outDims.w),
         dstReg.port.offset outCh.val r.val ni.val = dst.offset (outCh.val / m) (outCh.val % m) ni.val) ∧
@@ -948,93 +855,70 @@ theorem validateDagNeMatmulSingle_sound
     | true =>
       simp only [hL2, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hAfter
       rcases hAfter with ⟨rfl, rfl⟩
-      rcases hDstPortV with ⟨hBase64, _, hMode⟩
-      simp only [hL2, ↓reduceIte] at hMode
+      rcases hDstPortV with ⟨hBase64, _, hMode⟩; simp only [hL2, ↓reduceIte] at hMode
       rcases hMode with ⟨hTgtL2, hmSt, hnSt⟩
-      have hGe8 := alignUp8_ge_dag n
-      have hDvd8 := alignUp8_dvd_dag n
-      have hm16 : dst.mStride % 16 = 0 := by rw [hmSt]; omega
-      refine ⟨⟨hOutPos.1, hOutPos.2.1, hOutPos.2.2,
-          ⟨hBase64, hm16, mul_mod_zero_of_right hm16, by dsimp only [outDims]; rw [hmSt]; omega, Nat.le_refl _⟩⟩,
+      have hm16 : dst.mStride % 16 = 0 := by
+        rw [hmSt, show (16 : Nat) = 2 * 8 from rfl, Nat.mul_mod_mul_left, alignUp8_dvd_dag]
+      refine ⟨⟨hOutCPos, Nat.zero_lt_one, hNPos,
+          ⟨hBase64, hm16, mul_mod_zero_of_right hm16,
+            hmSt ▸ Nat.mul_le_mul_left 2 (alignUp8_ge_dag n), Nat.le_refl _⟩⟩,
         hTgtL2, rfl,
         by unfold NeMatmulDstPort.extent MemPort.extent; simp only [hL2, ↓reduceIte, outDims, hmSt, Nat.one_mul, Nat.mul_assoc],
         fun outCh r ni => by
-          have hr0 : r.val = 0 := Nat.lt_one_iff.mp r.isLt
-          have hRec : outCh.val / m * m + outCh.val % m = outCh.val := by rw [Nat.mul_comm, Nat.div_add_mod]
           unfold MemPort.offset NeMatmulDstPort.offset
-          simp only [hr0, Nat.zero_mul, Nat.add_zero, hnSt]
-          calc dst.base + outCh.val * dst.mStride + 2 * ni.val
-              = dst.base + (outCh.val / m * m + outCh.val % m) * dst.mStride + 2 * ni.val := by rw [hRec]
-            _ = dst.base + outCh.val / m * (m * dst.mStride) + outCh.val % m * dst.mStride + 2 * ni.val := by
-                rw [Nat.add_mul, Nat.mul_assoc]; omega,
+          simp only [Nat.lt_one_iff.mp r.isLt, Nat.zero_mul, Nat.add_zero, hnSt]
+          rw [← chw_flat_offset, div_mul_add_mod],
         fun _ hNe => absurd hTgtL2 hNe, rfl⟩
     | false =>
       simp only [hL2, Bool.false_eq_true, ↓reduceIte] at hAfter
-      obtain ⟨_, hStOk, hPure⟩ := except_bind_ok_dag hAfter
-      have hStOk := guardOk_ok_dag hStOk
+      obtain ⟨hStOk, hPure⟩ := bind_guard_ok hAfter
       simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hStOk
       simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPure
       rcases hPure with ⟨rfl, rfl⟩
-      have hr64 : surfRow outDims % 64 = 0 := alignUp64_dvd _
       have hExt : dst.extent heads m n =
           (MemPort.mk .chw dst.base (surfRow outDims) (surfRow outDims)).extent outDims.c outDims.h outDims.w := by
         dsimp only [outDims, surfRow] at hStOk ⊢
-        rw [canonChw_h1_extent hOutPos.1]
+        rw [canonChw_h1_extent hOutCPos]
         unfold NeMatmulDstPort.extent; simp only [hL2, Bool.false_eq_true, ↓reduceIte]
-        rw [mul_eq_of_eq_one_or_eq (by omega : m - 1 < m) hStOk.1,
-            mul_eq_of_eq_one_or_eq (by omega : heads - 1 < heads) hStOk.2]
-        have h1 : (heads - 1) * (m * alignUp (2 * n) 64) + (m - 1) * alignUp (2 * n) 64 + alignUp (2 * n) 64 =
-            ((heads - 1) * m + (m - 1) + 1) * alignUp (2 * n) 64 := by
-          rw [← Nat.mul_assoc, Nat.add_mul, Nat.add_mul, Nat.one_mul]
-        rw [h1]; congr 1
-        dsimp only [outDims]
-        cases heads with | zero => omega | succ h' => simp [Nat.succ_mul]; omega
-      refine ⟨⟨hOutPos.1, hOutPos.2.1, hOutPos.2.2, ⟨hDstPortV.1, hr64, hr64, alignUp64_ge _, by simp [outDims]⟩⟩,
+        rw [pred_mul_eq_of_eq_one_or_eq hStOk.1, pred_mul_eq_of_eq_one_or_eq hStOk.2,
+          Nat.add_assoc, pred_mul_add hMPos, ← Nat.mul_assoc, ← Nat.add_mul, pred_mul_add hHPos]
+      refine ⟨⟨hOutCPos, Nat.zero_lt_one, hNPos,
+          ⟨hDstPortV.1, alignUp64_dvd _, alignUp64_dvd _, alignUp64_ge _, by simp [outDims]⟩⟩,
         rfl, rfl, hExt,
         fun outCh r ni => by
-          have hr0 : r.val = 0 := Nat.lt_one_iff.mp r.isLt
-          have hbi : outCh.val / m < heads := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact outCh.isLt)
-          have hmi : outCh.val % m < m := Nat.mod_lt _ hMPos
-          have hRec : outCh.val / m * m + outCh.val % m = outCh.val := by rw [Nat.mul_comm, Nat.div_add_mod]
           unfold MemPort.offset NeMatmulDstPort.offset
-          simp only [hr0, Nat.zero_mul, Nat.add_zero]
-          rw [mul_eq_of_eq_one_or_eq hbi hStOk.2, mul_eq_of_eq_one_or_eq hmi hStOk.1]
-          calc dst.base + outCh.val * surfRow outDims + 2 * ni.val
-              = dst.base + (outCh.val / m * m + outCh.val % m) * surfRow outDims + 2 * ni.val := by rw [hRec]
-            _ = dst.base + outCh.val / m * (m * surfRow outDims) + outCh.val % m * surfRow outDims + 2 * ni.val := by
-                rw [Nat.add_mul, Nat.mul_assoc]; omega,
+          simp only [Nat.lt_one_iff.mp r.isLt, Nat.zero_mul, Nat.add_zero]
+          rw [mul_eq_of_eq_one_or_eq (div_lt_of_lt_mul_comm outCh.isLt) hStOk.2,
+            mul_eq_of_eq_one_or_eq (Nat.mod_lt outCh.val hMPos) hStOk.1,
+            ← chw_flat_offset, div_mul_add_mod],
         fun b _ hRowF => by
           dsimp only [outDims, surfRow] at hRowF hExt
-          have hDisj0 := canonChw_h1_inWrittenRow_false_imp_disjoint hOutPos.1 hNPos hRowF
-          rwa [← hExt] at hDisj0, rfl⟩
-  rcases hOutPresDisj with ⟨hOutPresDisj, rfl⟩
+          rw [hExt]; exact canonChw_h1_inWrittenRow_false_imp_disjoint hOutCPos hNPos hRowF, rfl⟩
+  subst hStEq
   obtain ⟨hOuts1, hIn1, hNoOut1, hOutShape, ⟨buf0, _, hReadRaw⟩, hFrame⟩ :=
     writeNeMatmulBuf_effects hOuts hDstPortV hOutMatch hTgtEq
       (by rw [hBaseEq, ← hExtEq]; exact ⟨Nat.le_refl _, Nat.le_refl _⟩) hWb
   have hDstMRaw : RegionMatches stRaw dstReg outDims outT := by
     refine ⟨_, hTgtEq ▸ hReadRaw, fun outCh r ni => ?_⟩
-    have hbi : outCh.val / m < heads := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact outCh.isLt)
-    have hmi : outCh.val % m < m := Nat.mod_lt _ hMPos
-    rw [hOffEq outCh r ni, read_writeNeMatmulDstRegion_same buf0 hDstPortV hbi hmi ni.isLt]
-    exact congrArg some (hCellEq outCh r ni)
-  have hStageDisjDst : dstReg.target = .l2 → ∀ r ∈ stages',
-      r.disjoint { lo := dstReg.port.base, hi := dstReg.port.base + dstReg.port.extent outDims.c outDims.h outDims.w } = true := by
-    intro hL2 r hr
-    rw [hBaseEq, ← hExtEq]
-    exact hDstStageDisj (hTgtEq.trans hL2) r hr
-  refine ⟨hDstV, hOutNorm, _, hStepRaw, hOuts1,
-    regionMatches_poisonL2 hDstV hDstMRaw hStageDisjDst,
+    have hbi := div_lt_of_lt_mul_comm outCh.isLt
+    have hmi := Nat.mod_lt outCh.val hMPos
+    have hni : ni.val < n := ni.isLt
+    rw [hOffEq outCh r ni, read_writeNeMatmulDstRegion_same buf0 hDstPortV hbi hmi hni]
+    apply congrArg some
+    dsimp only [outT]; rw [dite_eq_left_of_eq_true (eq_true ⟨hbi, hmi, hni⟩)]
+    exact evalNeMatmulCell_congr
+      (fun ki hki => by simp only [hki, ↓reduceDIte, Nat.zero_add])
+      (fun ki hki => by simp only [hki, ↓reduceDIte, Fin.eta])
+  refine ⟨hDstV, fun _ _ _ => neNorm_evalNeMatmulCell _ _ _ _, _, hStepRaw, hOuts1,
+    regionMatches_poisonL2 hDstV hDstMRaw (fun hL2 r hr => by
+      rw [hBaseEq, ← hExtEq]; exact hDstStageDisj (hTgtEq.trans hL2) r hr),
     ⟨hIn1, fun hne => hNoOut1 (fun a sp heq => hne a sp (hTgtEq.symm.trans heq)),
       fun y1 y2 hy1 hy2 b hbEv _ hRowF => by
         rcases hOutShape y1 hy1 with ⟨_, hy2'⟩ | ⟨sp, hOutEq, hy2'⟩
-        · rw [hy2'] at hy2; have : y1 = y2 := by simpa using hy2
-          rw [this]
+        · rw [hy2'] at hy2; have hEq : y1 = y2 := (by simpa using hy2); rw [hEq]
         · rw [hy2'] at hy2
-          have h2 : writeNeMatmulDstRegion y1 dst heads m n (dst.extent heads m n)
-              (fun bi mi ni => some (cellVal bi mi ni)) = y2 := by
-            simp only [Array.mk.injEq, List.cons.injEq, Prod.mk.injEq, true_and, and_true] at hy2
-            exact hy2
-          rw [← h2]
+          simp only [Array.mk.injEq, List.cons.injEq, Prod.mk.injEq, true_and, and_true] at hy2
+          rw [← hy2]
           exact read_writeNeMatmulDstRegion_disjoint y1 hDstPortV hbEv
             (hOutPresDisj b (by rw [hOutEq]; simp) hRowF) _⟩,
     hFrame⟩
@@ -1055,15 +939,10 @@ private theorem matmulSlicePartition_snoc {curM0 mEnd : Nat}
     (hm0 : s.2.1 = mEnd) (hmi1 : 1 ≤ s.2.2) (hmi16 : s.2.2 ≤ 16) :
     MatmulSlicePartition curM0 (mEnd + s.2.2) (xs ++ [s]) := by
   induction xs generalizing curM0 with
-  | nil =>
-    unfold MatmulSlicePartition at hPart ⊢
-    rcases s with ⟨id, m0, mi⟩; dsimp only at hm0 hmi1 hmi16 ⊢
-    unfold MatmulSlicePartition
-    exact ⟨by omega, hmi1, hmi16, by omega, by omega⟩
+  | nil => rcases s with ⟨_, m0, mi⟩; subst hPart; exact ⟨hm0, hmi1, hmi16, Nat.le_refl _, rfl⟩
   | cons x rest ih =>
-    rcases x with ⟨id, m0, mi⟩
-    rcases hPart with ⟨rfl, h1, h16, hB, hR⟩
-    exact ⟨rfl, h1, h16, by omega, ih hR⟩
+    rcases x with ⟨_, m0, mi⟩; rcases hPart with ⟨rfl, h1, h16, hB, hR⟩
+    exact ⟨rfl, h1, h16, Nat.le_trans hB (Nat.le_add_right _ _), ih hR⟩
 
 /-- Pure structural/semantic specification of `splitMatmulSliceGroup`. -/
 theorem splitMatmulSliceGroup_props
@@ -1091,8 +970,7 @@ theorem splitMatmulSliceGroup_props
         rcases hc with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨ha', hb'⟩, hh'⟩, hk'⟩, hn'⟩, ht'⟩, hs'⟩, hm0'⟩, hmi1⟩, hmi16⟩, _⟩
         subst aId' bId' heads' k' n' totalM' sc' m0'
         have hAccPart' : MatmulSlicePartition 0 (expM0 + mi) ((sOutId, expM0, mi) :: acc).reverse := by
-          rw [List.reverse_cons]
-          exact matmulSlicePartition_snoc (s := (sOutId, expM0, mi)) hAccPart rfl hmi1 hmi16
+          rw [List.reverse_cons]; exact matmulSlicePartition_snoc (s := (sOutId, expM0, mi)) hAccPart rfl hmi1 hmi16
         obtain ⟨preRest, hSlEq, hLen, hPart, hRestEq⟩ := splitMatmulSliceGroup_props hAccPart' h
         exact ⟨(sOutId, expM0, mi) :: preRest, by rw [hSlEq, List.reverse_cons, List.append_assoc]; rfl,
           hLen, hPart, by rw [hRestEq]; rfl⟩
@@ -1112,9 +990,8 @@ private theorem dagNodesValid_append_split :
       DagNodesValid se0 (l1 ++ l2) se2 →
       ∃ se1, DagNodesValid se0 l1 se1 ∧ DagNodesValid se1 l2 se2
   | [], _, se0, _, h => ⟨se0, rfl, h⟩
-  | _ :: _, _, _, _, ⟨hx, hrest⟩ => by
-    obtain ⟨se1, h1, h2⟩ := dagNodesValid_append_split hrest
-    exact ⟨se1, ⟨hx, h1⟩, h2⟩
+  | _ :: _, _, _, _, ⟨hx, hrest⟩ =>
+    let ⟨se1, h1, h2⟩ := dagNodesValid_append_split hrest; ⟨se1, ⟨hx, h1⟩, h2⟩
 
 private theorem evalDagNodes_append :
     ∀ {l1 l2 : List DagAneNode} {ve0 ve1 : DagEnv},
@@ -1126,11 +1003,9 @@ private theorem evalDagNodes_append :
     cases hx : evalDagNode ve0 x with
     | none => simp [hx] at h
     | some ve' =>
-      simp only [hx] at h
-      rw [List.cons_append]
+      simp only [hx] at h; rw [List.cons_append]
       change (match evalDagNode ve0 x with | none => none | some env' => evalDagNodes env' (xs ++ l2)) = _
-      rw [hx]
-      exact evalDagNodes_append h
+      rw [hx]; exact evalDagNodes_append h
 
 private theorem dagNodesValid_neMatmul_not_mem {aId bId v : ValueId}
     {heads k n totalM : Nat} {scaleBits : UInt16} :
@@ -1145,6 +1020,23 @@ private theorem dagNodesValid_neMatmul_not_mem {aId bId v : ValueId}
     · exact hxNe
     · exact dagNodesValid_neMatmul_not_mem hxsV
         (by unfold lookupShape; simp [DagAneNode.outId, beq_eq_false_iff_ne.mpr hxNe, hSome]) s' hm'
+
+private abbrev matmulCell {heads totalM k n : Nat} (scaleBits : UInt16)
+    (ta : Tensor UInt16 { c := heads * totalM, h := 1, w := k })
+    (tb : Tensor UInt16 { c := heads * k, h := 1, w := n })
+    (bi : Fin heads) (row : Nat) (hrow : row < totalM) (ni : Fin n) : UInt16 :=
+  evalNeMatmulCell k scaleBits
+    (fun ki => if hki : ki < k then ta ⟨bi.val * totalM + row, mul_add_lt_mul bi.isLt hrow⟩ ⟨0, Nat.zero_lt_one⟩ ⟨ki, hki⟩ else 0x0000)
+    (fun ki => if hki : ki < k then tb ⟨bi.val * k + ki, mul_add_lt_mul bi.isLt hki⟩ ⟨0, Nat.zero_lt_one⟩ ni else 0x0000)
+
+private abbrev MatmulBufPrefix {heads totalM k n : Nat} (scaleBits : UInt16)
+    (ta : Tensor UInt16 { c := heads * totalM, h := 1, w := k })
+    (tb : Tensor UInt16 { c := heads * k, h := 1, w := n })
+    (parentBase curM0 : Nat) (buf : Surface UInt16) : Prop :=
+  let rowBN := alignUp (2 * n) 64
+  ∀ (bi : Fin heads) (row : Nat), row < curM0 → (hrowTot : row < totalM) → ∀ (ni : Fin n),
+    buf.getD ((MemPort.mk .chw parentBase rowBN rowBN).offset (bi.val * totalM + row) 0 ni.val / 2) none =
+      some (matmulCell scaleBits ta tb bi row hrowTot ni)
 
 /-- Pure mathematical evaluation of the slice-run + `.matmulJoin` produces the exact full
     `heads × totalM × n` matmul tensor. -/
@@ -1191,13 +1083,8 @@ theorem evalDagNodes_matmulSliceGroup
   intro sEnv sEnvAfter vEnv slices sliceNodes joinNode hValid hDom hLuA hLuB hPart
   let outDims : TensorDims := { c := heads * totalM, h := 1, w := n }
   let fullOutT : Tensor UInt16 outDims := fun outCh _ ni =>
-    let bi := outCh.val / totalM
-    let row := outCh.val % totalM
-    have hbi : bi < heads := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact outCh.isLt)
-    have hrow : row < totalM := Nat.mod_lt _ hPos.2.1
-    evalNeMatmulCell k scaleBits
-      (fun ki => if hki : ki < k then ta ⟨bi * totalM + row, mul_add_lt_mul hbi hrow⟩ ⟨0, Nat.zero_lt_one⟩ ⟨ki, hki⟩ else 0x0000)
-      (fun ki => if hki : ki < k then tb ⟨bi * k + ki, mul_add_lt_mul hbi hki⟩ ⟨0, Nat.zero_lt_one⟩ ni else 0x0000)
+    matmulCell scaleBits ta tb ⟨outCh.val / totalM, div_lt_of_lt_mul_comm outCh.isLt⟩
+      (outCh.val % totalM) (Nat.mod_lt outCh.val hPos.2.1) ni
   have hEvalSlices :
       ∀ {curM0 : Nat} {sl : List (ValueId × Nat × Nat)}
         {se0 se1 : List (ValueId × TensorDims)} {ve0 : DagEnv},
@@ -1219,7 +1106,8 @@ theorem evalDagNodes_matmulSliceGroup
     | nil =>
       intro se0 se1 ve0 hV hD _ _ hP
       dsimp only [List.map, DagNodesValid] at hV; dsimp only [MatmulSlicePartition] at hP; subst hV
-      exact ⟨ve0, [], rfl, hD, fun _ _ => rfl, rfl, fun _ _ hrem => by omega⟩
+      exact ⟨ve0, [], rfl, hD, fun _ _ => rfl, rfl,
+        fun _ _ hrem => absurd (Nat.lt_of_le_of_lt (hP ▸ Nat.le_add_right _ _) hrem) (Nat.lt_irrefl _)⟩
     | cons s rest ih =>
       rcases s with ⟨sOutId, m0, mi⟩
       intro se0 se1 ve0 ⟨hNdV, hRestV⟩ hD hA hB ⟨hm0Eq, hmi1, _, hBound, hPRest⟩
@@ -1228,34 +1116,23 @@ theorem evalDagNodes_matmulSliceGroup
       have hNeA : sOutId ≠ aId := fun hEq => by subst hEq; rw [hFreshV] at hA; cases hA
       have hNeB : sOutId ≠ bId := fun hEq => by subst hEq; rw [hFreshV] at hB; cases hB
       let sliceT : Tensor UInt16 { c := heads * mi, h := 1, w := n } := fun outCh _ ni =>
-        let bi := outCh.val / mi
-        let mi' := outCh.val % mi
-        have hbi : bi < heads := Nat.div_lt_of_lt_mul (Nat.mul_comm heads mi ▸ outCh.isLt)
-        have hmi' : mi' < mi := Nat.mod_lt _ (by omega)
-        evalNeMatmulCell k scaleBits
-          (fun ki => if hki : ki < k then ta ⟨bi * totalM + (curM0 + mi'), mul_add_lt_mul hbi (by omega)⟩ ⟨0, Nat.zero_lt_one⟩ ⟨ki, hki⟩ else 0x0000)
-          (fun ki => if hki : ki < k then tb ⟨bi * k + ki, mul_add_lt_mul hbi hki⟩ ⟨0, Nat.zero_lt_one⟩ ni else 0x0000)
+        matmulCell scaleBits ta tb ⟨outCh.val / mi, div_lt_of_lt_mul_comm outCh.isLt⟩
+          (curM0 + outCh.val % mi)
+          (Nat.lt_of_lt_of_le (Nat.add_lt_add_left (Nat.mod_lt outCh.val hmi1) curM0) hBound) ni
       have hEv1 : evalDagNode ve0 (.neMatmul aId bId sOutId heads mi k n curM0 totalM scaleBits) =
           some ((sOutId, ⟨{ c := heads * mi, h := 1, w := n }, sliceT⟩) :: ve0) := by
         have hc : ({ c := heads * totalM, h := 1, w := k } : TensorDims) = { c := heads * totalM, h := 1, w := k } ∧
             ({ c := heads * k, h := 1, w := n } : TensorDims) = { c := heads * k, h := 1, w := n } ∧
-            0 < heads ∧ 0 < mi ∧ curM0 + mi ≤ totalM := ⟨rfl, rfl, hPos.1, by omega, hBound⟩
-        dsimp only [evalDagNode]; rw [hA, hB]; dsimp only
-        rw [dite_eq_left_of_eq_true (eq_true hc)]
-      have hD1 : ∀ v, (lookupDagVal ((sOutId, ⟨{ c := heads * mi, h := 1, w := n }, sliceT⟩) :: ve0) v).isSome =
-          (lookupShape ((sOutId, { c := heads * mi, h := 1, w := n }) :: se0) v).isSome := fun v => by
-        unfold lookupDagVal lookupShape; by_cases hv : sOutId == v <;> simp [hv, hD v]
-      have hA1 : lookupDagVal ((sOutId, ⟨{ c := heads * mi, h := 1, w := n }, sliceT⟩) :: ve0) aId =
-          some ⟨{ c := heads * totalM, h := 1, w := k }, ta⟩ := by
-        unfold lookupDagVal; simp [beq_eq_false_iff_ne.mpr hNeA, hA]
-      have hB1 : lookupDagVal ((sOutId, ⟨{ c := heads * mi, h := 1, w := n }, sliceT⟩) :: ve0) bId =
-          some ⟨{ c := heads * k, h := 1, w := n }, tb⟩ := by
-        unfold lookupDagVal; simp [beq_eq_false_iff_ne.mpr hNeB, hB]
-      obtain ⟨ve1, tsRest, hEvRest, hD1', hPresRest, hLuRest, hPixRest⟩ := ih hRestV hD1 hA1 hB1 hPRest
-      have hNotInRest : ∀ s' ∈ rest, s'.1 ≠ sOutId :=
-        dagNodesValid_neMatmul_not_mem hRestV (by simp [lookupShape, DagAneNode.outId, DagAneNode.outDims])
+            0 < heads ∧ 0 < mi ∧ curM0 + mi ≤ totalM := ⟨rfl, rfl, hPos.1, hmi1, hBound⟩
+        dsimp only [evalDagNode]; rw [hA, hB]; dsimp only; rw [dite_eq_left_of_eq_true (eq_true hc)]
+      obtain ⟨ve1, tsRest, hEvRest, hD1', hPresRest, hLuRest, hPixRest⟩ :=
+        ih (ve0 := (sOutId, ⟨{ c := heads * mi, h := 1, w := n }, sliceT⟩) :: ve0) hRestV
+          (fun v => by unfold lookupDagVal lookupShape; by_cases hv : sOutId == v <;> simp [hv, hD v, DagAneNode.outId])
+          (by unfold lookupDagVal; simp [beq_eq_false_iff_ne.mpr hNeA, hA])
+          (by unfold lookupDagVal; simp [beq_eq_false_iff_ne.mpr hNeB, hB]) hPRest
       have hLuS0 : lookupDagVal ve1 sOutId = some ⟨{ c := heads * mi, h := 1, w := n }, sliceT⟩ := by
-        rw [hPresRest sOutId hNotInRest]; simp [lookupDagVal]
+        rw [hPresRest sOutId (dagNodesValid_neMatmul_not_mem hRestV
+          (by simp [lookupShape, DagAneNode.outId, DagAneNode.outDims]))]; simp [lookupDagVal]
       refine ⟨ve1, ⟨mi, sliceT⟩ :: tsRest,
         by rw [List.map_cons]
            change (match evalDagNode ve0 (.neMatmul aId bId sOutId heads mi k n curM0 totalM scaleBits) with
@@ -1264,39 +1141,34 @@ theorem evalDagNodes_matmulSliceGroup
         hD1',
         fun v hAllNe => by
           rw [hPresRest v (fun s' hs' => hAllNe s' (List.mem_cons_of_mem _ hs'))]
-          have hNe0 : sOutId ≠ v := hAllNe (sOutId, curM0, mi) (List.mem_cons_self ..)
           change (if (sOutId == v) = true then _ else lookupDagVal ve0 v) = lookupDagVal ve0 v
-          simp [beq_eq_false_iff_ne.mpr hNe0],
+          simp [beq_eq_false_iff_ne.mpr (hAllNe (sOutId, curM0, mi) (List.mem_cons_self ..))],
         by simp [List.map, lookupDagMatmulJoinInputs, hLuS0, hLuRest],
         fun bi remM hrem ni => by
           unfold evalMatmulJoinPixel
           by_cases hlt : remM < mi
           · rw [dite_eq_left_of_eq_true (eq_true ⟨hlt, bi.isLt⟩)]
-            have ⟨hDivMi, hModMi⟩ := div_mod_linear (a := bi.val) hlt
-            have ⟨hDivTot, hModTot⟩ := div_mod_linear (a := bi.val) hrem
-            simp only [sliceT, fullOutT, hDivMi, hModMi, hDivTot, hModTot]
+            simp only [sliceT, fullOutT, mul_add_div hlt, mul_add_mod hlt, mul_add_div hrem, mul_add_mod hrem]
           · rw [dite_eq_right_of_eq_false (eq_false fun h => hlt h.1)]
-            simpa [show (curM0 + mi) + (remM - mi) = curM0 + remM by omega] using
-              hPixRest bi (remM - mi) (by omega) ni⟩
+            have hEq : (curM0 + mi) + (remM - mi) = curM0 + remM := by
+              rw [Nat.add_assoc, Nat.add_sub_of_le (Nat.le_of_not_lt hlt)]
+            simpa [hEq] using hPixRest bi (remM - mi) (hEq.symm ▸ hrem) ni⟩
   obtain ⟨sEnvMid, hSlValid, ⟨_, hAfterEq⟩⟩ := dagNodesValid_append_split hValid
   dsimp only [DagNodesValid] at hAfterEq
   obtain ⟨vEnvMid, ts, hEvSl, hDomMid, hPresSl, hLuJoin, hPixJoin⟩ :=
     hEvalSlices hSlValid hDom hLuA hLuB hPart
   have hEvJoin : evalDagNode vEnvMid joinNode = some ((joinOutId, ⟨outDims, fullOutT⟩) :: vEnvMid) := by
-    dsimp only [joinNode, evalDagNode]
-    rw [hLuJoin]; simp only [hPos.2.1, ↓reduceDIte]
+    dsimp only [joinNode, evalDagNode]; rw [hLuJoin]; simp only [hPos.2.1, ↓reduceDIte]
     have hFunEq : (fun (outCh : Fin outDims.c) (_ : Fin outDims.h) (ni : Fin outDims.w) =>
         evalMatmulJoinPixel heads n ts (outCh.val / totalM) (outCh.val % totalM) ni) = fullOutT := by
       funext outCh r ni
-      have hbi : outCh.val / totalM < heads := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact outCh.isLt)
-      have hrow : outCh.val % totalM < totalM := Nat.mod_lt _ hPos.2.1
-      have hRec : outCh.val / totalM * totalM + (0 + outCh.val % totalM) = outCh.val := by
-        simp only [Nat.zero_add]; rw [Nat.mul_comm, Nat.div_add_mod]
-      have h1 := hPixJoin ⟨outCh.val / totalM, hbi⟩ (outCh.val % totalM) (by omega) ni
+      have hbi := div_lt_of_lt_mul_comm outCh.isLt
+      have hrow0 : 0 + outCh.val % totalM < totalM := Nat.zero_add _ ▸ Nat.mod_lt outCh.val hPos.2.1
       have hChEq : (⟨outCh.val / totalM * totalM + (0 + outCh.val % totalM),
-          mul_add_lt_mul hbi (by omega)⟩ : Fin outDims.c) = outCh := Fin.ext hRec
+          mul_add_lt_mul hbi hrow0⟩ : Fin outDims.c) = outCh :=
+        Fin.ext (by dsimp only; rw [Nat.zero_add, div_mul_add_mod])
       have hrEq : (⟨0, Nat.zero_lt_one⟩ : Fin outDims.h) = r := Fin.ext (Nat.lt_one_iff.mp r.isLt).symm
-      rw [h1, hChEq, hrEq]
+      rw [hPixJoin ⟨outCh.val / totalM, hbi⟩ (outCh.val % totalM) hrow0 ni, hChEq, hrEq]
     rw [hFunEq]
   refine ⟨vEnvMid,
     by rw [evalDagNodes_append hEvSl]; simp only [evalDagNodes, hEvJoin]; rfl,
@@ -1311,8 +1183,7 @@ theorem evalDagNodes_matmulSliceGroup
 private theorem dmaSlice_range_in_parent {dst : NeMatmulDstPort}
     {heads mi n curM0 totalM parentBase : Nat}
     (hPos : 0 < heads ∧ 0 < totalM ∧ 0 < n) (hmiPos : 0 < mi) (hBound : curM0 + mi ≤ totalM)
-    (hDstDma : dst.isL2 = false)
-    (hDstBase : dst.base = parentBase + curM0 * alignUp (2 * n) 64)
+    (hDstDma : dst.isL2 = false) (hDstBase : dst.base = parentBase + curM0 * alignUp (2 * n) 64)
     (hDstMSt : mi = 1 ∨ dst.mStride = alignUp (2 * n) 64)
     (hDstNSt : heads = 1 ∨ dst.nStride = totalM * alignUp (2 * n) 64) :
     let rowBN := alignUp (2 * n) 64
@@ -1320,22 +1191,17 @@ private theorem dmaSlice_range_in_parent {dst : NeMatmulDstPort}
     parentBase ≤ dst.base ∧
     dst.base + dst.extent heads mi n ≤ parentBase + parentPort.extent (heads * totalM) 1 n := by
   intro rowBN parentPort
-  have hExtParent : parentPort.extent (heads * totalM) 1 n = heads * totalM * rowBN :=
-    canonChw_h1_extent (Nat.mul_pos hPos.1 hPos.2.1)
-  have hExtSlice : dst.extent heads mi n = (heads - 1) * (totalM * rowBN) + (mi - 1) * rowBN + rowBN := by
-    unfold NeMatmulDstPort.extent
-    simp only [hDstDma, Bool.false_eq_true, ↓reduceIte, rowBN]
-    rw [mul_eq_of_eq_one_or_eq (by omega : heads - 1 < heads) hDstNSt,
-        mul_eq_of_eq_one_or_eq (by omega : mi - 1 < mi) hDstMSt]
-  rw [hDstBase, hExtParent, hExtSlice]
-  refine ⟨by omega, ?_⟩
-  have h1 : (heads - 1) * (totalM * rowBN) + totalM * rowBN = heads * totalM * rowBN := by
-    rw [← Nat.mul_assoc, ← Nat.add_mul]; congr 1
-    cases heads with | zero => omega | succ h' => simp [Nat.succ_mul]
-  have h2 : (curM0 + (mi - 1) + 1) * rowBN ≤ totalM * rowBN := Nat.mul_le_mul_right _ (by omega)
-  rw [Nat.add_mul, Nat.add_mul, Nat.one_mul] at h2
-  dsimp only [rowBN] at h1 h2 ⊢
-  omega
+  have hExtSlice : dst.extent heads mi n = (heads - 1) * (totalM * rowBN) + mi * rowBN := by
+    unfold NeMatmulDstPort.extent; simp only [hDstDma, Bool.false_eq_true, ↓reduceIte, rowBN]
+    rw [pred_mul_eq_of_eq_one_or_eq hDstNSt, pred_mul_eq_of_eq_one_or_eq hDstMSt,
+      Nat.add_assoc, pred_mul_add hmiPos]
+  rw [hDstBase, canonChw_h1_extent (Nat.mul_pos hPos.1 hPos.2.1), hExtSlice]
+  refine ⟨Nat.le_add_right _ _, by
+    rw [Nat.add_assoc parentBase]; apply Nat.add_le_add_left
+    calc curM0 * rowBN + ((heads - 1) * (totalM * rowBN) + mi * rowBN)
+        = (heads - 1) * (totalM * rowBN) + (curM0 + mi) * rowBN := by rw [Nat.add_left_comm, ← Nat.add_mul]
+      _ ≤ (heads - 1) * (totalM * rowBN) + totalM * rowBN := Nat.add_le_add_left (Nat.mul_le_mul_right rowBN hBound) _
+      _ = heads * totalM * rowBN := by rw [← Nat.mul_assoc, ← Nat.add_mul, pred_mul_add hPos.1]⟩
 
 private theorem frame_of_mem_loc {st st1 : ProgState}
     {boundReg reg : MemRegion} {boundD d : TensorDims} {t : Tensor UInt16 d}
@@ -1368,10 +1234,8 @@ private theorem neMatmul_dmaSlice_step
     {st : ProgState}
     {ta : Tensor UInt16 { c := heads * totalM, h := 1, w := k }}
     {tb : Tensor UInt16 { c := heads * k, h := 1, w := n }}
-    (hPos : 0 < heads ∧ 0 < totalM ∧ 0 < k ∧ 0 < n)
-    (hmiPos : 0 < mi) (hBound : curM0 + mi ≤ totalM)
-    (hNotL2 : parentTgt ≠ .l2)
-    (hInv : LiveStateMatch out0 vEnv loc st)
+    (hPos : 0 < heads ∧ 0 < totalM ∧ 0 < k ∧ 0 < n) (hmiPos : 0 < mi) (hBound : curM0 + mi ≤ totalM)
+    (hNotL2 : parentTgt ≠ .l2) (hInv : LiveStateMatch out0 vEnv loc st)
     (hAM : RegionMatches st aReg { c := heads * totalM, h := 1, w := k } ta)
     (hBM : RegionMatches st bReg { c := heads * k, h := 1, w := n } tb)
     (hAV : RegionValid aReg { c := heads * totalM, h := 1, w := k })
@@ -1382,8 +1246,7 @@ private theorem neMatmul_dmaSlice_step
     (hCls : classifyTask task = .neMatmul)
     (hRaw : validateDagNeMatmulRaw info out0 totalTasks taskId task.writes heads mi k n curM0 totalM
       scaleBits aReg bReg = .ok (dst, stages))
-    (hDstDma : dst.isL2 = false)
-    (hDstTgt : dst.target = parentTgt)
+    (hDstDma : dst.isL2 = false) (hDstTgt : dst.target = parentTgt)
     (hDstBase : dst.base = parentBase + curM0 * alignUp (2 * n) 64)
     (hDstMSt : mi = 1 ∨ dst.mStride = alignUp (2 * n) 64)
     (hDstNSt : heads = 1 ∨ dst.nStride = totalM * alignUp (2 * n) 64)
@@ -1391,85 +1254,65 @@ private theorem neMatmul_dmaSlice_step
       (MemRegion.mk parentTgt (MemPort.mk .chw parentBase (alignUp (2 * n) 64) (alignUp (2 * n) 64)))
       { c := heads * totalM, h := 1, w := n } taskId0 loc = .ok ())
     (hStageAll : checkStageDisjointAll stages taskId loc = .ok ())
-    (hPrev : ∀ buf0, st.readBuf parentTgt = .ok buf0 →
-      ∀ (bi : Fin heads) (row : Nat) (_hrow : row < curM0) (hrowTot : row < totalM) (ni : Fin n),
-        buf0.getD ((MemPort.mk .chw parentBase (alignUp (2 * n) 64) (alignUp (2 * n) 64)).offset
-          (bi.val * totalM + row) 0 ni.val / 2) none =
-          some (evalNeMatmulCell k scaleBits
-            (fun ki => if hki : ki < k then ta ⟨bi.val * totalM + row, mul_add_lt_mul bi.isLt hrowTot⟩ ⟨0, Nat.zero_lt_one⟩ ⟨ki, hki⟩ else 0x0000)
-            (fun ki => if hki : ki < k then tb ⟨bi.val * k + ki, mul_add_lt_mul bi.isLt hki⟩ ⟨0, Nat.zero_lt_one⟩ ni else 0x0000))) :
-    let rowBN := alignUp (2 * n) 64
-    let parentPort : MemPort := { layout := .chw, base := parentBase, chanStride := rowBN, rowStride := rowBN }
+    (hPrev : ∀ buf0, st.readBuf parentTgt = .ok buf0 → MatmulBufPrefix scaleBits ta tb parentBase curM0 buf0) :
+    dst.base % 64 = 0 ∧
     ∃ st1 buf1,
       Machine.stepTask hwx info totalTasks taskId task st = .ok st1 ∧
       LiveStateMatch out0 vEnv loc st1 ∧
       RegionMatches st1 aReg { c := heads * totalM, h := 1, w := k } ta ∧
       RegionMatches st1 bReg { c := heads * k, h := 1, w := n } tb ∧
       st1.readBuf parentTgt = .ok buf1 ∧
-      (∀ (bi : Fin heads) (row : Nat) (_hrow : row < curM0 + mi) (hrowTot : row < totalM) (ni : Fin n),
-        buf1.getD (parentPort.offset (bi.val * totalM + row) 0 ni.val / 2) none =
-          some (evalNeMatmulCell k scaleBits
-            (fun ki => if hki : ki < k then ta ⟨bi.val * totalM + row, mul_add_lt_mul bi.isLt hrowTot⟩ ⟨0, Nat.zero_lt_one⟩ ⟨ki, hki⟩ else 0x0000)
-            (fun ki => if hki : ki < k then tb ⟨bi.val * k + ki, mul_add_lt_mul bi.isLt hki⟩ ⟨0, Nat.zero_lt_one⟩ ni else 0x0000))) ∧
+      MatmulBufPrefix scaleBits ta tb parentBase (curM0 + mi) buf1 ∧
       st1.inputs = st.inputs ∧
       ((∀ a sp, parentTgt ≠ .outputSurf a sp) → st1.outputs = st.outputs) := by
-  intro rowBN parentPort
-  let outDims : TensorDims := { c := heads * totalM, h := 1, w := n }
+  let rowBN := alignUp (2 * n) 64
+  let parentPort : MemPort := { layout := .chw, base := parentBase, chanStride := rowBN, rowStride := rowBN }
   obtain ⟨hDstPortV, hOutMatch, _, stRaw, hWb, hStepRaw⟩ :=
     validateDagNeMatmulRaw_sound ⟨hPos.1, hmiPos, hPos.2.2.1, hPos.2.2.2, hBound⟩ hInv.1 hAM hBM hRaw
   let st1 : ProgState := { stRaw with l2 := poisonRanges stRaw.l2 stages }
   have hStep1 : Machine.stepTask hwx info totalTasks taskId task st = .ok st1 := by
-    unfold Machine.stepTask
-    simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-    exact hStepRaw
-  have hInParent := dmaSlice_range_in_parent ⟨hPos.1, hPos.2.1, hPos.2.2.2⟩ hmiPos hBound
-    hDstDma hDstBase hDstMSt hDstNSt
+    unfold Machine.stepTask; simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]; exact hStepRaw
   obtain ⟨hOuts1, hIn1, hOut1, _, ⟨buf0, hRead0, hReadRaw⟩, hFrame1⟩ :=
-    writeNeMatmulBuf_effects (boundReg := { target := parentTgt, port := parentPort }) (boundD := outDims)
-      hInv.1 hDstPortV hOutMatch hDstTgt hInParent hWb
+    writeNeMatmulBuf_effects (boundReg := { target := parentTgt, port := parentPort })
+      (boundD := { c := heads * totalM, h := 1, w := n }) hInv.1 hDstPortV hOutMatch hDstTgt
+      (dmaSlice_range_in_parent ⟨hPos.1, hPos.2.1, hPos.2.2.2⟩ hmiPos hBound hDstDma hDstBase hDstMSt hDstNSt) hWb
   have hInv1 : LiveStateMatch out0 vEnv loc st1 :=
-    ⟨hOuts1, fun vk rk dk nk hmk => by
-      have ⟨hrv, tk, htk, hrm, hrn⟩ := hInv.2 vk rk dk nk hmk
-      exact ⟨hrv, tk, htk,
-        hFrame1 rk dk tk hrv hrm (checkDisjointAll_elim hParentDisj vk rk dk nk hmk)
-          (checkStageDisjointAll_elim hStageAll vk rk dk nk hmk), hrn⟩⟩
-  refine ⟨st1, _, hStep1, hInv1,
+    ⟨hOuts1, fun vk rk dk nk hmk =>
+      let ⟨hrv, tk, htk, hrm, hrn⟩ := hInv.2 vk rk dk nk hmk
+      ⟨hrv, tk, htk, hFrame1 rk dk tk hrv hrm (checkDisjointAll_elim hParentDisj vk rk dk nk hmk)
+        (checkStageDisjointAll_elim hStageAll vk rk dk nk hmk), hrn⟩⟩
+  refine ⟨hDstPortV.1, st1, _, hStep1, hInv1,
     frame_of_mem_loc hParentDisj hStageAll hAMem hAV hAM hFrame1,
     frame_of_mem_loc hParentDisj hStageAll hBMem hBV hBM hFrame1,
-    by rw [readBuf_poisonL2_of_ne hNotL2, ← hDstTgt]; exact hReadRaw,
+    by rw [show st1.readBuf parentTgt = stRaw.readBuf parentTgt by
+          cases parentTgt with | l2 => exact absurd rfl hNotL2 | inputSurf _ _ | outputSurf _ _ | scratch _ => rfl,
+        ← hDstTgt]; exact hReadRaw,
     fun bi row hrow hrowTot ni => ?_, hIn1,
     fun hne => hOut1 (fun a sp heq => hne a sp (hDstTgt.symm.trans heq))⟩
   by_cases hEarly : row < curM0
-  · have hDisjEarly := neMatmulDstPort_disjoint_earlier_row hDstPortV hDstDma hDstBase hDstMSt hDstNSt
+  · have hDisjEarly := neMatmulDstPort_disjoint_earlier_row hDstDma hDstBase hDstMSt hDstNSt
       hmiPos hBound bi.isLt hEarly ni.isLt
     have hBase64 : parentBase % 64 = 0 := by
-      have h1 := hDstPortV.1; rw [hDstBase] at h1
-      have h2 := mul_mod_zero_of_right (a := curM0) (alignUp64_dvd (2 * n))
-      omega
-    have hbEv : (parentBase + (bi.val * totalM + row) * rowBN + 2 * ni.val) % 2 = 0 := by
-      have h64 : rowBN % 64 = 0 := alignUp64_dvd (2 * n)
-      have h1 := mul_mod_zero_of_right (a := bi.val * totalM + row) (show rowBN % 2 = 0 by omega)
-      omega
+      have h1 := hDstBase ▸ hDstPortV.1
+      rwa [Nat.add_mod, mul_mod_zero_of_right (alignUp64_dvd _), Nat.add_zero, Nat.mod_mod] at h1
+    have hbEv : (parentBase + (bi.val * totalM + row) * rowBN + 2 * ni.val) % 2 = 0 :=
+      add_mod_zero_of_both
+        (add_mod_zero_of_both (mod_eq_zero_of_dvd_mod rfl hBase64)
+          (mul_mod_zero_of_right (mod_eq_zero_of_dvd_mod rfl (alignUp64_dvd _))))
+        (Nat.mul_mod_right 2 _)
     have hOffEq : parentPort.offset (bi.val * totalM + row) 0 ni.val =
-        parentBase + (bi.val * totalM + row) * rowBN + 2 * ni.val := by
-      simp [parentPort, MemPort.offset]
+        parentBase + (bi.val * totalM + row) * rowBN + 2 * ni.val := by simp [parentPort, MemPort.offset]
     rw [hOffEq, read_writeNeMatmulDstRegion_outside_cell buf0 hbEv hDisjEarly.1 hDisjEarly.2, ← hOffEq]
     exact hPrev buf0 (hDstTgt ▸ hRead0) bi row hEarly hrowTot ni
-  · have hmi' : row - curM0 < mi := by omega
-    have hOffEq : parentPort.offset (bi.val * totalM + row) 0 ni.val =
-        dst.offset bi.val (row - curM0) ni.val := by
+  · have hRowSplit : curM0 + (row - curM0) = row := Nat.add_sub_of_le (Nat.le_of_not_lt hEarly)
+    have hmi' : row - curM0 < mi := Nat.sub_lt_left_of_lt_add (Nat.le_of_not_lt hEarly) hrow
+    have hOffEq : parentPort.offset (bi.val * totalM + row) 0 ni.val = dst.offset bi.val (row - curM0) ni.val := by
       unfold MemPort.offset NeMatmulDstPort.offset
       simp only [parentPort, Nat.zero_mul, Nat.add_zero, hDstBase]
-      rw [mul_eq_of_eq_one_or_eq bi.isLt hDstNSt, mul_eq_of_eq_one_or_eq hmi' hDstMSt]
-      have hRowSplit : curM0 + (row - curM0) = row := by omega
-      dsimp only [rowBN]
-      calc parentBase + (bi.val * totalM + row) * alignUp (2 * n) 64 + 2 * ni.val
-          = parentBase + (bi.val * totalM + (curM0 + (row - curM0))) * alignUp (2 * n) 64 + 2 * ni.val := by rw [hRowSplit]
-        _ = parentBase + curM0 * alignUp (2 * n) 64 + bi.val * (totalM * alignUp (2 * n) 64) +
-              (row - curM0) * alignUp (2 * n) 64 + 2 * ni.val := by
-            rw [Nat.add_mul, Nat.add_mul, Nat.mul_assoc]; omega
+      rw [mul_eq_of_eq_one_or_eq bi.isLt hDstNSt, mul_eq_of_eq_one_or_eq hmi' hDstMSt,
+        chw_row_shift_offset, hRowSplit]
     rw [hOffEq, read_writeNeMatmulDstRegion_same buf0 hDstPortV bi.isLt hmi' ni.isLt]
-    simp only [bi.isLt, hmi', ni.isLt, and_self, ↓reduceDIte, show curM0 + (row - curM0) = row by omega]
+    simp only [bi.isLt, hmi', ni.isLt, and_self, ↓reduceDIte, hRowSplit]
 
 private theorem validateMatmulSlicesRest_sound
     {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface} {totalTasks taskId0 : Nat}
@@ -1478,8 +1321,7 @@ private theorem validateMatmulSlicesRest_sound
     {aReg bReg : MemRegion} {parentTgt : MemTarget} {parentBase : Nat}
     {ta : Tensor UInt16 { c := heads * totalM, h := 1, w := k }}
     {tb : Tensor UInt16 { c := heads * k, h := 1, w := n }}
-    (hPos : 0 < heads ∧ 0 < totalM ∧ 0 < k ∧ 0 < n)
-    (hNotL2 : parentTgt ≠ .l2)
+    (hPos : 0 < heads ∧ 0 < totalM ∧ 0 < k ∧ 0 < n) (hNotL2 : parentTgt ≠ .l2)
     (hParentDisj : checkDisjointAll
       (MemRegion.mk parentTgt (MemPort.mk .chw parentBase (alignUp (2 * n) 64) (alignUp (2 * n) 64)))
       { c := heads * totalM, h := 1, w := n } taskId0 loc = .ok ()) :
@@ -1498,11 +1340,7 @@ private theorem validateMatmulSlicesRest_sound
       (bReg, { c := heads * k, h := 1, w := n }) ∈ loc.map (fun e => (e.2.1, e.2.2.1)) →
       MatmulSlicePartition curM0 totalM slices →
       st.readBuf parentTgt = .ok buf0 →
-      (∀ (bi : Fin heads) (row : Nat) (_hrow : row < curM0) (hrowTot : row < totalM) (ni : Fin n),
-        buf0.getD (parentPort.offset (bi.val * totalM + row) 0 ni.val / 2) none =
-          some (evalNeMatmulCell k scaleBits
-            (fun ki => if hki : ki < k then ta ⟨bi.val * totalM + row, mul_add_lt_mul bi.isLt hrowTot⟩ ⟨0, Nat.zero_lt_one⟩ ⟨ki, hki⟩ else 0x0000)
-            (fun ki => if hki : ki < k then tb ⟨bi.val * k + ki, mul_add_lt_mul bi.isLt hki⟩ ⟨0, Nat.zero_lt_one⟩ ni else 0x0000))) →
+      MatmulBufPrefix scaleBits ta tb parentBase curM0 buf0 →
       validateMatmulSlicesRest info out0 totalTasks heads k n totalM scaleBits aReg bReg
         loc parentTgt parentBase rowBN taskId slices tasks = .ok (nextTaskId, remTasks) →
       ∃ tsConsumed stFinal bufF,
@@ -1513,14 +1351,8 @@ private theorem validateMatmulSlicesRest_sound
         stFinal.readBuf parentTgt = .ok bufF ∧
         (∀ (ch : Fin outDims.c) (r : Fin outDims.h) (ni : Fin outDims.w),
           bufF.getD (parentPort.offset ch.val r.val ni.val / 2) none =
-            some (
-              let bi := ch.val / totalM
-              let row := ch.val % totalM
-              have hbi : bi < heads := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact ch.isLt)
-              have hrow : row < totalM := Nat.mod_lt _ hPos.2.1
-              evalNeMatmulCell k scaleBits
-                (fun ki => if hki : ki < k then ta ⟨bi * totalM + row, mul_add_lt_mul hbi hrow⟩ ⟨0, Nat.zero_lt_one⟩ ⟨ki, hki⟩ else 0x0000)
-                (fun ki => if hki : ki < k then tb ⟨bi * k + ki, mul_add_lt_mul hbi hki⟩ ⟨0, Nat.zero_lt_one⟩ ni else 0x0000))) ∧
+            some (matmulCell scaleBits ta tb ⟨ch.val / totalM, div_lt_of_lt_mul_comm ch.isLt⟩
+              (ch.val % totalM) (Nat.mod_lt ch.val hPos.2.1) ni)) ∧
         stFinal.inputs = st.inputs ∧
         ((∀ a sp, parentTgt ≠ .outputSurf a sp) → stFinal.outputs = st.outputs) := by
   intro outDims rowBN parentPort curM0 taskId nextTaskId slices
@@ -1529,36 +1361,33 @@ private theorem validateMatmulSlicesRest_sound
     intro tasks remTasks st buf0 hInv _ _ _ _ _ _ hPart hRead0 hPrev hVal
     cases hVal; dsimp only [MatmulSlicePartition] at hPart
     refine ⟨[], st, buf0, rfl, rfl, rfl, hInv, hRead0, fun ch r ni => ?_, rfl, fun _ => rfl⟩
-    have hr0 : r.val = 0 := Nat.lt_one_iff.mp r.isLt
-    have hbi : ch.val / totalM < heads := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact ch.isLt)
-    have hrow : ch.val % totalM < totalM := Nat.mod_lt _ hPos.2.1
-    have hRec : ch.val / totalM * totalM + ch.val % totalM = ch.val := by rw [Nat.mul_comm, Nat.div_add_mod]
-    simpa [hr0, hRec] using hPrev ⟨ch.val / totalM, hbi⟩ (ch.val % totalM) (hPart.symm ▸ hrow) hrow ni
+    have hrow := Nat.mod_lt ch.val hPos.2.1
+    simpa [Nat.lt_one_iff.mp r.isLt, div_mul_add_mod] using
+      hPrev ⟨ch.val / totalM, div_lt_of_lt_mul_comm ch.isLt⟩ (ch.val % totalM) (hPart.symm ▸ hrow) hrow ni
   | cons s restSlices ih =>
-    rcases s with ⟨sOutId, m0, mi⟩
+    rcases s with ⟨_, m0, mi⟩
     intro tasks remTasks st buf0 hInv hAM hBM hAV hBV hAMem hBMem hPart hRead0 hPrev hVal
     cases tasks with
     | nil => cases hVal
     | cons task restTasks =>
       rcases hPart with ⟨rfl, hmi1, _, hBound, hPartRest⟩
       unfold validateMatmulSlicesRest at hVal
-      obtain ⟨_, hNodupB, hVal⟩ := except_bind_ok_dag hVal; have hNodupB := guardOk_ok_dag hNodupB
-      obtain ⟨_, hClsRaw, hVal⟩ := except_bind_ok_dag hVal
-      have hCls : classifyTask task = .neMatmul := taskKind_eq_of_beq (guardOk_ok_dag hClsRaw)
-      obtain ⟨⟨dst, stages⟩, hRaw, hVal⟩ := except_bind_ok_dag hVal; dsimp only at hVal
-      obtain ⟨_, hDstMatch, hVal⟩ := except_bind_ok_dag hVal
-      have hDstMatch := guardOk_ok_dag hDstMatch
+      obtain ⟨hNodupB, hVal⟩ := bind_guard_ok hVal
+      obtain ⟨hClsRaw, hVal⟩ := bind_guard_ok hVal
+      obtain ⟨⟨dst, stages⟩, hRaw, hVal⟩ := except_bind_ok hVal; dsimp only at hVal
+      obtain ⟨hDstMatch, hVal⟩ := bind_guard_ok hVal
       simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', beq_iff_eq] at hDstMatch
-      obtain ⟨_, hStageAll, hRestVal⟩ := except_bind_ok_dag hVal
-      obtain ⟨st1, buf1, hStep1, hInv1, hAM1, hBM1, hRead1, hPrev1, hIn1, hOut1⟩ :=
-        neMatmul_dmaSlice_step (hwx := hwx) (taskId0 := taskId0) hPos (by omega) hBound hNotL2
-          hInv hAM hBM hAV hBV hAMem hBMem hNodupB hCls hRaw hDstMatch.1.1.1.1
-          (memTarget_eq_of_beq (by simpa using hDstMatch.1.1.1.2))
+      obtain ⟨_, hStageAll, hRestVal⟩ := except_bind_ok hVal
+      obtain ⟨_, st1, buf1, hStep1, hInv1, hAM1, hBM1, hRead1, hPrev1, hIn1, hOut1⟩ :=
+        neMatmul_dmaSlice_step (hwx := hwx) (taskId0 := taskId0) hPos hmi1 hBound hNotL2
+          hInv hAM hBM hAV hBV hAMem hBMem hNodupB (taskKind_eq_of_beq hClsRaw) hRaw
+          hDstMatch.1.1.1.1 (memTarget_eq_of_beq (by simpa using hDstMatch.1.1.1.2))
           hDstMatch.1.1.2 hDstMatch.1.2 hDstMatch.2 hParentDisj hStageAll
-          (fun buf' hR' => by rw [hRead0, Except.ok.injEq] at hR'; subst hR'; exact hPrev)
+          (fun buf' hR' => ok_eq_of_eq_ok hRead0 hR' ▸ hPrev)
       obtain ⟨tsRest, stFinal, bufF, hTasksRest, hNextId, hRunRest, hInvF, hReadF, hElemF, hInF, hOutF⟩ :=
         ih hInv1 hAM1 hBM1 hAV hBV hAMem hBMem hPartRest hRead1 hPrev1 hRestVal
-      exact ⟨task :: tsRest, stFinal, bufF, by simp [hTasksRest], by simp [hNextId]; omega,
+      exact ⟨task :: tsRest, stFinal, bufF, by simp [hTasksRest],
+        by rw [hNextId, List.length_cons, Nat.add_right_comm, Nat.add_assoc],
         by simp only [Machine.runTasksFrom, hStep1, bind, Except.bind]; exact hRunRest,
         hInvF, hReadF, hElemF, hInF.trans hIn1, fun hne => (hOutF hne).trans (hOut1 hne)⟩
 
@@ -1616,48 +1445,38 @@ theorem validateMatmulSlices_sound
   cases slices with
   | nil => cases hVal
   | cons s0 restSlices =>
-    rcases s0 with ⟨sOut0, m0, mi0⟩
+    rcases s0 with ⟨_, m0, mi0⟩
     cases tasks with
     | nil => cases hVal
     | cons task0 restTasks =>
       rcases hPart with ⟨rfl, hmi1, _, hBound, hPartRest⟩
-      obtain ⟨_, _, hVal⟩ := except_bind_ok_dag hVal
-      obtain ⟨_, hNodupB, hVal⟩ := except_bind_ok_dag hVal; have hNodupB := guardOk_ok_dag hNodupB
-      obtain ⟨_, hClsRaw, hVal⟩ := except_bind_ok_dag hVal
-      have hCls : classifyTask task0 = .neMatmul := taskKind_eq_of_beq (guardOk_ok_dag hClsRaw)
-      obtain ⟨⟨dst0, stages0⟩, hRaw0, hVal⟩ := except_bind_ok_dag hVal; dsimp only at hVal
-      obtain ⟨_, hDmaB, hVal⟩ := except_bind_ok_dag hVal
-      have hDmaB := guardOk_ok_dag hDmaB
+      obtain ⟨_, hVal⟩ := bind_guard_ok hVal
+      obtain ⟨hNodupB, hVal⟩ := bind_guard_ok hVal
+      obtain ⟨hClsRaw, hVal⟩ := bind_guard_ok hVal
+      obtain ⟨⟨dst0, stages0⟩, hRaw0, hVal⟩ := except_bind_ok hVal; dsimp only at hVal
+      obtain ⟨hDmaB, hVal⟩ := bind_guard_ok hVal
       simp only [Bool.and_eq_true, Bool.not_eq_true'] at hDmaB
       have hDst0NotL2 : dst0.target ≠ .l2 := fun hEq => by have := hDmaB.2; rw [hEq] at this; cases this
       obtain ⟨hNoOutF, hVal⟩ := guardForbidOutputSurf_ok
         (dst := { target := dst0.target, port := { layout := .chw, base := dst0.base, chanStride := 0, rowStride := 0 } })
         hVal
-      obtain ⟨_, hSt0, hVal⟩ := except_bind_ok_dag hVal
-      have hSt0 := guardOk_ok_dag hSt0
+      obtain ⟨hSt0, hVal⟩ := bind_guard_ok hVal
       simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hSt0
-      obtain ⟨_, hDisjAll, hVal⟩ := except_bind_ok_dag hVal
-      obtain ⟨_, hStage0, hVal⟩ := except_bind_ok_dag hVal
-      obtain ⟨⟨nextTaskId', remTasks'⟩, hRestVal, hPure⟩ := except_bind_ok_dag hVal
+      obtain ⟨_, _, ⟨nextTaskId', remTasks'⟩, hDisjAll, hStage0, hRestVal, hPure⟩ := except_bind_3 hVal
       simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPure
       rcases hPure with ⟨hParentEq, rfl, rfl⟩
-      obtain ⟨hDst0PortV, _, _, _, _, _⟩ :=
-        validateDagNeMatmulRaw_sound ⟨hPos.1, by omega, hPos.2.2.1, hPos.2.2.2, hBound⟩ hInv.1 hAM hBM hRaw0
-      let rowBN := alignUp (2 * n) 64
-      let parentPort : MemPort := { layout := .chw, base := dst0.base, chanStride := rowBN, rowStride := rowBN }
-      have hParentV : RegionValid { target := dst0.target, port := parentPort } outDims :=
-        ⟨Nat.mul_pos hPos.1 hPos.2.1, Nat.zero_lt_one, hPos.2.2.2,
-          ⟨hDst0PortV.1, alignUp64_dvd _, alignUp64_dvd _, alignUp64_ge _, by simp [parentPort, outDims]⟩⟩
-      obtain ⟨st1, buf1, hStep0, hInv1, hAM1, hBM1, hRead1, hPrev1, hIn1, hOut1⟩ :=
-        neMatmul_dmaSlice_step (hwx := hwx) (taskId0 := taskId) hPos (by omega) hBound hDst0NotL2
-          hInv hAM hBM hAV hBV hAMem hBMem hNodupB hCls hRaw0 hDmaB.1 rfl
+      obtain ⟨hBase64, st1, buf1, hStep0, hInv1, hAM1, hBM1, hRead1, hPrev1, hIn1, hOut1⟩ :=
+        neMatmul_dmaSlice_step (hwx := hwx) (taskId0 := taskId) hPos hmi1 hBound hDst0NotL2
+          hInv hAM hBM hAV hBV hAMem hBMem hNodupB (taskKind_eq_of_beq hClsRaw) hRaw0 hDmaB.1 rfl
           (by simp) hSt0.1 hSt0.2 hDisjAll hStage0 (fun _ _ _ _ h => absurd h (Nat.not_lt_zero _))
       obtain ⟨tsRest, stFinal, bufF, hTasksRest, hNextId, hRunRest, hInvF, hReadF, hElemF, hInF, hOutF⟩ :=
         validateMatmulSlicesRest_sound (hwx := hwx) (taskId0 := taskId) hPos hDst0NotL2
           hDisjAll hInv1 hAM1 hBM1 hAV hBV hAMem hBMem (by simpa using hPartRest) hRead1 hPrev1 hRestVal
       rw [← hParentEq]
-      refine ⟨hParentV, fun _ _ _ => neNorm_evalNeMatmulCell _ _ _ _, task0 :: tsRest, stFinal,
-        by simp [hTasksRest], by simp [hNextId]; omega,
+      refine ⟨⟨Nat.mul_pos hPos.1 hPos.2.1, Nat.zero_lt_one, hPos.2.2.2,
+          ⟨hBase64, alignUp64_dvd _, alignUp64_dvd _, alignUp64_ge _, by simp [outDims]⟩⟩,
+        fun _ _ _ => neNorm_evalNeMatmulCell _ _ _ _, task0 :: tsRest, stFinal,
+        by simp [hTasksRest], by rw [hNextId, List.length_cons, Nat.add_right_comm, Nat.add_assoc],
         by simp only [Machine.runTasksFrom, hStep0, bind, Except.bind]; exact hRunRest,
         hInvF, ⟨bufF, hReadF, hElemF⟩, hInF.trans hIn1,
         fun hF => (hOutF (hNoOutF hF)).trans (hOut1 (hNoOutF hF))⟩
