@@ -10,33 +10,93 @@ open Vane.Binary
 open Vane.Register
 
 -- ============================================================================
--- 1. Alignment soundness (alignUp_ge, alignUp_dvd)
+-- 1. Alignment soundness (alignUp_ge, alignUp_dvd, alignUp_of_dvd, ...)
 -- ============================================================================
 
 /-- `alignUp n m` never shrinks `n`. -/
 theorem alignUp_ge (n m : Nat) : n ≤ alignUp n m := by
   unfold alignUp
   split
-  · omega
+  · exact Nat.le_refl n
   · dsimp only
-    split <;> omega
+    split
+    · exact Nat.le_refl n
+    · exact Nat.le_add_right n _
 
 /-- For any positive alignment `m > 0`, `alignUp n m` is an exact multiple of `m`. -/
 theorem alignUp_dvd (n m : Nat) (hm : m > 0) : alignUp n m % m = 0 := by
   unfold alignUp
-  have hm0 : (m == 0) = false := by simp; omega
-  rw [hm0]
+  rw [beq_false_of_ne (Nat.ne_of_gt hm)]
   simp only [Bool.false_eq_true, ↓reduceIte]
   split
-  · rename_i h
-    simpa using h
-  · rename_i h
-    have hlt : n % m < m := Nat.mod_lt n hm
-    have hdiv : m * (n / m) + n % m = n := Nat.div_add_mod n m
-    have hmul : (n / m + 1) * m = m * (n / m) + m := by
-      rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]
-    have h1 : n + (m - n % m) = (n / m + 1) * m := by omega
-    rw [h1, Nat.mul_mod_left]
+  · exact beq_iff_eq.mp ‹_›
+  · rw [← Nat.mod_add_mod, Nat.add_sub_of_le (Nat.le_of_lt (Nat.mod_lt n hm)), Nat.mod_self]
+
+/-- `alignUp n 64` is always 64-byte aligned. -/
+theorem alignUp_dvd_64 (n : Nat) : alignUp n 64 % 64 = 0 :=
+  alignUp_dvd n 64 (Nat.zero_lt_succ 63)
+
+/-- If `n` is already a multiple of `m`, `alignUp n m = n`. -/
+theorem alignUp_of_dvd {n m : Nat} (hd : n % m = 0) : alignUp n m = n := by
+  unfold alignUp
+  split
+  · rfl
+  · simp only [hd, beq_self_eq_true, ↓reduceIte]
+
+/-- Adding an exact multiple of `m` commutes with `alignUp · m`. -/
+theorem alignUp_add_dvd (n k m : Nat) (hk : k % m = 0) :
+    alignUp (n + k) m = alignUp n m + k := by
+  unfold alignUp
+  split
+  · rfl
+  · dsimp only
+    rw [show (n + k) % m = n % m by rw [Nat.add_mod, hk, Nat.add_zero, Nat.mod_mod]]
+    split
+    · rfl
+    · exact Nat.add_right_comm n k (m - n % m)
+
+/-- If `a ≤ b` and `b` is a multiple of `m`, then `alignUp a m ≤ b`. -/
+theorem alignUp_le_of_le_dvd {a b m : Nat} (hle : a ≤ b) (hdvd : b % m = 0) :
+    alignUp a m ≤ b := by
+  unfold alignUp
+  split
+  · exact hle
+  · rename_i hm0
+    have hm : 0 < m := Nat.pos_of_ne_zero (by simpa using hm0)
+    dsimp only
+    split
+    · exact hle
+    · rename_i hne
+      have hremPos : 0 < a % m := Nat.pos_of_ne_zero (by simpa using hne)
+      have hdivA := Nat.div_add_mod a m
+      have hdivB := Nat.div_add_mod b m
+      rw [hdvd, Nat.add_zero] at hdivB
+      have hltDiv : a / m < b / m := by
+        rcases Nat.lt_or_eq_of_le (Nat.div_le_div_right hle) with hlt | heq
+        · exact hlt
+        · exfalso
+          have hba : b < a :=
+            calc b = m * (b / m) := hdivB.symm
+              _ = m * (a / m) := by rw [heq]
+              _ < m * (a / m) + a % m := Nat.lt_add_of_pos_right hremPos
+              _ = a := hdivA
+          exact Nat.not_lt_of_ge hle hba
+      have hEq : a + (m - a % m) = m * (a / m + 1) :=
+        calc a + (m - a % m)
+            = m * (a / m) + a % m + (m - a % m) := by rw [hdivA]
+          _ = m * (a / m) + (a % m + (m - a % m)) := Nat.add_assoc _ _ _
+          _ = m * (a / m) + m := by rw [Nat.add_sub_of_le (Nat.le_of_lt (Nat.mod_lt a hm))]
+          _ = m * (a / m + 1) := by rw [Nat.mul_add, Nat.mul_one]
+      rw [hEq, ← hdivB]
+      exact Nat.mul_le_mul_left m hltDiv
+
+/-- `alignUp · m` is monotone. -/
+theorem alignUp_mono {a b m : Nat} (hle : a ≤ b) : alignUp a m ≤ alignUp b m := by
+  cases m with
+  | zero => exact hle
+  | succ m' =>
+    exact alignUp_le_of_le_dvd (Nat.le_trans hle (alignUp_ge b (m' + 1)))
+      (alignUp_dvd b (m' + 1) (Nat.zero_lt_succ m'))
 
 -- ============================================================================
 -- 2. WordLayout well-formedness & kernel-clean encodeWord/decodeFieldChecked proofs

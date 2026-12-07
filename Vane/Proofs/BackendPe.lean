@@ -4,6 +4,7 @@ public import Vane.Spec.FrozenBackendPe
 import all Vane.Pe
 import all Vane.Backend.SyncAndEmit
 import Vane.Proofs.ProofHelpers
+import Vane.Proofs.WordLayout
 public import Vane.Backend.ValidatePe
 
 public section
@@ -40,51 +41,45 @@ open Vane.Spec.Machine
 -- 1. Surface Layout & Coordinate Bijection Lemmas
 -- ============================================================================
 
-private theorem surfRow_dvd_64 (d : TensorDims) : surfRow d % 64 = 0 := by
-  unfold surfRow alignUp
-  simp only [show (64 == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte]
-  split
-  · next h => exact beq_iff_eq.mp h
-  · next h =>
-    have hne : (2 * d.w) % 64 ≠ 0 := by simpa using h
-    have hlt : (2 * d.w) % 64 < 64 := Nat.mod_lt _ (by omega)
-    omega
-
-private theorem surfRow_ge (d : TensorDims) : 2 * d.w ≤ surfRow d := by
-  unfold surfRow alignUp
-  simp only [show (64 == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte]
-  split <;> omega
-
 private theorem surfRow_even (d : TensorDims) : surfRow d % 2 = 0 := by
-  have := surfRow_dvd_64 d; omega
+  rw [← Nat.mod_mod_of_dvd (surfRow d) ⟨32, rfl⟩, surfRow, alignUp_dvd_64]
 
-private theorem surfPlane_even (d : TensorDims) : surfPlane d % 2 = 0 := by
-  unfold surfPlane; rw [Nat.mul_mod, surfRow_even d]; simp
+private theorem surfPlane_even (d : TensorDims) : surfPlane d % 2 = 0 :=
+  mul_mod_zero_of_right (surfRow_even d)
 
-private theorem surfSpan_even (d : TensorDims) : surfSpan d % 2 = 0 := by
-  unfold surfSpan; rw [Nat.mul_mod, surfPlane_even d]; simp
+private theorem surfSpan_even (d : TensorDims) : surfSpan d % 2 = 0 :=
+  mul_mod_zero_of_right (surfPlane_even d)
 
 private theorem surfOffset_even (d : TensorDims) (ch r col : Nat) :
-    surfOffset d ch r col % 2 = 0 := by
-  unfold surfOffset
-  have h1 : (ch * surfPlane d) % 2 = 0 := by rw [Nat.mul_mod, surfPlane_even d]; simp
-  have h2 : (r * surfRow d) % 2 = 0 := by rw [Nat.mul_mod, surfRow_even d]; simp
-  omega
+    surfOffset d ch r col % 2 = 0 :=
+  add_mod_zero_of_both
+    (add_mod_zero_of_both (mul_mod_zero_of_right (surfPlane_even d))
+      (mul_mod_zero_of_right (surfRow_even d)))
+    (Nat.mul_mod_right 2 col)
 
 private theorem row_col_lt_plane {d : TensorDims} {r col : Nat} (hr : r < d.h) (hw : col < d.w) :
-    r * surfRow d + 2 * col < surfPlane d := by
-  have hrow := surfRow_ge d
-  have h1 : r * surfRow d + 2 * col < (r + 1) * surfRow d := by rw [Nat.add_mul, Nat.one_mul]; omega
-  exact Nat.lt_of_lt_of_le h1 (Nat.mul_le_mul_right _ hr)
+    r * surfRow d + 2 * col < surfPlane d :=
+  mul_add_lt_mul hr
+    (Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left hw (Nat.zero_lt_succ 1)) (alignUp_ge _ 64))
 
-private theorem surfOffset_lt_span {d : TensorDims} {ch r col : Nat}
+theorem surfOffset_lt_span {d : TensorDims} {ch r col : Nat}
     (hc : ch < d.c) (hr : r < d.h) (hw : col < d.w) :
     surfOffset d ch r col < surfSpan d := by
   unfold surfOffset surfSpan
-  have hrc := row_col_lt_plane hr hw
-  have h1 : ch * surfPlane d + r * surfRow d + 2 * col < (ch + 1) * surfPlane d := by
-    rw [Nat.add_mul, Nat.one_mul]; omega
-  exact Nat.lt_of_lt_of_le h1 (Nat.mul_le_mul_right _ hc)
+  rw [Nat.add_assoc]
+  exact mul_add_lt_mul hc (row_col_lt_plane hr hw)
+
+private theorem surfOffset_div2_props {d : TensorDims} {ch r col : Nat}
+    (hc : ch < d.c) (hr : r < d.h) (hw : col < d.w) :
+    surfOffset d ch r col / 2 < surfSpan d / 2 ∧
+    2 * (surfOffset d ch r col / 2) = surfOffset d ch r col := by
+  have h1 : 2 * (surfOffset d ch r col / 2) = surfOffset d ch r col := by
+    have hdm := Nat.div_add_mod (surfOffset d ch r col) 2
+    rw [surfOffset_even d ch r col, Nat.add_zero] at hdm; exact hdm
+  have h2 : 2 * (surfSpan d / 2) = surfSpan d := by
+    have hdm := Nat.div_add_mod (surfSpan d) 2
+    rw [surfSpan_even d, Nat.add_zero] at hdm; exact hdm
+  exact ⟨Nat.lt_of_mul_lt_mul_left (h1.symm ▸ h2.symm ▸ surfOffset_lt_span hc hr hw), h1⟩
 
 private theorem surfOffset_div_mod (d : TensorDims) (ch : Nat) {r col : Nat}
     (hr : r < d.h) (hw : col < d.w) :
@@ -92,23 +87,11 @@ private theorem surfOffset_div_mod (d : TensorDims) (ch : Nat) {r col : Nat}
     surfOffset d ch r col % surfPlane d / surfRow d = r ∧
     surfOffset d ch r col % surfPlane d % surfRow d = 2 * col := by
   have hrc := row_col_lt_plane hr hw
-  have hpPos : 0 < surfPlane d := Nat.lt_of_le_of_lt (Nat.zero_le _) hrc
-  have hrowGe := surfRow_ge d
-  have hrowPos : 0 < surfRow d := by omega
-  have hcolLt : 2 * col < surfRow d := by omega
-  have hbEq : surfOffset d ch r col = (r * surfRow d + 2 * col) + surfPlane d * ch := by
-    unfold surfOffset; rw [Nat.mul_comm (surfPlane d) ch]; omega
-  have hdivP : surfOffset d ch r col / surfPlane d = ch := by
-    rw [hbEq, Nat.add_mul_div_left _ _ hpPos, Nat.div_eq_of_lt hrc, Nat.zero_add]
-  have hmodP : surfOffset d ch r col % surfPlane d = r * surfRow d + 2 * col := by
-    rw [hbEq, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hrc]
-  have hrcEq : r * surfRow d + 2 * col = 2 * col + surfRow d * r := by
-    rw [Nat.mul_comm (surfRow d) r]; omega
-  have hdivR : (r * surfRow d + 2 * col) / surfRow d = r := by
-    rw [hrcEq, Nat.add_mul_div_left _ _ hrowPos, Nat.div_eq_of_lt hcolLt, Nat.zero_add]
-  have hmodR : (r * surfRow d + 2 * col) % surfRow d = 2 * col := by
-    rw [hrcEq, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hcolLt]
-  exact ⟨hdivP, by rw [hmodP, hdivR], by rw [hmodP, hmodR]⟩
+  have hcolLt : 2 * col < surfRow d :=
+    Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left hw (Nat.zero_lt_succ 1)) (alignUp_ge _ 64)
+  unfold surfOffset
+  rw [Nat.add_assoc, mul_add_div hrc, mul_add_mod hrc, mul_add_div hcolLt, mul_add_mod hcolLt]
+  exact ⟨rfl, rfl, rfl⟩
 
 private theorem coordOf_surfOffset {d : TensorDims} {ch r col : Nat}
     (hc : ch < d.c) (hr : r < d.h) (hw : col < d.w) :
@@ -116,10 +99,8 @@ private theorem coordOf_surfOffset {d : TensorDims} {ch r col : Nat}
       d.c d.h d.w (surfOffset d ch r col) = some (ch, r, col) := by
   have ⟨h1, h2, h3⟩ := surfOffset_div_mod d ch hr hw
   unfold Machine.Port.coordOf
-  simp only [Nat.not_lt_zero, ↓reduceIte, Nat.sub_zero, h1, h2, h3]
-  have hev : 2 * col % 2 = 0 := by omega
-  have hdiv : 2 * col / 2 = col := by omega
-  simp [hc, hr, hev, hdiv, hw]
+  simp only [Nat.not_lt_zero, ↓reduceIte, Nat.sub_zero, h1, h2, h3,
+    Nat.mul_mod_right, Nat.mul_div_right col (Nat.zero_lt_succ 1), hc, hr, hw, and_self]
 
 private theorem surfaceOf_size {α : Type} (d : TensorDims) (t : Tensor α d) :
     (surfaceOf d t).size = surfSpan d / 2 := by
@@ -128,19 +109,13 @@ private theorem surfaceOf_size {α : Type} (d : TensorDims) (t : Tensor α d) :
 private theorem surfaceOf_getD_surfOffset {α : Type} (d : TensorDims) (t : Tensor α d)
     (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w) :
     (surfaceOf d t).getD (surfOffset d ch.val r.val col.val / 2) none = some (t ch r col) := by
-  have hev := surfOffset_even d ch.val r.val col.val
-  have hlt := surfOffset_lt_span ch.isLt r.isLt col.isLt
-  have hspEv := surfSpan_even d
-  have hIdxLt : surfOffset d ch.val r.val col.val / 2 < surfSpan d / 2 := by omega
-  have hMul : 2 * (surfOffset d ch.val r.val col.val / 2) = surfOffset d ch.val r.val col.val := by
-    omega
+  have ⟨hIdxLt, hMul⟩ := surfOffset_div2_props ch.isLt r.isLt col.isLt
   have ⟨h1, h2, h3⟩ := surfOffset_div_mod d ch.val r.isLt col.isLt
-  have hdiv : 2 * col.val / 2 = col.val := by omega
   rw [Array.getD_eq_getD_getElem?]
   simp only [surfaceOf, Array.getElem?_ofFn, hIdxLt, ↓reduceDIte, Option.getD_some, hMul, h1, h2, h3,
-    ch.isLt, r.isLt, hdiv, col.isLt, and_self]
+    ch.isLt, r.isLt, Nat.mul_div_right col.val (Nat.zero_lt_succ 1), col.isLt, and_self]
 
-private theorem allCoords_eq_true (c h w : Nat) (f : Nat → Nat → Nat → Bool)
+theorem allCoords_eq_true (c h w : Nat) (f : Nat → Nat → Nat → Bool)
     (hf : ∀ ch < c, ∀ r < h, ∀ col < w, f ch r col = true) :
     Machine.allCoords c h w f = true := by
   unfold Machine.allCoords
@@ -152,25 +127,25 @@ private theorem allCoords_eq_true (c h w : Nat) (f : Nat → Nat → Nat → Boo
 -- 2. Bridges Between `ValidatePe`, `FrozenBackendPe`, and `Machine`
 -- ============================================================================
 
-private theorem guardOk_ok {c : Bool} {msg : String} (h : guardOk c msg = .ok ()) : c = true := by
+theorem guardOk_ok {c : Bool} {msg : String} (h : guardOk c msg = .ok ()) : c = true := by
   unfold guardOk at h; cases c <;> first | rfl | cases h
 
-private theorem guardDims_ok {c h w : Nat} {d : TensorDims} {msg : String}
+theorem guardDims_ok {c h w : Nat} {d : TensorDims} {msg : String}
     (hG : guardOk (c == d.c && h == d.h && w == d.w) msg = .ok ()) :
     c = d.c ∧ h = d.h ∧ w = d.w := by
   have hG := guardOk_ok hG
   simp only [Bool.and_eq_true, beq_iff_eq] at hG
   exact ⟨hG.1.1, hG.1.2, hG.2⟩
 
-private theorem requireSome_ok {α : Type} {o : Option α} {msg : String} {a : α}
+theorem requireSome_ok {α : Type} {o : Option α} {msg : String} {a : α}
     (h : requireSome o msg = .ok a) : o = some a := by
   unfold requireSome at h; cases o with | none => cases h | some _ => cases h; rfl
 
-private theorem requireNone_ok {α : Type} {o : Option α} {msg : α → String}
+theorem requireNone_ok {α : Type} {o : Option α} {msg : α → String}
     (h : requireNone o msg = .ok ()) : o = none := by
   unfold requireNone at h; cases o with | some _ => cases h | none => rfl
 
-private theorem checkChainReg_sound {α : Type} [PeScalar α]
+theorem checkChainReg_sound {α : Type} [PeScalar α]
     {ws : Array DecodedWrite} {addr : Nat} {expected : Option UInt16} {name : String}
     (h : checkChainReg ws addr expected name = .ok ()) :
     Machine.chainConst (α := α) ws addr name =
@@ -196,9 +171,15 @@ private theorem checkChainReg_sound {α : Type} [PeScalar α]
         | false => simp [hwid] at h
         | true => simp [hveq, pure, Except.pure]
 
-private theorem binaryOp_ofWord_regValue (op : PeBinOp) :
+theorem binaryOp_ofWord_regValue (op : PeBinOp) :
     Machine.BinaryOp.ofWord? op.regValue = some (peBinOpToMachine op) := by
-  cases op <;> decide
+  cases op <;> rfl
+
+theorem bcastIdx_lt_dim {d dout i : Nat} (hd : 0 < d) (h : d = 1 ∨ d = dout) (hi : i < dout) :
+    Machine.bcastIdx d i < d := by
+  unfold Machine.bcastIdx; split
+  · exact hd
+  · next hne => exact (h.resolve_left (by simpa using hne)) ▸ hi
 
 private theorem array_eq_pair {α : Type} {a : Array α} (hsz : a.size = 2)
     {x0 x1 : α} (h0 : a[0]? = some x0) (h1 : a[1]? = some x1) :
@@ -315,13 +296,9 @@ theorem validateOneSrc_sound {α : Type}
         show #[surfaceOf d x][0]? = some (surfaceOf d x) from rfl,
         show #[surfaceOf d x].size = 1 from rfl]; rfl
   · intro ch r col
-    have hev := surfOffset_even d ch.val r.val col.val
-    have hlt := surfOffset_lt_span ch.isLt r.isLt col.isLt
-    have hspEv := surfSpan_even d
-    have hIdxLt : surfOffset d ch.val r.val col.val / 2 < sOut.span.toNat / 2 := by
-      rw [hSpanOut]; omega
-    have hMul : 2 * (surfOffset d ch.val r.val col.val / 2) =
-        surfOffset d ch.val r.val col.val := by omega
+    have ⟨hIdxLt, hMul⟩ := surfOffset_div2_props ch.isLt r.isLt col.isLt
+    have hIdxLt : surfOffset d ch.val r.val col.val / 2 < sOut.span.toNat / 2 :=
+      hSpanOut.symm ▸ hIdxLt
     rw [elem, Array.getD_eq_getD_getElem?]
     simp only [y, Array.getElem?_ofFn, hIdxLt, ↓reduceDIte, Option.getD_some, hMul, hDstEq,
       coordOf_surfOffset ch.isLt r.isLt col.isLt]
@@ -337,18 +314,9 @@ private theorem bcast_read_surface {α : Type} {d dout : TensorDims}
         (Machine.bcastIdx d.c ch.val) (Machine.bcastIdx d.h r.val)
         (Machine.bcastIdx d.w col.val) / 2) none =
       some (t.bget hb ch r col) := by
-  have hcB : Machine.bcastIdx d.c ch.val < d.c := by
-    unfold Machine.bcastIdx; split
-    · exact hb.1
-    · next hne => have : d.c = dout.c := hb.2.2.2.1.resolve_left (by simpa using hne); omega
-  have hrB : Machine.bcastIdx d.h r.val < d.h := by
-    unfold Machine.bcastIdx; split
-    · exact hb.2.1
-    · next hne => have : d.h = dout.h := hb.2.2.2.2.1.resolve_left (by simpa using hne); omega
-  have hwB : Machine.bcastIdx d.w col.val < d.w := by
-    unfold Machine.bcastIdx; split
-    · exact hb.2.2.1
-    · next hne => have : d.w = dout.w := hb.2.2.2.2.2.resolve_left (by simpa using hne); omega
+  have hcB := bcastIdx_lt_dim hb.1 hb.2.2.2.1 ch.isLt
+  have hrB := bcastIdx_lt_dim hb.2.1 hb.2.2.2.2.1 r.isLt
+  have hwB := bcastIdx_lt_dim hb.2.2.1 hb.2.2.2.2.2 col.isLt
   have hOff : ({ base := 0, row := surfRow d, plane := surfPlane d } : Machine.Port).offset
       (Machine.bcastIdx d.c ch.val) (Machine.bcastIdx d.h r.val) (Machine.bcastIdx d.w col.val) =
       surfOffset d (Machine.bcastIdx d.c ch.val) (Machine.bcastIdx d.h r.val)
@@ -474,13 +442,9 @@ private theorem validateTwoSrc_sound {α : Type} [PeScalar α]
       Bool.not_true, ↓reduceIte, bind, Except.bind, pure, Except.pure,
       show #[surfaceOf dx x, surfaceOf dz z].size = 2 from rfl]; rfl
   · intro ch r col
-    have hev := surfOffset_even (bcastDims dx dz) ch.val r.val col.val
-    have hlt := surfOffset_lt_span ch.isLt r.isLt col.isLt
-    have hspEv := surfSpan_even (bcastDims dx dz)
-    have hIdxLt : surfOffset (bcastDims dx dz) ch.val r.val col.val / 2 < sOut.span.toNat / 2 := by
-      rw [hSpanOut]; omega
-    have hMul : 2 * (surfOffset (bcastDims dx dz) ch.val r.val col.val / 2) =
-        surfOffset (bcastDims dx dz) ch.val r.val col.val := by omega
+    have ⟨hIdxLt, hMul⟩ := surfOffset_div2_props ch.isLt r.isLt col.isLt
+    have hIdxLt : surfOffset (bcastDims dx dz) ch.val r.val col.val / 2 < sOut.span.toNat / 2 :=
+      hSpanOut.symm ▸ hIdxLt
     have ⟨hr1, hr2⟩ := hRead12 ch r col
     rw [elem, Array.getD_eq_getD_getElem?]
     simp only [y, Array.getElem?_ofFn, hIdxLt, ↓reduceDIte, Option.getD_some, hMul, hDstEq,

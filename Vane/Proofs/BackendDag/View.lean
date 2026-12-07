@@ -2,6 +2,7 @@ module
 
 public import Vane.Proofs.BackendDag.Core
 import Vane.Proofs.ProofHelpers
+import Vane.Proofs.WordLayout
 import all Vane.Backend.ValidateDag
 
 public section
@@ -31,7 +32,7 @@ private abbrev canonChwPort (base : Nat) (d : TensorDims) : MemPort :=
 
 private theorem except_bind_elim {ε α β : Type} {P : Prop} {x : Except ε α} {f : α → Except ε β} {b : β}
     (h : (x >>= f) = .ok b) (cont : ∀ a, x = .ok a → f a = .ok b → P) : P := by
-  obtain ⟨a, hx, hf⟩ := except_bind_ok h; exact cont a hx hf
+  obtain ⟨a, hx, hf⟩ := ProofHelpers.except_bind_ok h; exact cont a hx hf
 
 private theorem except_bind_2_elim {ε α₁ α₂ β : Type} {P : Prop}
     {m₁ : Except ε α₁} {m₂ : α₁ → Except ε α₂} {k : α₁ → α₂ → Except ε β} {b : β}
@@ -137,10 +138,6 @@ private theorem canonSrc_read {st : ProgState} {srcReg : MemRegion} {inDims : Te
   rcases memRegionEquiv_regionMatches (memRegionEquiv_symm hCanonEq) hSrcM with ⟨srcBuf, hRead, hElem⟩
   exact ⟨hSrcTB.2, srcBuf, memTarget_eq_of_beq hSrcTB.1 ▸ hRead, fun ic iy ix => hSrcTB.2 ▸ hElem ic iy ix⟩
 
-private theorem checkDisabledSrc2_ok {ws : Array DecodedWrite} (h : checkDisabledSrc2 ws = .ok ()) :
-    ∀ s2, ws.find? (·.byteAddr == regSrc2Cfg) = some s2 → s2.value = src2CfgValue := by
-  intro s2 hs2; unfold checkDisabledSrc2 at h; rw [hs2] at h; exact beq_iff_eq.mp (guardOk_ok_dag h)
-
 private theorem neView_tail_elim {P : Prop} {info : HwxInfo} {ws : Array DecodedWrite}
     {src : NeViewSrcPort} {dst : NeViewDstPort} {batchN c h w outC outW th : Nat} {ctrl : NeViewCtrl}
     {dstRegExpr dstReg : MemRegion} {stages : List L2Range}
@@ -176,16 +173,6 @@ private theorem mul2_lt_mul2 {a b : Nat} (h : a < b) : 2 * a < 2 * b :=
 private theorem div2_lt_of_lt_even {a b : Nat} (ha : a % 2 = 0) (hb : b % 2 = 0) (hlt : a < b) : a / 2 < b / 2 :=
   Nat.lt_of_mul_lt_mul_left (by rw [two_mul_div_two ha, two_mul_div_two hb]; exact hlt)
 
-private theorem alignUp64_add_mul64 (a m : Nat) (hm : m % 64 = 0) : alignUp (a + m) 64 = alignUp a 64 + m := by
-  unfold alignUp; simp only [show (64 == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte]
-  rw [show (a + m) % 64 = a % 64 by rw [Nat.add_mod, hm, Nat.add_zero, Nat.mod_mod]]
-  split; · rfl
-  · exact Nat.add_right_comm a m (64 - a % 64)
-
-private theorem alignUp64_eq_self_of_dvd {a : Nat} (hd : a % 64 = 0) : alignUp a 64 = a := by
-  unfold alignUp
-  simp only [show (64 == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte, beq_iff_eq, hd, ↓reduceIte]
-
 private theorem stepNeView_eq_ok {info : HwxInfo} {ws : Array DecodedWrite} {st st' : ProgState}
     {batchN c h w th : Nat} {ctrl : NeViewCtrl} {src : NeViewSrcPort} {dst : NeViewDstPort}
     {srcStage? dstStage? : Option L2Range} {srcBuf : Surface UInt16}
@@ -213,7 +200,7 @@ private theorem stepNeView_eq_ok {info : HwxInfo} {ws : Array DecodedWrite} {st 
     ↓reduceIte, bind, Except.bind, pure, Except.pure, hWb]
   cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
   | none => rfl
-  | some s2 => simp only [checkDisabledSrc2_ok hSrc2 s2 hs2, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+  | some s2 => simp only [checkDisabledSrc2_elim hSrc2 s2 hs2, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
 
 -- ============================================================================
 -- 1. General 4D DMA `NeViewDstPort` Geometry & Write Lemmas
@@ -387,7 +374,7 @@ private theorem neViewDstPort_disjoint_outside_dma {dst : NeViewDstPort} {batchN
         alignUp (2 * outW) 64 + ((h - 1) * dst.hStride + (outC - 1) * dst.cStride + (batchN - 1) * dst.nStride) := by
       unfold NeViewDstPort.extent; simp only [hDma, Bool.false_eq_true, ↓reduceIte]
       rw [Nat.add_assoc (2 * outW), Nat.add_assoc (2 * outW)]
-      exact alignUp64_add_mul64 _ _ (add_mod_zero_of_both (add_mod_zero_of_both (mul_mod_zero_of_right hHSt) (mul_mod_zero_of_right hCSt)) (mul_mod_zero_of_right hNSt))
+      exact alignUp_add_dvd _ _ 64 (add_mod_zero_of_both (add_mod_zero_of_both (mul_mod_zero_of_right hHSt) (mul_mod_zero_of_right hCSt)) (mul_mod_zero_of_right hNSt))
     have hSumOrd : let (da, sa, db, sb, dc, sc) := dst.orderedAxes batchN outC h
         (da - 1) * sa + (db - 1) * sb + (dc - 1) * sc =
           (h - 1) * dst.hStride + (outC - 1) * dst.cStride + (batchN - 1) * dst.nStride := by
@@ -462,7 +449,7 @@ private theorem canonChw_inWrittenRow_false_imp_disjoint {base : Nat} {d : Tenso
         unfold canonChwPort MemPort.extent; dsimp only
         have hM64 : ((d.h - 1) * surfRow d + (d.c - 1) * surfPlane d) % 64 = 0 :=
           add_mod_zero_of_both (mul_mod_zero_of_right hRowDvd) (mul_mod_zero_of_right (mul_mod_zero_of_right (a := d.h) hRowDvd))
-        rw [Nat.add_assoc (2 * d.w), alignUp64_add_mul64 _ _ hM64]
+        rw [Nat.add_assoc (2 * d.w), alignUp_add_dvd _ _ 64 hM64]
         change surfRow d + ((d.h - 1) * surfRow d + (d.c - 1) * (d.h * surfRow d)) = d.c * (d.h * surfRow d)
         rw [← Nat.add_assoc, add_pred_mul hdPos.2.1, add_pred_mul hdPos.1]
       have hjLt : b - base < d.c * surfPlane d := hExtEq ▸ Nat.sub_lt_left_of_lt_add (Nat.not_lt.mp hlt) (Nat.not_le.mp hGe)
@@ -673,7 +660,7 @@ private theorem reshape_offset_match {base : Nat} {inDims outDims : TensorDims} 
     rw [hLhs]; unfold canonChwPort MemPort.offset
     rcases hDense with hw32 | ⟨hc1, hh1⟩
     · have hRowEq : surfRow inDims = 2 * inDims.w :=
-        alignUp64_eq_self_of_dvd (by rw [show (64 : Nat) = 2 * 32 from rfl, Nat.mul_mod_mul_left, hw32, Nat.mul_zero])
+        alignUp_of_dvd (by rw [show (64 : Nat) = 2 * 32 from rfl, Nat.mul_mod_mul_left, hw32, Nat.mul_zero])
       have hPlaneEq : surfPlane inDims = 2 * inHw := by unfold surfPlane; rw [hRowEq]; exact Nat.mul_left_comm inDims.h 2 inDims.w
       rw [hRowEq, hPlaneEq]; dsimp only
       have hRecomb : (flat / inHw) * inHw + ((flat % inHw) / inDims.w) * inDims.w + (flat % inHw) % inDims.w = flat := by

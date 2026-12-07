@@ -4,6 +4,7 @@ public import Vane.Proofs.BackendDag.Core
 import all Vane.Backend.ValidateDag
 import Vane.Proofs.BackendNeAct
 import Vane.Proofs.ProofHelpers
+import Vane.Proofs.WordLayout
 
 public section
 
@@ -60,11 +61,6 @@ private theorem and4_iff {a1 a2 b1 b2 c1 c2 d1 d2 : Prop}
     (a1 ∧ a2 ∧ c1 ∧ c2) ↔ (b1 ∧ b2 ∧ d1 ∧ d2) :=
   ⟨fun ⟨x1, x2, x3, x4⟩ => ⟨(h1.mp ⟨x1, x2⟩).1, (h1.mp ⟨x1, x2⟩).2, (h2.mp ⟨x3, x4⟩).1, (h2.mp ⟨x3, x4⟩).2⟩,
    fun ⟨x1, x2, x3, x4⟩ => ⟨(h1.mpr ⟨x1, x2⟩).1, (h1.mpr ⟨x1, x2⟩).2, (h2.mpr ⟨x3, x4⟩).1, (h2.mpr ⟨x3, x4⟩).2⟩⟩
-
-private theorem alignUp_ge_pos {n k : Nat} (hk : 0 < k) : n ≤ alignUp n k := by
-  unfold alignUp
-  simp only [beq_false_of_ne (by omega : k ≠ 0), Bool.false_eq_true, ↓reduceIte]
-  split <;> omega
 
 theorem convPhaseTapSlots_mem_lt {kh kw sy sx tp : Nat}
     (hMem : some tp ∈ (convPhaseTapSlots kh kw sy sx).toList) :
@@ -183,7 +179,7 @@ private theorem convDimReg_bound_iff {n k s p o idx tap : Nat} {edgePad : Bool}
     rcases hs with rfl | rfl
     · simp
     · simp only [show ((2 : Nat) == 1) = false from rfl, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
-      have hAlign : k ≤ alignUp k 2 := alignUp_ge_pos (by omega)
+      have hAlign : k ≤ alignUp k 2 := alignUp_ge k 2
       have hle : idx * 2 ≤ (o - 1) * 2 := Nat.mul_le_mul_right 2 (by omega)
       omega
 
@@ -395,9 +391,7 @@ private theorem stepNeConv_eq
           fun st' => pure { st' with l2 := poisonRanges st'.l2 stages } := by
   subst hOutH; subst hOutW
   rcases hTail with ⟨hDst, _, hDisj, hSrcSt, hDstSt, hL2, rfl⟩
-  have hSrc2Val : ∀ s2, ws.find? (·.byteAddr == regSrc2Cfg) = some s2 → s2.value = src2CfgValue := by
-    intro s2 hs2; unfold checkDisabledSrc2 at hSrc2; simp only [hs2] at hSrc2
-    exact beq_iff_eq.mp (guardOk_ok_dag hSrc2)
+  have hSrc2Val := checkDisabledSrc2_elim hSrc2
   clear hSrc2
   unfold Machine.stepNeConv; unfold checkDagNeConvDw at hDw
   cases isDw with

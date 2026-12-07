@@ -4,8 +4,10 @@ public import Vane.Backend.ValidateDag
 import all Vane.Pe
 import all Vane.Backend.ValidateDag
 import Vane.Proofs.BackendNeAct
+import Vane.Proofs.BackendPe
 import Vane.Proofs.Fp16Helpers
 import Vane.Proofs.ProofHelpers
+import Vane.Proofs.WordLayout
 
 public section
 
@@ -48,38 +50,19 @@ open Vane.Spec.Machine
 -- 1. `MemPort` Geometry & `writeRegion` Frame / Read-After-Write Lemmas
 -- ============================================================================
 
-private theorem alignUp_ge {n a : Nat} (ha : 0 < a) : n ≤ alignUp n a := by
-  unfold alignUp
-  simp only [beq_false_of_ne (show a ≠ 0 by omega), Bool.false_eq_true, ↓reduceIte]
-  split <;> omega
-
-private theorem alignUp_dvd {n a : Nat} (ha : 0 < a) : alignUp n a % a = 0 := by
-  unfold alignUp
-  simp only [beq_false_of_ne (show a ≠ 0 by omega), Bool.false_eq_true, ↓reduceIte]
-  split
-  · next h => exact beq_iff_eq.mp h
-  · have hdm := Nat.div_add_mod n a
-    have hlt := Nat.mod_lt n ha
-    rw [show n + (a - n % a) = a * (n / a + 1) by rw [Nat.mul_add, Nat.mul_one]; omega, Nat.mul_mod_right]
-
 private theorem lt_of_div_lt {j s n : Nat} (hs : 0 < s) (h : j / s < n) : j < n * s := by
   have hdm := Nat.div_add_mod j s; rw [Nat.mul_comm] at hdm
   have := mul_add_lt_mul h (Nat.mod_lt j hs); omega
 
 theorem alignUp64_ge (n : Nat) : n ≤ alignUp n 64 :=
-  alignUp_ge (by omega)
+  alignUp_ge n 64
 
 theorem alignUp64_dvd (n : Nat) : alignUp n 64 % 64 = 0 :=
-  alignUp_dvd (by omega)
+  alignUp_dvd_64 n
 
 theorem alignUp64_le_of_le_dvd {a b : Nat} (hle : a ≤ b) (hdvd : b % 64 = 0) :
-    alignUp a 64 ≤ b := by
-  unfold alignUp; simp only [show (64 == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte]
-  split
-  · exact hle
-  · next hne =>
-    have : a % 64 ≠ 0 := by simpa using hne
-    have := Nat.mod_lt a (by omega : 0 < 64); omega
+    alignUp a 64 ≤ b :=
+  alignUp_le_of_le_dvd hle hdvd
 
 /-- Validated alignment and non-overlap stride invariant for a `c × h × w` `MemPort`. -/
 @[expose] def memPortStridesOk (p : MemPort) (c h w : Nat) : Prop :=
@@ -134,11 +117,8 @@ theorem memPort_offset_bounds {p : MemPort} {c h w ch y x : Nat}
     omega
 
 theorem div_mod_linear {a b s : Nat} (hb : b < s) :
-    (a * s + b) / s = a ∧ (a * s + b) % s = b := by
-  have hs : 0 < s := Nat.lt_of_le_of_lt (Nat.zero_le _) hb
-  have heq : a * s + b = b + s * a := by rw [Nat.mul_comm s a]; omega
-  exact ⟨by rw [heq, Nat.add_mul_div_left _ _ hs, Nat.div_eq_of_lt hb, Nat.zero_add],
-         by rw [heq, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hb]⟩
+    (a * s + b) / s = a ∧ (a * s + b) % s = b :=
+  ⟨mul_add_div hb, mul_add_mod hb⟩
 
 theorem memPort_coordOf_offset {p : MemPort} {c h w ch y x : Nat}
     (hs : memPortStridesOk p c h w) (hch : ch < c) (hy : y < h) (hx : x < w) :
@@ -277,10 +257,10 @@ theorem read_poisonRanges_disjoint :
 
 theorem except_bind_ok_dag {ε α β : Type} {x : Except ε α} {f : α → Except ε β} {b : β}
     (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b :=
-  except_bind_ok h
+  ProofHelpers.except_bind_ok h
 
-theorem guardOk_ok_dag {c : Bool} {msg : String} (h : guardOk c msg = .ok ()) : c = true := by
-  unfold guardOk at h; cases c <;> first | rfl | cases h
+theorem guardOk_ok_dag {c : Bool} {msg : String} (h : guardOk c msg = .ok ()) : c = true :=
+  guardOk_ok h
 
 theorem guardForbidOutputSurf_ok {α : Type} {forbid : Bool} {dst : MemRegion}
     {msg : String} {k : Unit → Except String α} {r : α}
@@ -295,29 +275,18 @@ theorem guardForbidOutputSurf_ok {α : Type} {forbid : Bool} {dst : MemRegion}
     have hNoOut := guardOk_ok_dag hNoOut
     exact ⟨(fun _ a sp hEq => by rw [hEq] at hNoOut; cases hNoOut), hRest⟩
 
-private theorem guardDims_ok_dag {c h w : Nat} {d : TensorDims} {msg : String}
-    (hG : guardOk (c == d.c && h == d.h && w == d.w) msg = .ok ()) :
-    c = d.c ∧ h = d.h ∧ w = d.w := by
-  have hG := guardOk_ok_dag hG; simp only [Bool.and_eq_true, beq_iff_eq] at hG
-  exact ⟨hG.1.1, hG.1.2, hG.2⟩
-
 theorem requireSome_ok_dag {α : Type} {o : Option α} {msg : String} {a : α}
-    (h : requireSome o msg = .ok a) : o = some a := by
-  unfold requireSome at h; cases o with | none => cases h | some _ => cases h; rfl
+    (h : requireSome o msg = .ok a) : o = some a :=
+  requireSome_ok h
 
 theorem requireNone_ok_dag {α : Type} {o : Option α} {msg : α → String}
-    (h : requireNone o msg = .ok ()) : o = none := by
-  unfold requireNone at h; cases o with | some _ => cases h | none => rfl
+    (h : requireNone o msg = .ok ()) : o = none :=
+  requireNone_ok h
 
 theorem allCoords_true_dag (c h w : Nat) (f : Nat → Nat → Nat → Bool)
     (hf : ∀ ch < c, ∀ r < h, ∀ col < w, f ch r col = true) :
-    Machine.allCoords c h w f = true := by
-  unfold Machine.allCoords; simp only [List.all_eq_true, List.mem_range]
-  intro ch hc r hr col hw; exact hf ch hc r hr col hw
-
-private theorem binaryOp_ofWord_regValue_dag (op : PeBinOp) :
-    Machine.BinaryOp.ofWord? op.regValue = some (peBinOpToMachine op) := by
-  cases op <;> decide
+    Machine.allCoords c h w f = true :=
+  allCoords_eq_true c h w f hf
 
 theorem taskKind_eq_of_beq {a b : TaskKind} (h : (a == b) = true) : a = b := by
   cases a <;> cases b <;> first | rfl | exact absurd h (by decide)
@@ -326,26 +295,8 @@ theorem checkChainReg_sound_dag {ws : Array DecodedWrite} {addr : Nat}
     {expected : Option UInt16} {name : String}
     (h : checkChainReg ws addr expected name = .ok ()) :
     Machine.chainConst (α := F16Exact) ws addr name =
-      .ok (expected.map fun c => PeScalar.const (f16ToF32Bits c)) := by
-  unfold checkChainReg at h; unfold Machine.chainConst
-  cases expected with
-  | none =>
-    cases hfind : ws.find? (·.byteAddr == addr) with
-    | none => rfl
-    | some _ => simp [hfind] at h
-  | some c =>
-    cases hfind : ws.find? (·.byteAddr == addr) with
-    | none => simp [hfind] at h
-    | some w =>
-      simp only [hfind] at h ⊢
-      cases hval : (w.value != f16ToF32Bits c) with
-      | true => simp [hval] at h
-      | false =>
-        have hveq : w.value = f16ToF32Bits c := by simpa [bne_iff_ne] using hval
-        simp only [hval, Bool.false_eq_true, ↓reduceIte] at h
-        cases hwid : Machine.isWidenedF16 w.value with
-        | false => simp [hwid] at h
-        | true => simp [hveq, pure, Except.pure]
+      .ok (expected.map fun c => PeScalar.const (f16ToF32Bits c)) :=
+  checkChainReg_sound h
 
 private theorem opt_stride_bind_elim {α : Type} {o : Option DecodedWrite} {dim dflt : Nat}
     {err : String} {k : Nat → Except String α} {r : α}
@@ -691,15 +642,7 @@ theorem memRegionEquiv_offset {d : TensorDims} {a b : MemRegion}
     a.port.offset ch y x = b.port.offset ch y x := by
   obtain ⟨_, _, hBase, hRow, hChan⟩ := memRegionEquiv_elim h
   unfold MemPort.offset
-  have hC : ch * a.port.chanStride = ch * b.port.chanStride := by
-    rcases hChan with hc1 | hce
-    · simp [show ch = 0 by omega]
-    · rw [hce]
-  have hR : y * a.port.rowStride = y * b.port.rowStride := by
-    rcases hRow with hh1 | hre
-    · simp [show y = 0 by omega]
-    · rw [hre]
-  rw [hBase, hC, hR]
+  rw [hBase, mul_eq_of_eq_one_or_eq hch hChan, mul_eq_of_eq_one_or_eq hy hRow]
 
 theorem memRegionEquiv_regionMatches {st : ProgState} {a b : MemRegion} {d : TensorDims}
     {t : Tensor UInt16 d} (hEq : memRegionEquiv d a b = true)
@@ -999,7 +942,7 @@ theorem writeBuf_step {st : ProgState} {out0 : ValidatedSurface}
 -- 3. Single-Task & Multi-Task Step Soundness
 -- ============================================================================
 
-private theorem checkDisabledSrc2_elim {ws : Array DecodedWrite}
+theorem checkDisabledSrc2_elim {ws : Array DecodedWrite}
     (h : checkDisabledSrc2 ws = .ok ()) :
     ∀ s2, ws.find? (·.byteAddr == regSrc2Cfg) = some s2 → s2.value = src2CfgValue := by
   intro s2 hs2; unfold checkDisabledSrc2 at h; simp only [hs2] at h
@@ -1028,7 +971,7 @@ theorem validateDagOneSrc_sound
   unfold validateDagOneSrc at hVal
   obtain ⟨_, hKnown, hVal1⟩ := except_bind_ok_dag hVal; have hKnown := requireNone_ok_dag hKnown
   obtain ⟨⟨c, h, w⟩, hDims, hVal2⟩ := except_bind_ok_dag hVal1; dsimp only at hVal2
-  obtain ⟨_, hcd, hVal3⟩ := except_bind_ok_dag hVal2; rcases guardDims_ok_dag hcd with ⟨rfl, rfl, rfl⟩
+  obtain ⟨_, hcd, hVal3⟩ := except_bind_ok_dag hVal2; rcases guardDims_ok hcd with ⟨rfl, rfl, rfl⟩
   obtain ⟨th, hTh, hVal⟩ := except_bind_ok_dag hVal3
   obtain ⟨_, hSrc2, hVal⟩ := except_bind_ok_dag hVal
   obtain ⟨src, hDecSrc, hVal⟩ := except_bind_ok_dag hVal
@@ -1084,11 +1027,6 @@ theorem validateDagOneSrc_sound
       hDecSrc, hDecDst, hSrcDstDisj, hDecSrcSt, hDecDstSt, hL2Ok, hReadSrc, hAllRead,
       Bool.not_true, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure, hWb, stages']
 
-private theorem bcastIdx_lt {d dout i : Nat} (hd : 0 < d) (h : d = 1 ∨ d = dout) (hi : i < dout) :
-    Machine.bcastIdx d i < d := by
-  unfold Machine.bcastIdx; split; · exact hd
-  · next hne => have : d = dout := h.resolve_left (by simpa using hne); omega
-
 private theorem bcast_read_region {reg : MemRegion} {d dout : TensorDims} {t : Tensor UInt16 d}
     (hb : BcastValid d dout) {buf : Surface UInt16}
     (hElem : ∀ (ch : Fin d.c) (r : Fin d.h) (col : Fin d.w),
@@ -1096,9 +1034,9 @@ private theorem bcast_read_region {reg : MemRegion} {d dout : TensorDims} {t : T
     (ch : Fin dout.c) (r : Fin dout.h) (col : Fin dout.w) :
     buf.getD (reg.port.offset (Machine.bcastIdx d.c ch.val) (Machine.bcastIdx d.h r.val)
       (Machine.bcastIdx d.w col.val) / 2) none = some (t.bget hb ch r col) :=
-  hElem ⟨_, bcastIdx_lt hb.1 hb.2.2.2.1 ch.isLt⟩
-    ⟨_, bcastIdx_lt hb.2.1 hb.2.2.2.2.1 r.isLt⟩
-    ⟨_, bcastIdx_lt hb.2.2.1 hb.2.2.2.2.2 col.isLt⟩
+  hElem ⟨_, bcastIdx_lt_dim hb.1 hb.2.2.2.1 ch.isLt⟩
+    ⟨_, bcastIdx_lt_dim hb.2.1 hb.2.2.2.2.1 r.isLt⟩
+    ⟨_, bcastIdx_lt_dim hb.2.2.1 hb.2.2.2.2.2 col.isLt⟩
 
 theorem validateDagTwoSrc_sound
     {info : HwxInfo} {out0 : ValidatedSurface} {ws : Array DecodedWrite}
@@ -1132,13 +1070,13 @@ theorem validateDagTwoSrc_sound
   obtain ⟨_, hOpVal, hVal2⟩ := except_bind_ok_dag hVal1; have hOpVal := beq_iff_eq.mp (guardOk_ok_dag hOpVal)
   obtain ⟨_, hKnown, hVal3⟩ := except_bind_ok_dag hVal2; have hKnown := requireNone_ok_dag hKnown
   obtain ⟨⟨c, h, w⟩, hDims, hVal4⟩ := except_bind_ok_dag hVal3; dsimp only at hVal4
-  obtain ⟨_, hcd, hVal5⟩ := except_bind_ok_dag hVal4; rcases guardDims_ok_dag hcd with ⟨rfl, rfl, rfl⟩
+  obtain ⟨_, hcd, hVal5⟩ := except_bind_ok_dag hVal4; rcases guardDims_ok hcd with ⟨rfl, rfl, rfl⟩
   obtain ⟨th, hTh, hVal6⟩ := except_bind_ok_dag hVal5
   obtain ⟨bcast, hBcastReg, hVal7⟩ := except_bind_ok_dag hVal6
   obtain ⟨⟨c1, h1, w1⟩, hSrc1Dims, hVal8⟩ := except_bind_ok_dag hVal7; dsimp only at hVal8
   obtain ⟨⟨c2, h2, w2⟩, hSrc2Dims, hVal9⟩ := except_bind_ok_dag hVal8; dsimp only at hVal9
-  obtain ⟨_, hc1, hVal10⟩ := except_bind_ok_dag hVal9; rcases guardDims_ok_dag hc1 with ⟨rfl, rfl, rfl⟩
-  obtain ⟨_, hc2, hVal11⟩ := except_bind_ok_dag hVal10; rcases guardDims_ok_dag hc2 with ⟨rfl, rfl, rfl⟩
+  obtain ⟨_, hc1, hVal10⟩ := except_bind_ok_dag hVal9; rcases guardDims_ok hc1 with ⟨rfl, rfl, rfl⟩
+  obtain ⟨_, hc2, hVal11⟩ := except_bind_ok_dag hVal10; rcases guardDims_ok hc2 with ⟨rfl, rfl, rfl⟩
   obtain ⟨src1, hDec1, hVal⟩ := except_bind_ok_dag hVal11
   obtain ⟨src2, hDec2, hVal⟩ := except_bind_ok_dag hVal
   obtain ⟨_, hEq1, hVal⟩ := except_bind_ok_dag hVal; have hEq1 := guardOk_ok_dag hEq1
@@ -1230,17 +1168,17 @@ theorem validateDagTwoSrc_sound
     fun liveReg liveD liveT hLiveV hLiveM hDisj hStDisj =>
       regionMatches_poisonL2 hLiveV (hFrame liveReg liveD liveT hLiveV hLiveM hDisj) hStDisj⟩
   unfold Machine.stepTwoSrc
-  simp only [hOpFind, hOpVal, binaryOp_ofWord_regValue_dag, hKnown, hDims, hTh, hBcastReg,
+  simp only [hOpFind, hOpVal, binaryOp_ofWord_regValue, hKnown, hDims, hTh, hBcastReg,
     hSrc1Dims, hSrc2Dims, hDec1, hDec2, hDecDst, hDisj1, hDisj2, hDecSt1, hDecSt2, hDecDstSt,
     hL2Ok, hRead1, hRead2, hAllRead, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
     bind, Except.bind, pure, Except.pure, hWb, stages']
 
 
 theorem alignUp8_ge_dag (n : Nat) : n ≤ alignUp n 8 :=
-  alignUp_ge (by omega)
+  alignUp_ge n 8
 
 theorem alignUp8_dvd_dag (n : Nat) : alignUp n 8 % 8 = 0 :=
-  alignUp_dvd (by omega)
+  alignUp_dvd n 8 (Nat.zero_lt_succ 7)
 
 theorem decodeNeViewDmaStride_dvd_dag {ws : Array DecodedWrite} {dim addr sv : Nat}
     {nm dirLbl : String}
@@ -1612,13 +1550,10 @@ theorem decodeNeViewDstPort_toMemRegion3D_props {info : HwxInfo} {ws : Array Dec
                 have h2 := Nat.div_add_mod (j % plane) row; rw [Nat.mul_comm] at h2
                 have := Nat.mul_le_mul_right plane (show j / plane ≤ c - 1 by omega)
                 have := Nat.mul_le_mul_right row (show j % plane / row ≤ h - 1 by omega)
-                have := alignUp64_ge (2 * w + (h - 1) * row + (c - 1) * plane)
-                have := alignUp64_dvd (2 * w + (h - 1) * row + (c - 1) * plane)
-                have hd1 : ((h - 1) * row) % 64 = 0 := by rw [Nat.mul_mod, hRowDvd]; simp
-                have hd2 : ((c - 1) * plane) % 64 = 0 := by rw [Nat.mul_mod, hPlaneDvd]; simp
-                have := alignUp64_le_of_le_dvd (a := 2 * w)
-                  (b := alignUp (2 * w + (h - 1) * row + (c - 1) * plane) 64 - ((h - 1) * row + (c - 1) * plane))
-                  (by omega) (by omega)
+                have hExtEq : alignUp (2 * w + (h - 1) * row + (c - 1) * plane) 64 =
+                    rowW + ((h - 1) * row + (c - 1) * plane) := by
+                  rw [Nat.add_assoc (2 * w),
+                    alignUp_add_dvd _ _ 64 (add_mod_zero_of_both (mul_mod_zero_of_right hRowDvd) (mul_mod_zero_of_right hPlaneDvd))]
                 omega
               have hInB' : ¬(b ≥ dst.base +
                   ({ layout := .chw, base := dst.base, chanStride := plane, rowStride := row : MemPort }).extent c h w) := by
