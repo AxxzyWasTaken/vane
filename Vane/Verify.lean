@@ -134,13 +134,25 @@ private def vL2ResidentGeometry (c h w : Nat) : Nat × Nat × Nat :=
   let bytes := alignUp (h * row) vDmaLineBytes
   (chs, row, bytes)
 
-/-- Enforce that every decoded register write falls inside the mode-conditional allowlist
-    for the verified task kind. -/
-private def vCheckAllowedRegs (writes : Array DecodedWrite) (allowed : Array Nat) (prefixMsg : String) :
+/-- Enforce that every decoded register write falls inside the mode-conditional `allowed`
+    register list, carries a BAR slot only when listed in `barAllowed`, and that the task's
+    Mach-O `__KERN_0` relocations match `allowedRelocs` exactly. -/
+private def vCheckAllowedRegsAndBars
+    (info : HwxInfo) (writes : Array DecodedWrite)
+    (allowed barAllowed : Array Nat) (allowedRelocs : Array UInt32) (prefixMsg : String) :
     Except String Unit := do
   for w in writes do
     if !allowed.contains w.byteAddr then
       throw s!"{prefixMsg}: disallowed register write at {toHex w.byteAddr}"
+    if let some slot := w.barSlot then
+      if !barAllowed.contains w.byteAddr then
+        throw s!"{prefixMsg}: register {toHex w.byteAddr} has unexpected BAR slot {slot}"
+    let off := w.payloadOffset.toUInt32
+    if info.relocPatchOffsets.contains off && !allowedRelocs.contains off then
+      throw s!"{prefixMsg}: register {toHex w.byteAddr} (payload offset {toHex w.payloadOffset}) must not carry a Mach-O __KERN_0 relocation"
+  for off in allowedRelocs do
+    if !info.relocPatchOffsets.contains off then
+      throw s!"{prefixMsg}: missing Mach-O __KERN_0 relocation targeting payload offset {toHex off.toNat}"
   pure ()
 
 /-- Independently verify a 128-byte NE LUT table in `__KERN_0`: fits in bounds,
@@ -577,6 +589,7 @@ structure VerifiedTaskFootprint where
   l2Accesses : Array VerifiedL2Access
   dramAccesses : Array VerifiedDramAccess
   sync : TaskSyncInfo
+  authorizedRelocs : Array UInt32 := #[]
   deriving Repr, BEq, Inhabited
 
 /-- Summary counts of verified tasks across all supported HWX task kinds. -/
@@ -963,14 +976,10 @@ private def vDecodeSrcDep
   if isFirst && depKind != 0 then
     throw s!"{prefixMsg}: {depName} on first task must have depKind=0, got {depKind}"
   let wCfg ← requireDecodedWrite writes cfgAddr cfgName
-  if code == srcDepCodeDma then
-    if wCfg.value != src1DmaCfgValue then
-      throw s!"{prefixMsg}: {cfgName} {toHex wCfg.value.toNat} != expected {toHex src1DmaCfgValue.toNat}"
-  else if code == srcDepCodePrev && !isFirst then
-    if wCfg.value != srcDmaCfgPrev then
-      throw s!"{prefixMsg}: {cfgName} {toHex wCfg.value.toNat} != expected {toHex srcDmaCfgPrev.toNat} for code=0x41"
-  else
-    throw s!"{prefixMsg}: {depName} code {toHex code.toNat} invalid"
+  if code != srcDepCodeDma then
+    throw s!"{prefixMsg}: {depName} code {toHex code.toNat} invalid (expected {toHex srcDepCodeDma.toNat})"
+  if wCfg.value != src1DmaCfgValue then
+    throw s!"{prefixMsg}: {cfgName} {toHex wCfg.value.toNat} != expected {toHex src1DmaCfgValue.toNat}"
   pure (depKind, depDist)
 
 /-- Verify a DMA stride pair `(rowStride, planeStride)` for shape `(c, h, w)` against a
@@ -997,8 +1006,8 @@ private def vVerifyDmaStridesAndBounds
   let planeStride ← match findDecodedWrite writes planeAddr with
     | some wp =>
       let ps := wp.value.toNat
-      if ps < h * rowStride then
-        throw s!"{prefixMsg}: {dirLabel} plane stride ({planeName}={ps}) < H * rowStride ({h * rowStride})"
+      if ps < h * rowStride || ps % vDmaLineBytes != 0 then
+        throw s!"{prefixMsg}: {dirLabel} plane stride {planeName} ({ps}) must be >= H * rowStride ({h * rowStride}) and {vDmaLineBytes}-byte aligned"
       pure ps
     | none =>
       if c == 1 then pure (h * rowStride)
@@ -1620,6 +1629,8 @@ def verifyConvTaskMulti
     | _ => throw s!"{prefixMsg}: kernelBase BAR slot {kSlot} does not reference __KERN_0"
   if !info.relocPatchOffsets.contains kLoPayloadOff.toUInt32 then
     throw s!"{prefixMsg}: missing Mach-O relocation targeting kernelBaseLo payload offset {toHex kLoPayloadOff}"
+  if kernBaseOff % vDmaLineBytes != 0 then
+    throw s!"{prefixMsg}: kernelBaseLo offset {toHex kernBaseOff} is not {vDmaLineBytes}-byte aligned"
 
   let groups := (1 : Nat) <<< f
   let rep := ((1 : Nat) <<< logNE) >>> f
@@ -1834,7 +1845,12 @@ def verifyConvTaskMulti
         allowedConvRegs := allowedConvRegs ++ #[regChunkSlot s, regChunkOffset s, regChunkSize s]
       else if !isFirst || (findDecodedWrite task.writes (regChunkSlot s)).isSome then
         allowedConvRegs := allowedConvRegs.push (regChunkSlot s)
-  vCheckAllowedRegs task.writes allowedConvRegs prefixMsg
+  let barAllowed : Array Nat :=
+    #[regKernelBaseLo, regKernelBaseHi] ++
+    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
+    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+  let allowedRelocs : Array UInt32 := #[kLoPayloadOff.toUInt32]
+  vCheckAllowedRegsAndBars info task.writes allowedConvRegs barAllowed allowedRelocs prefixMsg
 
   pure {
     taskIndex := task.taskIndex
@@ -1845,6 +1861,7 @@ def verifyConvTaskMulti
     l2Accesses := l2Accs
     dramAccesses := dramAccs
     sync := sync
+    authorizedRelocs := allowedRelocs
   }
 
 -- ============================================================================
@@ -2343,7 +2360,13 @@ def verifyPeTaskMulti
     match peOpW? with
     | some _ => allowedPeRegs := allowedPeRegs.push regPeOp
     | none => allowedPeRegs := allowedPeRegs ++ #[regPeBias, regPeScale, regPeInScale]
-  vCheckAllowedRegs task.writes allowedPeRegs prefixMsg
+  let barAllowed : Array Nat :=
+    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
+    (match src2Cfg? with
+     | some c => if !c.isL2 then #[regSrc2BaseLo, regSrc2BaseHi, regSrc2Dep] else #[]
+     | none => #[]) ++
+    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+  vCheckAllowedRegsAndBars info task.writes allowedPeRegs barAllowed #[] prefixMsg
 
   pure {
     taskIndex := task.taskIndex
@@ -2736,7 +2759,17 @@ def verifyNeActTaskMulti
     allowedActRegs := allowedActRegs ++ #[regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
   if noShiftBit == 0 then
     allowedActRegs := allowedActRegs ++ #[regNeActShiftEn, regScalarBias]
-  vCheckAllowedRegs task.writes allowedActRegs prefixMsg
+  let barAllowed : Array Nat :=
+    (if hasLut then #[regLutBaseLo, regLutBaseHi] else #[]) ++
+    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
+    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+  let lutRelocs : Array UInt32 :=
+    if hasLut then
+      match findDecodedWrite task.writes regLutBaseLo with
+      | some w => #[w.payloadOffset.toUInt32]
+      | none => #[]
+    else #[]
+  vCheckAllowedRegsAndBars info task.writes allowedActRegs barAllowed lutRelocs prefixMsg
 
   pure {
     taskIndex := task.taskIndex
@@ -2747,6 +2780,7 @@ def verifyNeActTaskMulti
     l2Accesses := l2Accs
     dramAccesses := dramAccs
     sync := sync
+    authorizedRelocs := lutRelocs
   }
 
 -- ============================================================================
@@ -3072,7 +3106,10 @@ def verifyPePoolTaskMulti
       ]
   if isLast then
     allowed := allowed ++ #[regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-  vCheckAllowedRegs task.writes allowed prefixMsg
+  let barAllowed : Array Nat :=
+    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
+    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+  vCheckAllowedRegsAndBars info task.writes allowed barAllowed #[] prefixMsg
 
   pure {
     taskIndex := task.taskIndex
@@ -3450,7 +3487,10 @@ def verifyPeReduceTaskMulti
     if sN > 1 then allowed := allowed.push regResDmaNStride
   if isLast then
     allowed := allowed ++ #[regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-  vCheckAllowedRegs task.writes allowed prefixMsg
+  let barAllowed : Array Nat :=
+    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
+    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+  vCheckAllowedRegsAndBars info task.writes allowed barAllowed #[] prefixMsg
 
   pure {
     taskIndex := task.taskIndex
@@ -3811,7 +3851,10 @@ def verifyNePoolTaskMulti
       ]
   if isLast then
     allowed := allowed ++ #[regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-  vCheckAllowedRegs task.writes allowed prefixMsg
+  let barAllowed : Array Nat :=
+    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
+    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+  vCheckAllowedRegsAndBars info task.writes allowed barAllowed #[] prefixMsg
 
   pure {
     taskIndex := task.taskIndex
@@ -4151,7 +4194,10 @@ def verifyNeChannelReduceTaskMulti
       ]
   if isLast then
     allowed := allowed ++ #[regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-  vCheckAllowedRegs task.writes allowed prefixMsg
+  let barAllowed : Array Nat :=
+    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
+    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+  vCheckAllowedRegsAndBars info task.writes allowed barAllowed #[] prefixMsg
 
   pure {
     taskIndex := task.taskIndex
@@ -4557,7 +4603,10 @@ def verifyNeViewTaskMulti
       ]
   if isLast then
     allowed := allowed ++ #[regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-  vCheckAllowedRegs task.writes allowed prefixMsg
+  let barAllowed : Array Nat :=
+    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
+    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+  vCheckAllowedRegsAndBars info task.writes allowed barAllowed #[] prefixMsg
 
   pure {
     taskIndex := task.taskIndex
@@ -4590,12 +4639,9 @@ def verifyNeMatmulTaskMulti
   let (taskId, ene, h7, extProd?) ← vVerifyTaskHeaderMatmul target task taskCount prefixMsg
   let logNE := ene - 1
 
-  -- 2. Reject duplicate writes, unmodelled DMA registers, and Mach-O __KERN_0 relocations on neMatmul
+  -- 2. Reject duplicate writes and unmodelled DMA registers
   vCheckNoDuplicateWrites task.writes prefixMsg
   vCheckNoUnmodelledDmaRegs task.writes prefixMsg
-  for w in task.writes do
-    if info.relocPatchOffsets.contains w.payloadOffset.toUInt32 then
-      throw s!"{prefixMsg}: neMatmul register {toHex w.byteAddr} must not carry a Mach-O __KERN_0 relocation"
 
   -- 3. Decode common dimensions, convCfg, TH, neCommon, neTile, targetCfg
   let wWin ← requireDecodedWrite task.writes regWin "Win"
@@ -5186,20 +5232,12 @@ def verifyNeMatmulTaskMulti
       allowed := allowed ++ #[regChunkSlot s, regChunkOffset s, regChunkSize s]
     else if !isFirst || (findDecodedWrite task.writes (regChunkSlot s)).isSome then
       allowed := allowed.push (regChunkSlot s)
-  vCheckAllowedRegs task.writes allowed prefixMsg
-
-  let mut barAllowed : Array Nat := #[regKernelBaseLo, regKernelBaseHi]
-  if !src1Cfg.isL2 then
-    barAllowed := barAllowed ++ #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep]
-  if !resIsL2 then
-    barAllowed := barAllowed ++ #[regResBaseLo, regResBaseHi, regResDep]
-  if !produced then
-    for s in [:numSlots] do
-      barAllowed := barAllowed.push (regChunkSlot s)
-  for w in task.writes do
-    if let some slot := w.barSlot then
-      if !barAllowed.contains w.byteAddr then
-        throw s!"{prefixMsg}: neMatmul register {toHex w.byteAddr} has unexpected BAR slot {slot}"
+  let barAllowed : Array Nat :=
+    #[regKernelBaseLo, regKernelBaseHi] ++
+    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
+    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[]) ++
+    (if !produced then Array.ofFn (n := numSlots) fun s => regChunkSlot s.val else #[])
+  vCheckAllowedRegsAndBars info task.writes allowed barAllowed #[] prefixMsg
 
   pure {
     taskIndex := task.taskIndex
@@ -5738,6 +5776,23 @@ def verifyProgramHazards (fps : Array VerifiedTaskFootprint) : Except String Uni
 -- Unified Whole-Program Entry Points
 -- ============================================================================
 
+/-- Whole-program exact-set Mach-O `__KERN_0` relocation check: when `check` is `true`,
+    every relocation in `info.relocPatchOffsets` must be accounted for by an authorized
+    task relocation. -/
+private def vCheckProgramRelocs (check : Bool) (info : HwxInfo) (fps : Array VerifiedTaskFootprint) :
+    Except String Unit := do
+  if !check then return ()
+  let mut expected : Array UInt32 := #[]
+  for fp in fps do
+    for off in fp.authorizedRelocs do
+      expected := expected.push off
+  for off in info.relocPatchOffsets do
+    if !expected.contains off then
+      throw s!"spurious Mach-O __KERN_0 relocation at payload offset {toHex off.toNat} not authorized by any verified task"
+  if info.relocPatchOffsets.size != expected.size then
+    throw s!"Mach-O __KERN_0 relocation count ({info.relocPatchOffsets.size}) != authorized task relocation count ({expected.size})"
+  pure ()
+
 /-- Verify all recognized tasks decoded from a validated HWX binary against clauses S1–S5
     and return both the per-kind summary counts and the decoded `VerifiedTaskFootprint` array.
     When `requireKnownTask` is `true`, rejects any `.unknown` task or empty verified count. -/
@@ -5825,6 +5880,7 @@ def verifyHwxTasksWithFootprints (hwxBytes : ByteArray) (info : HwxInfo) (requir
       if p < i then .ok ()
       else .error s!"task {i}: extended header producerTaskId={p} must be < {i}"
     | none => .ok ()
+  vCheckProgramRelocs (requireKnownTask || footprints.size == tasks.size) info footprints
   pure ({
     total := total
     neConv := nConv

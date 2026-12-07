@@ -529,6 +529,7 @@ theorem verifyConvTaskMulti_footprint
   obtain ⟨kSec, hVer6c⟩ := hKSec
   dsimp -zeta only [jpKSec] at hVer6c; try clear jpKSec
   have hVer6c_ := (ex_throw_ite hVer6c).2; clear hVer6c; revert hVer6c_; intro hVer6c -- reloc
+  have hVer6c_ := (ex_throw_ite hVer6c).2; clear hVer6c; revert hVer6c_; intro hVer6c -- kernBaseOff % 64
   have hVer6c_ := (ex_throw_ite hVer6c).2; clear hVer6c; revert hVer6c_; intro hVer6c -- groups * rep
   obtain ⟨expectedSlotMap, _, hVer6c_⟩ := ex_bind_mf hVer6c; clear hVer6c; revert hVer6c_; intro hVer6c -- for g in [:groups]
   obtain ⟨⟨dAfter9, activeChunks⟩, _, hVer6c⟩ := ex_bind_mf hVer6c -- for s in [:16]
