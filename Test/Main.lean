@@ -26,6 +26,7 @@ import Test.Verified
 import Test.DirectResStageFootprint
 import Test.PhaseConvEdgePad
 import Test.VerifyHardening
+import Test.MultiBatchL2Sync
 
 public def main (args : List String) : IO UInt32 := do
   let mut parallel := true
@@ -76,6 +77,7 @@ public def main (args : List String) : IO UInt32 := do
     timedSuite "VerifyHardeningTests.runVerifyHardeningTests" (fun () => VerifyHardeningTests.runVerifyHardeningTests parallel),
     timedSuite "ConvNMTests.runConvNMTests" (fun () => ConvNMTests.runConvNMTests parallel),
     timedSuite "PhaseConvEdgePadTests.runPhaseConvEdgePadTests" (fun () => PhaseConvEdgePadTests.runPhaseConvEdgePadTests parallel),
+    timedSuite "MultiBatchL2SyncTests.runMultiBatchL2SyncTests" (fun () => MultiBatchL2SyncTests.runMultiBatchL2SyncTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
   let results ← runSuites parallel suites

@@ -5582,15 +5582,16 @@ def vL2PairOrdered
   let hbEq := fun x y => x == y || hb x y
   let hbl := fun x y => reachB hblTbl x y
   let hblEq := fun x y => x == y || hbl x y
+  let resNeedsR : Bool := a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)
   let handoff2 : Bool :=
-    a.isWrite && a.role == .resL2 &&
+    a.isWrite && a.role == .resL2 && !resNeedsR &&
     ((b.role == .src1L2 && ti.sync.src1HandoffNe) ||
      (b.role == .src2L2 && ti.sync.src2HandoffNe)) &&
     match latestNe with
     | some j => hblEq k j
     | none => false
   let handoff3 : Bool :=
-    a.isWrite && a.role == .resL2 &&
+    a.isWrite && a.role == .resL2 && !resNeedsR &&
     b.role == .src1L2 &&
     ti.sync.src1HandoffPe &&
     match latestPe with
@@ -5599,9 +5600,9 @@ def vL2PairOrdered
   if ti.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then
     vSrc2Wait22 ti hbEq latestPe k || vSrc2Wait5 fps hbEq k i || vSrc2Kind fps hbEq k i ||
       (b.role == .src2L2 && handoff2)
-  else if b.role == .src1Stage && a.role == .resStage then
+  else if b.role == .src1Stage && resNeedsR then
     vSrc1Wait5 fps hbEq k i || vSrc1Wait22 ti hbEq latestPe k
-  else if a.role == .resStage then
+  else if resNeedsR then
     hb k i
   else
     hbl k i || handoff2 || handoff3
@@ -5647,7 +5648,8 @@ def verifyPairwiseHazards
               let xeTag := if tk.engine != ti.engine then " [XE cross-engine]" else ""
               let src2Tag := if ti.engine == .pe && (b.role == .src2Stage || b.role == .src2L2) then " [src2AheadPE]" else ""
               let stageAheadTag := if b.role == .src1Stage && a.role == .resStage then " [srcStageAhead]" else ""
-              .error s!"S5 L2 hazard{xeTag}{src2Tag}{stageAheadTag}: unordered conflict between task {k} ({a.role.name} [{toHex a.lo}, {toHex a.hi})) and task {i} ({b.role.name} [{toHex b.lo}, {toHex b.hi}))"
+              let mbL2Tag := if tk.isMultiBatch && a.role == .resL2 then " [multiBatchL2]" else ""
+              .error s!"S5 L2 hazard{xeTag}{src2Tag}{stageAheadTag}{mbL2Tag}: unordered conflict between task {k} ({a.role.name} [{toHex a.lo}, {toHex a.hi})) and task {i} ({b.role.name} [{toHex b.lo}, {toHex b.hi}))"
             else
               .ok ()
           else

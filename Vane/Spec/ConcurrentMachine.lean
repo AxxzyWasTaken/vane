@@ -219,10 +219,10 @@ def l2AccessStartOp (t : Nat) (a : VerifiedL2Access) : MicroOp :=
   | .resStage | .resL2 => .c t
 
 /-- Completion predicate for an L2 access `a` of task `k`:
-    `resStage` stays live until asynchronous DRAM drain `R` finishes; all other L2 roles
-    complete at compute phase `C`. -/
-def l2AccessDone (st : ConcState) (k : Nat) (a : VerifiedL2Access) : Prop :=
-  if a.role == .resStage then st.rDone k = true else st.cDone k = true
+    `resStage` and multi-batch (`isMultiBatch = true`) `resL2` stay live until asynchronous
+    phase `R` finishes; all other L2 roles complete at compute phase `C`. -/
+def l2AccessDone (fps : Array VerifiedTaskFootprint) (st : ConcState) (k : Nat) (a : VerifiedL2Access) : Prop :=
+  if a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch) then st.rDone k = true else st.cDone k = true
 
 /-- Micro-op performing a DRAM access `a` of task `t`. -/
 def dramAccessOp (t : Nat) (a : VerifiedDramAccess) : MicroOp :=
@@ -243,7 +243,7 @@ def NoL2DataRace (fps : Array VerifiedTaskFootprint) (st : ConcState) : Prop :=
       (a.isWrite = true ∨ b.isWrite = true) →
       vIntervalsOverlap a.lo a.hi b.lo b.hi = true →
       canStartOp fps st (l2AccessStartOp i b) →
-      l2AccessDone st k a
+      l2AccessDone fps st k a
 
 /-- No DRAM data race at state `st`: whenever task `i`'s micro-op performing DRAM access `b`
     is enabled, every conflicting earlier task `k < i`'s DRAM access `a` on the same resource
@@ -302,7 +302,7 @@ def DeadlockFree (fps : Array VerifiedTaskFootprint) (st : ConcState) : Prop :=
 -- ============================================================================
 
 /-- Whether micro-op `m` of task `m.task` actively accesses L2 access `a`. -/
-def l2OpTouches (m : MicroOp) (a : VerifiedL2Access) : Prop :=
+def l2OpTouches (fps : Array VerifiedTaskFootprint) (m : MicroOp) (a : VerifiedL2Access) : Prop :=
   match a.role, m with
   | .src1Stage, .s1 _ => True
   | .src1Stage, .c _ => True
@@ -313,6 +313,7 @@ def l2OpTouches (m : MicroOp) (a : VerifiedL2Access) : Prop :=
   | .src2L2, .s2 _ => True
   | .src2L2, .c _ => True
   | .resL2, .c _ => True
+  | .resL2, .r t => fps[t]!.isMultiBatch = true
   | .resStage, .c _ => True
   | .resStage, .r _ => True
   | _, _ => False
@@ -322,7 +323,7 @@ def L2MicroOpsConflict (fps : Array VerifiedTaskFootprint) (m1 m2 : MicroOp) : P
   m1.task < fps.size ∧ m2.task < fps.size ∧
   ∃ a ∈ fps[m1.task]!.l2Accesses.toList,
   ∃ b ∈ fps[m2.task]!.l2Accesses.toList,
-    l2OpTouches m1 a ∧ l2OpTouches m2 b ∧
+    l2OpTouches fps m1 a ∧ l2OpTouches fps m2 b ∧
     (a.isWrite = true ∨ b.isWrite = true) ∧
     vIntervalsOverlap a.lo a.hi b.lo b.hi = true
 
@@ -407,7 +408,7 @@ def ByteInL2Footprint (fps : Array VerifiedTaskFootprint) (m : MicroOp)
     (writeOnly : Bool) (addr : Nat) : Prop :=
   m.task < fps.size ∧
   ∃ a ∈ fps[m.task]!.l2Accesses.toList,
-    l2OpTouches m a ∧ (writeOnly = false ∨ a.isWrite = true) ∧ a.lo ≤ addr ∧ addr < a.hi
+    l2OpTouches fps m a ∧ (writeOnly = false ∨ a.isWrite = true) ∧ a.lo ≤ addr ∧ addr < a.hi
 
 /-- Whether byte `(res, addr)` lies in a DRAM access (optionally restricted to writes) of `m`. -/
 def ByteInDramFootprint (fps : Array VerifiedTaskFootprint) (m : MicroOp)
@@ -421,7 +422,7 @@ def ByteInDramFootprint (fps : Array VerifiedTaskFootprint) (m : MicroOp)
 def IntraTaskS1S2Disjoint (fps : Array VerifiedTaskFootprint) : Prop :=
   ∀ t < fps.size,
     (∀ a ∈ fps[t]!.l2Accesses.toList, ∀ b ∈ fps[t]!.l2Accesses.toList,
-      l2OpTouches (.s1 t) a → l2OpTouches (.s2 t) b →
+      l2OpTouches fps (.s1 t) a → l2OpTouches fps (.s2 t) b →
       (a.isWrite = true ∨ b.isWrite = true) →
       vIntervalsOverlap a.lo a.hi b.lo b.hi = false) ∧
     (∀ a ∈ fps[t]!.dramAccesses.toList, ∀ b ∈ fps[t]!.dramAccesses.toList,

@@ -403,10 +403,10 @@ theorem verifyNeMatmulTaskMulti_footprint
   have hStepL2_1 :
       ∃ (l2_1 : Array VerifiedL2Access),
         (src.target = .l2 →
-          ∃ a ∈ l2_1.toList, l2OpTouches (.s1 t) a ∧ a.lo ≤ src.base ∧
+          ∃ a ∈ l2_1.toList, l2OpTouches #[] (.s1 t) a ∧ a.lo ≤ src.base ∧
             src.base + src.extent b wCin.value.toNat nU.toNat ≤ a.hi) ∧
         (∀ r, srcStage? = some r →
-          ∃ a ∈ l2_1.toList, l2OpTouches (.s1 t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
+          ∃ a ∈ l2_1.toList, l2OpTouches #[] (.s1 t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
         jpL2_1 () l2_1 = .ok fp := by
     cases hL2 : (m1V == portModeL2) with
     | true =>
@@ -469,10 +469,10 @@ theorem verifyNeMatmulTaskMulti_footprint
       ∃ (l2_2 : Array VerifiedL2Access),
         (∀ x ∈ l2_1.toList, x ∈ l2_2.toList) ∧
         (dst.target = .l2 →
-          ∃ a ∈ l2_2.toList, l2OpTouches (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ dst.base ∧
+          ∃ a ∈ l2_2.toList, l2OpTouches #[] (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ dst.base ∧
             dst.base + dst.extent b wCout.value.toNat nU.toNat ≤ a.hi) ∧
         (∀ r, dstStage? = some r →
-          ∃ a ∈ l2_2.toList, l2OpTouches (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
+          ∃ a ∈ l2_2.toList, l2OpTouches #[] (.c t) a ∧ a.isWrite = true ∧ a.lo ≤ r.lo ∧ r.hi ≤ a.hi) ∧
         jpL2_2 () l2_2 = .ok fp := by
     cases hL2 : resIsL2 with
     | true =>

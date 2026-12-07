@@ -544,22 +544,23 @@ theorem verifyProgramHazards_intraTask_scratch_disjoint
 @[expose] def L2Ordered (fps : Array VerifiedTaskFootprint) (k i : Nat)
     (a b : VerifiedL2Access) : Prop :=
   let ti := fps[i]!
+  let resNeedsR : Prop := a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)
   let handoff2 : Prop :=
-    a.isWrite = true ∧ a.role = .resL2 ∧
+    a.isWrite = true ∧ a.role = .resL2 ∧ ¬ resNeedsR ∧
     ((b.role = .src1L2 ∧ ti.sync.src1HandoffNe = true) ∨
      (b.role = .src2L2 ∧ ti.sync.src2HandoffNe = true)) ∧
     ∃ j, vLatestEngBefore fps .ne i = some j ∧ HappensBeforeL2Eq fps k j
   let handoff3 : Prop :=
-    a.isWrite = true ∧ a.role = .resL2 ∧
+    a.isWrite = true ∧ a.role = .resL2 ∧ ¬ resNeedsR ∧
     b.role = .src1L2 ∧
     ti.sync.src1HandoffPe = true ∧
     ∃ j, vLatestEngBefore fps .pe i = some j ∧ HappensBeforeL2Eq fps k j
   if ti.engine = .pe ∧ (b.role = .src2Stage ∨ b.role = .src2L2) then
     Src2WaitPe22Barrier fps k i ∨ Src2WaitNe5Barrier fps k i ∨ Src2KindBarrier fps k i ∨
       (b.role = .src2L2 ∧ handoff2)
-  else if b.role = .src1Stage ∧ a.role = .resStage then
+  else if b.role = .src1Stage ∧ resNeedsR then
     Src1WaitNe5Barrier fps k i ∨ Src1WaitPe22Barrier fps k i
-  else if a.role = .resStage then
+  else if resNeedsR then
     HappensBefore fps k i
   else
     HappensBeforeL2 fps k i ∨ handoff2 ∨ handoff3
@@ -756,48 +757,73 @@ private theorem vL2PairOrdered_sound (fps : Array VerifiedTaskFootprint)
   unfold vL2PairOrdered at h
   unfold L2Ordered
   dsimp only at h ⊢
+  have hResNeedsR_iff :
+      (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) = true ↔
+      (a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)) := by
+    constructor
+    · intro hr
+      simp only [Bool.or_eq_true, Bool.and_eq_true] at hr
+      rcases hr with h1 | ⟨h2, h3⟩
+      · exact Or.inl (l2AccessRole_beq_eq h1)
+      · exact Or.inr ⟨l2AccessRole_beq_eq h2, h3⟩
+    · intro hr
+      rcases hr with h1 | ⟨h2, h3⟩
+      · rw [h1]; rfl
+      · rw [h2, h3]; rfl
   have hHO2 :
       (a.isWrite && (a.role == .resL2) &&
+       !(a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) &&
        ((b.role == .src1L2 && fps[i]!.sync.src1HandoffNe) ||
         (b.role == .src2L2 && fps[i]!.sync.src2HandoffNe)) &&
        match vLatestEngBefore fps .ne i with
        | some j => k == j || reachB (buildHBReachTables fps).2 k j
        | none => false) = true →
       a.isWrite = true ∧ a.role = .resL2 ∧
+      ¬ (a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)) ∧
       ((b.role = .src1L2 ∧ fps[i]!.sync.src1HandoffNe = true) ∨
        (b.role = .src2L2 ∧ fps[i]!.sync.src2HandoffNe = true)) ∧
       ∃ j, vLatestEngBefore fps .ne i = some j ∧ HappensBeforeL2Eq fps k j := by
     intro h2
-    simp only [Bool.and_eq_true, Bool.or_eq_true] at h2
-    rcases h2 with ⟨⟨⟨haw, har⟩, ⟨hr1, h1⟩ | ⟨hr2, h2'⟩⟩, hmatch⟩
-    · cases hlat : vLatestEngBefore fps .ne i with
+    simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at h2
+    rcases h2 with ⟨⟨⟨⟨haw, har⟩, hnotr⟩, ⟨hr1, h1⟩ | ⟨hr2, h2'⟩⟩, hmatch⟩
+    · have hnr : ¬ (a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)) := fun h' => by
+        rw [hResNeedsR_iff.mpr h'] at hnotr; cases hnotr
+      cases hlat : vLatestEngBefore fps .ne i with
       | none => simp [hlat] at hmatch
       | some j =>
         simp only [hlat] at hmatch
         have hjLt := vLatestEngBefore_lt fps .ne i j hlat
-        exact ⟨haw, l2AccessRole_beq_eq har, Or.inl ⟨l2AccessRole_beq_eq hr1, h1⟩, j, rfl, hblEq_of_bool fps k j (by omega) hmatch⟩
-    · cases hlat : vLatestEngBefore fps .ne i with
+        exact ⟨haw, l2AccessRole_beq_eq har, hnr, Or.inl ⟨l2AccessRole_beq_eq hr1, h1⟩, j, rfl, hblEq_of_bool fps k j (by omega) hmatch⟩
+    · have hnr : ¬ (a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)) := fun h' => by
+        rw [hResNeedsR_iff.mpr h'] at hnotr; cases hnotr
+      cases hlat : vLatestEngBefore fps .ne i with
       | none => simp [hlat] at hmatch
       | some j =>
         simp only [hlat] at hmatch
         have hjLt := vLatestEngBefore_lt fps .ne i j hlat
-        exact ⟨haw, l2AccessRole_beq_eq har, Or.inr ⟨l2AccessRole_beq_eq hr2, h2'⟩, j, rfl, hblEq_of_bool fps k j (by omega) hmatch⟩
+        exact ⟨haw, l2AccessRole_beq_eq har, hnr, Or.inr ⟨l2AccessRole_beq_eq hr2, h2'⟩, j, rfl, hblEq_of_bool fps k j (by omega) hmatch⟩
   have hHO3 :
-      (a.isWrite && (a.role == .resL2) && (b.role == .src1L2) && fps[i]!.sync.src1HandoffPe &&
+      (a.isWrite && (a.role == .resL2) &&
+       !(a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) &&
+       (b.role == .src1L2) && fps[i]!.sync.src1HandoffPe &&
        match vLatestEngBefore fps .pe i with
        | some j => k == j || reachB (buildHBReachTables fps).2 k j
        | none => false) = true →
-      a.isWrite = true ∧ a.role = .resL2 ∧ b.role = .src1L2 ∧ fps[i]!.sync.src1HandoffPe = true ∧
+      a.isWrite = true ∧ a.role = .resL2 ∧
+      ¬ (a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)) ∧
+      b.role = .src1L2 ∧ fps[i]!.sync.src1HandoffPe = true ∧
       ∃ j, vLatestEngBefore fps .pe i = some j ∧ HappensBeforeL2Eq fps k j := by
     intro h3
-    simp only [Bool.and_eq_true] at h3
-    rcases h3 with ⟨⟨⟨⟨haw, har⟩, hrole⟩, hpe⟩, hmatch⟩
+    simp only [Bool.and_eq_true, Bool.not_eq_true'] at h3
+    rcases h3 with ⟨⟨⟨⟨⟨haw, har⟩, hnotr⟩, hrole⟩, hpe⟩, hmatch⟩
+    have hnr : ¬ (a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)) := fun h' => by
+      rw [hResNeedsR_iff.mpr h'] at hnotr; cases hnotr
     cases hlat : vLatestEngBefore fps .pe i with
     | none => simp [hlat] at hmatch
     | some j =>
       simp only [hlat] at hmatch
       have hjLt := vLatestEngBefore_lt fps .pe i j hlat
-      exact ⟨haw, l2AccessRole_beq_eq har, l2AccessRole_beq_eq hrole, hpe, j, rfl, hblEq_of_bool fps k j (by omega) hmatch⟩
+      exact ⟨haw, l2AccessRole_beq_eq har, hnr, l2AccessRole_beq_eq hrole, hpe, j, rfl, hblEq_of_bool fps k j (by omega) hmatch⟩
   by_cases hs2 : fps[i]!.engine = .pe ∧ (b.role = .src2Stage ∨ b.role = .src2L2)
   · have hs2B : (fps[i]!.engine == .pe && (b.role == .src2Stage || b.role == .src2L2)) = true := by
       rcases hs2 with ⟨he, hr | hr⟩ <;> rw [he, hr] <;> rfl
@@ -820,39 +846,42 @@ private theorem vL2PairOrdered_sound (fps : Array VerifiedTaskFootprint)
         · exact absurd ⟨engine_beq_eq he, Or.inr (l2AccessRole_beq_eq h2)⟩ hs2
     simp only [hs2]
     simp only [hs2B, Bool.false_eq_true, ↓reduceIte] at h
-    by_cases hst : b.role = .src1Stage ∧ a.role = .resStage
-    · have hstB : (b.role == .src1Stage && a.role == .resStage) = true := by
-        rw [hst.1, hst.2]; rfl
+    by_cases hst : b.role = .src1Stage ∧ (a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true))
+    · have hstB : (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) = true := by
+        rw [hst.1, hResNeedsR_iff.mpr hst.2]; rfl
       simp only [hst, ↓reduceIte]
       simp only [hstB, ↓reduceIte] at h
       simp only [Bool.or_eq_true] at h
       rcases h with hw5 | hw22
       · exact Or.inl (vSrc1Wait5_sound fps k i hi hw5)
       · exact Or.inr (vSrc1Wait22_sound fps k i hi hw22)
-    · have hstB : (b.role == .src1Stage && a.role == .resStage) = false := by
-        cases hc : (b.role == .src1Stage && a.role == .resStage) with
+    · have hstB : (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) = false := by
+        cases hc : (b.role == .src1Stage && (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch))) with
         | false => rfl
         | true =>
           simp only [Bool.and_eq_true] at hc
-          exact absurd ⟨l2AccessRole_beq_eq hc.1, l2AccessRole_beq_eq hc.2⟩ hst
-      simp only [hst]
+          exact absurd ⟨l2AccessRole_beq_eq hc.1, hResNeedsR_iff.mp hc.2⟩ hst
+      simp only [hst, ↓reduceIte]
       simp only [hstB, Bool.false_eq_true, ↓reduceIte] at h
-      by_cases hres : a.role = .resStage
-      · have hresB : (a.role == .resStage) = true := by rw [hres]; rfl
+      by_cases hres : a.role = .resStage ∨ (a.role = .resL2 ∧ fps[k]!.isMultiBatch = true)
+      · have hresB : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) = true :=
+          hResNeedsR_iff.mpr hres
         simp only [hres, ↓reduceIte]
         simp only [hresB, ↓reduceIte] at h
         exact (buildHBReachTables_hb_iff fps k i hi).mp h
-      · have hresB : (a.role == .resStage) = false := by
-          cases hc : (a.role == .resStage) with
+      · have hresB : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) = false := by
+          cases hc : (a.role == .resStage || (a.role == .resL2 && fps[k]!.isMultiBatch)) with
           | false => rfl
-          | true => exact absurd (l2AccessRole_beq_eq hc) hres
-        simp only [hres, ↓reduceIte]
-        simp only [hresB, Bool.false_eq_true, ↓reduceIte] at h
-        simp only [Bool.or_eq_true] at h
-        rcases h with (hhbl | ho2) | ho3
-        · exact Or.inl ((buildHBReachTables_hbl_iff fps k i hi).mp hhbl)
-        · exact Or.inr (Or.inl (hHO2 ho2))
-        · exact Or.inr (Or.inr (hHO3 ho3))
+          | true => exact absurd (hResNeedsR_iff.mp hc) hres
+        split
+        · rename_i hc; exact absurd hc hres
+        · split at h
+          · rename_i hc; rw [hresB] at hc; cases hc
+          · simp only [Bool.or_eq_true] at h
+            rcases h with (hhbl | ho2) | ho3
+            · exact Or.inl ((buildHBReachTables_hbl_iff fps k i hi).mp hhbl)
+            · exact Or.inr (Or.inl (hHO2 ho2))
+            · exact Or.inr (Or.inr (hHO3 ho3))
 
 /-- Inter-task DRAM race-freedom soundness: whenever production `verifyProgramHazards` accepts
     a program `fps`, every pair of tasks `k < i < fps.size` with conflicting DRAM accesses
