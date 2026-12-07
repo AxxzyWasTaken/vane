@@ -37,18 +37,6 @@ open Vane.Proofs.ProofHelpers (except_bind_2 except_bind_6 except_ite_prop_error
 -- Pillar 4: Unified 5-Engine Emission → Verifier Soundness
 -- ============================================================================
 
-private theorem alignUp_dvd_64 (n : Nat) : alignUp n 64 % 64 = 0 :=
-  alignUp_dvd n 64 (by decide)
-
-private theorem alignUp_add_dvd_64 (n k : Nat) (hk : k % 64 = 0) :
-    alignUp (n + k) 64 = alignUp n 64 + k := by
-  unfold alignUp
-  simp only [show ((64 : Nat) == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte]
-  rw [show (n + k) % 64 = n % 64 by rw [Nat.add_mod, hk, Nat.add_zero, Nat.mod_mod]]
-  split
-  · rfl
-  · omega
-
 private theorem natToU32_lt {n k : Nat} (h : n < k) (label : String) (hk : k ≤ 256 := by decide) :
     natToU32Checked n label = .ok n.toUInt32 := by
   have hle : n ≤ maxU32Nat := Nat.le_trans (Nat.le_of_lt (Nat.lt_of_lt_of_le h hk)) (by decide)
@@ -632,7 +620,7 @@ theorem dmaView_packOut_dma_tile_bounds (n c h w : Nat)
       = rSt + ((h - 1) * rSt + (c - 1) * pSt + (n - 1) * bSt) := by
         dsimp [alignedExt]
         rw [show rawExt = 2 * w + ((h - 1) * rSt + (c - 1) * pSt + (n - 1) * bSt) by dsimp [rawExt]; simp only [Nat.add_assoc],
-            alignUp_add_dvd_64 _ _ hTail64]
+            alignUp_add_dvd _ _ 64 hTail64]
     _ = ((h - 1) * rSt + rSt) + (c - 1) * pSt + (n - 1) * bSt := by omega
     _ = ((c - 1) * pSt + pSt) + (n - 1) * bSt := by rw [pred_mul_add hh, Nat.add_comm pSt]
     _ = (n - 1) * bSt + bSt := by rw [pred_mul_add hc, Nat.add_comm bSt]
@@ -657,7 +645,7 @@ theorem dmaView_packOut_strip_dma_bounds (slotOff rowOff stripH fullH c w : Nat)
     (mul_mod_zero_of_right (a := c - 1) (mul_mod_zero_of_right (a := fullH) hRow64))
   have hExtEq : alignUp rawExt 64 = stripH * rSt + (c - 1) * pSt := by
     rw [show rawExt = 2 * w + ((stripH - 1) * rSt + (c - 1) * pSt) by dsimp [rawExt]; rw [Nat.add_assoc],
-      alignUp_add_dvd_64 _ _ hTail64, ← Nat.add_assoc, Nat.add_comm rSt, pred_mul_add hStrip]
+      alignUp_add_dvd _ _ 64 hTail64, ← Nat.add_assoc, Nat.add_comm rSt, pred_mul_add hStrip]
   refine ⟨add_mod_zero_of_both hSlot64 (mul_mod_zero_of_right hRow64), alignUp_dvd_64 rawExt, ?_⟩
   have hRowFit : rowOff * rSt + stripH * rSt ≤ pSt := by rw [← Nat.add_mul]; exact Nat.mul_le_mul_right rSt hBound
   have hSplitC := pred_mul_add hc (s := pSt)

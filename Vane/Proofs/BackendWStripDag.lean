@@ -5,8 +5,10 @@ public import Vane.Spec.CoreFp16Sem
 public import Vane.Proofs.BackendDag.Core
 import Vane.Proofs.BackendDag
 import Vane.Proofs.BackendNeAct
+import Vane.Proofs.BackendPe
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.StripHelpers
+import Vane.Proofs.WordLayout
 
 public section
 
@@ -58,19 +60,8 @@ open Vane.Proofs.ProofHelpers
 -- ============================================================================
 
 theorem alignUp64_add_mul64 (a b : Nat) (ha : a % 64 = 0) :
-    alignUp (a + b) 64 = a + alignUp b 64 := by
-  unfold alignUp
-  have hMod : (a + b) % 64 = b % 64 := by omega
-  simp only [show ((64 : Nat) == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte, hMod]
-  split <;> omega
-
-private theorem alignUp64_of_dvd (a : Nat) (ha : a % 64 = 0) : alignUp a 64 = a := by
-  unfold alignUp
-  simp only [show ((64 : Nat) == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte, ha,
-    beq_self_eq_true, ↓reduceIte]
-
-private theorem alignUp64_mono {a b : Nat} (hle : a ≤ b) : alignUp a 64 ≤ alignUp b 64 :=
-  alignUp64_le_of_le_dvd (Nat.le_trans hle (alignUp64_ge b)) (alignUp64_dvd b)
+    alignUp (a + b) 64 = a + alignUp b 64 :=
+  Nat.add_comm a b ▸ Nat.add_comm (alignUp b 64) a ▸ alignUp_add_dvd b a 64 ha
 
 -- ============================================================================
 -- 2. `packedOutOffset` Arithmetic & Disjointness Lemmas
@@ -131,13 +122,8 @@ theorem packedOutOffset_slot_le {outs : Array DagAneOutput} {oj oi : Nat}
 
 theorem surfOffset_lt_surfSpan {d : TensorDims} {ch r col : Nat}
     (hch : ch < d.c) (hr : r < d.h) (hcol : col < d.w) :
-    surfOffset d ch r col < surfSpan d := by
-  have hrowGe : 2 * d.w ≤ surfRow d := alignUp64_ge _
-  have hrcLt : r * surfRow d + 2 * col < surfPlane d := by
-    have h1 : (r + 1) * surfRow d ≤ d.h * surfRow d := Nat.mul_le_mul_right _ hr
-    rw [Nat.add_mul, Nat.one_mul] at h1; unfold surfPlane; omega
-  have h2 : (ch + 1) * surfPlane d ≤ d.c * surfPlane d := Nat.mul_le_mul_right _ hch
-  rw [Nat.add_mul, Nat.one_mul] at h2; unfold surfOffset surfSpan; omega
+    surfOffset d ch r col < surfSpan d :=
+  surfOffset_lt_span hch hr hcol
 
 -- ============================================================================
 -- 3. Non-NaN `neNorm` Invariance Across All W-Strip-Eligible Ops
@@ -885,7 +871,7 @@ private theorem alignUp64_wStrip_le {d : TensorDims} {w0 w1 : Nat}
     2 * w0 + alignUp (2 * (w1 - w0)) 64 ≤ surfRow d := by
   rw [← alignUp64_add_mul64 (2 * w0) (2 * (w1 - w0)) (by omega),
       show 2 * w0 + 2 * (w1 - w0) = 2 * w1 by omega]
-  exact alignUp64_mono (by omega)
+  exact alignUp_mono (Nat.mul_le_mul_left 2 hw1)
 
 private theorem outputWStrip_extent_bound
     {out0 : ValidatedSurface} {d : TensorDims} {dst : MemRegion} {slotOff w0 w1 : Nat}
@@ -959,7 +945,7 @@ theorem outputWStrip_outside_col
       rcases hOther with hLt | hGe
       · exfalso; omega
       · have hAlignEq : alignUp (2 * (w1 - w0)) 64 = 2 * (w1 - w0) :=
-          alignUp64_of_dvd _ (by have := hTail32 (by omega); omega)
+          alignUp_of_dvd (by have := hTail32 (by omega); omega)
         have hExtEq : dst.port.extent d.c 1 (w1 - w0) = 2 * (w1 - w0) := by
           unfold MemPort.extent; rw [hLay, hc1]; simp [hAlignEq]
         have hDisj : dst.port.base + dst.port.extent d.c 1 (w1 - w0) ≤ b := by omega
@@ -975,7 +961,7 @@ theorem outputWStrip_outside_col
             rw [← pred_mul_add hchPos]; omega
           rw [hDiff, (div_mod_linear (a := ch - 1) (show surfRow d - 2 * w0 + 2 * col < surfRow d by omega)).2]
           omega
-        · have hAlignEq := alignUp64_of_dvd (2 * (w1 - w0)) (by have := hTail32 (by omega); omega)
+        · have hAlignEq := alignUp_of_dvd (m := 64) (n := 2 * (w1 - w0)) (by have := hTail32 (by omega); omega)
           have hRowGe : 2 * d.w ≤ surfRow d := alignUp64_ge _
           have hDiff : slotOff + ch * surfRow d + 2 * col - (slotOff + 2 * w0) =
               ch * surfRow d + (2 * col - 2 * w0) := by omega
@@ -1504,7 +1490,7 @@ private theorem wStrip_init_norm_rel
 private theorem ex_bind_ite_ws {ε α β : Type} {c : Prop} [Decidable c]
     {x y : Except ε α} {f : α → Except ε β} {b : β}
     (h : (if c then x >>= f else y >>= f) = .ok b) : ∃ a, f a = .ok b := by
-  split at h <;> (obtain ⟨a, _, hf⟩ := except_bind_ok h; exact ⟨a, hf⟩)
+  split at h <;> (obtain ⟨a, _, hf⟩ := ProofHelpers.except_bind_ok h; exact ⟨a, hf⟩)
 
 private theorem wStrip_unpack_header
     {aneIn aneOut : AneProgram} {hwx : ByteArray} {info : HwxInfo} {strict : Bool}

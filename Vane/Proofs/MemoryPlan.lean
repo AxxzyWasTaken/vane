@@ -4,6 +4,7 @@ public import Vane.Backend.MemoryPlan
 import all Vane.View
 import all Vane.Backend.MemoryPlan
 import Vane.Proofs.ProofHelpers
+import Vane.Proofs.WordLayout
 
 public section
 
@@ -26,13 +27,6 @@ open Vane.Proofs.ProofHelpers
 -- Pillar 2: L3 Memory Planner Soundness
 -- ============================================================================
 
-private theorem alignUp_mod_64 (n : Nat) : alignUp n 64 % 64 = 0 := by
-  unfold alignUp
-  change (if (n % 64 == 0) = true then n else n + (64 - n % 64)) % 64 = 0
-  split
-  · exact beq_iff_eq.mp ‹_›
-  · rw [← Nat.mod_add_mod, Nat.add_sub_of_le (Nat.le_of_lt (Nat.mod_lt n (Nat.zero_lt_succ 63)))]
-
 private theorem le_topOf {ps : List PlacedBuf} {p : PlacedBuf} (hp : p ∈ ps) : p.hi ≤ topOf ps := by
   induction ps with
   | nil => cases hp
@@ -52,11 +46,11 @@ private theorem mem_toList_of_getElem? {α : Type} {arr : Array α} {i : Nat} {x
 
 /-- Every L2-resident 4D buffer byte size is 64-byte aligned. -/
 theorem l2ResidentBytes4D_dvd_64 (s : Shape4D) : l2ResidentBytes4D s % 64 = 0 :=
-  alignUp_mod_64 _
+  alignUp_dvd_64 _
 
 /-- Every BAR 3 DRAM scratch 4D buffer byte size is 64-byte aligned. -/
 theorem dramScratchBytes4D_dvd_64 (s : Shape4D) : dramScratchBytes4D s % 64 = 0 :=
-  alignUp_mod_64 _
+  alignUp_dvd_64 _
 
 /-- `topOf ps` is 64-byte aligned whenever every placed buffer in `ps` has 64B-aligned end offset. -/
 theorem topOf_dvd_64 (ps : List PlacedBuf) (hAll : ∀ p ∈ ps, p.hi % 64 = 0) :
@@ -154,7 +148,7 @@ theorem rolling_cascade_nonoverlapping_no_conflict (p1 p2 : PlacedBuf)
 /-- Every canonical 4D shape stride (`rowStride`, `planeStride`, `batchStride`, `span`) is 64B-aligned. -/
 theorem shape4D_strides_dvd_64 (s : Shape4D) :
     s.rowStride % 64 = 0 ∧ s.planeStride % 64 = 0 ∧ s.batchStride % 64 = 0 ∧ s.span % 64 = 0 := by
-  have hr : s.rowStride % 64 = 0 := alignUp_mod_64 (2 * s.w)
+  have hr : s.rowStride % 64 = 0 := alignUp_dvd_64 (2 * s.w)
   have hp : s.planeStride % 64 = 0 := mul_mod_zero_of_right hr
   have hb : s.batchStride % 64 = 0 := mul_mod_zero_of_right hp
   exact ⟨hr, hp, hb, mul_mod_zero_of_right hb⟩
@@ -186,7 +180,7 @@ theorem surfaceDmaWindow_within_parent (win : SurfaceWindow) (c h w : Nat)
   intro effFullH
   simp only [surfaceDmaWindow]
   let rSt := alignUp (2 * w) 64
-  have hRow64 : rSt % 64 = 0 := alignUp_mod_64 (2 * w)
+  have hRow64 : rSt % 64 = 0 := alignUp_dvd_64 (2 * w)
   have hPlane64 : (effFullH * rSt) % 64 = 0 := mul_mod_zero_of_right hRow64
   refine ⟨mul_mod_zero_of_right hRow64, hRow64, hPlane64, ?_, ?_⟩
   · split
@@ -398,10 +392,10 @@ private theorem packOutputSlots_go_spec (shapes : Array Shape4D) (names : Array 
       shape := sh, byteOffset := packOffset, byteSize := sz,
       rowStride := rSt, planeStride := pSt, batchStride := bSt
     }
-    have hr64 : rSt % 64 = 0 := alignUp_mod_64 (2 * sh.w)
+    have hr64 : rSt % 64 = 0 := alignUp_dvd_64 (2 * sh.w)
     have hp64 : pSt % 64 = 0 := mul_mod_zero_of_right hr64
     have hb64 : bSt % 64 = 0 := mul_mod_zero_of_right hp64
-    have hsz64 : sz % 64 = 0 := alignUp_mod_64 (sh.n * bSt)
+    have hsz64 : sz % 64 = 0 := alignUp_dvd_64 (sh.n * bSt)
     have hSum' : packOffset + sz = (acc.push slot).foldl (fun a s => a + s.byteSize) 0 := by
       rw [← Array.foldl_toList, Array.toList_push, List.foldl_append, List.foldl_cons, List.foldl_nil,
           Array.foldl_toList, ← hSum]
@@ -652,7 +646,7 @@ theorem placeTempBuffers_aligned_64 (occupied : List Range) (sizes offs : List N
     obtain ⟨off, restOffs, hFind, hRest, rfl⟩ := placeTempBuffers_cons_some hOk
     have hOff64 := findFreeOffset_dvd_64 occupied (alignUp sz dmaLineBytes) l2CapacityBytes off hOcc hFind
     have hHi64 : ({ base := off, bytes := alignUp sz dmaLineBytes } : Range).hi % 64 = 0 :=
-      add_mod_zero_of_both hOff64 (alignUp_mod_64 sz)
+      add_mod_zero_of_both hOff64 (alignUp_dvd_64 sz)
     have hRec := ih _ restOffs (fun r hr =>
       (List.mem_cons.mp hr).elim (fun h => h ▸ hHi64) (hOcc r)) hRest
     intro tr htr
