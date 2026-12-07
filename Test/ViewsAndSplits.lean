@@ -700,7 +700,7 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     }
     let _ ← verifyHwxTasksSummary em.hwx em.info (requireKnownTask := true)
     pure ()
-  ) "staged mode (direct=false) requires D=1")
+  ) "NE view requires D=1")
 
   runTasks parallel tasks
 

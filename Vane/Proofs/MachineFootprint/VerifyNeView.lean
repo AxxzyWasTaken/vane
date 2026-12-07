@@ -550,6 +550,7 @@ private theorem neView_dram2_step
     {mResFmt : Except String DecodedWrite} {eFmt : DecodedWrite → String}
     {eOff : BarTarget → Nat → String}
     {mOutR mOutP mOutD mOutN : Except String Nat}
+    {cNoOvl : Nat → Nat → Nat → Bool} {eNoOvl : Nat → Nat → Nat → String}
     {eKCap eACap : BarTarget → Nat → Nat → Nat → Nat → Nat → String}
     {mkCov : Nat → Nat → Nat → Nat → Nat → WriteCoverage}
     {k : Unit → Array VerifiedDramAccess → Except String VerifiedTaskFootprint}
@@ -585,6 +586,7 @@ private theorem neView_dram2_step
          let rawK := 2 * w + (h - 1) * outR + (c - 1) * outP + (1 - 1) * outD + (batchN - 1) * outN
          let alK := alignUp (off + rawK) 64
          if alK > capOf tgt then throw (eKCap tgt off outR outP outD outN)
+         if cNoOvl outR outP outN then throw (eNoOvl outR outP outN)
          let rawA := 2 * rw + (h - 1) * outR + (rch - 1) * outP + (1 - 1) * outD + (batchN - 1) * outN
          let alA := alignUp (off + rawA) 64
          if alA > capOf tgt then throw (eACap tgt off outR outP outD outN)
@@ -638,6 +640,7 @@ private theorem neView_dram2_step
       obtain ⟨outD, _, hVer⟩ := ex_bind_mf hVer
       obtain ⟨outN, hOutN, hVer⟩ := ex_bind_mf hVer
       have ⟨_, hVer⟩ := ex_throw_ite_prop hVer
+      have ⟨_, hVer⟩ := ex_throw_ite hVer
       have ⟨_, hVer⟩ := ex_throw_ite_prop hVer
       have hEqR := hOutREq hModeNe outR hOutR
       have hEqP := hOutPEq hModeNe outP hOutP
@@ -746,6 +749,7 @@ theorem verifyNeViewTaskMulti_footprint
   rw [hfTh] at hfT'; cases hfT'
   rw [hThU] at hThU'; cases hThU'
   clear hTh hfTh hThU
+  have ⟨_, hVer3⟩ := ex_throw_ite hVer3
   have ⟨_, _, _, _, hVer3⟩ := ex_throw_ite_4 hVer3
   obtain ⟨_, _, _, _, fU, tOutU, _, _, _, _, hFU, hTOutU, hVer3⟩ := ex_bind_6 hVer3
   obtain ⟨_, _, hVer3⟩ := ex_bind_mf hVer3 -- transposeWideGroup

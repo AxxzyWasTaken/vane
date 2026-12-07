@@ -189,6 +189,8 @@ theorem verifyPeReduceTaskMulti_footprint
   have ⟨_, hVer⟩ := ex_throw_ite hVer
   have ⟨_, hVer⟩ := ex_throw_ite hVer
   have ⟨_, hVer⟩ := ex_throw_ite hVer
+  have ⟨_, hVer⟩ := ex_throw_ite hVer
+  have ⟨_, hVer⟩ := ex_throw_ite hVer
   dsimp -zeta only at hVer
   obtain ⟨⟨⟩, _, hVer⟩ := ex_bind_mf hVer -- validateWordBits
   extract_lets -underBinder +onlyGivenNames legalOp jpLeg at hVer
@@ -227,8 +229,20 @@ theorem verifyPeReduceTaskMulti_footprint
           · exact (ex_throw_ite hVerL).2
           · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVerL
   dsimp -zeta only [jpCmp] at hVerCmp; clear hVerL; try clear cmpW jpCmp
-  have ⟨_, hVerCmp⟩ := ex_throw_ite hVerCmp
-  have ⟨_, hVerCmp⟩ := ex_throw_ite hVerCmp
+  extract_lets -underBinder +onlyGivenNames jpEps at hVerCmp
+  have hVerEps : jpEps () = Except.ok fp := by
+    split at hVerCmp
+    · have ⟨_, hVerCmp⟩ := ex_throw_ite hVerCmp
+      exact (ex_throw_ite hVerCmp).2
+    · exact hVerCmp
+  dsimp -zeta only [jpEps] at hVerEps; clear hVerCmp; try clear jpEps
+  extract_lets -underBinder +onlyGivenNames jpScl at hVerEps
+  have hVerCmp : jpScl () = Except.ok fp := by
+    split at hVerEps
+    · have ⟨_, hVerEps⟩ := ex_throw_ite hVerEps
+      exact (ex_throw_ite hVerEps).2
+    · exact hVerEps
+  dsimp -zeta only [jpScl] at hVerCmp; clear hVerEps; try clear jpScl
   obtain ⟨wSrc1Cfg, hS1CfgW, hVerCmp⟩ := ex_bind_mf hVerCmp
   have hfS1Cfg := myRequireDecodedWrite_ok hS1CfgW; clear hS1CfgW
   obtain ⟨src1Cfg, hS1Cfg, hVerCmp⟩ := ex_bind_mf hVerCmp
@@ -518,6 +532,7 @@ theorem verifyPeReduceTaskMulti_footprint
             exact ⟨0, hN0 (by omega), hVer6⟩
         obtain ⟨outN, hEqN, hVer6⟩ := hOutNEx
         dsimp -zeta only [jpOutN] at hVer6
+        have ⟨_, hVer6⟩ := ex_throw_ite hVer6
         have ⟨_, hVer6⟩ := ex_throw_ite_prop hVer6
         have hExtEq : dst.extent batchNU.toNat wCin.value.toNat = (wCin.value.toNat - 1) * outC + (batchNU.toNat - 1) * outN + 64 := by
           rw [PeRedDstPort.extent, hIsL2F, hEqC, hEqN]; rfl
