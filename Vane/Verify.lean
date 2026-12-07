@@ -3186,10 +3186,13 @@ def verifyPeReduceTaskMulti
     throw s!"{prefixMsg}: peTile k={k} out of range 5..9"
   if th == 0 || th > sH then
     throw s!"{prefixMsg}: tileHeight={th} out of range 1..{sH}"
-  let expM := min (9 - k) (vCeilLog2 th)
-  if m != expM then
-    throw s!"{prefixMsg}: peTile m={m} != expected {expM}"
+  if m != 0 then
+    throw s!"{prefixMsg}: peTile m={m} != 0 (PE reduce requires m=0)"
   let stripW := (1 : Nat) <<< k
+  if w > stripW && th > 1 then
+    throw s!"{prefixMsg}: PE reduce multi-tile W={w} > 2^{k} requires TH=1, got TH={th}"
+  if sC > 384 && (sH > 1 || sD > 1 || w > stripW) then
+    throw s!"{prefixMsg}: PE reduce multi-pass sC={sC} > 384 (sH={sH}, sD={sD}, W={w}, k={k})"
 
   -- Verify 0x4500 reduction opcode, 0x4100 compare flags, 0x450c eps, 0x4514 scale
   let opVal : UInt32 := match findDecodedWrite task.writes regPeOp with
@@ -3215,10 +3218,16 @@ def verifyPeReduceTaskMulti
     if let some wc := cmpW? then
       throw s!"{prefixMsg}: PE reduce opcode {toHex opVal.toNat} must omit cmpFlags (0x4100), got {toHex wc.value.toNat}"
 
-  if (findDecodedWrite task.writes regPeEps).isSome && opVal != 0x2010 then
-    throw s!"{prefixMsg}: peEps (0x450c) is only allowed for rsqrt ops (0x4500=0x2010)"
-  if (findDecodedWrite task.writes regPeRedScale).isSome && opVal != 0x0000 && opVal != 0x2010 then
-    throw s!"{prefixMsg}: peRedScale (0x4514) is only allowed for mean / rsqrt_mean_square"
+  if let some we := findDecodedWrite task.writes regPeEps then
+    if opVal != 0x2010 then
+      throw s!"{prefixMsg}: peEps (0x450c) is only allowed for rsqrt ops (0x4500=0x2010)"
+    if (we.value &&& 0x80000000) != 0 || ((we.value >>> 23) &&& 0xff) == 0xff then
+      throw s!"{prefixMsg}: peEps (0x450c={toHex we.value.toNat}) must be finite and non-negative"
+  if let some wscl := findDecodedWrite task.writes regPeRedScale then
+    if opVal != 0x0000 && opVal != 0x2010 then
+      throw s!"{prefixMsg}: peRedScale (0x4514) is only allowed for mean / rsqrt_mean_square"
+    if (wscl.value &&& 0x80000000) != 0 || (wscl.value &&& 0x7fffffff) == 0 || ((wscl.value >>> 23) &&& 0xff) == 0xff then
+      throw s!"{prefixMsg}: peRedScale (0x4514={toHex wscl.value.toNat}) must be finite and positive"
 
   -- Port configs
   let wSrc1Cfg ← requireDecodedWrite task.writes regSrc1Cfg "src1Cfg"
@@ -3365,6 +3374,7 @@ def verifyPeReduceTaskMulti
       (regResChanStride, "resChanStride"), (regResRowStride, "resRowStride"),
       (regResRowBytesA, "resRowBytesA"), (regResRowBytesB, "resRowBytesB")
     ] "direct PE reduce res" prefixMsg
+    -- Direct PE reduce resStage is fixed at 2048 bytes (silicon-confirmed on H16/M4 and H17/M5 across sC=16, 384, 640, 1024).
     l2Accs := l2Accs.push { lo := resBase, hi := resBase + 2048, isWrite := true, role := .resStage }
 
   vCheckTaskL2Accesses l2Accs prefixMsg
@@ -3449,6 +3459,8 @@ def verifyPeReduceTaskMulti
       else
         vCheckOmitted task.writes #[(regResDmaNStride, "resDmaNStride")] "PE reduce output sN=1" prefixMsg
         pure 0
+    if sC > 1 && sN > 1 && !(outC >= sN * outN || outN >= sC * outC) then
+      throw s!"{prefixMsg}: overlapping PE reduce output DMA strides (outC={outC}, outN={outN}) for {sN}x{sC}"
     let ext := (sC - 1) * outC + (sN - 1) * outN + vDmaLineBytes
     if off + ext > cap then
       throw s!"{prefixMsg}: output DMA range [{toHex off}, {toHex (off + ext)}) exceeds {lbl} capacity {cap}"
@@ -4217,6 +4229,22 @@ def verifyNeChannelReduceTaskMulti
     sync := sync
   }
 
+private def vNeViewAxisOrderOk (rowW da sa db sb dc sc : Nat) : Bool :=
+  let okA := da <= 1 || rowW <= sa
+  let span1 := if da > 1 then da * sa else rowW
+  let okB := db <= 1 || span1 <= sb
+  let span2 := if db > 1 then db * sb else span1
+  let okC := dc <= 1 || span2 <= sc
+  okA && okB && okC
+
+private def vNeViewDstNonOverlapping (rowW n nSt outC cSt h hSt : Nat) : Bool :=
+  vNeViewAxisOrderOk rowW h hSt outC cSt n nSt ||
+  vNeViewAxisOrderOk rowW outC cSt h hSt n nSt ||
+  vNeViewAxisOrderOk rowW h hSt n nSt outC cSt ||
+  vNeViewAxisOrderOk rowW n nSt h hSt outC cSt ||
+  vNeViewAxisOrderOk rowW outC cSt n nSt h hSt ||
+  vNeViewAxisOrderOk rowW n nSt outC cSt h hSt
+
 /-- Independent static safety verifier for Weightless NE Copy / View tasks (`neView`:
     `transpose`, `slice`, `concat`, `split`, `reshape`).
     Enforces strict `ane_hx_dma_modelled` compliance (forbidding `0x4d84`, `0x5150`, `0x5104`),
@@ -4272,6 +4300,8 @@ def verifyNeViewTaskMulti
     | none => pure 1
   let th := (← decodeFieldChecked (dim16Layout "TH") wTH.value "val").toNat
 
+  if dIn != 1 || dOut != 1 then
+    throw s!"{prefixMsg}: NE view requires D=1 (Din={dIn}, Dout={dOut})"
   if w == 0 || h == 0 || c == 0 || dIn == 0 || batchN == 0 then
     throw s!"{prefixMsg}: invalid view dims (N={batchN}, C={c}, H={h}, D={dIn}, W={w})"
   if wout != w || hout != h || cout != c || dOut != dIn then
@@ -4571,6 +4601,9 @@ def verifyNeViewTaskMulti
       throw s!"{prefixMsg}: output DMA ane_hx_dma_tile bound [{toHex off}, {toHex alignedKernelOutEnd}) exceeds {lbl} capacity {cap}"
     -- Actual hardware write bound (exchanges C and W when transposeCW == true)
     let (rw, rch) := if transposeCW then (c, w) else (w, c)
+    let outRowW := alignUp (2 * rw) vDmaLineBytes
+    if !vNeViewDstNonOverlapping outRowW batchN outNSt rch outPlaneSt h outRowSt then
+      throw s!"{prefixMsg}: output DMA strides overlap or undercut rowW={outRowW} (N={batchN}:{outNSt}, C={rch}:{outPlaneSt}, H={h}:{outRowSt})"
     let rawActualOutExt := 2 * rw + (h - 1) * outRowSt + (rch - 1) * outPlaneSt + (dOut - 1) * outDSt + (batchN - 1) * outNSt
     let alignedActualOutEnd := alignUp (off + rawActualOutExt) vDmaLineBytes
     if alignedActualOutEnd > cap then
