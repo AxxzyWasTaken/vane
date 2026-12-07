@@ -724,9 +724,27 @@ private def isLogicalBufL2Eligible
   for j in [repIdx + 1 : tasks.size] do
     let cons := tasks[j]!
     if cons.inputs.contains outVid then
-      -- Windowed strip readers require a DRAM/Surface backing buffer (L2 cannot row-window).
-      if (cons.inputs[0]? == some outVid && cons.src1Win.fullH > 0) ||
-         (cons.inputs[1]? == some outVid && cons.src2Win.fullH > 0) then
+      -- Windowed strip readers require either a DRAM/Surface backing buffer OR a 64B-aligned
+      -- in-bounds L2 row-subview (`D-02a`: `a.lo <= b.lo && b.hi <= a.hi` on HWC L2 layout).
+      let l2WinOk (slot : Nat) (win : SurfaceWindow) : Bool :=
+        if win.fullH == 0 then true
+        else
+          let l2RowSt := pt.outShape.c * (2 * alignUp pt.outShape.w 8)
+          let winH := match cons.op with
+            | .neConv kh _ _ _ (.strip ptop pbot) .. =>
+              if kh == 3 then cons.outShape.h + 2 - ptop - pbot else cons.outShape.h
+            | _ => cons.outShape.h
+          let opOk := match cons.op with
+            | .neConv _ _ 1 1 _ _ _ _ _ _ _ _ _ _ 1 1 false => slot == 0
+            | .pe (.unary _) _ => slot == 0
+            | .pe (.binary _ _) _ => true
+            | .neAct (.act _) _ _ => slot == 0
+            | _ => false
+          opOk && win.fullH == pt.outShape.h &&
+          win.rowOffset + winH <= pt.outShape.h &&
+          (win.rowOffset * l2RowSt) % dmaLineBytes == 0
+      if (cons.inputs[0]? == some outVid && !l2WinOk 0 cons.src1Win) ||
+         (cons.inputs[1]? == some outVid && !l2WinOk 1 cons.src2Win) then
         return false
       match cons.op with
       | .neConv kh kw sh sw pad mode cin cout _ _ _ _ _ _ hx vy edgePad =>
@@ -914,6 +932,11 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
   -- Two-way zero-copy skip concats eligible for split-liveness scratch allocation: `(concatOutVid, sz0, sz1)`
   let mut splitConcatSpecs : Array (ValueId × Nat × Nat) := #[]
   let mut sharedParents : Array ValueId := #[]
+  let hasUpsample : Bool :=
+    !p2Nodes.isEmpty || g.nodes.any fun nd =>
+      match nd.op with
+      | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ hx vy _ => hx > 1 || vy > 1
+      | _ => false
 
   for ni in [:g.nodes.size] do
     let nd := g.nodes[ni]!
@@ -978,7 +1001,7 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
                 prodIdxs := prodIdxs.push pIdx
                 cCursor := cCursor + pSh.c
               | .dmaView pDesc _ =>
-                if (pNd.name.endsWith "_pconv_rest" || !p2Nodes.isEmpty) && pDesc.concatAxis?.isNone && !pDesc.transposeCW &&
+                if (pNd.name.endsWith "_pconv_rest" || hasUpsample) && pDesc.concatAxis?.isNone && !pDesc.transposeCW &&
                    pDesc.batchN <= 1 && pDesc.toViewCopy.outOff == 0 then
                   offsets := offsets.push (cCursor * outPlaneSt)
                   prodIdxs := prodIdxs.push pIdx
@@ -991,16 +1014,17 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
             sharedParents := sharedParents.push outVid
             for k in [:prodIdxs.size] do
               prodSubviewOf := prodSubviewOf.set! prodIdxs[k]! (some (outVid, offsets[k]!))
-          else if !isOutSurf && !p2Nodes.isEmpty && nd.inputs.size >= 2 then
-            -- Zero-copy aliasing for U-Net skip `concat(axis=1)` with `P = 2` upsample inputs:
-            -- redirect single-use `p2_interleave` writers AND eligible skip producers (normal compute
+          else if !isOutSurf && hasUpsample && nd.inputs.size >= 2 then
+            -- Zero-copy aliasing for U-Net skip `concat(axis=1)` with upsample inputs
+            -- (`P = 2` `p2_interleave` or native `hx > 1 || vy > 1` phase-conv):
+            -- redirect single-use upsample writers AND eligible skip producers (normal compute
             -- ops or `"strip_join"` subgraphs, even when multi-use via `readSubviewOf`) directly into
             -- `outVid[cCursor..)` so ZERO concat copy tasks are emitted!
             let mut skipMask : Array Bool := Array.replicate nd.inputs.size false
             let mut anyP2Redirect := false
             let mut cCur2 : Nat := 0
             let mut sliceSizes : Array Nat := Array.mkEmpty nd.inputs.size
-            -- Pass 1: redirect eligible P=2 interleave inputs
+            -- Pass 1: redirect eligible P=2 interleave or native phase-conv upsample inputs
             for si in [:nd.inputs.size] do
               let iv := nd.inputs[si]!
               let pSh ← getSh iv nd.name
@@ -1021,6 +1045,15 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
                       let chanOff := cCur2 * outPlaneSt
                       if chanOff % dmaLineBytes == 0 then
                         p2ConcatRedirect := p2ConcatRedirect.push (iv, outVid, chanOff)
+                        skipMask := skipMask.set! si true
+                        anyP2Redirect := true
+                  | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ hx vy _ =>
+                    let pAllowsDram := (prog.getNodeMeta pIdx).outPlacement.getD prog.defaultPlacement != .l2
+                    if (hx > 1 || vy > 1) && pAllowsDram && !skippedNodes[pIdx]! &&
+                       prodSubviewOf[pIdx]!.isNone && !sharedParents.contains iv then
+                      let chanOff := cCur2 * outPlaneSt
+                      if chanOff % dmaLineBytes == 0 then
+                        prodSubviewOf := prodSubviewOf.set! pIdx (some (outVid, chanOff))
                         skipMask := skipMask.set! si true
                         anyP2Redirect := true
                   | _ => pure ()
@@ -1091,7 +1124,7 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
           let outVid := nd.outputs[0]!.1
           let inVid := nd.inputs[0]!
           let inIsInputSurf := g.inputs.any fun e => e.1 == inVid
-          let allowIntermSlice := nd.name.endsWith "_pconv_part" || !p2Nodes.isEmpty
+          let allowIntermSlice := nd.name.endsWith "_pconv_part" || hasUpsample
           let inIsReadSub := readSubviewOf.any fun e => e.1 == inVid
           let inSh ← getSh inVid nd.name
           let prodAllowsDram :=
@@ -1524,7 +1557,7 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
             | none => throw s!"node '{pt.name}': grouped conv mode '{mode.name}' is not supported"
           let inH := if pt.src1Win.fullH > 0 then
             -- Input surface window height equals expected input height for this strip
-            if kh == 1 && kw == 1 then pt.outShape.h
+            if kh == 1 && kw == 1 then pt.outShape.h / vy
             else match pad with
               | .strip ptop pbot => pt.outShape.h + 2 - ptop - pbot
               | _ => inSh.h
@@ -1855,8 +1888,11 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
       if win.fullH > 0 then
         let inSh ← getSh iv pt.name
         let winH := match pt.op with
-          | .neConv kh _ _ _ (.strip ptop pbot) .. =>
-            if kh == 3 then pt.outShape.h + 2 - ptop - pbot else pt.outShape.h
+          | .neConv kh kw _ _ pad _ _ _ _ _ _ _ _ _ _ vy _ =>
+            if kh == 1 && kw == 1 then pt.outShape.h / vy
+            else match pad with
+              | .strip ptop pbot => if kh == 3 then pt.outShape.h + 2 - ptop - pbot else pt.outShape.h
+              | _ => pt.outShape.h / vy
           | _ => pt.outShape.h
         let winSh : Shape4D := { inSh with h := winH }
         let subBid := buffers.size

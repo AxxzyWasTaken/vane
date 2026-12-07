@@ -167,6 +167,40 @@ private def shrinkZeroTap3x3Stride2? (cin cout : Nat) (weights : ByteArray) : Op
             out := out.push b1
   return some out
 
+/-- Repack `ConvTranspose2x2` weights `[Cin, Cout, 2, 2]` and optional bias `[Cout]` into native
+    NE phase-conv (`hx = 2, vy = 2`, `kh = 1, kw = 1`) lane layout `lane = (co * 2 + dy) * 2 + dx`,
+    lowering 2x spatial upsampling into a single NE conv task (halving input DRAM reads). -/
+private def packConvTranspose2x2PhaseWeights
+    (cin cout : Nat) (weights : ByteArray) (bias : Option ByteArray) :
+    Except String (ByteArray × Option ByteArray) := do
+  if cin == 0 || cout == 0 then
+    throw s!"convTranspose2x2: cin={cin} and cout={cout} must both be >= 1"
+  let expectedW := 2 * cin * cout * 4
+  if weights.size != expectedW then
+    throw s!"convTranspose2x2: weights byte size {weights.size} != expected {expectedW} (2 * Cin={cin} * Cout={cout} * 2 * 2)"
+  let mut wPhase := ByteArray.emptyWithCapacity (2 * cout * 4 * cin)
+  for co in [:cout] do
+    for dy in [:2] do
+      for dx in [:2] do
+        for ci in [:cin] do
+          let srcOff := 2 * (((ci * cout + co) * 2 + dy) * 2 + dx)
+          wPhase := wPhase.push (← readU8 weights srcOff)
+          wPhase := wPhase.push (← readU8 weights (srcOff + 1))
+  let bPhase? ← match bias with
+    | none => pure none
+    | some b =>
+      if b.size != 2 * cout then
+        throw s!"convTranspose2x2: bias byte size {b.size} != expected {2 * cout} (2 * Cout={cout})"
+      let mut bd := ByteArray.emptyWithCapacity (2 * cout * 4)
+      for co in [:cout] do
+        let lo ← readU8 b (2 * co)
+        let hi ← readU8 b (2 * co + 1)
+        for _ in [:4] do
+          bd := bd.push lo
+          bd := bd.push hi
+      pure (some bd)
+  pure (wPhase, bPhase?)
+
 private def validateGraphConvWeightData (ctx : String) (cs : ConvSpec)
     (weights : ByteArray) (bias : Option ByteArray) (quant? : Option QuantWeightSpec) :
     Except String WeightData := do
@@ -805,50 +839,74 @@ def graphSpecToAneWithP2 (spec : GraphSpec) :
         let (xVid, xDims) ← lookup nd.id nd.inputs[0]!
         if xDims.c != cin then
           throw s!"node '{nd.id}' (conv_transpose2x2): input channels {xDims.c} != cin={cin}"
-        let (wEven, wOdd, bEven?, bOdd?) ← splitConvTranspose2x2Weights cin cout weights bias
-        let cout2 := 2 * cout
-        let cs : ConvSpec := {
-          kernelSize := 1, mode := .dense, h := xDims.h, w := xDims.w,
-          cin := cin, cout := cout2, stride := 1, pad := .same
-        }
-        validateConvShape cs
-        let subSh : Shape4D := { n := 1, c := cout2, h := xDims.h, w := xDims.w }
-        let outSh : Shape4D := { n := 1, c := cout, h := 2 * xDims.h, w := 2 * xDims.w }
-        let vEven := nextVid; nextVid := nextVid + 1
-        let vOdd := nextVid; nextVid := nextVid + 1
-        let ov := nextVid; nextVid := nextVid + 1
-        aneNodes := aneNodes.push {
-          name := s!"{nd.id}_dy0"
-          op := .neConv 1 1 1 1 .same .dense cin cout2 (.fp16 wEven) bEven? act none (wgId * 2) "conv1x1_p2"
-          inputs := #[xVid]
-          outputs := #[(vEven, shape4DToTensorType subSh)]
-        }
-        nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := some .dram }
-        aneNodes := aneNodes.push {
-          name := s!"{nd.id}_dy1"
-          op := .neConv 1 1 1 1 .same .dense cin cout2 (.fp16 wOdd) bOdd? act none (wgId * 2 + 1) "conv1x1_p2"
-          inputs := #[xVid]
-          outputs := #[(vOdd, shape4DToTensorType subSh)]
-        }
-        nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := some .dram }
-        aneNodes := aneNodes.push {
-          name := s!"{nd.id}_p2join"
-          op := .dmaView { inShape := subSh, outShape := outSh, aliasable := false } "p2_interleave"
-          inputs := #[vEven, vOdd]
-          outputs := #[(ov, shape4DToTensorType outSh)]
-        }
-        nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := some .dram }
-        p2Nodes := p2Nodes.push (vEven, {
-          rowSkip := 2, rowPhase := 0,
-          fullOutC := cout, fullOutH := outSh.h, fullOutW := outSh.w,
-          parentOutVid? := some ov
-        })
-        p2Nodes := p2Nodes.push (vOdd, {
-          rowSkip := 2, rowPhase := 1,
-          fullOutC := cout, fullOutH := outSh.h, fullOutW := outSh.w,
-          parentOutVid? := some ov
-        })
-        pure (ov, { c := outSh.c, h := outSh.h, w := outSh.w })
+        let maxPhaseCout := 64
+        let canPhaseConv :=
+          cout <= maxPhaseCout &&
+          2 * xDims.h <= 65535 && 2 * xDims.w <= 65535 &&
+          alignUp (128 + 2 * 16 * (cin + 1)) 64 <= maxKernelChunkBytes
+        if canPhaseConv then
+          let (wPhase, bPhase?) ← packConvTranspose2x2PhaseWeights cin cout weights bias
+          let cs : ConvSpec := {
+            kernelSize := 1, mode := .dense, h := xDims.h, w := xDims.w,
+            cin := cin, cout := cout, stride := 1, pad := .same,
+            hx := 2, vy := 2
+          }
+          validateConvShape cs
+          let outSh : Shape4D := { n := 1, c := cout, h := 2 * xDims.h, w := 2 * xDims.w }
+          let ov := nextVid; nextVid := nextVid + 1
+          aneNodes := aneNodes.push {
+            name := nd.id
+            op := .neConv 1 1 1 1 .same .dense cin cout (.fp16 wPhase) bPhase? act none wgId "conv_transpose2x2" 2 2 false
+            inputs := #[xVid]
+            outputs := #[(ov, shape4DToTensorType outSh)]
+          }
+          nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := place }
+          pure (ov, { c := outSh.c, h := outSh.h, w := outSh.w })
+        else
+          let (wEven, wOdd, bEven?, bOdd?) ← splitConvTranspose2x2Weights cin cout weights bias
+          let cout2 := 2 * cout
+          let cs : ConvSpec := {
+            kernelSize := 1, mode := .dense, h := xDims.h, w := xDims.w,
+            cin := cin, cout := cout2, stride := 1, pad := .same
+          }
+          validateConvShape cs
+          let subSh : Shape4D := { n := 1, c := cout2, h := xDims.h, w := xDims.w }
+          let outSh : Shape4D := { n := 1, c := cout, h := 2 * xDims.h, w := 2 * xDims.w }
+          let vEven := nextVid; nextVid := nextVid + 1
+          let vOdd := nextVid; nextVid := nextVid + 1
+          let ov := nextVid; nextVid := nextVid + 1
+          aneNodes := aneNodes.push {
+            name := s!"{nd.id}_dy0"
+            op := .neConv 1 1 1 1 .same .dense cin cout2 (.fp16 wEven) bEven? act none (wgId * 2) "conv1x1_p2"
+            inputs := #[xVid]
+            outputs := #[(vEven, shape4DToTensorType subSh)]
+          }
+          nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := some .dram }
+          aneNodes := aneNodes.push {
+            name := s!"{nd.id}_dy1"
+            op := .neConv 1 1 1 1 .same .dense cin cout2 (.fp16 wOdd) bOdd? act none (wgId * 2 + 1) "conv1x1_p2"
+            inputs := #[xVid]
+            outputs := #[(vOdd, shape4DToTensorType subSh)]
+          }
+          nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := some .dram }
+          aneNodes := aneNodes.push {
+            name := s!"{nd.id}_p2join"
+            op := .dmaView { inShape := subSh, outShape := outSh, aliasable := false } "p2_interleave"
+            inputs := #[vEven, vOdd]
+            outputs := #[(ov, shape4DToTensorType outSh)]
+          }
+          nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := some .dram }
+          p2Nodes := p2Nodes.push (vEven, {
+            rowSkip := 2, rowPhase := 0,
+            fullOutC := cout, fullOutH := outSh.h, fullOutW := outSh.w,
+            parentOutVid? := some ov
+          })
+          p2Nodes := p2Nodes.push (vOdd, {
+            rowSkip := 2, rowPhase := 1,
+            fullOutC := cout, fullOutH := outSh.h, fullOutW := outSh.w,
+            parentOutVid? := some ov
+          })
+          pure (ov, { c := outSh.c, h := outSh.h, w := outSh.w })
 
       | .depthToSpace2x cin crdMode =>
         if nd.inputs.size != 1 then

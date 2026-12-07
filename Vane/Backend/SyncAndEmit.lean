@@ -163,6 +163,25 @@ private def lookupTaskP2 (p2Tasks : Array (Nat × Vane.Backend.MemoryPlan.ResP2S
     Option Vane.Backend.MemoryPlan.ResP2Spec :=
   (p2Tasks.find? fun e => e.1 == tid).map Prod.snd
 
+private def resolveL2WindowedStorage (buffers : Array BufferStorage) (bid : BufferId)
+    (st : ResolvedStorage) : Except String ResolvedStorage :=
+  match st, buffers[bid]? with
+  | .l2 base bytes, some (.subview parent _ subSh win) =>
+    if win.fullH > 0 then
+      let pSh := match buffers[parent]? with
+        | some b => b.shape
+        | none => subSh
+      let l2Chs := 2 * alignUp pSh.w 8
+      let l2RowSt := pSh.c * l2Chs
+      let byteOff := win.rowOffset * l2RowSt
+      let subBytes := alignUp (subSh.h * l2RowSt) dmaLineBytes
+      if byteOff % dmaLineBytes != 0 || byteOff + subBytes > bytes then
+        .error s!"buffer %{bid}: L2 row-subview [{byteOff}, {byteOff + subBytes}) out of bounds/unaligned for L2 ({bytes}B)"
+      else
+        .ok (.l2 (base + byteOff) subBytes)
+    else .ok st
+  | _, _ => .ok st
+
 private def buildPreparedEmitTasksWithP2 (mp : MachineProgram)
     (p2Tasks : Array (Nat × Vane.Backend.MemoryPlan.ResP2Spec)) :
     Except String (Array PreparedEmitTask × ByteArray) := do
@@ -179,13 +198,13 @@ private def buildPreparedEmitTasksWithP2 (mp : MachineProgram)
   let findL2Prod := fun (ws : Array (Nat × Nat × Nat)) (base bytes : Nat) => Id.run do
     let mut best : Option Nat := none
     for (b, sz, tid) in ws do
-      if b == base && sz == bytes then best := some tid
+      if b <= base && base + bytes <= b + sz then best := some tid
     return best
 
   for i in [:n] do
     let mt := mp.tasks[i]!
     let resSt ← resolveBufferStorage mp.buffers mt.output
-    let mut src1St ← resolveBufferStorage mp.buffers mt.inputs[0]!
+    let mut src1St ← resolveL2WindowedStorage mp.buffers mt.inputs[0]! (← resolveBufferStorage mp.buffers mt.inputs[0]!)
     let mut src2St? : Option ResolvedStorage := none
     let mut l2Accs : Array VerifiedL2Access := #[]
     let mut dramAccs : Array VerifiedDramAccess := #[]
@@ -340,8 +359,8 @@ private def buildPreparedEmitTasksWithP2 (mp : MachineProgram)
     | .pe (.binary _ rev) _, .pe pp =>
       let b1 := if rev then mt.inputs[1]! else mt.inputs[0]!
       let b2 := if rev then mt.inputs[0]! else mt.inputs[1]!
-      src1St ← resolveBufferStorage mp.buffers b1
-      let s2St ← resolveBufferStorage mp.buffers b2
+      src1St ← resolveL2WindowedStorage mp.buffers b1 (← resolveBufferStorage mp.buffers b1)
+      let s2St ← resolveL2WindowedStorage mp.buffers b2 (← resolveBufferStorage mp.buffers b2)
       src2St? := some s2St
       let outDims := pp.outDims
       let hw1 := pp.hwSrc1
@@ -2471,10 +2490,13 @@ private def isHealthyL2MachineProgram (mp : MachineProgram) : Bool :=
     | .neConv cp _ _ =>
       let srcL2 := isBufferL2 mp.buffers mt.inputs[0]!
       let resL2 := isBufferL2 mp.buffers mt.output
-      let minTh := min cp.shape.outH 8
+      let effH := if cp.shape.vy > 1 then cp.shape.h else cp.shape.outH
+      let minTh := min effH 8
+      let isPhase := cp.shape.hx > 1 || cp.shape.vy > 1
+      let phaseHeadroomOk := !isPhase || mp.l2PeakBytes < l2CapacityBytes
       let srcOk := srcL2 || (cp.tiling.tileHeight >= minTh && (cp.shape.w < 128 || cp.tiling.shPref == 0))
       let resOk := resL2 || (cp.direct && cp.tiling.tileHeight >= minTh && (cp.shape.outW < 128 || cp.tiling.shPref == 0))
-      srcOk && resOk
+      srcOk && resOk && phaseHeadroomOk
     | _ => true
 
 /-- Try per-block / subgraph L2 strip fusion on a multi-scale `AneProgram`, automatically
@@ -2489,7 +2511,14 @@ private def tryCompileWithSubgraphStrips
   let blockedOutVids := p2Nodes.map Prod.fst
   let probeFitsL2 : AneProgram → Bool := fun probe =>
     match Vane.Backend.MemoryPlan.planMemory probe with
-    | .ok mp => mp.scratchBytes == 0
+    | .ok mp =>
+      mp.scratchBytes == 0 &&
+      mp.tasks.all fun mt =>
+        match mt.tilePlan with
+        | .neConv cp _ _ =>
+          let isPhase := cp.shape.hx > 1 || cp.shape.vy > 1
+          !isPhase || (cp.tiling.tileHeight >= min cp.shape.h 4 && mp.l2PeakBytes < l2CapacityBytes)
+        | _ => true
     | .error _ => false
   let probeHealthyL2 : AneProgram → Bool := fun probe =>
     match Vane.Backend.MemoryPlan.planMemory probe with
