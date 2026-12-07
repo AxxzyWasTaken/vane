@@ -143,6 +143,30 @@ structure CompiledGraph where
 private def lookupAssoc {α : Type} (arr : Array (String × α)) (k : String) : Option α :=
   (arr.find? fun p => p.1 == k).map Prod.snd
 
+/-- If a dense `3x3 stride=2 pad=same` FP16 weight tensor `[Cout, Cin, 3, 3]` has exact `+0.0`
+    (`0x0000`) in every `ky = 2` and `kx = 2` tap, shrink it to a native `2x2 stride=2 pad=valid`
+    weight tensor `[Cout, Cin, 2, 2]` (2.25x fewer MACs and smaller kernel weights, bit-exact on
+    even `(H, W)` inputs). -/
+private def shrinkZeroTap3x3Stride2? (cin cout : Nat) (weights : ByteArray) : Option ByteArray := Id.run do
+  if cin == 0 || cout == 0 || weights.size != 2 * cout * cin * 9 then
+    return none
+  let mut out := ByteArray.emptyWithCapacity (2 * cout * cin * 4)
+  for oc in [:cout] do
+    for ic in [:cin] do
+      let base := (oc * cin + ic) * 9
+      for ky in [:3] do
+        for kx in [:3] do
+          let off := 2 * (base + ky * 3 + kx)
+          let b0 := weights.get! off
+          let b1 := weights.get! (off + 1)
+          if ky == 2 || kx == 2 then
+            if b0 != 0 || b1 != 0 then
+              return none
+          else
+            out := out.push b0
+            out := out.push b1
+  return some out
+
 private def validateGraphConvWeightData (ctx : String) (cs : ConvSpec)
     (weights : ByteArray) (bias : Option ByteArray) (quant? : Option QuantWeightSpec) :
     Except String WeightData := do
@@ -425,24 +449,50 @@ def graphSpecToAneWithP2 (spec : GraphSpec) :
         let (xVid, xDims) ← lookup nd.id nd.inputs[0]!
         if xDims.c != cin then
           throw s!"node '{nd.id}' (conv3x3): input channels {xDims.c} != cin={cin}"
-        let cs : ConvSpec := {
-          kernelSize := 3, mode := mode, h := xDims.h, w := xDims.w,
-          cin := cin, cout := cout, stride := stride, pad := pad,
-          hx := hx, vy := vy, edgePad := edgePad
-        }
-        validateConvShape cs
-        let wd ← validateGraphConvWeightData s!"node '{nd.id}' (conv3x3)" cs weights bias quant?
-        let oDims : TensorDims := { c := cout, h := cs.outH, w := cs.outW }
-        let ov := nextVid; nextVid := nextVid + 1
-        let cMode : ConvMode := match mode with | .dense => .dense | .depthwise => .depthwise
-        aneNodes := aneNodes.push {
-          name := nd.id
-          op := .neConv 3 3 stride stride pad cMode cin cout wd bias act none wgId "conv3x3" hx vy edgePad
-          inputs := #[xVid]
-          outputs := #[(ov, shape4DToTensorType { n := 1, c := oDims.c, h := oDims.h, w := oDims.w })]
-        }
-        nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := place }
-        pure (ov, oDims)
+        let shrunk2x2? : Option ByteArray :=
+          if mode == .dense && stride == 2 && pad == .same && quant?.isNone &&
+             hx == 1 && vy == 1 && !edgePad &&
+             xDims.h >= 2 && xDims.h % 2 == 0 && xDims.w >= 2 && xDims.w % 2 == 0 then
+            shrinkZeroTap3x3Stride2? cin cout weights
+          else none
+        match shrunk2x2? with
+        | some w2x2 =>
+          let cs : ConvSpec := {
+            kernelSize := 2, mode := .dense, h := xDims.h, w := xDims.w,
+            cin := cin, cout := cout, stride := 2, pad := .valid,
+            kh? := some 2, kw? := some 2, sy? := some 2, sx? := some 2
+          }
+          validateConvShape cs
+          let wd ← validateGraphConvWeightData s!"node '{nd.id}' (conv2x2)" cs w2x2 bias none
+          let oDims : TensorDims := { c := cout, h := cs.outH, w := cs.outW }
+          let ov := nextVid; nextVid := nextVid + 1
+          aneNodes := aneNodes.push {
+            name := nd.id
+            op := .neConv 2 2 2 2 .valid .dense cin cout wd bias act none wgId "conv2x2"
+            inputs := #[xVid]
+            outputs := #[(ov, shape4DToTensorType { n := 1, c := oDims.c, h := oDims.h, w := oDims.w })]
+          }
+          nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := place }
+          pure (ov, oDims)
+        | none =>
+          let cs : ConvSpec := {
+            kernelSize := 3, mode := mode, h := xDims.h, w := xDims.w,
+            cin := cin, cout := cout, stride := stride, pad := pad,
+            hx := hx, vy := vy, edgePad := edgePad
+          }
+          validateConvShape cs
+          let wd ← validateGraphConvWeightData s!"node '{nd.id}' (conv3x3)" cs weights bias quant?
+          let oDims : TensorDims := { c := cout, h := cs.outH, w := cs.outW }
+          let ov := nextVid; nextVid := nextVid + 1
+          let cMode : ConvMode := match mode with | .dense => .dense | .depthwise => .depthwise
+          aneNodes := aneNodes.push {
+            name := nd.id
+            op := .neConv 3 3 stride stride pad cMode cin cout wd bias act none wgId "conv3x3" hx vy edgePad
+            inputs := #[xVid]
+            outputs := #[(ov, shape4DToTensorType { n := 1, c := oDims.c, h := oDims.h, w := oDims.w })]
+          }
+          nodeMeta := nodeMeta.push { logicalId := nd.id, outPlacement := place }
+          pure (ov, oDims)
 
       | .conv kh kw mode cin cout sy sx pad weights bias act quant? hx vy edgePad =>
         if nd.inputs.size != 1 then

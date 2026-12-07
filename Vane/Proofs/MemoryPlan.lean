@@ -699,7 +699,7 @@ private theorem le_topOf_local {ps : List PlacedBuf} {p : PlacedBuf} (hp : p ∈
 private theorem pickFirstFit_clear_local (conf : List PlacedBuf) (bytes : Nat) :
     clearFor conf bytes (pickFirstFit conf bytes) = true := by
   unfold pickFirstFit
-  apply foldl_min_preserves_local (P := fun off => clearFor conf bytes off = true)
+  apply foldl_min_preserves (P := fun off => clearFor conf bytes off = true)
   · unfold clearFor
     rw [List.all_eq_true]
     intro p hp
@@ -916,7 +916,7 @@ theorem allocateScratchBuffers_aligned_and_bounded (dramLiveBufs : List LiveBuf)
   dsimp only
   have hC64 : peakLiveBytes64 dramLiveBufs % 64 = 0 := by
     unfold peakLiveBytes64
-    exact alignUp_dvd_local _ 64 (by omega)
+    exact alignUp_dvd_64 _
   have hAlign : Aligned64 (pickSmallerTop
       (pickSmallerTop
         (pickSmallerTop
@@ -951,7 +951,7 @@ theorem allocateScratchBuffers_aligned_and_bounded (dramLiveBufs : List LiveBuf)
 private theorem pickSplitBase_valid (acc : List PlacedBuf) (sp : SplitScratchBuf) :
     splitBaseValid acc sp (pickSplitBase acc sp) = true := by
   unfold pickSplitBase
-  apply foldl_min_preserves_local (P := fun b => splitBaseValid acc sp b = true)
+  apply foldl_min_preserves (P := fun b => splitBaseValid acc sp b = true)
   · unfold splitBaseValid clearFor
     rw [Bool.and_eq_true, List.all_eq_true, List.all_eq_true]
     constructor
@@ -971,7 +971,7 @@ private theorem pickSplitBase_dvd_64 (acc : List PlacedBuf) (sp : SplitScratchBu
     (hAcc : ∀ p ∈ acc, p.base % 64 = 0 ∧ p.hi % 64 = 0) :
     pickSplitBase acc sp % 64 = 0 := by
   unfold pickSplitBase
-  apply foldl_min_preserves_local (P := fun b => b % 64 = 0)
+  apply foldl_min_preserves (P := fun b => b % 64 = 0)
   · exact topOf_dvd_64 acc (fun p hp => (hAcc p hp).2)
   · intro x hx
     have hMem := (List.mem_filter.mp hx).1
@@ -1158,7 +1158,7 @@ theorem allocateScratchBuffersWithSplits_sound
       fun sp h => hSplits sp (hSpPerm.subset h)
     have hCeil64 : ceil % 64 = 0 := by
       dsimp only [ceil, peakLiveBytes64]
-      exact alignUp_dvd_local _ 64 (by omega)
+      exact alignUp_dvd_64 _
     have hLo := runSplitStrategies_sound ceil normalBufs (placeAllSplits false ceil sortedSplits [] []).1 hCeil64 hNorm
       (placeAllSplits_disjoint false ceil sortedSplits [] [] List.Pairwise.nil)
       (placeAllSplits_dvd_64 false ceil sortedSplits [] [] hCeil64 hSpSorted (fun _ h => by cases h))

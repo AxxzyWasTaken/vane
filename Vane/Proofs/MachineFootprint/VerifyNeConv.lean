@@ -51,7 +51,32 @@ theorem verifyConvTaskMulti_footprint
   have hVer_ := (ex_throw_ite hVer).2; clear hVer; revert hVer_; intro hVer -- outH/outW <= 65535
   obtain ⟨neCtrl, hNeCtrl, hVer_⟩ := ex_bind_mf hVer; clear hVer; revert hVer_; intro hVer
   have hVer_ := (ex_throw_ite hVer).2; clear hVer; revert hVer_; intro hVer -- dims >= 1
-  obtain ⟨⟨src1Cfg, resIsL2, direct⟩, hPorts, hVer1⟩ := ex_bind_mf hVer; clear hVer
+  obtain ⟨wSrc1Cfg, hS1CfgW, hVer_⟩ := ex_bind_mf hVer; clear hVer; revert hVer_; intro hVer
+  have hfS1Cfg := myRequireDecodedWrite_ok hS1CfgW; clear hS1CfgW
+  obtain ⟨src1Cfg, hS1Cfg, hVer_⟩ := ex_bind_mf hVer; clear hVer; revert hVer_; intro hVer
+  obtain ⟨m1V, hm1V, hS1IsL2⟩ := vDecodeSrcPortCfg_ok hS1Cfg; clear hS1Cfg
+  extract_lets -underBinder +onlyGivenNames jpS2Cfg at hVer
+  have hVerS2 : jpS2Cfg () = Except.ok fp := by
+    cases hFirst : (task.taskIndex == 0) with
+    | true =>
+      simp -zeta only [hFirst, ↓reduceIte] at hVer
+      obtain ⟨_, _, hVer_⟩ := ex_bind_mf hVer; clear hVer; revert hVer_; intro hVer
+      exact (ex_throw_ite hVer).2
+    | false =>
+      simp -zeta only [hFirst, Bool.false_eq_true, ↓reduceIte] at hVer
+      obtain ⟨_, _, hVer_⟩ := ex_bind_mf hVer; clear hVer; revert hVer_; intro hVer
+      exact hVer
+  dsimp -zeta only [jpS2Cfg] at hVerS2; clear hVer; try clear jpS2Cfg
+  obtain ⟨wResCfg, hResCfgW, hVerS2_⟩ := ex_bind_mf hVerS2; clear hVerS2; revert hVerS2_; intro hVerS2
+  have hfResCfg := myRequireDecodedWrite_ok hResCfgW; clear hResCfgW
+  obtain ⟨⟨resIsL2, direct, resP⟩, hResCfg, hVerS2_⟩ := ex_bind_mf hVerS2; clear hVerS2; revert hVerS2_; intro hVerS2
+  obtain ⟨mResV, dirU, pU, hmResV, hDirU, hPU, hResIsL2, hDirectEq, hResPEq⟩ := myDecodeResPortCfgConv_ok hResCfg
+  clear hResCfg
+  have hVer1 := (ex_throw_ite hVerS2).2; clear hVerS2
+  have hP1U := decodeResMemPort_P_eq_1 hDst hfResCfg
+  rw [hPU] at hP1U; cases hP1U
+  have hResP1 : resP = 1 := hResPEq
+  clear hPU hResPEq
   -- Match all decoded dims/cfg/th/neCommon/neTile/ports
   obtain ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ := vDecodeCommonDims_match_convDims hDimsV hDims hTh
   obtain ⟨wCfg, kwU, khU, sxU, syU, plU, ptU, hxU, vyU, hfCC, hKwU, hEKw, hKhU, hEKh, hSxU, hESx, hSyU, hESy,
@@ -79,13 +104,11 @@ theorem verifyConvTaskMulti_footprint
   obtain ⟨wNT', hfNT', rfl⟩ := reg_eq_find hNeTile
   rw [hfNC] at hfNC'; cases hfNC'; rw [hFU] at hFU0; cases hFU0
   rw [hfNT] at hfNT'; cases hfNT'; rw [hOcgU] at hOcgU0; cases hOcgU0; rw [hFatU] at hFatU0; cases hFatU0
-  obtain ⟨wSrc1Cfg, m1V, wResCfg, mResV, dirU, hfS1Cfg, hm1V, hS1IsL2, hfResCfg, hmResV, hDirU, hResIsL2, hDirectEq⟩ :=
-    vDecodeStdPortCfgs_ok hPorts
   obtain ⟨cfgW1', m1', hfC1', hm1', hS1L2Ex, hS1DmaEx⟩ := decodeSrcMemPort_extract hSrc
   rw [hfS1Cfg] at hfC1'; cases hfC1'; rw [hm1V] at hm1'; cases hm1'
   obtain ⟨cfgWR', mR', hfCR', hmR', hResL2Ex, hResDmaEx⟩ := decodeResMemPort_extract hDst
   rw [hfResCfg] at hfCR'; cases hfCR'; rw [hmResV] at hmR'; cases hmR'
-  clear hDims hCfg hTh hNeCom hNeTile hSrc hDst hDimsV hCfgV hNeCtrl hPorts
+  clear hDims hCfg hTh hNeCom hNeTile hSrc hDst hDimsV hCfgV hNeCtrl
     hfCC hKwU hEKw hKhU hEKh hSxU hESx hSyU hESy hPlU hEPl hPtU hEPt hHxU hEHx hVyU hEVy
     hKW2 hKH2 hSX2 hSY2 hPL2 hPT2 hHX2 hVY2 hfNC hFU hOcgU hFatU hfS1Cfg hm1V hmResV
   -- Step 5: resolve `src1DmaTarget?`, `(fullH, fullW)`, and `resDmaTarget?`
@@ -313,7 +336,10 @@ theorem verifyConvTaskMulti_footprint
   obtain ⟨_, ⟨_, _, _, _⟩, _, _, hVer6c⟩ := ex_bind_2 hVer6c -- expectedSlotMap & 16-slot chunk loop
   have hVer6c_ := (ex_throw_ite hVer6c).2; clear hVer6c; revert hVer6c_; intro hVer6c -- activeChunks == 0
   -- Step 10..12: DMA accesses & output/allowlist
-  obtain ⟨⟨d1, sy1⟩, d2, ⟨⟩, ⟨⟩, ⟨⟩, hD1, hD2, _, _, _, hPureFp⟩ := ex_bind_5 hVer6c; clear hVer6c
+  obtain ⟨⟨d1, sy1⟩, hD1, hVer6c⟩ := ex_bind_mf hVer6c
+  have hResPNe2 : (resP == 2) = false := by rw [hResP1]; rfl
+  simp -zeta only [hResPNe2, Bool.false_eq_true, ↓reduceIte] at hVer6c
+  obtain ⟨d2, ⟨⟩, ⟨⟩, ⟨⟩, hD2, _, _, _, hPureFp⟩ := ex_bind_4 hVer6c; clear hVer6c
   cases hPureFp
   have ⟨_, hD1Cov⟩ := vAppendSrc1Dma3D_ok (t := t) (c := dims.cin) (h := dims.hin) (w := dims.win)
     (fun h => (hS1L2Ex h).1)
