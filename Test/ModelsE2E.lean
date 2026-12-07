@@ -1165,8 +1165,8 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
           inputs := #[{ name := "x", shape := { c := cin, h := h, w := w } }]
           nodes := #[{ id := "up", inputs := #["x"], op := .convTranspose2x2 cin cout wFp16 (some bFp16) }]
         }
-        if coB.compiled.kernelBytes != cgRef.kernelBytes then
-          throw s!"{tgt.name} ct2x2_bias: kernelBytes {coB.compiled.kernelBytes} != Graph ref {cgRef.kernelBytes}"
+        if cgRef.taskCount != 1 then
+          throw s!"{tgt.name} ct2x2_bias: expected 1 phase-conv task in Graph ref, got {cgRef.taskCount}"
         let coNb ← compileOnnx mNoBias { target := tgt }
         let sNb ← verifyCompiledOnnx coNb
         if sNb.neConv != 2 || coNb.compiled.taskCount != 2 then

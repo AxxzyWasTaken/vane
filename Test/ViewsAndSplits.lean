@@ -735,25 +735,25 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     pure ()
   ))
 
-  tasks := tasks.push (fun () => checkOk "p2: convTranspose2x2 output & intermediate (S5 periodic coverage union) on H16 & H17" (do
+  tasks := tasks.push (fun () => checkOk "p2: convTranspose2x2 output & intermediate (native phase-conv) on H16 & H17" (do
     let cin := 16; let cout := 8; let h := 8; let w := 16
     let ctW := makeDummyWeights (cin * cout * 4)
     let ctB := makeDummyWeights cout
     let c3W := makeDummyWeights (cout * cout * 9)
     for tgt in #[Target.h16, Target.h17] do
-      -- Direct output surface
+      -- Direct output surface (native 1-task hx=2, vy=2 phase-conv)
       let cgOut ← Vane.Graph.compileGraph {
         target := tgt
         inputs := #[{ name := "x", shape := { c := cin, h := h, w := w } }]
         nodes := #[{ id := "up", inputs := #["x"], op := .convTranspose2x2 cin cout ctW (some ctB) .relu }]
       }
-      if cgOut.taskCount != 2 then
-        throw s!"expected 2 tasks for convTranspose2x2, got {cgOut.taskCount}"
+      if cgOut.taskCount != 1 then
+        throw s!"expected 1 phase-conv task for convTranspose2x2, got {cgOut.taskCount}"
       let outS := cgOut.info.surfaces[1]!
       if outS.channels.toNat != cout || outS.height.toNat != 2 * h || outS.width.toNat != 2 * w then
         throw s!"unexpected convTranspose2x2 output surface ({outS.channels}x{outS.height}x{outS.width})"
-      matrixVerify tgt cgOut.hwx cgOut.sections { total := 2, neConv := 2, neAct := 0, peOp := 0, neView := 0 }
-      -- Intermediate scratch consumed by conv3x3 (exercises S5 [B1] periodic coverage union!)
+      matrixVerify tgt cgOut.hwx cgOut.sections { total := 1, neConv := 1, neAct := 0, peOp := 0, neView := 0 }
+      -- Intermediate consumed by conv3x3
       let cgMid ← Vane.Graph.compileGraph {
         target := tgt
         inputs := #[{ name := "x", shape := { c := cin, h := h, w := w } }]
@@ -762,9 +762,9 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
           { id := "c3", inputs := #["up"], op := .conv3x3 .dense cout cout 1 .same c3W }
         ]
       }
-      if cgMid.taskCount != 3 then
-        throw s!"expected 3 tasks for convTranspose2x2 + conv3x3, got {cgMid.taskCount}"
-      matrixVerify tgt cgMid.hwx cgMid.sections { total := 3, neConv := 3, neAct := 0, peOp := 0, neView := 0 }
+      if cgMid.taskCount != 2 then
+        throw s!"expected 2 tasks for convTranspose2x2 + conv3x3, got {cgMid.taskCount}"
+      matrixVerify tgt cgMid.hwx cgMid.sections { total := 2, neConv := 2, neAct := 0, peOp := 0, neView := 0 }
     pure ()
   ))
 
@@ -809,7 +809,7 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
 
   tasks := tasks.push (fun () => checkErr "p2 neg tamper: resCfg P=2 with odd Cout=7 rejected" (do
     tamperM5aTaskReg baseP2Probe.hwx baseP2Probe.info 0 regCout 7
-  ) "requires 1x1 stride-1 conv with even Cout >= 2")
+  ) "requires 1x1 stride-1 non-phase conv with even Cout >= 2")
 
   tasks := tasks.push (fun () => checkErr "p2 neg tamper: resCfg P=2 with resDmaRowStride < 4*Wout rejected" (do
     -- Wout=16 -> 4*Wout = 64; rowStride=0 fails `rs < 4 * wout`
@@ -822,8 +822,8 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     -- but (64 % 448) + 448 = 512 > 448 -> P=2 plane bleed!
     let baseCt ← Vane.Graph.compileGraph {
       target := .h16
-      inputs := #[{ name := "x", shape := { c := 4, h := 4, w := 16 } }]
-      nodes := #[{ id := "up", inputs := #["x"], op := .convTranspose2x2 4 4 (makeDummyWeights (4 * 4 * 4)) }]
+      inputs := #[{ name := "x", shape := { c := 16, h := 4, w := 16 } }]
+      nodes := #[{ id := "up", inputs := #["x"], op := .depthToSpace2x 16 false }]
     }
     let fPs ← findM5aTaskRegOffset baseCt.hwx baseCt.info 0 regResDmaPlaneStride
     let h1 ← putU32LE baseCt.hwx fPs 448
@@ -833,9 +833,9 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
   tasks := tasks.push (fun () => checkErr "p2 neg tamper: missing dy=1 odd-row writer rejected by S5 [B1] periodic coverage" (do
     let baseMid ← Vane.Graph.compileGraph {
       target := .h16
-      inputs := #[{ name := "x", shape := { c := 8, h := 4, w := 16 } }]
+      inputs := #[{ name := "x", shape := { c := 16, h := 4, w := 16 } }]
       nodes := #[
-        { id := "up", inputs := #["x"], op := .convTranspose2x2 8 4 (makeDummyWeights (8 * 4 * 4)) },
+        { id := "up", inputs := #["x"], op := .depthToSpace2x 16 false },
         { id := "c3", inputs := #["up"], op := .conv3x3 .dense 4 4 1 .same (makeDummyWeights (4 * 4 * 9)) }
       ]
     }
