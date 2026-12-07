@@ -1,5 +1,6 @@
 module
 
+public import Vane.Proofs.MachineFootprint.Common
 public import Vane.Proofs.MachineFootprint.VerifyCommon
 import all Vane.Verify
 import Vane.Proofs.ConcurrentSync.Core

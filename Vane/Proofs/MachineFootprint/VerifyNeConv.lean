@@ -1,6 +1,9 @@
 module
 
+public import Vane.Proofs.MachineFootprint.Common
 public import Vane.Proofs.MachineFootprint.VerifyCommon
+import Vane.Proofs.MachineFootprint.VerifyConvPool
+import Vane.Proofs.MachineFootprint.VerifyPhases
 import all Vane.Verify
 
 public section
