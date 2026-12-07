@@ -40,7 +40,7 @@ theorem verifyConvTaskMulti_footprint
   have ⟨hsSrc, _⟩ := decodeSrcMemPort_props hSrc
   have ⟨hsDst, _⟩ := decodeResMemPort_props hDst
   unfold verifyConvTaskMulti at hVer
-  obtain ⟨⟨vTaskId, _, h7⟩, ⟨⟩, ⟨⟩, _, _, _, hVer⟩ := ex_bind_3 hVer
+  obtain ⟨⟨vTaskId, _, h7⟩, ⟨⟩, _, _, hVer⟩ := ex_bind_2 hVer
   -- Immediately clear the superseded `hVer` hypothesis on each bind/guard peel (via `hVer_`),
   -- keeping Lean's local context small so this proof elaborates within the default 200k heartbeats.
   obtain ⟨wWin, wHin, wCin, wWout, wHout, hWinW, hHinW, hCinW, hWoutW, hHoutW, hVer_⟩ := ex_bind_5 hVer; clear hVer; revert hVer_; intro hVer
