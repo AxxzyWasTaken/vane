@@ -4,6 +4,7 @@ public import Vane.Backend.ValidateDag
 import all Vane.Pe
 import all Vane.Backend.ValidateDag
 import Vane.Proofs.BackendNeAct
+import Vane.Proofs.Fp16Helpers
 import Vane.Proofs.ProofHelpers
 
 public section
@@ -29,6 +30,7 @@ open Vane.TaskStream
 open Vane.Hwx
 open Vane.Register
 open Vane.Verify
+open Vane.Proofs.Fp16Helpers
 open Vane.Proofs.ProofHelpers
 open Vane.Lut
 open Vane.Pe
@@ -431,82 +433,23 @@ theorem decodeResMemPort_props_dag {info : HwxInfo} {ws : Array DecodedWrite}
 -- 2a. `neNorm` Fixed-Point Lemmas & `memRegionEquiv` Helpers
 -- ============================================================================
 
-private theorem u16_and_7c00_eq_imp_mod_ge {u : UInt16} (h : u &&& 0x7c00 = 0x7c00) :
-    31744 ≤ u.toNat % 32768 := by
-  have hassoc : (u &&& 0x7fff) &&& 0x7c00 = 0x7c00 := by rw [UInt16.and_assoc]; exact h
-  have hnat : ((u &&& 0x7fff) &&& 0x7c00).toNat = 31744 := by rw [hassoc]; rfl
-  rw [UInt16.toNat_and] at hnat
-  have hle : (u &&& 0x7fff).toNat &&& (0x7c00 : UInt16).toNat ≤ (u &&& 0x7fff).toNat := Nat.and_le_left
-  have hmod : (u &&& 0x7fff).toNat = u.toNat % 32768 := by
-    rw [UInt16.toNat_and, show (0x7fff : UInt16).toNat = 2 ^ 15 - 1 by decide,
-      Nat.and_two_pow_sub_one_eq_mod]
-  omega
-
-private theorem neNorm_eq_self_of_toNat {u : UInt16}
-    (hne : u ≠ 0x8000) (hlt : u.toNat % 32768 < 31744) : neNorm u = u := by
-  unfold neNorm
-  have h1 : (u == 0x8000) = false := beq_eq_false_iff_ne.mpr hne
-  have h2 : ((u &&& 0x7c00) == 0x7c00) = false :=
-    beq_eq_false_iff_ne.mpr fun heq => by have := u16_and_7c00_eq_imp_mod_ge heq; omega
-  simp [h1, h2]
-
 private theorem neNorm_eq_self_of_sign_toNat {u : UInt16} {sign val : Nat}
     (hSign : sign = 0 ∨ sign = 32768) (hLo : 1 ≤ val) (hHi : val < 31744)
     (hNat : u.toNat = sign + val) : neNorm u = u := by
-  apply neNorm_eq_self_of_toNat
-  · intro heq; have : u.toNat = 32768 := by rw [heq]; rfl
-    rcases hSign with hs | hs <;> omega
-  · rcases hSign with hs | hs <;> omega
+  rw [neNorm_iff_toNat, hNat]; rcases hSign with hs | hs <;> omega
 
-theorem neNorm_neNorm (u : UInt16) : neNorm (neNorm u) = neNorm u := by
-  unfold neNorm
-  by_cases h1 : u == 0x8000
-  · simp [h1]
-  · simp only [h1, Bool.false_eq_true, ↓reduceIte]
-    by_cases h2 : (u &&& 0x7c00) == 0x7c00
-    · simp only [h2, ↓reduceIte]
-      have h2eq : u &&& 0x7c00 = 0x7c00 := beq_iff_eq.mp h2
-      have hne : u &&& 0xfc00 ≠ 0x8000 := fun heq => by
-        have hc := congrArg (· &&& 0x7c00) heq
-        rw [UInt16.and_assoc] at hc
-        change u &&& 0x7c00 = 0x0000 at hc; rw [h2eq] at hc; cases hc
-      have hfc : (u &&& 0xfc00) &&& 0x7c00 = 0x7c00 := by rw [UInt16.and_assoc]; exact h2eq
-      have hfc2 : (u &&& 0xfc00) &&& 0xfc00 = u &&& 0xfc00 := by rw [UInt16.and_assoc]; rfl
-      simp [beq_eq_false_iff_ne.mpr hne, hfc, hfc2]
-    · simp [h1, h2]
+theorem neNorm_neNorm (u : UInt16) : neNorm (neNorm u) = neNorm u :=
+  neNorm_idem u
 
 theorem neNorm_neRelu (u : UInt16) : neNorm (neRelu u) = neRelu u := by
   unfold neRelu; dsimp only; split <;> first | rfl | exact neNorm_neNorm u
-
-private theorem neNorm_and_7fff_neNorm (u : UInt16) :
-    neNorm (neNorm u &&& 0x7fff) = neNorm u &&& 0x7fff := by
-  have hN := neNorm_neNorm u
-  generalize neNorm u = x at hN ⊢
-  have hne : x &&& 0x7fff ≠ 0x8000 := fun heq => by
-    have hnat : (x &&& 0x7fff).toNat = 32768 := by rw [heq]; rfl
-    rw [UInt16.toNat_and, show (0x7fff : UInt16).toNat = 2 ^ 15 - 1 by decide,
-      Nat.and_two_pow_sub_one_eq_mod] at hnat
-    have := Nat.mod_lt x.toNat (by omega : 0 < 32768); omega
-  unfold neNorm at hN ⊢
-  simp only [beq_eq_false_iff_ne.mpr hne, Bool.false_eq_true, ↓reduceIte]
-  by_cases hinf : (x &&& 0x7fff) &&& 0x7c00 == 0x7c00
-  · simp only [hinf, ↓reduceIte]
-    have hx7c : x &&& 0x7c00 = 0x7c00 := by have h := beq_iff_eq.mp hinf; rw [UInt16.and_assoc] at h; exact h
-    have hxne : x ≠ 0x8000 := fun heq => by rw [heq] at hx7c; cases hx7c
-    simp only [beq_eq_false_iff_ne.mpr hxne, Bool.false_eq_true, ↓reduceIte, hx7c, beq_self_eq_true] at hN
-    rw [UInt16.and_assoc, UInt16.and_comm 0x7fff 0xfc00, ← UInt16.and_assoc, hN]
-  · simp [hinf]
-
-private theorem neNorm_of_isFiniteNormF16 {h : UInt16} (hf : isFiniteNormF16 h = true) :
-    neNorm h = h := by
-  unfold isFiniteNormF16 at hf; simp only [Bool.and_eq_true, beq_iff_eq] at hf; exact hf.2
 
 theorem neNorm_neActOpDesc {op : NeActOpDesc} (hv : op.Valid) (u : UInt16) :
     neNorm (op.eval u) = op.eval u := by
   cases op with
   | copy => exact neNorm_neNorm u
   | relu => exact neNorm_neRelu u
-  | abs => exact neNorm_and_7fff_neNorm u
+  | abs => exact neNorm_and_7fff u
   | generalLut tbl preScale shift? => exact neNorm_lutTable_eval tbl preScale shift? u false
   | relu6 | sign | thresholdedRelu _ =>
     dsimp only [NeActOpDesc.eval, f16Clamp]
@@ -521,44 +464,6 @@ theorem neNorm_neActOpDesc {op : NeActOpDesc} (hv : op.Valid) (u : UInt16) :
     dsimp only [NeActOpDesc.eval]
     split; · exact neNorm_of_isFiniteNormF16 hv
     exact neNorm_neNorm u
-
-private theorem scaleRna_norm_bounds {m : Nat} (hm : m ≠ 0) :
-    1024 ≤ scaleRna m (10 - (Nat.log2 m : Int)) ∧
-    scaleRna m (10 - (Nat.log2 m : Int)) ≤ 2048 := by
-  have hlo : 2 ^ Nat.log2 m ≤ m := Nat.log2_self_le hm
-  have hhi : m < 2 ^ (Nat.log2 m + 1) := (Nat.log2_lt hm).mp (Nat.lt_succ_self _)
-  unfold scaleRna
-  by_cases hge : (10 - (Nat.log2 m : Int)) ≥ 0
-  · simp only [hge, ↓reduceIte, show (10 - (Nat.log2 m : Int)).toNat = 10 - Nat.log2 m by omega]
-    have h1 : 2 ^ Nat.log2 m * 2 ^ (10 - Nat.log2 m) = 1024 := by
-      rw [← Nat.pow_add, show Nat.log2 m + (10 - Nat.log2 m) = 10 by omega]
-    have h2 : 2 ^ (Nat.log2 m + 1) * 2 ^ (10 - Nat.log2 m) = 2048 := by
-      rw [← Nat.pow_add, show Nat.log2 m + 1 + (10 - Nat.log2 m) = 11 by omega]
-    have := Nat.mul_le_mul_right (2 ^ (10 - Nat.log2 m)) hlo
-    have := Nat.mul_lt_mul_of_pos_right hhi (Nat.two_pow_pos (10 - Nat.log2 m))
-    omega
-  · simp only [hge, ↓reduceIte, show (-(10 - (Nat.log2 m : Int))).toNat = Nat.log2 m - 10 by omega]
-    let s := Nat.log2 m - 10
-    have hsPos : 0 < 2 ^ s := Nat.two_pow_pos s
-    have h1 : 1024 * 2 ^ s = 2 ^ Nat.log2 m := by
-      rw [show (1024 : Nat) = 2 ^ 10 by decide, ← Nat.pow_add, show 10 + s = Nat.log2 m by omega]
-    have h2 : 2048 * 2 ^ s = 2 ^ (Nat.log2 m + 1) := by
-      rw [show (2048 : Nat) = 2 ^ 11 by decide, ← Nat.pow_add, show 11 + s = Nat.log2 m + 1 by omega]
-    have hhalf : 2 ^ s / 2 ≤ 2 ^ s := Nat.div_le_self _ _
-    change 1024 ≤ (m + 2 ^ s / 2) / 2 ^ s ∧ (m + 2 ^ s / 2) / 2 ^ s ≤ 2048
-    exact ⟨(Nat.le_div_iff_mul_le hsPos).mpr (by omega),
-      Nat.le_of_lt_succ ((Nat.div_lt_iff_lt_mul hsPos).mpr (by omega))⟩
-
-private theorem nat_shiftLeft_or_eq_add {a b k : Nat} (hb : b < 2 ^ k) :
-    (a <<< k) ||| b = a * 2 ^ k + b := by
-  apply Nat.eq_of_testBit_eq; intro i
-  rw [Nat.testBit_or, Nat.testBit_shiftLeft, Nat.add_comm, Nat.mul_comm a (2 ^ k),
-    nat_testBit_add_two_pow_mul hb]
-  by_cases hi : i < k
-  · simp [hi, show ¬(k ≤ i) by omega]
-  · have hb0 : b.testBit i = false :=
-      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hb (Nat.pow_le_pow_right (by omega) (by omega)))
-    simp [hi, show k ≤ i by omega, hb0]
 
 theorem neNorm_round16 (v : F16Exact) : neNorm (F16Exact.round16 v) = F16Exact.round16 v := by
   unfold F16Exact.round16
@@ -610,84 +515,8 @@ theorem neNorm_round16 (v : F16Exact) : neNorm (F16Exact.round16 v) = F16Exact.r
       have : n1 ≠ 2048 := by simpa [n1] using h2048
       exact hne n1 e0 hn1Lo (by omega)
 
-theorem neNorm_q15ToFp16 (a : MacAcc) : neNorm (q15ToFp16 a) = q15ToFp16 a := by
-  unfold q15ToFp16
-  split; · rfl
-  split; · rfl
-  split; · rfl
-  split; · rfl
-  rename_i _ _ _ hvalNe
-  have hmNe : a.val.natAbs ≠ 0 := fun hc => hvalNe (by simp [Int.natAbs_eq_zero.mp hc])
-  dsimp only
-  let sign : UInt16 := if a.val < 0 then 0x8000 else 0x0000
-  have hsignCase : sign = 0x0000 ∨ sign = 0x8000 := by by_cases hlt : a.val < 0 <;> simp [sign, hlt]
-  by_cases hm4 : a.val.natAbs < 4
-  · simp only [hm4, ↓reduceIte]
-    have hmCases : a.val.natAbs = 1 ∨ a.val.natAbs = 2 ∨ a.val.natAbs = 3 := by omega
-    change neNorm (sign ||| (a.val.natAbs * 256).toUInt16) = sign ||| (a.val.natAbs * 256).toUInt16
-    rcases hsignCase with hs | hs <;> rcases hmCases with h | h | h <;> (rw [hs, h]; decide)
-  · simp only [hm4, ↓reduceIte]
-    let m := a.val.natAbs; let k := Nat.log2 m
-    have hkGe2 : 2 ≤ k := (Nat.le_log2 hmNe).mpr (show 2 ^ 2 ≤ m by dsimp only [m]; omega)
-    have hlo : 2 ^ k ≤ m := Nat.log2_self_le hmNe
-    have hhi : m < 2 ^ (k + 1) := (Nat.log2_lt hmNe).mp (Nat.lt_succ_self _)
-    have hstep : ∀ (exp mant : Nat), 1 ≤ exp → 1024 ≤ mant → mant < 2048 →
-        neNorm (if exp ≥ 31 then sign ||| 0x7c00
-          else sign ||| (exp.toUInt16 <<< 10) ||| (mant - 1024).toUInt16) =
-        (if exp ≥ 31 then sign ||| 0x7c00
-          else sign ||| (exp.toUInt16 <<< 10) ||| (mant - 1024).toUInt16) := by
-      intro exp mant hexpGe1 hmLo hmHi
-      by_cases h31 : exp ≥ 31
-      · simp only [h31, ↓reduceIte]; rcases hsignCase with hs | hs <;> simp [hs] <;> decide
-      · simp only [h31, ↓reduceIte]
-        let val := exp * 1024 + (mant - 1024)
-        have hNat : (sign ||| (exp.toUInt16 <<< 10) ||| (mant - 1024).toUInt16).toNat = sign.toNat + val := by
-          rw [UInt16.or_assoc, UInt16.toNat_or, UInt16.toNat_or, UInt16.toNat_shiftLeft,
-            nat_toUInt16_toNat, nat_toUInt16_toNat, show (10 : UInt16).toNat % 16 = 10 by decide,
-            Nat.mod_eq_of_lt (by omega : exp < 65536),
-            Nat.mod_eq_of_lt (by omega : mant - 1024 < 65536),
-            Nat.mod_eq_of_lt (by rw [Nat.shiftLeft_eq]; omega : exp <<< 10 < 65536),
-            nat_shiftLeft_or_eq_add (k := 10) (by omega : mant - 1024 < 2 ^ 10)]
-          change sign.toNat ||| val = sign.toNat + val
-          rcases hsignCase with hs | hs
-          · simp [hs]
-          · rw [hs, show (0x8000 : UInt16).toNat = 1 <<< 15 by decide,
-              nat_shiftLeft_or_eq_add (by dsimp [val]; omega)]
-            rfl
-        exact neNorm_eq_self_of_sign_toNat (by rcases hsignCase with hs | hs <;> simp [hs])
-          (by dsimp [val]; omega) (by dsimp [val]; omega) hNat
-    by_cases hk10 : k ≤ 10
-    · have hk10' : k ≤ 10 := hk10
-      simp only [k, m] at hk10 ⊢; simp only [hk10, ↓reduceIte]
-      have hsh : m <<< (10 - k) = m * 2 ^ (10 - k) := Nat.shiftLeft_eq m (10 - k)
-      have h1 : 2 ^ k * 2 ^ (10 - k) = 1024 := by rw [← Nat.pow_add, show k + (10 - k) = 10 by omega]
-      have h2 : 2 ^ (k + 1) * 2 ^ (10 - k) = 2048 := by rw [← Nat.pow_add, show k + 1 + (10 - k) = 11 by omega]
-      have := Nat.mul_le_mul_right (2 ^ (10 - k)) hlo
-      have := Nat.mul_lt_mul_of_pos_right hhi (Nat.two_pow_pos (10 - k))
-      exact hstep (k - 1) (m <<< (10 - k)) (by omega) (by omega) (by omega)
-    · have hk10' : ¬(k ≤ 10) := hk10
-      simp only [k, m] at hk10 ⊢; simp only [hk10, ↓reduceIte]
-      let s := k - 10
-      have hsPos : 0 < 2 ^ s := Nat.two_pow_pos s
-      have h1 : 1024 * 2 ^ s = 2 ^ k := by
-        rw [show (1024 : Nat) = 2 ^ 10 by decide, ← Nat.pow_add, show 10 + s = k by dsimp [s]; omega]
-      have h2 : 2048 * 2 ^ s = 2 ^ (k + 1) := by
-        rw [show (2048 : Nat) = 2 ^ 11 by decide, ← Nat.pow_add, show 11 + s = k + 1 by dsimp [s]; omega]
-      have hrEq : (m + 1 <<< (s - 1)) >>> s = (m + 2 ^ (s - 1)) / 2 ^ s := by
-        rw [Nat.shiftLeft_eq, Nat.one_mul, Nat.shiftRight_eq_div_pow]
-      have h2pow : 2 ^ (s - 1) < 2 ^ s := Nat.pow_lt_pow_right (by omega) (by dsimp [s]; omega)
-      have hrLo : 1024 ≤ (m + 1 <<< (s - 1)) >>> s := by
-        rw [hrEq, Nat.le_div_iff_mul_le hsPos, h1]; exact Nat.le_trans hlo (Nat.le_add_right m _)
-      have hrHi : (m + 1 <<< (s - 1)) >>> s ≤ 2048 := by
-        rw [hrEq]
-        exact Nat.le_of_lt_succ ((Nat.div_lt_iff_lt_mul hsPos).mpr
-          (by rw [show 2049 * 2 ^ s = 2048 * 2 ^ s + 2 ^ s by omega, h2]; omega))
-      by_cases hr2048 : ((m + 1 <<< (s - 1)) >>> s) == 2048
-      · simp only [s, k, m] at hr2048 ⊢; simp only [hr2048, ↓reduceIte]
-        exact hstep (k - 1 + 1) 1024 (by omega) (by omega) (by omega)
-      · simp only [s, k, m] at hr2048 ⊢; simp only [hr2048, Bool.false_eq_true, ↓reduceIte]
-        have : (m + 1 <<< (s - 1)) >>> s ≠ 2048 := by simpa [s, k, m] using hr2048
-        exact hstep (k - 1) ((m + 1 <<< (s - 1)) >>> s) (by omega) hrLo (by omega)
+theorem neNorm_q15ToFp16 (a : MacAcc) : neNorm (q15ToFp16 a) = q15ToFp16 a :=
+  Fp16Helpers.neNorm_q15ToFp16 a
 
 theorem neNorm_evalDagUnaryOp {op : DagNodeOp} (hv : op.Valid) (u : UInt16) :
     neNorm (evalDagUnaryOp op u) = evalDagUnaryOp op u := by
@@ -735,23 +564,12 @@ theorem neNorm_nePoolScaleMul (f16Sum scaleBits : UInt16) :
   split
   · split
     · rfl
-    · have hsign : ∀ w : UInt16, w &&& 0x8000 = 0x0000 ∨ w &&& 0x8000 = 0x8000 := fun w => by
-        have h : (w &&& 0x8000).toNat = 0 ∨ (w &&& 0x8000).toNat = 32768 := by
-          rw [UInt16.toNat_and, show (0x8000 : UInt16).toNat = 2 ^ 15 by decide]
-          by_cases hb : w.toNat.testBit 15 = true
-          · right; apply Nat.eq_of_testBit_eq; intro k
-            rw [Nat.testBit_and, show (32768 : Nat) = 2 ^ 15 by decide, Nat.testBit_two_pow]
-            by_cases hk : 15 = k
-            · subst hk; simp [hb]
-            · simp [hk]
-          · left; apply Nat.eq_of_testBit_eq; intro k
-            rw [Nat.testBit_and, Nat.testBit_two_pow, Nat.zero_testBit]
-            by_cases hk : 15 = k
-            · subst hk; simp [hb]
-            · simp [hk]
-        exact h.imp (UInt16.eq_of_toBitVec_eq ∘ BitVec.eq_of_toNat_eq)
-          (UInt16.eq_of_toBitVec_eq ∘ BitVec.eq_of_toNat_eq)
-      rcases hsign (f16Sum ^^^ scaleBits) with hs | hs <;> rw [hs] <;> decide
+    · have h := u16_and_8000_toNat (f16Sum ^^^ scaleBits)
+      by_cases hs : (f16Sum ^^^ scaleBits).toNat < 32768
+      · rw [u16_eq_of_toNat (show ((f16Sum ^^^ scaleBits) &&& 0x8000).toNat = (0x0000 : UInt16).toNat by
+          rw [h]; simp only [hs, ↓reduceIte]; rfl)]; decide
+      · rw [u16_eq_of_toNat (show ((f16Sum ^^^ scaleBits) &&& 0x8000).toNat = (0x8000 : UInt16).toNat by
+          rw [h]; simp only [hs, ↓reduceIte]; rfl)]; decide
   · exact neNorm_round16 _
 
 private theorem foldl_opt_neNorm {α : Type} {f : Option UInt16 → α → Option UInt16}
