@@ -4,7 +4,6 @@ public import Vane.Backend.SyncAndEmit
 public import Vane.Spec.CoreFp16Sem
 import Test.Harness
 import Vane.Backend.ChannelSplit
-import Vane.Backend.MemoryPlan
 import Vane.Spec.MachineMicroOp
 import Vane.Backend.Cascade
 

@@ -3,7 +3,6 @@ module
 public import Test.Harness
 import Test.Verified.Common
 import Vane.Backend.LayoutSelect
-import Vane.Backend.MemoryPlan
 import Vane.Backend.ValidateStripDag
 import Vane.Backend.ValidateWStripDag
 

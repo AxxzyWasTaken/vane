@@ -113,12 +113,14 @@ structure LowerSummary where
   deriving Repr, BEq
 
 /-- Result of pure Lean 4 ONNX lowering: `HighOp`/`CoreOp` SSA graphs, L2 `AneProgram`,
+    optional `P = 2` result DMA interleave specs (e.g. `ConvTranspose(k=2, s=2, pad=0)`),
     and `LowerSummary`. -/
 structure LowerResult where
   summary : LowerSummary
   highGraph : SSAGraph HighOp
   coreGraph : SSAGraph CoreOp
   aneProgram : AneProgram
+  p2Nodes : Array (ValueId × Vane.Backend.MemoryPlan.ResP2Spec) := #[]
   deriving BEq
 
 /-- Result of full end-to-end ONNX compilation (L1 `TensorIR` → L2 `AneIR` → L3 `MachineIR` → L4 `SyncAndEmit`). -/
@@ -345,9 +347,9 @@ private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String :=
   else s!"{nd.opType.toLower}_{idx}"
 
 /-- Decode an `OnnxModel` + optional `SafeTensorsFile` mechanically into a typed
-    `SSAGraph HighOp` (zero lookahead fusion or composite op decomposition!). -/
-def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
-    Except String (SSAGraph HighOp × Nat × Nat) := do
+    `SSAGraph HighOp` plus any `P = 2` `ConvTranspose(k=2, s=2, pad=0)` hints. -/
+private def decodeOnnxToHighGraphWithP2 (model : OnnxModel) (opts : LowerOptions := {}) :
+    Except String (SSAGraph HighOp × Nat × Nat × Array CoreP2TransposeHint) := do
   if !model.hasGraph then
     throw "onnx model has no graph"
   let g := model.graph
@@ -434,6 +436,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
   let mut aliases : Array (String × String) := #[]
   -- Virtual 5D GQA tensors: `(name, base4DVid, base4DShape, shape5D, unsqAxis, repeatFactor)`
   let mut virt5D : Array (String × ValueId × Array Nat × Array Nat × Nat × Nat) := #[]
+  let mut p2Hints : Array CoreP2TransposeHint := #[]
   let mut nodes : Array (IRNode HighOp) := #[]
   let mut elidedCount : Nat := 0
 
@@ -720,6 +723,119 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
           valOf := setAssoc valOf out0 out3Vid
         else
           valOf := setAssoc valOf out0 convOutVid
+
+      | "ConvTranspose" =>
+        if inps.size < 2 then throw s!"{ctx}: ConvTranspose expects at least 2 inputs (X, W)"
+        let (xVid, xTy) ← lookupRuntime valOf tyOf inps[0]! ctx
+        if xTy.shape.size != 4 || xTy.shape[0]! != 1 then
+          throw s!"{ctx}: ConvTranspose requires 4D [1,C,H,W] input, got {xTy.shape.toList}"
+        let cin := xTy.shape[1]!; let h := xTy.shape[2]!; let w := xTy.shape[3]!
+        let some wCs := lookupAssoc consts inps[1]!
+          | throw s!"{ctx}: ConvTranspose weight '{inps[1]!}' must be a constant initializer"
+        if wCs.dims.size != 4 then
+          throw s!"{ctx}: ConvTranspose weight must be 4D [Cin,Cout,kH,kW], got shape {wCs.dims.toList}"
+        let groupInt := nd.attrInt "group" 1
+        if groupInt != 1 then
+          throw s!"{ctx}: ConvTranspose group={groupInt} is not supported (only group=1 is supported)"
+        let wCin := wCs.dims[0]!; let cout := wCs.dims[1]!
+        let kh := wCs.dims[2]!; let kw := wCs.dims[3]!
+        if wCin != cin then
+          throw s!"{ctx}: ConvTranspose weight Cin={wCin} != input Cin={cin}"
+        if cout == 0 then
+          throw s!"{ctx}: ConvTranspose weight Cout must be >= 1"
+        if kh != 2 || kw != 2 then
+          throw s!"{ctx}: ConvTranspose kernel size {kh}x{kw} is not supported (only k=2x2, s=2x2, pad=0 is supported)"
+        if let some ks := nd.attrInts? "kernel_shape" then
+          if ks != #[2, 2] then
+            throw s!"{ctx}: ConvTranspose kernel_shape {ks.toList} is not supported (only [2,2] is supported)"
+        if let some dils := nd.attrInts? "dilations" then
+          if dils != #[1, 1] then
+            throw s!"{ctx}: ConvTranspose unsupported dilations {dils.toList} (only [1,1] is supported)"
+        match nd.attrInts? "strides" with
+        | some st =>
+          if st != #[2, 2] then
+            throw s!"{ctx}: ConvTranspose unsupported strides {st.toList} (only [2,2] is supported)"
+        | none =>
+          throw s!"{ctx}: ConvTranspose requires strides=[2,2] (default [1,1] is not supported)"
+        let autoPad := (← nd.attrStringChecked "auto_pad" "NOTSET").toUpper
+        if autoPad != "" && autoPad != "NOTSET" && autoPad != "VALID" &&
+           autoPad != "SAME_UPPER" && autoPad != "SAME_LOWER" then
+          throw s!"{ctx}: ConvTranspose unsupported auto_pad '{autoPad}'"
+        if let some ps := nd.attrInts? "pads" then
+          if ps != #[0, 0, 0, 0] then
+            throw s!"{ctx}: ConvTranspose unsupported pads {ps.toList} (only [0,0,0,0] is supported)"
+        if let some opad := nd.attrInts? "output_padding" then
+          if opad != #[0, 0] then
+            throw s!"{ctx}: ConvTranspose unsupported output_padding {opad.toList} (only [0,0] is supported)"
+        let outH := 2 * h
+        let outW := 2 * w
+        if let some osh := nd.attrInts? "output_shape" then
+          let ok2 := osh.size == 2 && osh[0]! == (outH : Int) && osh[1]! == (outW : Int)
+          let ok4 := osh.size == 4 && osh[0]! == 1 && osh[1]! == (cout : Int) &&
+            osh[2]! == (outH : Int) && osh[3]! == (outW : Int)
+          if !ok2 && !ok4 then
+            throw s!"{ctx}: ConvTranspose output_shape {osh.toList} != expected [{outH},{outW}] or [1,{cout},{outH},{outW}]"
+        let wF64 ← wCs.float64s
+        if wF64.size != cin * cout * 4 then
+          throw s!"{ctx}: ConvTranspose weight element count {wF64.size} != expected {cin * cout * 4}"
+        if wCs.isFromSafeTensors && !sfCounted.contains inps[1]! then
+          sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[1]!
+        let cout2 := 2 * cout
+        let mut wEvenF64 : Array Float := Array.mkEmpty (cout2 * cin)
+        let mut wOddF64 : Array Float := Array.mkEmpty (cout2 * cin)
+        for co in [:cout] do
+          for dx in [:2] do
+            for ci in [:cin] do
+              wEvenF64 := wEvenF64.push wF64[((ci * cout + co) * 2 + 0) * 2 + dx]!
+              wOddF64 := wOddF64.push wF64[((ci * cout + co) * 2 + 1) * 2 + dx]!
+        let wEvenVid := nextId; let wOddVid := nextId + 1; nextId := nextId + 2
+        let wSubTy : TensorType := { shape := #[cout2, cin, 1, 1], dtype := .f32 }
+        nodes := nodes
+          |>.push { name := s!"{lbl}_w_dy0", op := .core (.const (.f32 wEvenF64)), inputs := #[], outputs := #[(wEvenVid, wSubTy)] }
+          |>.push { name := s!"{lbl}_w_dy1", op := .core (.const (.f32 wOddF64)), inputs := #[], outputs := #[(wOddVid, wSubTy)] }
+        tyOf := tyOf.push (wEvenVid, wSubTy) |>.push (wOddVid, wSubTy)
+
+        let mut evenInps : Array ValueId := #[xVid, wEvenVid]
+        let mut oddInps : Array ValueId := #[xVid, wOddVid]
+        let mut hasBias := false
+        if inps.size >= 3 && !inps[2]!.isEmpty then
+          let some bCs := lookupAssoc consts inps[2]!
+            | throw s!"{ctx}: ConvTranspose bias '{inps[2]!}' must be a constant initializer"
+          if bCs.dims.size != 1 || bCs.dims[0]! != cout then
+            throw s!"{ctx}: ConvTranspose bias '{inps[2]!}' must have shape [{cout}], got {bCs.dims.toList}"
+          let bF64 ← bCs.float64s
+          if bF64.size != cout then
+            throw s!"{ctx}: ConvTranspose bias element count {bF64.size} != {cout}"
+          if bCs.isFromSafeTensors && !sfCounted.contains inps[2]! then
+            sfUsed := sfUsed + 1; sfCounted := sfCounted.push inps[2]!
+          let mut bDupF64 : Array Float := Array.mkEmpty cout2
+          for co in [:cout] do
+            bDupF64 := bDupF64.push bF64[co]!
+            bDupF64 := bDupF64.push bF64[co]!
+          let bVid := nextId; nextId := nextId + 1
+          let bTy : TensorType := { shape := #[cout2], dtype := .f32 }
+          nodes := nodes.push { name := s!"{lbl}_b_p2", op := .core (.const (.f32 bDupF64)), inputs := #[], outputs := #[(bVid, bTy)] }
+          tyOf := tyOf.push (bVid, bTy)
+          evenInps := evenInps.push bVid
+          oddInps := oddInps.push bVid
+          hasBias := true
+
+        let vEven := nextId; let vOdd := nextId + 1; let vCat := nextId + 2; let vOut := nextId + 3
+        nextId := nextId + 4
+        let subTy : TensorType := { shape := #[1, cout2, h, w], dtype := .fp16 }
+        let catTy : TensorType := { shape := #[1, 4 * cout, h, w], dtype := .fp16 }
+        let outTy : TensorType := { shape := #[1, cout, outH, outW], dtype := .fp16 }
+        nodes := nodes
+          |>.push { name := s!"{lbl}_dy0", op := .core (.conv 1 1 1 1 #[0, 0, 0, 0] 1 hasBias .none), inputs := evenInps, outputs := #[(vEven, subTy)] }
+          |>.push { name := s!"{lbl}_dy1", op := .core (.conv 1 1 1 1 #[0, 0, 0, 0] 1 hasBias .none), inputs := oddInps, outputs := #[(vOdd, subTy)] }
+          |>.push { name := s!"{lbl}_p2cat", op := .core (.concat 1), inputs := #[vEven, vOdd], outputs := #[(vCat, catTy)] }
+          |>.push { name := s!"{lbl}_p2join", op := .core (.reshape #[1, cout, outH, outW]), inputs := #[vCat], outputs := #[(vOut, outTy)] }
+        tyOf := tyOf.push (vEven, subTy) |>.push (vOdd, subTy) |>.push (vCat, catTy) |>.push (vOut, outTy)
+        p2Hints := p2Hints.push {
+          name := lbl, evenVid := vEven, oddVid := vOdd, catVid := vCat, outVid := vOut,
+          cout := cout, outH := outH, outW := outW
+        }
+        valOf := setAssoc valOf out0 vOut
 
       | "BatchNormalization" =>
         if inps.size < 5 then throw s!"{ctx}: expected 5 inputs (X, scale, B, mean, var)"
@@ -1992,7 +2108,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
     nodes := nodes
     outputs := outVids
   }
-  pure (highGraph, elidedCount, sfUsed)
+  pure (highGraph, elidedCount, sfUsed, p2Hints)
 
 -- ============================================================================
 -- End-to-End ONNX -> L1 TensorIR -> L2 AneIR -> L3 MachineIR -> L4 SyncAndEmit
@@ -2000,7 +2116,7 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
 
 /-- Lower an `OnnxModel` through L1 (`TensorIR`) → L2 (`AneIR`) into a verified `LowerResult`. -/
 def lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String LowerResult := do
-  let (highGraph, decodeElided, sfUsed) ← decodeOnnxToHighGraph model opts
+  let (highGraph, decodeElided, sfUsed, p2Hints) ← decodeOnnxToHighGraphWithP2 model opts
   let pipeCfg : PassConfig := {
     enableFusion := !opts.noFuse
     allowViewOps := opts.allowViewOps
@@ -2008,11 +2124,20 @@ def lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String Lo
   }
   let pipeRes ← runStandardPipeline highGraph pipeCfg
   let outNames := model.graph.outputs.map fun o => o.name
-  let aneProg ← Vane.Backend.LayoutSelect.lowerCoreToAne pipeRes.coreGraph {
+  let (aneProg, loweredP2) ← Vane.Backend.LayoutSelect.lowerCoreToAneWithP2 pipeRes.coreGraph {
     placement := opts.placement
     allowViewOps := opts.allowViewOps
     outputNames := outNames
-  }
+  } p2Hints
+  let p2Nodes : Array (ValueId × Vane.Backend.MemoryPlan.ResP2Spec) := loweredP2.map fun e =>
+    (e.convOutVid, {
+      rowSkip := 2
+      rowPhase := e.rowPhase
+      fullOutC := e.fullOutC
+      fullOutH := e.fullOutH
+      fullOutW := e.fullOutW
+      parentOutVid? := some e.parentOutVid
+    })
 
   -- Validate lowered output ONNX shapes against declared static output dimensions for ALL outputs.
   let mut outShapes4D : Array Shape4D := Array.mkEmpty model.graph.outputs.size
@@ -2060,6 +2185,7 @@ def lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String Lo
     highGraph := pipeRes.highGraph
     coreGraph := pipeRes.coreGraph
     aneProgram := aneProg
+    p2Nodes := p2Nodes
   }
 
 /-- Lower an `OnnxModel` directly through L1 (`TensorIR`) → L2 (`AneIR` + SOK + rolling cascades) →
@@ -2067,7 +2193,7 @@ def lowerOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String Lo
     Supports both single-output and multi-output (`1..3` outputs) ONNX models natively! -/
 def compileOnnx (model : OnnxModel) (opts : LowerOptions := {}) : Except String CompiledOnnx := do
   let lowered ← lowerOnnx model opts
-  let (finalAne, cm) ← compileAneProgram lowered.aneProgram opts.stripMode opts.allowWStrip
+  let (finalAne, cm) ← compileAneProgramWithP2 lowered.aneProgram lowered.p2Nodes opts.stripMode opts.allowWStrip
   let compiled := compiledMachineToGraph cm (some finalAne)
   pure {
     lowered := lowered

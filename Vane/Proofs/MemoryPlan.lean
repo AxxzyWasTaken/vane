@@ -1080,7 +1080,11 @@ theorem allocateScratchBuffers_disjoint (dramLiveBufs : List LiveBuf) :
     (pickSmallerTop_preserves
       (pickSmallerTop_preserves
         (pickSmallerTop_preserves
-          (pickSmallerTop_preserves h0
+          (pickSmallerTop_preserves
+            (pickSmallerTop_preserves
+              (pickSmallerTop_preserves h0
+                (allocateScratchStrategy_disjoint _ _ _ _))
+              (allocateScratchStrategy_disjoint _ _ _ _))
             (allocateScratchStrategy_disjoint _ _ _ _))
           (allocateScratchStrategy_disjoint _ _ _ _))
         (allocateScratchStrategy_disjoint _ _ _ _))
@@ -1106,17 +1110,25 @@ theorem allocateScratchBuffers_aligned_and_bounded (dramLiveBufs : List LiveBuf)
       (pickSmallerTop
         (pickSmallerTop
           (pickSmallerTop
-            (pickSmallerTop (allocate true dramLiveBufs)
-              (allocateScratchStrategy liveBufChronBefore (peakLiveBytes64 dramLiveBufs) (fun _ => true) dramLiveBufs))
-            (allocateScratchStrategy liveBufChronBefore (peakLiveBytes64 dramLiveBufs) (fun _ => false) dramLiveBufs))
-          (allocateScratchStrategy liveBufChronBefore (peakLiveBytes64 dramLiveBufs) (fun b => b.last - b.first ≥ 4) dramLiveBufs))
-        (allocateScratchStrategy liveBufBefore (peakLiveBytes64 dramLiveBufs) (fun _ => true) dramLiveBufs))
-      (allocateScratchStrategy liveBufRevChronBefore (peakLiveBytes64 dramLiveBufs) (fun _ => true) dramLiveBufs)) :=
+            (pickSmallerTop
+              (pickSmallerTop
+                (pickSmallerTop (allocate true dramLiveBufs)
+                  (allocateScratchStrategy liveBufChronBefore (peakLiveBytes64 dramLiveBufs) (fun _ => true) dramLiveBufs))
+                (allocateScratchStrategy liveBufChronBefore (peakLiveBytes64 dramLiveBufs) (fun _ => false) dramLiveBufs))
+              (allocateScratchStrategy liveBufChronBefore (peakLiveBytes64 dramLiveBufs) (fun b => b.last - b.first ≥ 4) dramLiveBufs))
+            (allocateScratchStrategy liveBufBefore (peakLiveBytes64 dramLiveBufs) (fun _ => true) dramLiveBufs))
+          (allocateScratchStrategy liveBufRevChronBefore (peakLiveBytes64 dramLiveBufs) (fun _ => true) dramLiveBufs))
+        (allocateScratchStrategy liveBufSizeChronBefore (peakLiveBytes64 dramLiveBufs) (fun _ => false) dramLiveBufs))
+      (allocateScratchStrategy liveBufSizeChronBefore (peakLiveBytes64 dramLiveBufs) (fun _ => true) dramLiveBufs)) :=
     pickSmallerTop_preserves (P := Aligned64)
       (pickSmallerTop_preserves (P := Aligned64)
         (pickSmallerTop_preserves (P := Aligned64)
           (pickSmallerTop_preserves (P := Aligned64)
-            (pickSmallerTop_preserves (P := Aligned64) (allocate_dvd_64 true dramLiveBufs h64)
+            (pickSmallerTop_preserves (P := Aligned64)
+              (pickSmallerTop_preserves (P := Aligned64)
+                (pickSmallerTop_preserves (P := Aligned64) (allocate_dvd_64 true dramLiveBufs h64)
+                  (allocateScratchStrategy_dvd_64 _ _ _ dramLiveBufs hC64 h64))
+                (allocateScratchStrategy_dvd_64 _ _ _ dramLiveBufs hC64 h64))
               (allocateScratchStrategy_dvd_64 _ _ _ dramLiveBufs hC64 h64))
             (allocateScratchStrategy_dvd_64 _ _ _ dramLiveBufs hC64 h64))
           (allocateScratchStrategy_dvd_64 _ _ _ dramLiveBufs hC64 h64))
@@ -1318,6 +1330,8 @@ theorem allocateScratchBuffersWithSplits_sound
   · simp only [hEmpty, ↓reduceIte]
     have hDisj := allocateScratchBuffers_disjoint normalBufs
     have hAb := allocateScratchBuffers_aligned_and_bounded normalBufs hNorm
+    rcases hAlloc : allocateScratchBuffers normalBufs with ⟨pl, sb⟩
+    simp only [hAlloc] at hDisj hAb ⊢
     exact ⟨hDisj, hAb.1, hAb.2⟩
   · have hEmptyF : splits.isEmpty = false := by cases hb : splits.isEmpty <;> simp_all
     simp only [hEmptyF, Bool.false_eq_true, ↓reduceIte]

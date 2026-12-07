@@ -1,7 +1,6 @@
 module
 
 public import Vane.Frontend.Lower
-import Vane.Backend.MemoryPlan
 import Lean.Data.Json.Printer
 
 public section

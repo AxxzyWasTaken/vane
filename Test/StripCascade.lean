@@ -539,5 +539,72 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
     pure ()
   ))
 
+  -- 17. Positive: size-descending chronological scratch packing (`liveBufSizeChronBefore`) eliminates
+  --     mixed-tier fragmentation on hybrid Scale 2+3 live intervals (exact 3 * 8.29 MB = 24.88 MB peak!)
+  tasks := tasks.push (fun () => checkOk "scratch-alloc: mixed-tier hybrid Scale 2+3 live intervals pack to exact 24.88 MB live peak (zero fragmentation)" (do
+    let s2Half : Nat := 4147200   -- 16ch @ 270x480 FP16
+    let s2Full : Nat := 8294400   -- 32ch @ 270x480 FP16
+    let s3Full : Nat := 4423680   -- 64ch @ 135x240 FP16 (64B row stride)
+    -- Mirrors 410_1080p_hyb live intervals: small 4.15 MB input slice live [0..1], S2 skip live [3..20],
+    -- S2 ping-pong buffers [1..3], [2..10], [10..15], [15..20], and S3 bottleneck buffers [11..19].
+    -- Live peak at any point is <= 3 * s2Full (24,883,200 B); naive size+id/chron orders fragment to 29.03 MB!
+    let bufs : List Vane.Alloc.LiveBuf := [
+      { id := 0, bytes := s2Half, first := 0,  last := 1 },   -- enc2.b0 input C-slice
+      { id := 1, bytes := s2Full, first := 1,  last := 5 },   -- enc2.b0 pconv out
+      { id := 2, bytes := s2Full, first := 3,  last := 9 },   -- enc2.b0 res
+      { id := 3, bytes := s2Full, first := 6,  last := 11 },  -- enc2.b1 pconv out
+      { id := 4, bytes := s2Full, first := 9,  last := 22 },  -- enc2.b1 res (Scale-2 skip!)
+      { id := 5, bytes := s3Full, first := 12, last := 15 },  -- down23
+      { id := 6, bytes := s3Full, first := 13, last := 17 },  -- bot.b0
+      { id := 7, bytes := s3Full, first := 16, last := 20 },  -- bot.b1
+      { id := 8, bytes := s2Full, first := 19, last := 22 },  -- up32
+      { id := 9, bytes := s2Full, first := 21, last := 24 }   -- dec2_skip_add
+    ]
+    let (placed, top) := Vane.Backend.MemoryPlan.allocateScratchBuffers bufs
+    if top != 3 * s2Full then
+      throw s!"expected exact 3*s2Full scratch peak {3 * s2Full}B, got {top}B"
+    for i in [:placed.length] do
+      let pi := placed[i]!
+      if pi.base % 64 != 0 || pi.hi % 64 != 0 || pi.hi > top then
+        throw s!"misaligned or out-of-bounds placement {repr pi} (top={top})"
+      for j in [i + 1 : placed.length] do
+        let pj := placed[j]!
+        if pi.first <= pj.last && pj.first <= pi.last then
+          if !(pi.hi <= pj.base || pj.hi <= pi.base) then
+            throw s!"overlapping scratch placements {repr pi} and {repr pj}"
+    pure ()
+  ))
+
+  -- 18. Positive: healthy L2 strip tiling & disjoint [exp, con] + [res, head] split on FSR4-style decoder
+  tasks := tasks.push (fun () => checkOk "subgraph-strip: FSR4-style multi-scale decoder chooses healthy uncramped L2 strips & verifies on H16" (do
+    let mkFsrDec (sm : Vane.Graph.StripMode) : Vane.Graph.GraphSpec := {
+      target := .h16, defaultPlacement := .auto, stripMode := sm
+      inputs := #[{ name := "x", shape := { c := 16, h := 270, w := 480 } }]
+      nodes := #[
+        { id := "stem", inputs := #["x"], op := .conv3x3 .dense 16 16 1 .same (mkM5aW3x3 16 16 false) (some (mkM5aBias 16)) .relu },
+        { id := "down12", inputs := #["stem"], op := .conv3x3 .dense 16 32 2 .same (mkM5aW3x3 16 32 false) (some (mkM5aBias 32)) .none },
+        { id := "up21", inputs := #["down12"], op := .convTranspose2x2 32 16 (mkM5aW1x1 (32 * 4) 16 21) (some (mkM5aBias 16)) .none },
+        { id := "dec1_skip", inputs := #["stem", "up21"], op := .pe2 .add false },
+        -- Decoder Scale-1 block + trailing head conv (64ch exp = 16.59 MB > 2 MiB L2; res = 4.15 MB)
+        { id := "d1_c3x3", inputs := #["dec1_skip"], op := .conv3x3 .dense 16 16 1 .same (mkM5aW3x3 16 16 false) (some (mkM5aBias 16)) .none },
+        { id := "d1_exp", inputs := #["d1_c3x3"], op := .conv1x1 16 64 (mkM5aW1x1 16 64 22) (some (mkM5aBias 64)) .relu },
+        { id := "d1_con", inputs := #["d1_exp"], op := .conv1x1 64 16 (mkM5aW1x1 64 16 23) (some (mkM5aBias 16)) .none },
+        { id := "d1_res", inputs := #["dec1_skip", "d1_con"], op := .pe2 .add false },
+        { id := "head", inputs := #["d1_res"], op := .conv3x3 .dense 16 16 1 .same (mkM5aW3x3 16 16 false) (some (mkM5aBias 16)) .none }
+      ]
+    }
+    let off ← Vane.Graph.compileGraph (mkFsrDec .off)
+    let auto ← Vane.Graph.compileGraph (mkFsrDec .auto)
+    let _ ← verifyM5aGraph off off.taskCount
+    let _ ← verifyM5aGraph auto auto.taskCount
+    if auto.taskCount <= off.taskCount || auto.taskCount > 255 then
+      throw s!"expected stripped FSR4 decoder (off={off.taskCount}, auto={auto.taskCount})"
+    if auto.scratchBytes >= off.scratchBytes then
+      throw s!"expected auto-strip scratch ({auto.scratchBytes}B) < unstripped ({off.scratchBytes}B)"
+    if auto.kernelBytes != off.kernelBytes then
+      throw s!"expected shared __KERN_0 size {off.kernelBytes}B, got {auto.kernelBytes}B"
+    pure ()
+  ))
+
   runTasks parallel tasks
 

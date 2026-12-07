@@ -3,7 +3,6 @@ module
 public import Test.Harness
 import Vane.Backend.LayoutSelect
 import Vane.Backend.Cascade
-import Vane.Backend.MemoryPlan
 
 open Vane.Binary
 open Vane.Float16

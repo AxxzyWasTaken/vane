@@ -211,6 +211,14 @@ def liveBufRevChronBefore (a b : LiveBuf) : Bool :=
   else if a.bytes != b.bytes then a.bytes > b.bytes
   else a.id < b.id
 
+/-- Size-first chronological sorting comparator: descending by `bytes`, ascending by `first`,
+    ascending by `id`. For equal-sized buffer tiers (interval graphs), ascending `first` is a
+    perfect elimination ordering guaranteeing chromatic-number (zero-fragmentation) slot count. -/
+def liveBufSizeChronBefore (a b : LiveBuf) : Bool :=
+  if a.bytes != b.bytes then a.bytes > b.bytes
+  else if a.first != b.first then a.first < b.first
+  else a.id < b.id
+
 /-- Allocate `bs` using a chosen ordering and `placeAllScratch` under ceiling `ceil`. -/
 def allocateScratchStrategy (ord : LiveBuf → LiveBuf → Bool) (ceil : Nat)
     (highPred : LiveBuf → Bool) (bs : List LiveBuf) : List PlacedBuf :=
@@ -221,9 +229,9 @@ def pickSmallerTop (a b : List PlacedBuf) : List PlacedBuf :=
   if topOf b < topOf a then b else a
 
 /-- Place all spilled BAR 3 DRAM scratch buffers via a multi-strategy interval allocator
-    (combining `Vane.Alloc.allocate true` with chronological & reverse-chronological best-gap
-    wall-hugging under the exact live peak ceiling to eliminate cross-block fragmentation)
-    and return `(placed, totalBytes)`. -/
+    (combining `Vane.Alloc.allocate true` with chronological, reverse-chronological, size-first,
+    and size-first-chronological best-gap wall-hugging under the exact live peak ceiling to
+    eliminate cross-block fragmentation) and return `(placed, totalBytes)`. -/
 def allocateScratchBuffers (dramLiveBufs : List LiveBuf) : List PlacedBuf × Nat :=
   let p0 := allocate true dramLiveBufs
   let ceil := peakLiveBytes64 dramLiveBufs
@@ -232,7 +240,15 @@ def allocateScratchBuffers (dramLiveBufs : List LiveBuf) : List PlacedBuf × Nat
   let p3 := allocateScratchStrategy liveBufChronBefore ceil (fun b => b.last - b.first >= 4) dramLiveBufs
   let p4 := allocateScratchStrategy liveBufBefore ceil (fun _ => true) dramLiveBufs
   let p5 := allocateScratchStrategy liveBufRevChronBefore ceil (fun _ => true) dramLiveBufs
-  let best := pickSmallerTop (pickSmallerTop (pickSmallerTop (pickSmallerTop (pickSmallerTop p0 p1) p2) p3) p4) p5
+  let p6 := allocateScratchStrategy liveBufSizeChronBefore ceil (fun _ => false) dramLiveBufs
+  let p7 := allocateScratchStrategy liveBufSizeChronBefore ceil (fun _ => true) dramLiveBufs
+  let best :=
+    pickSmallerTop
+      (pickSmallerTop
+        (pickSmallerTop
+          (pickSmallerTop
+            (pickSmallerTop
+              (pickSmallerTop (pickSmallerTop p0 p1) p2) p3) p4) p5) p6) p7
   (best, topOf best)
 
 /-- Two-slice contiguous BAR 3 scratch buffer (for zero-copy U-Net skip `concat(axis=1)`),
@@ -960,7 +976,7 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
                 prodIdxs := prodIdxs.push pIdx
                 cCursor := cCursor + pSh.c
               | .dmaView pDesc _ =>
-                if pNd.name.endsWith "_pconv_rest" && pDesc.concatAxis?.isNone && !pDesc.transposeCW &&
+                if (pNd.name.endsWith "_pconv_rest" || !p2Nodes.isEmpty) && pDesc.concatAxis?.isNone && !pDesc.transposeCW &&
                    pDesc.batchN <= 1 && pDesc.toViewCopy.outOff == 0 then
                   offsets := offsets.push (cCursor * outPlaneSt)
                   prodIdxs := prodIdxs.push pIdx
@@ -1073,16 +1089,19 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
           let outVid := nd.outputs[0]!.1
           let inVid := nd.inputs[0]!
           let inIsInputSurf := g.inputs.any fun e => e.1 == inVid
-          let allowIntermSlice := nd.name.endsWith "_pconv_part"
+          let allowIntermSlice := nd.name.endsWith "_pconv_part" || !p2Nodes.isEmpty
           let inIsReadSub := readSubviewOf.any fun e => e.1 == inVid
+          let inSh ← getSh inVid nd.name
           let prodAllowsDram :=
             if inIsInputSurf then true
             else if !allowIntermSlice then false
             else match lookupAssoc prodNodeOf inVid with
               | some pIdx => (prog.getNodeMeta pIdx).outPlacement.getD prog.defaultPlacement != .l2
               | none => false
+          let surfPlaneAligned :=
+            !inIsInputSurf || (inSh.planeStride > 0 && desc.srcBaseOff % inSh.planeStride == 0)
           if !g.outputs.contains outVid && !inIsReadSub && prodAllowsDram &&
-             desc.srcBaseOff % dmaLineBytes == 0 then
+             desc.srcBaseOff % dmaLineBytes == 0 && surfPlaneAligned then
             let mut allConsumersOk := true
             let mut hasAnyConsumer := false
             for cj in [ni + 1 : g.nodes.size] do

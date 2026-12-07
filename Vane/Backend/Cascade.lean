@@ -1224,12 +1224,14 @@ private def findMaxL2SubgraphStripH
 
 /-- Partition a multi-scale `AneProgram` into disjoint uniform-resolution strip-eligible regions
     and choose the globally optimal per-region strip plan under `taskBudget` via exact
-    Multiple-Choice Knapsack DP (maximizing DRAM traffic eliminated into 2 MiB L2 SRAM),
-    followed by a coarse scratch-trim pass if leftover budget can shrink any remaining giant
-    un-fused tensor (`>= 8 MiB`). -/
+    Multiple-Choice Knapsack DP (maximizing DRAM traffic eliminated into 2 MiB L2 SRAM,
+    including staging-healthy vs minimum-strip L2 options and disjoint core+tail splits such
+    as `[exp, con]` + `[res, head]`), followed by a coarse scratch-trim pass if leftover budget
+    can shrink any remaining unselected giant tensor (`>= 8 MiB`). -/
 def planSubgraphStrips
     (prog : AneProgram) (blockedOutVids : Array ValueId) (taskBudget : Nat)
-    (probeFitsL2 : AneProgram → Bool) : Except String (Array SubgraphStripOption) := do
+    (probeFitsL2 : AneProgram → Bool)
+    (probeHealthyL2 : AneProgram → Bool := probeFitsL2) : Except String (Array SubgraphStripOption) := do
   let g := prog.graph
   let m := g.nodes.size
   if m < 2 || taskBudget == 0 then return #[]
@@ -1297,17 +1299,61 @@ def planSubgraphStrips
 
   if regions.isEmpty then return #[]
 
-  -- 2. Compute dominant peak tensor tier across all candidate regions, then generate candidate
-  --    sub-ranges (full region, peak-hidden minimal core, peak-to-tail suffix, plus a coarse
-  --    4-strip scratch-trim option for dominant-tier giant regions) and probe exact max L2 stripH.
-  let mut maxRegionPeak : Nat := 0
-  for (rLo, rHi) in regions do
-    for u in [rLo : rHi - 1] do
-      let ov := g.nodes[u]!.outputs[0]!.1
-      let b := ((shMap.find? fun p => p.1 == ov).map fun (_, s) => dramScratchBytes4D s).getD 0
-      if b > maxRegionPeak then maxRegionPeak := b
+  -- Helper: probe both staging-healthy and minimum-strip L2 options for a single sub-range `[sLo, sHi)`
+  -- with balanced strip tightening (`hBal := ceilDiv hFull sCount`, maximizing free L2 headroom at
+  -- zero extra task cost).
+  let probeSliceOpts (sLo sHi : Nat) : Array SubgraphStripOption := Id.run do
+    let mut out : Array SubgraphStripOption := #[]
+    let some (hFull, _, extInps, internalBytes) := validateSubgraphSlice prog shMap pm nodeRad blocked sLo sHi
+      | return out
+    if internalBytes == 0 then return out
+    let len := sHi - sLo
+    let hHealthy? := findMaxL2SubgraphStripH prog shMap radii extInps sLo sHi hFull probeHealthyL2
+    let hTight? := findMaxL2SubgraphStripH prog shMap radii extInps sLo sHi hFull probeFitsL2
+    -- Tiny convex tie-breaker (< 4 KiB) so equal-efficiency candidates strictly prefer eliminating
+    -- the largest peak scratch tensors first (e.g., Scale-1 over Scale-2) without overriding real BW.
+    let mbInt := internalBytes / (1024 * 1024)
+    let tieBonus := min (mbInt * mbInt) 4096
+    let mut healthyStrips? : Option Nat := none
+    if let some hH := hHealthy? then
+      let s0 := ceilDiv hFull hH
+      let hBal := ceilDiv hFull s0
+      let sEff := ceilDiv hFull hBal
+      if sEff > 1 then
+        let extra := (sEff - 1) * len
+        if extra <= taskBudget then
+          healthyStrips? := some sEff
+          out := out.push {
+            lo := sLo, hi := sHi, hFull := hFull, stripH := hBal,
+            stripCount := sEff, extraTasks := extra,
+            savedDramBw := 2 * internalBytes + tieBonus, isL2Resident := true
+          }
+    if let some hT := hTight? then
+      let s0 := ceilDiv hFull hT
+      let hBal := ceilDiv hFull s0
+      let sEff := ceilDiv hFull hBal
+      let addsCheaper := match healthyStrips? with
+        | none => true
+        | some sH => sEff < sH
+      if addsCheaper && sEff > 1 then
+        let extra := (sEff - 1) * len
+        if extra <= taskBudget then
+          -- Small calibrated cramped-tile discount when `hBal` did not meet healthy staging headroom:
+          -- prefers healthy strips when spare budget or ties exist without ever dropping an L2 block to DRAM.
+          let crampPenalty :=
+            if healthyStrips?.isSome then min (internalBytes / 8) (4 * 1024 * 1024)
+            else 0
+          let effBw := if 2 * internalBytes > crampPenalty then 2 * internalBytes - crampPenalty + tieBonus else 1
+          out := out.push {
+            lo := sLo, hi := sHi, hFull := hFull, stripH := hBal,
+            stripCount := sEff, extraTasks := extra,
+            savedDramBw := effBw, isL2Resident := true
+          }
+    return out
 
-  let mut regionOpts : Array (Array SubgraphStripOption) := Array.mkEmpty regions.size
+  -- 2. Generate candidate choices per region: each choice is `Array SubgraphStripOption` (1 slice, or
+  --    a disjoint 2-slice core + tail split such as `[exp, con]` + `[res, head]`).
+  let mut regionChoices : Array (Array (Array SubgraphStripOption)) := Array.mkEmpty regions.size
   let mut regionCoarseCore : Array (Option (Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat)) := Array.mkEmpty regions.size
   for (rLo, rHi) in regions do
     let mut subRanges : Array (Nat × Nat) := #[(rLo, rHi)]
@@ -1319,54 +1365,76 @@ def planSubgraphStrips
       if b > peakBytes then
         peakBytes := b
         peakNode := u
-    let isDominantGiant := peakBytes >= 4 * l2CapacityBytes && peakBytes * 3 > maxRegionPeak * 2
-    let scratchBonus := if isDominantGiant then peakBytes else 0
     let mut coreRange? : Option (Nat × Nat) := none
     if rHi - rLo >= 3 then
-      -- Minimal valid sub-range starting at `peakNode` (typically 2-node `[pw1, pw2]`)
+      -- Minimal valid sub-range starting at `peakNode` (typically 2-node `[pw1, pw2]` / `[exp, con]`)
       for candHi in [peakNode + 2 : rHi + 1] do
         if coreRange?.isNone && (validateSubgraphSlice prog shMap pm nodeRad blocked peakNode candHi).isSome then
           coreRange? := some (peakNode, candHi)
       if let some cr := coreRange? then
         if !subRanges.contains cr then subRanges := subRanges.push cr
+        -- Prefix `[rLo, cr.2)` (e.g., `[c3x3, exp, con]`)
+        if cr.1 > rLo && (validateSubgraphSlice prog shMap pm nodeRad blocked rLo cr.2).isSome then
+          let pre := (rLo, cr.2)
+          if !subRanges.contains pre then subRanges := subRanges.push pre
+        -- Independent tail `[cr.2, rHi)` (e.g., `[res, head]` at half channels / half strips!)
+        if rHi >= cr.2 + 2 && (validateSubgraphSlice prog shMap pm nodeRad blocked cr.2 rHi).isSome then
+          let tail := (cr.2, rHi)
+          if !subRanges.contains tail then subRanges := subRanges.push tail
       if peakNode > rLo && rHi - peakNode >= 3 then
         let suf := (peakNode, rHi)
         if !subRanges.contains suf && (validateSubgraphSlice prog shMap pm nodeRad blocked suf.1 suf.2).isSome then
           subRanges := subRanges.push suf
+        -- Trimmed suffix `[peakNode, rHi - 1)` (e.g., `[exp, con, res]` inside `[c3x3..head]`)
+        if rHi - peakNode >= 4 then
+          let sufTrim := (peakNode, rHi - 1)
+          if !subRanges.contains sufTrim && (validateSubgraphSlice prog shMap pm nodeRad blocked sufTrim.1 sufTrim.2).isSome then
+            subRanges := subRanges.push sufTrim
 
-    let mut opts : Array SubgraphStripOption := #[]
+    let mut choices : Array (Array SubgraphStripOption) := #[]
+    let mut coreOpts : Array SubgraphStripOption := #[]
+    let mut tailOpts : Array SubgraphStripOption := #[]
     for (sLo, sHi) in subRanges do
-      if let some (hFull, _, extInps, internalBytes) := validateSubgraphSlice prog shMap pm nodeRad blocked sLo sHi then
-        if internalBytes > 0 then
-          if let some hOut := findMaxL2SubgraphStripH prog shMap radii extInps sLo sHi hFull probeFitsL2 then
-            let sCount := ceilDiv hFull hOut
-            if sCount > 1 then
-              let extra := (sCount - 1) * (sHi - sLo)
-              if extra <= taskBudget then
-                opts := opts.push {
-                  lo := sLo, hi := sHi, hFull := hFull, stripH := hOut,
-                  stripCount := sCount, extraTasks := extra,
-                  savedDramBw := 2 * internalBytes + scratchBonus, isL2Resident := true
-                }
-    -- For dominant-tier giant regions, also offer a coarse 4-strip full-region option inside the DP
-    -- so no giant expanded tensor is ever left unstripped when L2 tasks cannot cover every block!
-    if isDominantGiant then
-      if let some (hFull, _, _, _) := validateSubgraphSlice prog shMap pm nodeRad blocked rLo rHi then
-        let len := rHi - rLo
-        if hFull >= 4 && len > 0 then
-          let hOut := ceilDiv hFull 4
-          let sCount := ceilDiv hFull hOut
-          let extra := (sCount - 1) * len
-          if sCount >= 2 && extra <= taskBudget then
-            opts := opts.push {
-              lo := rLo, hi := rHi, hFull := hFull, stripH := hOut,
-              stripCount := sCount, extraTasks := extra,
-              savedDramBw := (3 * peakBytes) / 4, isL2Resident := false
-            }
-    regionOpts := regionOpts.push opts
+      let sOpts := probeSliceOpts sLo sHi
+      let isStandaloneTail := match coreRange? with
+        | some (_, cHi) => sLo == cHi && sHi == rHi
+        | none => false
+      if isStandaloneTail then
+        tailOpts := sOpts
+        -- Only offer a standalone tail (without stripping the region's peak core) when the
+        -- peak tensor is small enough not to bloat DRAM scratch by blocking Phase-B trimming.
+        if peakBytes < 4 * l2CapacityBytes then
+          for opt in sOpts do
+            choices := choices.push #[opt]
+      else
+        for opt in sOpts do
+          choices := choices.push #[opt]
+      if coreRange? == some (sLo, sHi) then
+        coreOpts := sOpts
 
-    -- Record coarse scratch-trim candidates (full region first to eliminate all internal full-frame
-    -- tensors like `dw + pw1 + pw2`, plus minimal core fallback when leftover task budget is tight)
+    -- Add disjoint 2-part core + tail choices (e.g., `[exp, con]` + `[res, head]`)!
+    for cOpt in coreOpts do
+      for tOpt in tailOpts do
+        if cOpt.hi <= tOpt.lo && cOpt.extraTasks + tOpt.extraTasks <= taskBudget then
+          choices := choices.push #[cOpt, tOpt]
+
+    regionChoices := regionChoices.push choices
+
+    -- Record coarse scratch-trim candidates for Phase B (leftover task budget only).
+    -- Prefer full region `[rLo, rHi)` (or trimmed `[rLo, rHi - 1)` when ending at a trailing head
+    -- conv) so `c3x3`, `exp`, `con`, and `res` are all strip-bounded together without keeping a
+    -- full-frame `c3x3` or `con` buffer simultaneously live alongside the stripped `exp` buffer.
+    let fullTrimHi :=
+      if rHi - rLo >= 5 && peakNode > rLo then rHi - 1 else rHi
+    let fullTrim? :=
+      if fullTrimHi < rHi then
+        match validateSubgraphSlice prog shMap pm nodeRad blocked rLo fullTrimHi with
+        | some (hFull, _, _, _) =>
+          if peakBytes >= 4 * l2CapacityBytes && hFull >= 4 then
+            some (rLo, fullTrimHi, hFull, peakBytes)
+          else none
+        | none => none
+      else none
     let fullCoarse? := match validateSubgraphSlice prog shMap pm nodeRad blocked rLo rHi with
       | some (hFull, _, _, _) =>
         if peakBytes >= 4 * l2CapacityBytes && hFull >= 4 then
@@ -1382,27 +1450,29 @@ def planSubgraphStrips
           else none
         | none => none
       | none => none
-    regionCoarseCore := regionCoarseCore.push (fullCoarse?, coreCoarse?)
+    let bestFullC? := fullTrim?.orElse fun () => fullCoarse?
+    regionCoarseCore := regionCoarseCore.push (bestFullC?, coreCoarse?)
 
-  -- 3. Phase A: Exact Multiple-Choice Knapsack DP maximizing DRAM bandwidth saved <= taskBudget
+  -- 3. Phase A: Exact Multiple-Choice Knapsack DP maximizing L2 DRAM bandwidth saved <= taskBudget
   let k := regions.size
   let mut dpVal : Array Nat := Array.replicate (taskBudget + 1) 0
-  let mut dpSel : Array (Array (Option SubgraphStripOption)) :=
-    Array.replicate (taskBudget + 1) (Array.replicate k none)
+  let mut dpSel : Array (Array (Array SubgraphStripOption)) :=
+    Array.replicate (taskBudget + 1) (Array.replicate k #[])
 
   for ri in [:k] do
-    let opts := regionOpts[ri]!
-    if opts.isEmpty then continue
+    let choices := regionChoices[ri]!
+    if choices.isEmpty then continue
     let mut nextVal := dpVal
     let mut nextSel := dpSel
-    for opt in opts do
-      let cost := opt.extraTasks
+    for ch in choices do
+      let cost := ch.foldl (fun acc o => acc + o.extraTasks) 0
+      let val := ch.foldl (fun acc o => acc + o.savedDramBw) 0
       if cost <= taskBudget then
         for b in [cost : taskBudget + 1] do
-          let candVal := dpVal[b - cost]! + opt.savedDramBw
+          let candVal := dpVal[b - cost]! + val
           if candVal > nextVal[b]! then
             nextVal := nextVal.set! b candVal
-            nextSel := nextSel.set! b (dpSel[b - cost]!.set! ri (some opt))
+            nextSel := nextSel.set! b (dpSel[b - cost]!.set! ri ch)
     dpVal := nextVal
     dpSel := nextSel
 
@@ -1416,27 +1486,43 @@ def planSubgraphStrips
   let mut remBudget := taskBudget - bestB
 
   -- 4. Phase B: Coarse DRAM-scratch trim on unselected giant regions (when leftover tasks permit).
-  --    Prefer stripping the full region (4 strips eliminates full-frame `dw + pw1 + pw2`), falling
-  --    back to the minimal peak-hidden core if remaining task budget is tight.
+  --    Prefer minimal peak-hidden core first when multiple giant regions remain so every unselected
+  --    giant tensor gets trimmed (2..4 strips) within leftover budget.
   let mut coarseOrder : Array (Nat × Nat × Option (Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat)) := #[]
   for ri in [:k] do
-    if chosen[ri]!.isNone then
+    if chosen[ri]!.isEmpty then
       let (fullC?, coreC?) := regionCoarseCore[ri]!
       let pBytes := (fullC?.map (·.2.2.2)).getD ((coreC?.map (·.2.2.2)).getD 0)
       if pBytes > 0 then
         coarseOrder := coarseOrder.push (pBytes, ri, fullC?, coreC?)
   coarseOrder := coarseOrder.qsort fun a b => a.1 > b.1
-  for (_, ri, fullC?, coreC?) in coarseOrder do
-    let picked? := match fullC? with
-      | some (fLo, fHi, hFull, _) =>
-        if fHi > fLo && remBudget >= 3 * (fHi - fLo) then some (fLo, fHi, hFull)
-        else match coreC? with
-          | some (cLo, cHi, hC, _) => if cHi > cLo && remBudget >= cHi - cLo then some (cLo, cHi, hC) else none
-          | none => if fHi > fLo && remBudget >= fHi - fLo then some (fLo, fHi, hFull) else none
-      | none =>
+  let maxGiantBytes := if coarseOrder.isEmpty then 0 else coarseOrder[0]!.1
+  let numTopGiants := (coarseOrder.filter fun e => e.1 * 2 > maxGiantBytes).size
+  for (pBytes, ri, fullC?, coreC?) in coarseOrder do
+    -- Only trim top-tier unselected giants that actually determine peak DRAM scratch!
+    if pBytes * 2 <= maxGiantBytes then continue
+    let preferCore := numTopGiants > 1 &&
+      match fullC? with
+      | some (fLo, fHi, _, _) => remBudget < numTopGiants * 2 * (fHi - fLo)
+      | none => true
+    let picked? :=
+      if preferCore then
         match coreC? with
         | some (cLo, cHi, hC, _) => if cHi > cLo && remBudget >= cHi - cLo then some (cLo, cHi, hC) else none
-        | none => none
+        | none => match fullC? with
+          | some (fLo, fHi, hFull, _) => if fHi > fLo && remBudget >= fHi - fLo then some (fLo, fHi, hFull) else none
+          | none => none
+      else
+        match fullC? with
+        | some (fLo, fHi, hFull, _) =>
+          if fHi > fLo && remBudget >= 2 * (fHi - fLo) then some (fLo, fHi, hFull)
+          else match coreC? with
+            | some (cLo, cHi, hC, _) => if cHi > cLo && remBudget >= cHi - cLo then some (cLo, cHi, hC) else none
+            | none => if fHi > fLo && remBudget >= fHi - fLo then some (fLo, fHi, hFull) else none
+        | none =>
+          match coreC? with
+          | some (cLo, cHi, hC, _) => if cHi > cLo && remBudget >= cHi - cLo then some (cLo, cHi, hC) else none
+          | none => none
     if let some (cLo, cHi, hFull) := picked? then
       let len := cHi - cLo
       if len > 0 && remBudget >= len then
@@ -1446,16 +1532,16 @@ def planSubgraphStrips
           let sCount := ceilDiv hFull hOut
           let extra := (sCount - 1) * len
           if sCount >= 2 && extra <= remBudget then
-            chosen := chosen.set! ri (some {
+            chosen := chosen.set! ri #[{
               lo := cLo, hi := cHi, hFull := hFull, stripH := hOut,
               stripCount := sCount, extraTasks := extra,
               savedDramBw := 0, isL2Resident := false
-            })
+            }]
             remBudget := remBudget - extra
 
   let mut finalPlan : Array SubgraphStripOption := #[]
-  for opt? in chosen do
-    if let some opt := opt? then
+  for ch in chosen do
+    for opt in ch do
       finalPlan := finalPlan.push opt
   pure finalPlan
 
@@ -1541,15 +1627,31 @@ def unrollSubgraphStripPlan (prog : AneProgram) (plan : Array SubgraphStripOptio
               | _ => true
             | none => false
 
-          let newInps : Array ValueId := nd.inputs.map fun iv =>
+          let newInps0 : Array ValueId := nd.inputs.map fun iv =>
             match lookupProd pm iv with
             | some (.inr pIdx) =>
               if lo <= pIdx && pIdx < hi then stripVidMap[pIdx - lo]! else iv
             | _ => iv
 
+          -- For commutative PE2 ops (`add`/`mul`/`max`/`min`) inside a stripped region where
+          -- slot 0 is an external DRAM skip and slot 1 is an internal L2 tensor (e.g., `con`),
+          -- place the L2 producer on `src1` so `computeSynchronization` emits streaming hardware
+          -- `src1HandoffNe` instead of a full-task `w5` barrier!
+          let swapCommPe : Bool :=
+            newInps0.size == 2 && isExtSlot 0 && !isExtSlot 1 &&
+            match newOp with
+            | .pe (.binary .add false) _ | .pe (.binary .mul false) _
+            | .pe (.binary .max false) _ | .pe (.binary .min false) _ => true
+            | _ => false
+          let newInps : Array ValueId :=
+            if swapCommPe then #[newInps0[1]!, newInps0[0]!] else newInps0
           let isTail := u + 1 == len
-          let src1Win : AneSurfaceWindow := if isExtSlot 0 then { rowOffset := inLo, fullH := hFull } else {}
-          let src2Win : AneSurfaceWindow := if isExtSlot 1 then { rowOffset := inLo, fullH := hFull } else {}
+          let src1Win : AneSurfaceWindow :=
+            if swapCommPe then {}
+            else if isExtSlot 0 then { rowOffset := inLo, fullH := hFull } else {}
+          let src2Win : AneSurfaceWindow :=
+            if swapCommPe then { rowOffset := inLo, fullH := hFull }
+            else if isExtSlot 1 then { rowOffset := inLo, fullH := hFull } else {}
           let resWin : AneSurfaceWindow := if isTail then { rowOffset := outLo, fullH := hFull } else {}
 
           let nv := nextVid; nextVid := nextVid + 1

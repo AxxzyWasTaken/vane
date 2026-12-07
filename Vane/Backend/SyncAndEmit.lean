@@ -1,6 +1,5 @@
 module
 
-public import Vane.Machine.Types
 import Vane.Backend.ChannelSplit
 public import Vane.Backend.MemoryPlan
 import Vane.Backend.ValidateStripDag
@@ -2453,6 +2452,22 @@ def syncAndEmitWithP2
     verifySummary := summary
   }
 
+/-- True iff a single-strip probe `MachineProgram` fits 100% in L2 (`scratchBytes == 0`) with
+    healthy DMA staging headroom: direct result DMA on every eligible DMA-output conv, full strip
+    width (`shPref == 0` when `w >= 128`), and uncramped vertical tiles (`tileHeight >= min outH 8`). -/
+private def isHealthyL2MachineProgram (mp : MachineProgram) : Bool :=
+  mp.scratchBytes == 0 &&
+  mp.tasks.all fun mt =>
+    match mt.tilePlan with
+    | .neConv cp _ _ =>
+      let srcL2 := isBufferL2 mp.buffers mt.inputs[0]!
+      let resL2 := isBufferL2 mp.buffers mt.output
+      let minTh := min cp.shape.outH 8
+      let srcOk := srcL2 || (cp.tiling.tileHeight >= minTh && (cp.shape.w < 128 || cp.tiling.shPref == 0))
+      let resOk := resL2 || (cp.direct && cp.tiling.tileHeight >= minTh && (cp.shape.outW < 128 || cp.tiling.shPref == 0))
+      srcOk && resOk
+    | _ => true
+
 /-- Try per-block / subgraph L2 strip fusion on a multi-scale `AneProgram`, automatically
     respecting the 255/256 hardware task cap and 384 KiB `__TEXT` task-stream cap. -/
 private def tryCompileWithSubgraphStrips
@@ -2467,11 +2482,15 @@ private def tryCompileWithSubgraphStrips
     match Vane.Backend.MemoryPlan.planMemory probe with
     | .ok mp => mp.scratchBytes == 0
     | .error _ => false
+  let probeHealthyL2 : AneProgram → Bool := fun probe =>
+    match Vane.Backend.MemoryPlan.planMemory probe with
+    | .ok mp => isHealthyL2MachineProgram mp
+    | .error _ => false
 
   let mut budget := maxTasks - baseTaskCount
   for _ in [:8] do
     if budget == 0 then break
-    let planRes := Vane.Backend.Cascade.planSubgraphStrips aneSplit blockedOutVids budget probeFitsL2
+    let planRes := Vane.Backend.Cascade.planSubgraphStrips aneSplit blockedOutVids budget probeFitsL2 probeHealthyL2
     match planRes with
     | .error _ => break
     | .ok plan =>

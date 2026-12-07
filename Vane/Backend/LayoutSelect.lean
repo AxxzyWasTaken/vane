@@ -225,14 +225,36 @@ private def f16WordsToBytes (words : Array UInt16) : ByteArray := Id.run do
 -- L1b (`SSAGraph CoreOp`) → L2 (`AneProgram` / `SSAGraph AneOp`)
 -- ============================================================================
 
-/-- Unvalidated core implementation of L1b (`CoreOp`) → L2 (`AneProgram`) layout selection.
-    - Absorbs `CoreOp.const` and `CoreOp.dequantize(const (.quant spec))` into `AneOp.neConv`.
-    - Canonicalizes `Linear` → `neConv 1x1`, batched 3D/4D/head-stacked `MatMul` → `neMatmul`.
-    - Inserts `dmaView` ONLY when a layout/transpose cannot be satisfied zero-copy.
-    - Preserves ALL graph inputs (`1..3`) and MULTIPLE graph outputs (`1..3`, `in + out <= 4`).
-    Wrapped by `lowerCoreToAne`, which runs `finalizeLowerCoreToAne` (Option A validator). -/
-def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
-    Except String AneProgram := do
+/-- Descriptor for a `ConvTranspose(k=2, s=2, pad=0)` node represented in `SSAGraph CoreOp` as
+    two `conv1x1(Cin -> 2*Cout)` nodes (`evenVid`, `oddVid`), joined by `catVid = concat 1`,
+    and reshaped to `[1, cout, outH, outW]` (`outVid`). Lowered directly into `P = 2` result DMA
+    channel-interleave `conv1x1_p2` + `p2_interleave`. -/
+structure CoreP2TransposeHint where
+  name : String
+  evenVid : ValueId
+  oddVid : ValueId
+  catVid : ValueId
+  outVid : ValueId
+  cout : Nat
+  outH : Nat
+  outW : Nat
+  deriving BEq, Inhabited
+
+/-- Lowered `P = 2` conv output descriptor emitted by `lowerCoreToAneWithP2`. -/
+structure LoweredP2Node where
+  convOutVid : ValueId
+  rowPhase : Nat
+  fullOutC : Nat
+  fullOutH : Nat
+  fullOutW : Nat
+  parentOutVid : ValueId
+  deriving BEq, Inhabited
+
+/-- Unvalidated core implementation of L1b (`CoreOp`) → L2 (`AneProgram`) layout selection,
+    with optional `P = 2` `ConvTranspose(k=2, s=2, pad=0)` lowering hints. -/
+def lowerCoreToAneRawWithP2 (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {})
+    (p2Hints : Array CoreP2TransposeHint := #[]) :
+    Except String (AneProgram × Array LoweredP2Node) := do
   validateGraph g
   if g.inputs.isEmpty then
     throw "LayoutSelect: graph has no runtime inputs"
@@ -287,6 +309,8 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
   let mut nextWgId : Nat := 1
   let mut anchor1x1Vid? : Option ValueId := none
   let mut matConstCache : Array (ValueId × Shape4D × ValueId) := #[]
+  let mut p2CatMap : Array (ValueId × ValueId × ValueId × CoreP2TransposeHint) := #[]
+  let mut loweredP2 : Array LoweredP2Node := #[]
 
   let pushAneNode (nds : Array (IRNode AneOp)) (ms : Array AneNodeMeta)
       (shM : Array (ValueId × Shape4D)) (nid : ValueId)
@@ -532,9 +556,18 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
         if pads != #[0, 0, 0, 0] then
           throw s!"{ctx}: conv1x1 requires pads [0,0,0,0], got {pads.toList}"
         let outSh : Shape4D := { n := 1, c := cout, h := h, w := w }
-        let lbl := if xTy.shape.size == 2 then "linear" else "conv1x1"
+        let p2Hit? := p2Hints.find? fun ph => ph.evenVid == outVid || ph.oddVid == outVid
+        let lbl :=
+          if p2Hit?.isSome then "conv1x1_p2"
+          else if xTy.shape.size == 2 then "linear"
+          else "conv1x1"
+        let logicalNm := match p2Hit? with
+          | some ph => ph.name
+          | none => baseName
+        let outPlace? : Option EdgePlacementMode :=
+          if p2Hit?.isSome then some .dram else none
         let (aOut, nds', ms', shM', nid') := pushAneNode aneNodes nodeMeta sh4Map nextId
-          baseName baseName (.neConv 1 1 1 1 .same .dense cin cout weightData bBytes? act none wgId lbl) #[xAVid] outSh
+          baseName logicalNm (.neConv 1 1 1 1 .same .dense cin cout weightData bBytes? act none wgId lbl) #[xAVid] outSh outPlace?
         aneNodes := nds'; nodeMeta := ms'; sh4Map := shM'; nextId := nid'
         valMap := valMap.push (outVid, aOut)
         logTyMap := logTyMap.push (outVid, outTy)
@@ -1060,24 +1093,59 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
       if nd.inputs.size != 1 || nd.outputs.size != 1 then
         throw s!"{ctx}: reshape expects 1 input and 1 output"
       let xId := nd.inputs[0]!
-      let xAVid ← lookupValChecked valMap deqMap xId ctx
-      let xTy ← lookupLogTy logTyMap xId ctx
-      let inSh4 ← logicalToShape4D xTy.shape ctx
-      let outSh4 ← logicalToShape4D targetShape ctx
       let (outVid, outTy) := nd.outputs[0]!
-      if outSh4 == inSh4 then
-        -- Zero-copy physical no-op
-        valMap := valMap.push (outVid, xAVid)
-        logTyMap := logTyMap.push (outVid, outTy)
-      else
-        if !opts.allowViewOps then
-          throw s!"{ctx}: non-no-op view op Reshape ({inSh4.toArray.toList} -> {outSh4.toArray.toList}) requires --allow-view-ops=true"
-        let vp ← planReshape inSh4 outSh4
-        let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName
-          (.dmaView (dmaViewSpecFromPlan inSh4 vp) "reshape") #[xAVid] outSh4
+      match p2CatMap.find? fun e => e.1 == xId with
+      | some (_, aEven, aOdd, ph) =>
+        let some subSh := (sh4Map.find? fun e => e.1 == aEven).map Prod.snd
+          | throw s!"{ctx}: internal error: missing shape for P=2 dy0 value %{aEven}"
+        let p2OutSh : Shape4D := { n := 1, c := ph.cout, h := ph.outH, w := ph.outW }
+        let (p2JoinNm, u1) := sanitizeName s!"{ph.name}_p2join" usedNames; usedNames := u1
+        let (vP2, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId p2JoinNm ph.name
+          (.dmaView { inShape := subSh, outShape := p2OutSh, aliasable := false } "p2_interleave")
+          #[aEven, aOdd] p2OutSh (some .dram)
         aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1
-        valMap := valMap.push (outVid, v)
-        logTyMap := logTyMap.push (outVid, outTy)
+        loweredP2 := loweredP2
+          |>.push {
+            convOutVid := aEven, rowPhase := 0,
+            fullOutC := ph.cout, fullOutH := ph.outH, fullOutW := ph.outW,
+            parentOutVid := vP2
+          }
+          |>.push {
+            convOutVid := aOdd, rowPhase := 1,
+            fullOutC := ph.cout, fullOutH := ph.outH, fullOutW := ph.outW,
+            parentOutVid := vP2
+          }
+        let outSh4 ← logicalToShape4D targetShape ctx
+        if outSh4 == p2OutSh then
+          valMap := valMap.push (outVid, vP2)
+          logTyMap := logTyMap.push (outVid, outTy)
+        else
+          if !opts.allowViewOps then
+            throw s!"{ctx}: non-no-op view op Reshape ({p2OutSh.toArray.toList} -> {outSh4.toArray.toList}) requires --allow-view-ops=true"
+          let vp ← planReshape p2OutSh outSh4
+          let (v, n2, m2, s2, id2) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName
+            (.dmaView (dmaViewSpecFromPlan p2OutSh vp) "reshape") #[vP2] outSh4
+          aneNodes := n2; nodeMeta := m2; sh4Map := s2; nextId := id2
+          valMap := valMap.push (outVid, v)
+          logTyMap := logTyMap.push (outVid, outTy)
+      | none =>
+        let xAVid ← lookupValChecked valMap deqMap xId ctx
+        let xTy ← lookupLogTy logTyMap xId ctx
+        let inSh4 ← logicalToShape4D xTy.shape ctx
+        let outSh4 ← logicalToShape4D targetShape ctx
+        if outSh4 == inSh4 then
+          -- Zero-copy physical no-op
+          valMap := valMap.push (outVid, xAVid)
+          logTyMap := logTyMap.push (outVid, outTy)
+        else
+          if !opts.allowViewOps then
+            throw s!"{ctx}: non-no-op view op Reshape ({inSh4.toArray.toList} -> {outSh4.toArray.toList}) requires --allow-view-ops=true"
+          let vp ← planReshape inSh4 outSh4
+          let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName
+            (.dmaView (dmaViewSpecFromPlan inSh4 vp) "reshape") #[xAVid] outSh4
+          aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1
+          valMap := valMap.push (outVid, v)
+          logTyMap := logTyMap.push (outVid, outTy)
 
     | .transpose perm =>
       if nd.inputs.size != 1 || nd.outputs.size != 1 then
@@ -1202,50 +1270,61 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     | .concat axis =>
       if nd.inputs.size < 2 || nd.outputs.size != 1 then
         throw s!"{ctx}: concat expects >= 2 inputs and 1 output"
-      let mut inAVids : Array ValueId := Array.mkEmpty nd.inputs.size
-      let mut inTys : Array TensorType := Array.mkEmpty nd.inputs.size
-      let mut inSh4s : Array Shape4D := Array.mkEmpty nd.inputs.size
-      for inpVid in nd.inputs do
-        let av ← lookupValChecked valMap deqMap inpVid ctx
-        let ty ← lookupLogTy logTyMap inpVid ctx
-        let sh4 ← logicalToShape4D ty.shape ctx
-        inAVids := inAVids.push av
-        inTys := inTys.push ty
-        inSh4s := inSh4s.push sh4
-      let rank := inTys[0]!.shape.size
-      for i in [1:inTys.size] do
-        if inTys[i]!.shape.size != rank then
-          throw s!"{ctx}: Concat input[{i}] rank {inTys[i]!.shape.size} != input[0] rank {rank}"
-      let vaneAxis : Nat ←
-        if rank == 3 then
-          if axis == 2 then
-            let h0 := inTys[0]!.shape[0]!; let m0 := inTys[0]!.shape[1]!
-            for i in [1:inTys.size] do
-              if inTys[i]!.shape[0]! != h0 || inTys[i]!.shape[1]! != m0 then
-                throw s!"{ctx}: 3D Concat input[{i}] shape {inTys[i]!.shape.toList} has mismatched (H,M) != ({h0},{m0})"
-            pure 3
-          else
-            throw s!"{ctx}: 3D Concat axis {axis} not supported (only last axis 2/-1 is supported on 3D [H,M,K])"
-        else if rank == 2 then
-          if axis != 1 then
-            throw s!"{ctx}: 2D Concat axis {axis} not supported (expected axis 1 or -1)"
-          pure 1
-        else if rank == 4 then
-          if axis < 1 || axis > 3 then
-            throw s!"{ctx}: Concat axis {axis} must be in \{1,2,3}"
-          pure axis
-        else
-          throw s!"{ctx}: Concat requires 4D, 3D, or 2D inputs, got rank {rank}"
-      let vp ← planConcat inSh4s vaneAxis
-      if !opts.allowViewOps then
-        throw s!"{ctx}: non-no-op view op Concat (axis={vaneAxis}) requires --allow-view-ops=true"
       let (outVid, outTy) := nd.outputs[0]!
-      let desc := dmaViewSpecFromConcat inSh4s vaneAxis vp.outShape (aliasable := vaneAxis == 1)
-      let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName
-        (.dmaView desc "concat") inAVids vp.outShape
-      aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1
-      valMap := valMap.push (outVid, v)
-      logTyMap := logTyMap.push (outVid, outTy)
+      let p2CatHit? :=
+        if axis == 1 && nd.inputs.size == 2 then
+          p2Hints.find? fun ph => ph.catVid == outVid && nd.inputs[0]! == ph.evenVid && nd.inputs[1]! == ph.oddVid
+        else none
+      match p2CatHit? with
+      | some ph =>
+        let aEven ← lookupValChecked valMap deqMap ph.evenVid ctx
+        let aOdd ← lookupValChecked valMap deqMap ph.oddVid ctx
+        p2CatMap := p2CatMap.push (ph.catVid, aEven, aOdd, ph)
+        logTyMap := logTyMap.push (outVid, outTy)
+      | none =>
+        let mut inAVids : Array ValueId := Array.mkEmpty nd.inputs.size
+        let mut inTys : Array TensorType := Array.mkEmpty nd.inputs.size
+        let mut inSh4s : Array Shape4D := Array.mkEmpty nd.inputs.size
+        for inpVid in nd.inputs do
+          let av ← lookupValChecked valMap deqMap inpVid ctx
+          let ty ← lookupLogTy logTyMap inpVid ctx
+          let sh4 ← logicalToShape4D ty.shape ctx
+          inAVids := inAVids.push av
+          inTys := inTys.push ty
+          inSh4s := inSh4s.push sh4
+        let rank := inTys[0]!.shape.size
+        for i in [1:inTys.size] do
+          if inTys[i]!.shape.size != rank then
+            throw s!"{ctx}: Concat input[{i}] rank {inTys[i]!.shape.size} != input[0] rank {rank}"
+        let vaneAxis : Nat ←
+          if rank == 3 then
+            if axis == 2 then
+              let h0 := inTys[0]!.shape[0]!; let m0 := inTys[0]!.shape[1]!
+              for i in [1:inTys.size] do
+                if inTys[i]!.shape[0]! != h0 || inTys[i]!.shape[1]! != m0 then
+                  throw s!"{ctx}: 3D Concat input[{i}] shape {inTys[i]!.shape.toList} has mismatched (H,M) != ({h0},{m0})"
+              pure 3
+            else
+              throw s!"{ctx}: 3D Concat axis {axis} not supported (only last axis 2/-1 is supported on 3D [H,M,K])"
+          else if rank == 2 then
+            if axis != 1 then
+              throw s!"{ctx}: 2D Concat axis {axis} not supported (expected axis 1 or -1)"
+            pure 1
+          else if rank == 4 then
+            if axis < 1 || axis > 3 then
+              throw s!"{ctx}: Concat axis {axis} must be in \{1,2,3}"
+            pure axis
+          else
+            throw s!"{ctx}: Concat requires 4D, 3D, or 2D inputs, got rank {rank}"
+        let vp ← planConcat inSh4s vaneAxis
+        if !opts.allowViewOps then
+          throw s!"{ctx}: non-no-op view op Concat (axis={vaneAxis}) requires --allow-view-ops=true"
+        let desc := dmaViewSpecFromConcat inSh4s vaneAxis vp.outShape (aliasable := vaneAxis == 1)
+        let (v, n1, m1, s1, id1) := pushAneNode aneNodes nodeMeta sh4Map nextId baseName baseName
+          (.dmaView desc "concat") inAVids vp.outShape
+        aneNodes := n1; nodeMeta := m1; sh4Map := s1; nextId := id1
+        valMap := valMap.push (outVid, v)
+        logTyMap := logTyMap.push (outVid, outTy)
 
   -- Resolve ALL graph outputs (multi-output!)
   let inputAVids := aneInputs.map (·.1)
@@ -1310,7 +1389,8 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
       prunedNodes := prunedNodes.push nd
       prunedMeta := prunedMeta.push (nodeMeta.getD idx {})
 
-  pure {
+  let prunedP2 := loweredP2.filter fun e => e.parentOutVid < live.size && live[e.parentOutVid]!
+  pure ({
     graph := { rawGraph with nodes := prunedNodes }
     outputNames := outNames
     defaultPlacement := opts.placement
@@ -1319,7 +1399,18 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     weightCount := weightCount
     weightBytes := weightBytes
     outputLogicalShapes := outLogShapes
-  }
+  }, prunedP2)
+
+/-- Unvalidated core implementation of L1b (`CoreOp`) → L2 (`AneProgram`) layout selection.
+    - Absorbs `CoreOp.const` and `CoreOp.dequantize(const (.quant spec))` into `AneOp.neConv`.
+    - Canonicalizes `Linear` → `neConv 1x1`, batched 3D/4D/head-stacked `MatMul` → `neMatmul`.
+    - Inserts `dmaView` ONLY when a layout/transpose cannot be satisfied zero-copy.
+    - Preserves ALL graph inputs (`1..3`) and MULTIPLE graph outputs (`1..3`, `in + out <= 4`).
+    Wrapped by `lowerCoreToAne`, which runs `finalizeLowerCoreToAne` (Option A validator). -/
+def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
+    Except String AneProgram := do
+  let (prog, _) ← lowerCoreToAneRawWithP2 g opts #[]
+  pure prog
 
 /-- Finalize `lowerCoreToAne` by running the fail-closed CoreIR → AneProgram translation validator. -/
 @[expose] def finalizeLowerCoreToAne (g : SSAGraph CoreOp) (prog : AneProgram) :
@@ -1334,5 +1425,17 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
     Except String AneProgram := do
   let prog ← lowerCoreToAneRaw g opts
   finalizeLowerCoreToAne g prog
+
+/-- Lower a validated `SSAGraph CoreOp` with optional `P = 2` `ConvTranspose(k=2, s=2, pad=0)`
+    hints. When `p2Hints` is empty, delegates directly to `lowerCoreToAne` with full translation
+    validation. -/
+def lowerCoreToAneWithP2 (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {})
+    (p2Hints : Array CoreP2TransposeHint := #[]) :
+    Except String (AneProgram × Array LoweredP2Node) := do
+  if p2Hints.isEmpty then
+    let prog ← lowerCoreToAne g opts
+    pure (prog, #[])
+  else
+    lowerCoreToAneRawWithP2 g opts p2Hints
 
 end Vane.Backend.LayoutSelect

@@ -887,5 +887,98 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     pure ()
   ) "must satisfy 1 <= cp < cin")
 
+  -- 30. Positive & negative tests for native grouped partial_conv (groups >= 2)
+  tasks := tasks.push (fun () => checkOk "partial_conv groups=2: FasterNet bottleneck (cin=64, cp=32, groups=2) lowers to 2 aliasable 16->16 conv3x3 + 1 rest dmaView with -9216B smaller kernel on H16 & H17" (do
+    let cin := 64; let cp := 32; let cExp := 128; let h := 8; let w := 16
+    let wStem := makeDummyWeights (cin * cin)
+    let wG2 := makeDummyWeights (cp * (cp / 2) * 9)   -- [32, 16, 3, 3] = 9216 B
+    let wG1 := makeDummyWeights (cp * cp * 9)         -- [32, 32, 3, 3] = 18432 B
+    let bPconv := makeDummyWeights cp
+    let wUp := makeDummyWeights (cExp * cin)
+    let wDn := makeDummyWeights (cin * cExp)
+    for tgt in #[Target.h16, Target.h17] do
+      let cgG2 ← Vane.Graph.compileGraph {
+        target := tgt
+        inputs := #[{ name := "x", shape := { c := cin, h := h, w := w } }]
+        nodes := #[
+          { id := "stem", inputs := #["x"], op := .conv1x1 cin cin wStem },
+          { id := "gpconv", inputs := #["stem"], op := .partialConv cin cp wG2 (some bPconv) .none none 2 },
+          { id := "pw1", inputs := #["gpconv"], op := .conv1x1 cin cExp wUp none .relu },
+          { id := "pw2", inputs := #["pw1"], op := .conv1x1 cExp cin wDn },
+          { id := "res", inputs := #["stem", "pw2"], op := .pe2 .add }
+        ]
+      }
+      let cgG1 ← Vane.Graph.compileGraph {
+        target := tgt
+        inputs := #[{ name := "x", shape := { c := cin, h := h, w := w } }]
+        nodes := #[
+          { id := "stem", inputs := #["x"], op := .conv1x1 cin cin wStem },
+          { id := "gpconv", inputs := #["stem"], op := .partialConv cin cp wG1 (some bPconv) .none none 1 },
+          { id := "pw1", inputs := #["gpconv"], op := .conv1x1 cin cExp wUp none .relu },
+          { id := "pw2", inputs := #["pw1"], op := .conv1x1 cExp cin wDn },
+          { id := "res", inputs := #["stem", "pw2"], op := .pe2 .add }
+        ]
+      }
+      -- Expected tasks: stem (1) + gpconv [g0_conv3x3 + g1_conv3x3 + rest dmaView] (3) + pw1 (1) + pw2 (1) + add (1) = 7 tasks!
+      if cgG2.taskCount != 7 then
+        throw s!"{tgt.name}: expected 7 tasks (3 for zero-copy grouped partialConv), got {cgG2.taskCount}"
+      if cgG2.kernelBytes >= cgG1.kernelBytes then
+        throw s!"{tgt.name}: expected groups=2 kernel ({cgG2.kernelBytes}B) < groups=1 kernel ({cgG1.kernelBytes}B)"
+      matrixVerify tgt cgG2.hwx cgG2.sections { total := 7, neConv := 5, neAct := 0, peOp := 1, neView := 1 }
+    -- Also test groups=4 (cin=32, cp=16, groups=4 -> stem + 4 conv3x3 + 1 rest dmaView + pw1 = 7 tasks)
+    let cgG4 ← Vane.Graph.compileGraph {
+      target := .h16
+      inputs := #[{ name := "x", shape := { c := 32, h := 8, w := 16 } }]
+      nodes := #[
+        { id := "stem", inputs := #["x"], op := .conv1x1 32 32 (makeDummyWeights (32 * 32)) },
+        { id := "gp4", inputs := #["stem"], op := .partialConv 32 16 (makeDummyWeights (16 * 4 * 9)) none .none none 4 },
+        { id := "pw1", inputs := #["gp4"], op := .conv1x1 32 32 (makeDummyWeights (32 * 32)) }
+      ]
+    }
+    if cgG4.taskCount != 7 then
+      throw s!"h16 groups=4: expected 7 tasks (stem + 4 conv3x3 + 1 rest + pw1), got {cgG4.taskCount}"
+    matrixVerify .h16 cgG4.hwx cgG4.sections { total := 7, neConv := 6, neAct := 0, peOp := 0, neView := 1 }
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkErr "partial_conv neg: groups == 0 rejected" (do
+    let _ ← Vane.Graph.compileGraph {
+      target := .h16
+      inputs := #[{ name := "x", shape := { c := 32, h := 8, w := 16 } }]
+      nodes := #[{ id := "p", inputs := #["x"], op := .partialConv 32 16 (makeDummyWeights (16 * 8 * 9)) none .none none 0 }]
+    }
+    pure ()
+  ) "must be >= 1 and divide cp")
+
+  tasks := tasks.push (fun () => checkErr "partial_conv neg: cp not divisible by groups rejected" (do
+    let _ ← Vane.Graph.compileGraph {
+      target := .h16
+      inputs := #[{ name := "x", shape := { c := 32, h := 8, w := 16 } }]
+      nodes := #[{ id := "p", inputs := #["x"], op := .partialConv 32 16 (makeDummyWeights (16 * 5 * 9)) none .none none 3 }]
+    }
+    pure ()
+  ) "must be >= 1 and divide cp")
+
+  tasks := tasks.push (fun () => checkErr "partial_conv neg: groups=2 wrong weight byte size rejected" (do
+    let _ ← Vane.Graph.compileGraph {
+      target := .h16
+      inputs := #[{ name := "x", shape := { c := 64, h := 8, w := 16 } }]
+      nodes := #[{ id := "p", inputs := #["x"], op := .partialConv 64 32 (makeDummyWeights (32 * 32 * 9)) none .none none 2 }]
+    }
+    pure ()
+  ) "weights byte size")
+
+  tasks := tasks.push (fun () => checkErr "partial_conv neg: grouped partial_conv with quantized weights rejected" (do
+    let qSpec : Vane.Quant.QuantWeightSpec := {
+      format := .int8, codes := ByteArray.empty, scales := #[1.0]
+    }
+    let _ ← Vane.Graph.compileGraph {
+      target := .h16
+      inputs := #[{ name := "x", shape := { c := 64, h := 8, w := 16 } }]
+      nodes := #[{ id := "p", inputs := #["x"], op := .partialConv 64 32 (makeDummyWeights (32 * 16 * 9)) none .none (some qSpec) 2 }]
+    }
+    pure ()
+  ) "fp16 weights only")
+
   runTasks parallel tasks
 

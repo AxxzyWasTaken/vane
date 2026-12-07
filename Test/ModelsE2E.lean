@@ -1097,6 +1097,125 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
     compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "duplicate axis")
 
+  -- 12. ONNX ConvTranspose(k=2, s=2, pad=0) -> P=2 result DMA interleave lowering (H16 & H17)
+  tasks := tasks.push (fun () => checkOk "onnx conv_transpose2x2: standalone (with/without bias), U-Net skip Add + auto-strip, and ConvTranspose -> Reshape verify on H16 & H17" (do
+    let cin : Nat := 16; let cout : Nat := 8; let h : Nat := 8; let w : Nat := 16
+    let wVals := mkNonUniformF32 (cin * cout * 4) 0.05 3
+    let bVals := mkNonUniformF32 cout 0.1 7
+    let gBias := pbGraph "ct2x2_bias"
+      #[pbVI "x" #[1, cin, h, w]] #[pbVI "y" #[1, cout, 2 * h, 2 * w]]
+      #[pbF32Tensor "w" #[cin, cout, 2, 2] wVals, pbF32Tensor "b" #[cout] bVals]
+      #[pbNode "ConvTranspose" "up" #["x", "w", "b"] #["y"] #[
+        pbAttrInts "kernel_shape" #[2, 2],
+        pbAttrInts "strides" #[2, 2],
+        pbAttrInts "pads" #[0, 0, 0, 0]
+      ]]
+    let mBias ← parseOnnx (pbWrapModel 17 gBias)
+    let gNoBias := pbGraph "ct2x2_nobias"
+      #[pbVI "x" #[1, cin, h, w]] #[pbVI "y" #[1, cout, 2 * h, 2 * w]]
+      #[pbF32Tensor "w" #[cin, cout, 2, 2] wVals]
+      #[pbNode "ConvTranspose" "up" #["x", "w"] #["y"] #[
+        pbAttrInts "strides" #[2, 2]
+      ]]
+    let mNoBias ← parseOnnx (pbWrapModel 17 gNoBias)
+    -- Multi-scale U-Net with ConvTranspose + skip Add + downstream Conv3x3
+    let wDown := mkNonUniformF32 (cin * cout * 9) 0.03 5
+    let wHead := mkNonUniformF32 (cout * cout * 9) 0.03 11
+    let gUnet := pbGraph "ct2x2_unet"
+      #[pbVI "x" #[1, cout, 2 * h, 2 * w]] #[pbVI "y" #[1, cout, 2 * h, 2 * w]]
+      #[
+        pbF32Tensor "wd" #[cin, cout, 3, 3] wDown,
+        pbF32Tensor "wu" #[cin, cout, 2, 2] wVals,
+        pbF32Tensor "bu" #[cout] bVals,
+        pbF32Tensor "wh" #[cout, cout, 3, 3] wHead
+      ]
+      #[
+        pbNode "Conv" "down" #["x", "wd"] #["d0"] #[pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[1, 1, 1, 1]],
+        pbNode "Relu" "dr" #["d0"] #["d1"],
+        pbNode "ConvTranspose" "up" #["d1", "wu", "bu"] #["u0"] #[
+          pbAttrInts "kernel_shape" #[2, 2], pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[0, 0, 0, 0]
+        ],
+        pbNode "Add" "skip" #["u0", "x"] #["s0"],
+        pbNode "Conv" "head" #["s0", "wh"] #["y"] #[pbAttrInts "pads" #[1, 1, 1, 1]]
+      ]
+    let mUnet ← parseOnnx (pbWrapModel 17 gUnet)
+    -- ConvTranspose followed by Reshape (preserving P=2 hint through reshape chain)
+    let gRs := pbGraph "ct2x2_reshape"
+      #[pbVI "x" #[1, cin, h, w]] #[pbVI "y" #[cout, 2 * h, 2 * w]]
+      #[pbF32Tensor "w" #[cin, cout, 2, 2] wVals, pbI64Tensor "sh" #[3] #[cout, (2 * h : Int), (2 * w : Int)]]
+      #[
+        pbNode "ConvTranspose" "up" #["x", "w"] #["u0"] #[pbAttrInts "strides" #[2, 2]],
+        pbNode "Reshape" "rs" #["u0", "sh"] #["y"]
+      ]
+    let mRs ← parseOnnx (pbWrapModel 17 gRs)
+    -- Reference Graph.compileGraph .convTranspose2x2 with identical FP16 weights & bias
+    let wFp16 := mkF16Bytes wVals
+    let bFp16 := mkF16Bytes bVals
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    for tgt in #[Target.h16, Target.h17] do
+      checks := checks.push (fun () => do
+        let coB ← compileOnnx mBias { target := tgt }
+        let sB ← verifyCompiledOnnx coB
+        if sB.neConv != 2 || coB.compiled.taskCount != 2 then
+          throw s!"{tgt.name} ct2x2_bias: expected 2 P=2 neConv tasks, got total={coB.compiled.taskCount}, neConv={sB.neConv}"
+        if coB.compiled.scratchBytes != 0 then
+          throw s!"{tgt.name} ct2x2_bias: expected 0B scratch, got {coB.compiled.scratchBytes}B"
+        let cgRef ← Vane.Graph.compileGraph {
+          target := tgt
+          inputs := #[{ name := "x", shape := { c := cin, h := h, w := w } }]
+          nodes := #[{ id := "up", inputs := #["x"], op := .convTranspose2x2 cin cout wFp16 (some bFp16) }]
+        }
+        if coB.compiled.kernelBytes != cgRef.kernelBytes then
+          throw s!"{tgt.name} ct2x2_bias: kernelBytes {coB.compiled.kernelBytes} != Graph ref {cgRef.kernelBytes}"
+        let coNb ← compileOnnx mNoBias { target := tgt }
+        let sNb ← verifyCompiledOnnx coNb
+        if sNb.neConv != 2 || coNb.compiled.taskCount != 2 then
+          throw s!"{tgt.name} ct2x2_nobias: expected 2 P=2 neConv tasks, got total={coNb.compiled.taskCount}, neConv={sNb.neConv}")
+      checks := checks.push (fun () => do
+        let coU ← compileOnnx mUnet { target := tgt, stripMode := .auto }
+        let sU ← verifyCompiledOnnx coU
+        if sU.neConv != 4 || sU.peOp != 1 then
+          throw s!"{tgt.name} ct2x2_unet: expected 4 neConv + 1 peOp, got neConv={sU.neConv}, peOp={sU.peOp}")
+      checks := checks.push (fun () => do
+        let coR ← compileOnnx mRs { target := tgt }
+        let sR ← verifyCompiledOnnx coR
+        if sR.neConv != 2 then
+          throw s!"{tgt.name} ct2x2_reshape: expected 2 P=2 neConv tasks, got neConv={sR.neConv}")
+    runChecks parallel checks
+  ))
+
+  tasks := tasks.push (fun () => checkErr "onnx conv_transpose2x2 neg: strides=[1,1] rejected" (do
+    let g := pbGraph "ct_bad_stride"
+      #[pbVI "x" #[1, 4, 4, 8]] #[pbVI "y" #[1, 4, 5, 9]]
+      #[pbF32Tensor "w" #[4, 4, 2, 2] (Array.replicate 64 0.1)]
+      #[pbNode "ConvTranspose" "up" #["x", "w"] #["y"] #[pbAttrInts "strides" #[1, 1]]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h16 }
+  ) "unsupported strides")
+
+  tasks := tasks.push (fun () => checkErr "onnx conv_transpose2x2 neg: kernel_shape=[3,3] rejected" (do
+    let g := pbGraph "ct_bad_k"
+      #[pbVI "x" #[1, 4, 4, 8]] #[pbVI "y" #[1, 4, 9, 17]]
+      #[pbF32Tensor "w" #[4, 4, 3, 3] (Array.replicate 144 0.1)]
+      #[pbNode "ConvTranspose" "up" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2]]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h16 }
+  ) "only k=2x2, s=2x2, pad=0")
+
+  tasks := tasks.push (fun () => checkErr "onnx conv_transpose2x2 neg: non-zero pads rejected" (do
+    let g := pbGraph "ct_bad_pad"
+      #[pbVI "x" #[1, 4, 4, 8]] #[pbVI "y" #[1, 4, 6, 14]]
+      #[pbF32Tensor "w" #[4, 4, 2, 2] (Array.replicate 64 0.1)]
+      #[pbNode "ConvTranspose" "up" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2], pbAttrInts "pads" #[1, 1, 1, 1]]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h16 }
+  ) "unsupported pads")
+
+  tasks := tasks.push (fun () => checkErr "onnx conv_transpose2x2 neg: group=2 rejected" (do
+    let g := pbGraph "ct_bad_grp"
+      #[pbVI "x" #[1, 4, 4, 8]] #[pbVI "y" #[1, 4, 8, 16]]
+      #[pbF32Tensor "w" #[4, 2, 2, 2] (Array.replicate 32 0.1)]
+      #[pbNode "ConvTranspose" "up" #["x", "w"] #["y"] #[pbAttrInts "strides" #[2, 2], pbAttrInt "group" 2]]
+    compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h16 }
+  ) "only group=1 is supported")
+
   runTasks parallel tasks
 
 end ModelsE2ETests

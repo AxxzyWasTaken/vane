@@ -809,8 +809,11 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
               | throw s!"{ctx} (partial_conv): unknown input '{ndInputs[0]!}'"
             let cin := (← jsonOptPosNat nj "cin" ctx).getD inDims.c
             let cp ← jsonReqPosNat nj "cp" ctx
+            let groups := (← jsonOptPosNat nj "groups" ctx).getD 1
             if cp >= cin then
               throw s!"{ctx} (partial_conv): cp={cp} must satisfy 1 <= cp < cin ({cin})"
+            if cp % groups != 0 then
+              throw s!"{ctx} (partial_conv): groups={groups} must divide cp={cp}"
             let wRel ← jsonReqStr nj "weights" ctx
             let bRel? ← jsonOptStr nj "bias" ctx
             let reluFlag ← jsonOptBool nj "relu" ctx
@@ -819,10 +822,10 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
               | none => parseConvAct reluFlag none {}
               | some (nm, p) => parseConvAct reluFlag (some nm) p
             let quantPaths? ← parseJsonQuantField nj ctx
-            pure (cin, cp, wRel, bRel?, act, quantPaths?, inDims)) with
+            pure (cin, cp, groups, wRel, bRel?, act, quantPaths?, inDims)) with
           | .ok v => pure v
           | .error e => IO.eprintln s!"error: {e}"; return 1
-        let (cin, cp, wRel, bRel?, act, quantPaths?, outDims) := parsed
+        let (cin, cp, groups, wRel, bRel?, act, quantPaths?, outDims) := parsed
         let wPath := resolveSpecRelPath specDir wRel
         let weightsBytes ← try IO.FS.readBinFile wPath catch e =>
           IO.eprintln s!"error: {ctx}: failed to read weights '{wPath}': {e}"; return 1
@@ -841,7 +844,7 @@ public def cmdCompileGraph (args : List String) : IO UInt32 := do
                 (qp.palette?.map (resolveSpecRelPath specDir)) ctx with
             | .ok q? => pure q?
             | .error e => IO.eprintln s!"error: {e}"; return 1
-        pure (NodeOp.partialConv cin cp weightsBytes biasBytes? act quantSpec?, outDims)
+        pure (NodeOp.partialConv cin cp weightsBytes biasBytes? act quantSpec? groups, outDims)
 
       | other =>
         IO.eprintln s!"error: {ctx}: unsupported node op '{other}' (expected conv1x1, linear, conv3x3, conv_transpose2x2, depth_to_space2x, conv1x1_p2, partial_conv, pe, lut, max_pool, avg_pool, reduce, transpose, slice, concat, reshape, or matmul)"

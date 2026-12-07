@@ -65,7 +65,7 @@ inductive NodeOp where
   | convTranspose2x2 (cin cout : Nat) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none)
   | depthToSpace2x (cin : Nat) (crdMode : Bool := false)
   | conv1x1P2 (cin cout : Nat) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none)
-  | partialConv (cin cp : Nat) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none) (quant : Option QuantWeightSpec := none)
+  | partialConv (cin cp : Nat) (weights : ByteArray) (bias : Option ByteArray := none) (act : ConvActivation := .none) (quant : Option QuantWeightSpec := none) (groups : Nat := 1)
   deriving BEq
 
 instance : Inhabited NodeOp := ⟨.pe2 .add false⟩
@@ -161,74 +161,155 @@ private def validateGraphConvWeightData (ctx : String) (cs : ConvSpec)
     let q ← q.materializeExactScales
     pure (.quant q)
 
-/-- Lower a FasterNet `PartialConv` (`x[:, 0:cp] -> dense conv3x3 s=1 same`, `x[:, cp:cin]`
-    passthrough, concatenated along C) into typed `AneOp` nodes with zero-copy aliasable
-    C-slices and C-concat so `MemoryPlan` elides redundant scratch copies (emitting 2 tasks:
-    `conv3x3` writing `y[0:cp]` + 1 `dmaView` copying `x[cp:cin] -> y[cp:cin]`). -/
+/-- Lower a FasterNet `PartialConv` (`x[:, 0:cp] -> conv3x3 s=1 same` with `groups >= 1`,
+    `x[:, cp:cin]` passthrough, concatenated along C) into typed `AneOp` nodes with zero-copy
+    aliasable C-slices and C-concat so `MemoryPlan` elides redundant scratch copies:
+    - `groups = 1`: emits 2 tasks (`conv3x3` writing `y[0:cp]` + `dmaView` copying `x[cp:cin] -> y[cp:cin]`).
+    - `groups >= 2` (e.g., `cin=64, cp=32, groups=2`, weights `[cp, cp/groups, 3, 3]`): emits `groups`
+      aliasable `(cp/groups)->(cp/groups)` `conv3x3` tasks writing `y[g*gCh..(g+1)*gCh)` plus 1
+      passthrough `dmaView` copying `x[cp:cin] -> y[cp:cin]` with zero concat overhead and zero
+      block-diagonal weight bloat. -/
 def lowerPartialConvAne
     (nodeId : String) (xVid : ValueId) (xDims : TensorDims)
     (cin cp : Nat) (weights : ByteArray) (bias : Option ByteArray)
     (act : ConvActivation) (quant? : Option QuantWeightSpec)
-    (wgId : Nat) (place : Option EdgePlacementMode) (nextVid : ValueId) :
+    (wgId : Nat) (place : Option EdgePlacementMode) (nextVid : ValueId)
+    (groups : Nat := 1) :
     Except String (Array (IRNode AneOp) × Array AneNodeMeta × ValueId × ValueId) := do
   if xDims.c != cin then
     throw s!"node '{nodeId}' (partial_conv): input channels {xDims.c} != cin={cin}"
   if cp == 0 || cp >= cin then
     throw s!"node '{nodeId}' (partial_conv): partial channels cp={cp} must satisfy 1 <= cp < cin ({cin})"
-  let cs : ConvSpec := {
-    kernelSize := 3, mode := .dense, h := xDims.h, w := xDims.w,
-    cin := cp, cout := cp, stride := 1, pad := .same
-  }
-  validateConvShape cs
-  let wd ← validateGraphConvWeightData s!"node '{nodeId}' (partial_conv)" cs weights bias quant?
+  if groups == 0 || cp % groups != 0 then
+    throw s!"node '{nodeId}' (partial_conv): groups={groups} must be >= 1 and divide cp={cp}"
   let inSh : Shape4D := { n := 1, c := cin, h := xDims.h, w := xDims.w }
-  let partSh : Shape4D := { n := 1, c := cp, h := xDims.h, w := xDims.w }
   let restSh : Shape4D := { n := 1, c := cin - cp, h := xDims.h, w := xDims.w }
-  let vpPart ← planSlice inSh #[0, 0, 0, 0] #[1, cp, xDims.h, xDims.w] #[1, 1, 1, 1]
   let vpRest ← planSlice inSh #[0, cp, 0, 0] #[1, cin, xDims.h, xDims.w] #[1, 1, 1, 1]
-  let vPart := nextVid
-  let vConv := nextVid + 1
-  let vRest := nextVid + 2
-  let vOut := nextVid + 3
-  let nodes : Array (IRNode AneOp) := #[
-    {
-      name := s!"{nodeId}_pconv_part"
-      op := .dmaView (dmaViewSpecFromPlan inSh vpPart (aliasable := true)) "slice"
-      inputs := #[xVid]
-      outputs := #[(vPart, shape4DToTensorType partSh)]
-    },
-    {
-      name := s!"{nodeId}_conv3x3"
-      op := .neConv 3 3 1 1 .same .dense cp cp wd bias act none wgId "conv3x3"
-      inputs := #[vPart]
-      outputs := #[(vConv, shape4DToTensorType partSh)]
-    },
-    {
+  if groups == 1 then
+    let cs : ConvSpec := {
+      kernelSize := 3, mode := .dense, h := xDims.h, w := xDims.w,
+      cin := cp, cout := cp, stride := 1, pad := .same
+    }
+    validateConvShape cs
+    let wd ← validateGraphConvWeightData s!"node '{nodeId}' (partial_conv)" cs weights bias quant?
+    let partSh : Shape4D := { n := 1, c := cp, h := xDims.h, w := xDims.w }
+    let vpPart ← planSlice inSh #[0, 0, 0, 0] #[1, cp, xDims.h, xDims.w] #[1, 1, 1, 1]
+    let vPart := nextVid
+    let vConv := nextVid + 1
+    let vRest := nextVid + 2
+    let vOut := nextVid + 3
+    let nodes : Array (IRNode AneOp) := #[
+      {
+        name := s!"{nodeId}_pconv_part"
+        op := .dmaView (dmaViewSpecFromPlan inSh vpPart (aliasable := true)) "slice"
+        inputs := #[xVid]
+        outputs := #[(vPart, shape4DToTensorType partSh)]
+      },
+      {
+        name := s!"{nodeId}_conv3x3"
+        op := .neConv 3 3 1 1 .same .dense cp cp wd bias act none wgId "conv3x3"
+        inputs := #[vPart]
+        outputs := #[(vConv, shape4DToTensorType partSh)]
+      },
+      {
+        name := s!"{nodeId}_pconv_rest"
+        op := .dmaView (dmaViewSpecFromPlan inSh vpRest (aliasable := false)) "slice"
+        inputs := #[xVid]
+        outputs := #[(vRest, shape4DToTensorType restSh)]
+      },
+      {
+        name := nodeId
+        op := .dmaView {
+          inShape := partSh
+          outShape := inSh
+          concatAxis? := some 1
+          concatInShapes := #[partSh, restSh]
+          aliasable := true
+        } "concat"
+        inputs := #[vConv, vRest]
+        outputs := #[(vOut, shape4DToTensorType inSh)]
+      }
+    ]
+    let metas : Array AneNodeMeta := #[
+      { logicalId := nodeId, outPlacement := some .dram },
+      { logicalId := nodeId, outPlacement := some .dram },
+      { logicalId := nodeId, outPlacement := some .dram },
+      { logicalId := nodeId, outPlacement := place }
+    ]
+    pure (nodes, metas, vOut, nextVid + 4)
+  else
+    if quant?.isSome then
+      throw s!"node '{nodeId}' (partial_conv): grouped partial_conv (groups={groups}) currently supports fp16 weights only"
+    let gCh := cp / groups
+    let cs : ConvSpec := {
+      kernelSize := 3, mode := .dense, h := xDims.h, w := xDims.w,
+      cin := gCh, cout := gCh, stride := 1, pad := .same
+    }
+    validateConvShape cs
+    let gWBytes := 2 * gCh * gCh * 9
+    let expectedW := groups * gWBytes
+    if weights.size != expectedW then
+      throw s!"node '{nodeId}' (partial_conv, groups={groups}): weights byte size {weights.size} != expected {expectedW} (2 * cp={cp} * (cp/groups={gCh}) * 9)"
+    if let some b := bias then
+      if b.size != 2 * cp then
+        throw s!"node '{nodeId}' (partial_conv, groups={groups}): bias byte size {b.size} != expected {2 * cp}"
+    let gSh : Shape4D := { n := 1, c := gCh, h := xDims.h, w := xDims.w }
+    let mut nodes : Array (IRNode AneOp) := Array.mkEmpty (2 * groups + 2)
+    let mut metas : Array AneNodeMeta := Array.mkEmpty (2 * groups + 2)
+    let mut concatInps : Array ValueId := Array.mkEmpty (groups + 1)
+    let mut concatShapes : Array Shape4D := Array.mkEmpty (groups + 1)
+    let mut curVid := nextVid
+    for gi in [:groups] do
+      let cStart := gi * gCh
+      let cEnd := cStart + gCh
+      let vpPart ← planSlice inSh #[0, cStart, 0, 0] #[1, cEnd, xDims.h, xDims.w] #[1, 1, 1, 1]
+      let wLo := gi * gWBytes
+      let wGi := weights.extract wLo (wLo + gWBytes)
+      let bGi? := bias.map fun b => b.extract (gi * 2 * gCh) ((gi + 1) * 2 * gCh)
+      let wdGi ← validateGraphConvWeightData s!"node '{nodeId}' (partial_conv g{gi})" cs wGi bGi? none
+      let vPart := curVid; curVid := curVid + 1
+      let vConv := curVid; curVid := curVid + 1
+      nodes := nodes.push {
+        name := s!"{nodeId}_g{gi}_pconv_part"
+        op := .dmaView (dmaViewSpecFromPlan inSh vpPart (aliasable := true)) "slice"
+        inputs := #[xVid]
+        outputs := #[(vPart, shape4DToTensorType gSh)]
+      }
+      metas := metas.push { logicalId := nodeId, outPlacement := some .dram }
+      nodes := nodes.push {
+        name := s!"{nodeId}_g{gi}_conv3x3"
+        op := .neConv 3 3 1 1 .same .dense gCh gCh wdGi bGi? act none (100000 + wgId * 1024 + gi) "conv3x3"
+        inputs := #[vPart]
+        outputs := #[(vConv, shape4DToTensorType gSh)]
+      }
+      metas := metas.push { logicalId := nodeId, outPlacement := some .dram }
+      concatInps := concatInps.push vConv
+      concatShapes := concatShapes.push gSh
+    let vRest := curVid; curVid := curVid + 1
+    let vOut := curVid; curVid := curVid + 1
+    nodes := nodes.push {
       name := s!"{nodeId}_pconv_rest"
       op := .dmaView (dmaViewSpecFromPlan inSh vpRest (aliasable := false)) "slice"
       inputs := #[xVid]
       outputs := #[(vRest, shape4DToTensorType restSh)]
-    },
-    {
+    }
+    metas := metas.push { logicalId := nodeId, outPlacement := some .dram }
+    concatInps := concatInps.push vRest
+    concatShapes := concatShapes.push restSh
+    nodes := nodes.push {
       name := nodeId
       op := .dmaView {
-        inShape := partSh
+        inShape := gSh
         outShape := inSh
         concatAxis? := some 1
-        concatInShapes := #[partSh, restSh]
+        concatInShapes := concatShapes
         aliasable := true
       } "concat"
-      inputs := #[vConv, vRest]
+      inputs := concatInps
       outputs := #[(vOut, shape4DToTensorType inSh)]
     }
-  ]
-  let metas : Array AneNodeMeta := #[
-    { logicalId := nodeId, outPlacement := some .dram },
-    { logicalId := nodeId, outPlacement := some .dram },
-    { logicalId := nodeId, outPlacement := some .dram },
-    { logicalId := nodeId, outPlacement := place }
-  ]
-  pure (nodes, metas, vOut, nextVid + 4)
+    metas := metas.push { logicalId := nodeId, outPlacement := place }
+    pure (nodes, metas, vOut, curVid)
 
 /-- Translate a `GraphSpec` JSON/struct DAG into a typed `AneProgram` (`SSAGraph AneOp`)
     plus optional `P = 2` result DMA interleave descriptors for `convTranspose2x2` /
@@ -754,12 +835,12 @@ def graphSpecToAneWithP2 (spec : GraphSpec) :
         })
         pure (ov, { c := outSh.c, h := outSh.h, w := outSh.w })
 
-      | .partialConv cin cp weights bias act quant? =>
+      | .partialConv cin cp weights bias act quant? groups =>
         if nd.inputs.size != 1 then
           throw s!"node '{nd.id}' (partial_conv) expects 1 input, got {nd.inputs.size}"
         let (xVid, xDims) ← lookup nd.id nd.inputs[0]!
         let (pNodes, pMetas, ov, nextVid') ← lowerPartialConvAne
-          nd.id xVid xDims cin cp weights bias act quant? (wgId * 2) place nextVid
+          nd.id xVid xDims cin cp weights bias act quant? wgId place nextVid groups
         aneNodes := aneNodes ++ pNodes
         nodeMeta := nodeMeta ++ pMetas
         nextVid := nextVid'
