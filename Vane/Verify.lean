@@ -586,6 +586,7 @@ structure VerifiedTaskFootprint where
   isMultiBatch : Bool := false
   liveL2Mask : UInt32 := 0
   extProducerTask : Option Nat := none
+  scratchKernelKeepLive : Bool := false
   l2Accesses : Array VerifiedL2Access
   dramAccesses : Array VerifiedDramAccess
   sync : TaskSyncInfo
@@ -975,6 +976,12 @@ private def vDecodeSrcDep
     throw s!"{prefixMsg}: {depName} depKind={depKind} must be 0, 1, or 2"
   if isFirst && depKind != 0 then
     throw s!"{prefixMsg}: {depName} on first task must have depKind=0, got {depKind}"
+  if isFirst && depDist != 0 then
+    throw s!"{prefixMsg}: {depName} on first task must have depDist=0, got {depDist}"
+  if depKind == 0 && depDist != 0 then
+    throw s!"{prefixMsg}: {depName} with depKind=0 must have depDist=0, got {depDist}"
+  if depKind != 0 && depDist >= taskId then
+    throw s!"{prefixMsg}: {depName} with depKind={depKind} has out-of-range depDist={depDist} >= taskId={taskId}"
   let wCfg ← requireDecodedWrite writes cfgAddr cfgName
   if code != srcDepCodeDma then
     throw s!"{prefixMsg}: {depName} code {toHex code.toNat} invalid (expected {toHex srcDepCodeDma.toNat})"
@@ -4821,6 +4828,7 @@ def verifyNeMatmulTaskMulti
     | _ => throw s!"{prefixMsg}: BAR slot {barSlotConfigZero} must have VM base 0"
 
   let numSlots := m
+  let mut allEnabledKeepLive : Bool := true
   for s in [:16] do
     let slotW? := findDecodedWrite task.writes (regChunkSlot s)
     let offW? := findDecodedWrite task.writes (regChunkOffset s)
@@ -4855,6 +4863,8 @@ def verifyNeMatmulTaskMulti
           throw s!"{prefixMsg}: scratch-produced neMatmul chunk slot {s} cannot set keepLive (0x80) on final task"
         if sw.barSlot.isSome then
           throw s!"{prefixMsg}: scratch-produced neMatmul chunk slot {s} must be a plain register write (not BAR relocated)"
+      if keepLiveBit != 1 then
+        allEnabledKeepLive := false
       let expOff := s * chunkSize
       if ow.value.toNat != expOff then
         throw s!"{prefixMsg}: neMatmul chunkOffset[{s}]={ow.value} != expected {expOff}"
@@ -5247,6 +5257,7 @@ def verifyNeMatmulTaskMulti
     isMultiBatch := b > 1
     liveL2Mask := h7
     extProducerTask := extProd?
+    scratchKernelKeepLive := allEnabledKeepLive && numSlots > 0
     l2Accesses := l2Accs
     dramAccesses := dramAccs
     sync := sync
@@ -5732,6 +5743,12 @@ def verifyScratchReadIntegrity (fps : Array VerifiedTaskFootprint) : Except Stri
             throw s!"S5 DRAM scratch coherence [multiBatchRaw]: multi-batch task {i} src1Dma reading scratch [{toHex b.lo}, {toHex b.hi}) must set 0x4d00 depKind to 1 (got {ti.sync.src1DepKind})"
           if b.port == .src2Dma && ti.sync.src2DepKind != 1 then
             throw s!"S5 DRAM scratch coherence [multiBatchRaw]: multi-batch task {i} src2Dma reading scratch [{toHex b.lo}, {toHex b.hi}) must set 0x4d04 depKind to 1 (got {ti.sync.src2DepKind})"
+        checkRange 0 priorWriters.size fun idx => do
+          let (p, _) := priorWriters[idx]!
+          if b.port == .src1Dma && !(ti.sync.src1DepDist < i && p <= i - 1 - ti.sync.src1DepDist) then
+            throw s!"S5 DRAM scratch coherence: task {i} src1Dma reading scratch [{toHex b.lo}, {toHex b.hi}) has stale src1DepDist={ti.sync.src1DepDist} vs overlapping writer task {p}"
+          if b.port == .src2Dma && !(ti.sync.src2DepDist < i && p <= i - 1 - ti.sync.src2DepDist) then
+            throw s!"S5 DRAM scratch coherence: task {i} src2Dma reading scratch [{toHex b.lo}, {toHex b.hi}) has stale src2DepDist={ti.sync.src2DepDist} vs overlapping writer task {p}"
         for idx in [:priorWriters.size] do
           let (p, a) := priorWriters[idx]!
           if fps[p]!.isMultiBatch then
@@ -5765,6 +5782,129 @@ def verifyIntraTaskScratch (fps : Array VerifiedTaskFootprint) : Except String U
         else
           .ok ()
 
+/-- Return `true` iff write `c` actually writes at least one byte in `[readLo, readHi)`
+    that is not covered by `laterIvs`:
+    - `.dense lo hi`: exact written range `[lo, hi)`.
+    - `.periodic start innerLen outerCount outerStride`: exact periodic segments
+      `[start + k * outerStride, start + k * outerStride + innerLen)` for `0 <= k < outerCount`,
+      computing the overlapping index window `[kLo, kHi)` in O(1) arithmetic and fast-pathing
+      when `laterIvs` already covers the clipped bounding box.
+    - `.sparse`: conservative fallback to bounding box `[c.lo, c.hi)`. -/
+def writeSuppliesLiveBytes
+    (c : VerifiedDramAccess) (readLo readHi : Nat) (laterIvs : List (Nat × Nat)) : Bool :=
+  if readLo >= readHi then
+    false
+  else
+    let sortedLater := sortIntervals laterIvs
+    let segHasLive (segLo segHi : Nat) : Bool :=
+      let clipLo := max segLo readLo
+      let clipHi := min segHi readHi
+      clipLo < clipHi && sweepCover sortedLater clipLo < clipHi
+    match c.coverage with
+    | .dense lo hi => segHasLive lo hi
+    | .sparse => segHasLive c.lo c.hi
+    | .periodic start innerLen outerCount outerStride =>
+      if innerLen == 0 || outerCount == 0 then
+        false
+      else if outerStride == 0 then
+        segHasLive start (start + innerLen)
+      else if innerLen >= outerStride then
+        segHasLive start (start + (outerCount - 1) * outerStride + innerLen)
+      else
+        let totalHi := start + (outerCount - 1) * outerStride + innerLen
+        if readHi <= start || totalHi <= readLo then
+          false
+        else
+          let boundLo := max start readLo
+          let boundHi := min totalHi readHi
+          if sweepCover sortedLater boundLo >= boundHi then
+            false
+          else
+            let kLo :=
+              if readLo < start + innerLen then 0
+              else (readLo - (start + innerLen)) / outerStride + 1
+            let kHi := min outerCount ((readHi - start - 1) / outerStride + 1)
+            let rec go (k : Nat) : Bool :=
+              if k < kHi then
+                let segLo := start + k * outerStride
+                if segHasLive segLo (segLo + innerLen) then
+                  true
+                else
+                  go (k + 1)
+              else
+                false
+            termination_by kHi - k
+            go kLo
+
+/-- Phase 5 of S5: every `.neMatmul` task `i` reading a BAR 3 scratch kernel must keep
+    `keepLive = 1` (bit 7 of `chunkSlotDyn`) on every enabled chunk slot whenever a later
+    task `j > i` reads a BAR 3 scratch kernel that:
+    1. shares `extProducerTask` with task `i` (`sameProd`: `j` still references the same
+       producer buffer, regardless of any intervening writes or disjoint sub-ranges);
+    2. overlaps task `i`'s scratch kernel range (`overlaps`) and has at least one overlapping
+       pair `(a, b)` whose intersection `[max a.lo b.lo, min a.hi b.hi)` is NOT completely
+       covered (`intervalsCover`) by intervening BAR 3 scratch `resDma` writes in `(i, j)`; or
+    3. reads live (not completely overwritten) bytes from any shared prior BAR 3 scratch
+       `resDma` write `(p, c)` (`p < i`) from which task `i` also reads live bytes, evaluated
+       against `c.coverage` via `writeSuppliesLiveBytes` (closing disjoint-slice shared-producer
+       reads even when `extProducerTask` differs or is shifted, without false positives on
+       unwritten holes of `.periodic` writes). -/
+def verifyNeMatmulKeepLive (fps : Array VerifiedTaskFootprint) : Except String Unit :=
+  checkRange 0 fps.size fun i => do
+    let ti := fps[i]!
+    if ti.kind == .neMatmul then
+      let iKern := ti.dramAccesses.filter fun a => a.resource == .scratch && a.port == .kernel && !a.isWrite
+      if !iKern.isEmpty && !ti.scratchKernelKeepLive then
+        for j in [i + 1 : fps.size] do
+          let tj := fps[j]!
+          let jKern := tj.dramAccesses.filter fun b => b.resource == .scratch && b.port == .kernel && !b.isWrite
+          if !jKern.isEmpty then
+            let sameProd := ti.extProducerTask.isSome && tj.extProducerTask == ti.extProducerTask
+            if sameProd then
+              throw s!"S5 neMatmul keepLive: task {i} clears keepLive despite later scratch-kernel reader task {j} sharing extProducerTask"
+            let overlaps := iKern.any fun a =>
+              jKern.any fun b => vIntervalsOverlap a.lo a.hi b.lo b.hi
+            if overlaps then
+              let mut laterCovs : List WriteCoverage := []
+              for w in [i + 1 : j] do
+                for c in fps[w]!.dramAccesses do
+                  if c.resource == .scratch && c.port == .resDma && c.isWrite then
+                    laterCovs := c.coverage :: laterCovs
+              let laterIvs := effectiveCoveredIntervals laterCovs
+              for a in iKern do
+                for b in jKern do
+                  if vIntervalsOverlap a.lo a.hi b.lo b.hi then
+                    let clipLo := max a.lo b.lo
+                    let clipHi := min a.hi b.hi
+                    if !intervalsCover laterIvs clipLo clipHi then
+                      throw s!"S5 neMatmul keepLive: task {i} clears keepLive despite later scratch-kernel reader task {j} (uncovered overlap [{toHex clipLo}, {toHex clipHi}))"
+            for p in [:i] do
+              let pWrites := fps[p]!.dramAccesses.filter fun c =>
+                c.resource == .scratch && c.port == .resDma && c.isWrite
+              if !pWrites.isEmpty then
+                let ovI := pWrites.any fun c => iKern.any fun a => writeSuppliesLiveBytes c a.lo a.hi []
+                let ovJ := pWrites.any fun c => jKern.any fun b => writeSuppliesLiveBytes c b.lo b.hi []
+                if ovI && ovJ then
+                  let mut covsBeforeI : List WriteCoverage := []
+                  for k in [p + 1 : i] do
+                    for w in fps[k]!.dramAccesses do
+                      if w.resource == .scratch && w.port == .resDma && w.isWrite then
+                        covsBeforeI := w.coverage :: covsBeforeI
+                  let ivsBeforeI := effectiveCoveredIntervals covsBeforeI
+                  let liveForI := pWrites.any fun c => iKern.any fun a =>
+                    writeSuppliesLiveBytes c a.lo a.hi ivsBeforeI
+                  if liveForI then
+                    let mut covsBeforeJ : List WriteCoverage := covsBeforeI
+                    for k in [i : j] do
+                      for w in fps[k]!.dramAccesses do
+                        if w.resource == .scratch && w.port == .resDma && w.isWrite then
+                          covsBeforeJ := w.coverage :: covsBeforeJ
+                    let ivsBeforeJ := effectiveCoveredIntervals covsBeforeJ
+                    let liveForJ := pWrites.any fun c => jKern.any fun b =>
+                      writeSuppliesLiveBytes c b.lo b.hi ivsBeforeJ
+                    if liveForJ then
+                      throw s!"S5 neMatmul keepLive: task {i} clears keepLive despite later scratch-kernel reader task {j} reading live bytes from shared scratch writer task {p}"
+
 /-- Verify Clause S5 (whole-program hazard freedom + live L2-resident integrity) across all `N` tasks. -/
 def verifyProgramHazards (fps : Array VerifiedTaskFootprint) : Except String Unit :=
   let (hbTbl, hblTbl) := buildHBReachTables fps
@@ -5772,7 +5912,8 @@ def verifyProgramHazards (fps : Array VerifiedTaskFootprint) : Except String Uni
   verifyL2LiveIntegrity fps >>= fun () =>
   verifyPairwiseHazards fps hbTbl hblTbl latestNeArr latestPeArr >>= fun () =>
   verifyScratchReadIntegrity fps >>= fun () =>
-  verifyIntraTaskScratch fps
+  verifyIntraTaskScratch fps >>= fun () =>
+  verifyNeMatmulKeepLive fps
 
 -- ============================================================================
 -- Unified Whole-Program Entry Points

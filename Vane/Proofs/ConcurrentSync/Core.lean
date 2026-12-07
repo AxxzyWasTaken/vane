@@ -2009,5 +2009,22 @@ theorem compileAneProgram_verifyFootprints
     obtain ⟨hSz, hExt, hHaz⟩ := verifyHwxTasksWithFootprints_props cm.hwx cm.info summary fps hFp
     exact ⟨summary, fps, rfl, hSz.trans (congrArg TaskVerifySummary.total hSum), hExt, fun _ => hHaz, hHaz⟩
 
+/-- Direct TCB soundness: `verifyScratchReadIntegrity fps = .ok ()` implies `ScratchDepDistFresh fps`. -/
+theorem verifyScratchReadIntegrity_implies_ScratchDepDistFresh
+    (fps : Array VerifiedTaskFootprint)
+    (hOk : verifyScratchReadIntegrity fps = .ok ()) :
+    ScratchDepDistFresh fps := by
+  intro i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
+  have ⟨h1, h2⟩ := verifyScratchReadIntegrity_depDist_fresh fps hOk i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
+  exact ⟨fun hp1 => (h1 hp1).2, fun hp2 => (h2 hp2).2⟩
+
+/-- Direct TCB soundness: `verifyProgramHazards fps = .ok ()` implies `ScratchDepDistFresh fps`. -/
+theorem verifyProgramHazards_implies_ScratchDepDistFresh
+    (fps : Array VerifiedTaskFootprint)
+    (hOk : verifyProgramHazards fps = .ok ()) :
+    ScratchDepDistFresh fps := by
+  intro i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
+  have ⟨h1, h2⟩ := verifyProgramHazards_scratch_depDist_fresh fps hOk i hi b hb hbRes hbRd p hp a ha haRes haPort haWr hOv
+  exact ⟨fun hp1 => (h1 hp1).2, fun hp2 => (h2 hp2).2⟩
 
 end Vane.Proofs

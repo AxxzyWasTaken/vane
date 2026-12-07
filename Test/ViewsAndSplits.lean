@@ -577,7 +577,8 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     let fSrc12 ← findM5aTaskRegOffset baseMbSupersede.hwx baseMbSupersede.info 2 regSrc1BaseLo
     let fDep22 ← findM5aTaskRegOffset baseMbSupersede.hwx baseMbSupersede.info 2 regSrc2Dep
     let origDep22 ← readU32LE baseMbSupersede.hwx fDep22
-    let badDep22 := (origDep22 &&& (~~~((0x3 : UInt32) <<< 28))) ||| ((2 : UInt32) <<< 28)
+    -- Task 1 now overwrites [0, 1024) at taskId=1, so task 2's src2Dep must also refresh depDist=0 (latest writer = task 1).
+    let badDep22 := (origDep22 &&& (~~~(((0x3 : UInt32) <<< 28) ||| ((0xf : UInt32) <<< 24)))) ||| ((2 : UInt32) <<< 28)
     let mut h ← putU32LE baseMbSupersede.hwx fCfg1 (origCfg1 ||| cfgBitWaitPe22)
     h ← putU32LE h fRes1 0
     h ← putU32LE h fSrc12 0
