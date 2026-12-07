@@ -3789,16 +3789,16 @@ theorem myDecodeSrcPortCfgGen_eq {α : Type}
       have ⟨_, h⟩ := ex_throw_ite h
       cases h; exact ⟨mode, _, _, _, _, hMode, by rw [hm]⟩
 
-/-- Peel a 3-guard surface / 2-guard scratch DMA target resolver (used by `src1DmaTarget?` and
+/-- Peel a 2-guard surface / 2-guard scratch DMA target resolver (used by `src1DmaTarget?` and
     `resDmaTarget?` across op-family verifiers) against an opaque continuation `k`. -/
-theorem vResolveDmaTarget32_step
+theorem vResolveDmaTarget22_step
     {info : HwxInfo} {ws : Array DecodedWrite} {loAddr hiAddr : Nat}
     {isL2 : Bool} {mV : UInt32}
     {portBase : Nat} {portTgt : MemTarget} {isOut : Bool}
     {mOmit : Except String Unit}
     {mBp : Except String (UInt8 × BarTarget × Nat × Nat)}
-    {sC1 sC2 sC3 : ValidatedSurface → Bool}
-    {sE1 sE2 sE3 : (UInt8 × BarTarget × Nat × Nat) → ValidatedSurface → String}
+    {sC1 sC2 : ValidatedSurface → Bool}
+    {sE1 sE2 : (UInt8 × BarTarget × Nat × Nat) → ValidatedSurface → String}
     {scC1 scC2 : (UInt8 × BarTarget × Nat × Nat) → Bool}
     {scE1 scE2 : (UInt8 × BarTarget × Nat × Nat) → String}
     {eOther : (UInt8 × BarTarget × Nat × Nat) → String}
@@ -3829,7 +3829,6 @@ theorem vResolveDmaTarget32_step
           | .surface s =>
             if sC1 s then throw (sE1 x s)
             if sC2 s then throw (sE2 x s)
-            if sC3 s then throw (sE3 x s)
             let r ← (pure (some (x.1, x.2.1, x.2.2.1)) : Except String (Option (UInt8 × BarTarget × Nat)))
             k r
           | .scratch _ =>
@@ -3876,7 +3875,6 @@ theorem vResolveDmaTarget32_step
     cases tgt with
     | surface s =>
       dsimp -zeta only at hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
       have ⟨_, hVer⟩ := ex_throw_ite hVer
       have ⟨_, hVer⟩ := ex_throw_ite hVer
       obtain ⟨_, hP, hVer⟩ := ex_bind_mf hVer; cases hP
@@ -4185,14 +4183,14 @@ theorem decodeResStage_l2_nondir_bounds_align64 {ws : Array DecodedWrite} {isNe 
   exact ⟨hLo, Nat.le_trans hHi (Nat.add_le_add_left (alignUp64_ge_mf _) _)⟩
 
 /-- Peel a standard `src1` L2/staging access block against an opaque continuation `k`,
-parameterized over the verified L2 row stride (`l2RowBytes`) and staging byte extent (`stgBytes`). -/
+parameterized over the staging byte extent (`stgBytes`). -/
 theorem vL2Src1_step
-    {ws : Array DecodedWrite} {t c h w l2RowBytes stgBytes : Nat}
+    {ws : Array DecodedWrite} {t c h w stgBytes : Nat}
     {m1V : UInt32} {src : MemRegion} {srcStage? : Option L2Range}
     {wSrc1Base wSrc1Chs wSrc1Row : DecodedWrite}
     {l2Accs0 : Array VerifiedL2Access}
     {mL2B : Except String Unit} {mStage1 mStage2 : Except String DecodedWrite}
-    {cL2_1 : Bool} {eL2_1 eL2_2 eStg1 eStg2 eStg3 : String}
+    {cL2_1 cL2_2 : Bool} {eL2_1 eL2_2 eStg1 eStg2 eStg3 : String}
     {cStg1 cStg2 cStg3 : DecodedWrite → DecodedWrite → Bool}
     {k : Unit → Array VerifiedL2Access → Except String VerifiedTaskFootprint}
     {fp : VerifiedTaskFootprint}
@@ -4220,9 +4218,9 @@ theorem vL2Src1_step
            let tail2 :=
              k () (l2Accs0.push
                { lo := s1L2B
-                 hi := s1L2B + alignUp (h * l2RowBytes) 64
+                 hi := s1L2B + alignUp (h * wSrc1Row.value.toNat) 64
                  isWrite := false, role := .src1L2 })
-           if (wSrc1Row.value.toNat != l2RowBytes) = true then
+           if cL2_2 = true then
              (throw eL2_2 : Except String Unit) >>= fun _ => tail2
            else tail2
          if cL2_1 = true then (throw eL2_1 : Except String Unit) >>= fun _ => tail1 else tail1
@@ -4251,15 +4249,14 @@ theorem vL2Src1_step
     simp -zeta only [hL2, ↓reduceIte] at hVer
     obtain ⟨⟨⟩, _, hVer⟩ := ex_bind_mf hVer
     have ⟨_, hVer⟩ := ex_throw_ite hVer
-    have ⟨hRowEq, hVer⟩ := ex_throw_ite hVer
+    have ⟨_, hVer⟩ := ex_throw_ite hVer
     have hModeL2 : m1V = portModeL2 := beq_iff_eq.mp hL2
     obtain ⟨hTgtL2, hLay, wB', wC', wR', hfB', hfC', hfR', hB, _, hR⟩ := hS1L2Ex hModeL2
     rw [hfS1B] at hfB'; cases hfB'; rw [hfS1C] at hfC'; cases hfC'; rw [hfS1R] at hfR'; cases hfR'
-    have hRowVal : wSrc1Row.value.toNat = l2RowBytes := bne_eq_false_iff_eq.mp hRowEq
     refine ⟨_, ?_, ?_, hVer⟩
     · intro _
       refine ⟨_, mem_toList_push_right _ _, trivial, by simp [hB], ?_⟩
-      rw [MemPort.extent, hLay, hB, hR, hRowVal]; simp
+      rw [MemPort.extent, hLay, hB, hR]; simp
     · intro r hr
       have hNone := hStgNone hTgtL2
       rw [hNone] at hr; cases hr
@@ -4288,7 +4285,7 @@ theorem vL2Res_step
     {wResBase : DecodedWrite}
     {l2_1 : Array VerifiedL2Access}
     {mL2B : Except String Unit} {mResChs mResRow : Except String DecodedWrite}
-    {cL2_1 : DecodedWrite → DecodedWrite → Bool} {eL2_1 eL2_2 : DecodedWrite → DecodedWrite → String}
+    {cL2_1 cL2_2 : DecodedWrite → DecodedWrite → Bool} {eL2_1 eL2_2 : DecodedWrite → DecodedWrite → String}
     {cDma0 : Bool} {eDma0 : String}
     {mDirB : Except String Unit}
     {mND1 mND2 mND3 mND4 : Except String DecodedWrite}
@@ -4322,10 +4319,10 @@ theorem vL2Res_step
          let wResChs ← mResChs
          let wResRow ← mResRow
          if cL2_1 wResChs wResRow then throw (eL2_1 wResChs wResRow)
-         if wResRow.value.toNat != c * (2 * alignUp w 8) then throw (eL2_2 wResChs wResRow)
+         if cL2_2 wResChs wResRow then throw (eL2_2 wResChs wResRow)
          k () (l2_1.push
            { lo := resL2B
-             hi := resL2B + alignUp (h * (c * (2 * alignUp w 8))) 64
+             hi := resL2B + alignUp (h * wResRow.value.toNat) 64
              isWrite := true, role := .resL2 })
        else do
          if cDma0 then throw eDma0
@@ -4367,15 +4364,14 @@ theorem vL2Res_step
     have hfRC := hmResChs _ hRCW
     have hfRR := hmResRow _ hRRW
     have ⟨_, hVer⟩ := ex_throw_ite hVer
-    have ⟨hRowEq, hVer⟩ := ex_throw_ite hVer
+    have ⟨_, hVer⟩ := ex_throw_ite hVer
     have hModeL2 : mResV = portModeL2 := beq_iff_eq.mp (hResIsL2.symm.trans hL2)
     obtain ⟨hTgtL2, hLay, wB', wC', wR', hfB', hfC', hfR', hB, _, hR⟩ := hResL2Ex hModeL2
     rw [hfResB] at hfB'; cases hfB'; rw [hfRC] at hfC'; cases hfC'; rw [hfRR] at hfR'; cases hfR'
-    have hRowVal : wResRow.value.toNat = c * (2 * alignUp w 8) := bne_eq_false_iff_eq.mp hRowEq
     refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, ?_, hVer⟩
     · intro _
       refine ⟨_, mem_toList_push_right _ _, trivial, rfl, by simp [hB], ?_⟩
-      rw [MemPort.extent, hLay, hB, hR, hRowVal]; simp
+      rw [MemPort.extent, hLay, hB, hR]; simp
     · intro r hr
       have hNone := hStgNone hTgtL2
       rw [hNone] at hr; cases hr

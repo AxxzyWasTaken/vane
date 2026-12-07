@@ -294,9 +294,9 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
     pure ()
   ) "shMax=5")
 
-  tasks := tasks.push (fun () => checkErr "m2 neg verifier: shMin != shPref rejected" (do
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: shMin < shPref rejected" (do
     let wBad ← encodeWord neCommonLayout #[
-      ("kind", 0), ("shPref", 0), ("shMin", 1), ("shMax", 4), ("F", 4), ("wide3x3", 0)
+      ("kind", 0), ("shPref", 1), ("shMin", 0), ("shMax", 4), ("F", 4), ("wide3x3", 0)
     ]
     tamperRegAndVerify baseConv regNeCommon wBad
   ) "shMin")
@@ -353,10 +353,17 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
     tamperReg3x3AndVerify base3DenseS2 regHin 15
   ) "Hin=")
 
-  -- resCfg.direct mismatch vs isDirect, and resDep.direct mismatch vs resCfg.direct
-  tasks := tasks.push (fun () => checkErr "m2 neg verifier: resCfg.direct mismatch vs target/tiling rejected" (do
-    let wBad ← encodeWord resCfgLayout #[("mode", 2), ("direct", 0), ("P", 1)]
-    tamperRegAndVerify baseConv regResCfg wBad
+  -- resCfg.direct=true when !expectedDirect, and resDep.direct mismatch vs resCfg.direct
+  tasks := tasks.push (fun () => checkErr "m2 neg verifier: illegal resCfg.direct=1 on staged conv rejected" (do
+    let shSt : ConvSpec := { kernelSize := 1, h := 2, w := 64, cin := 8, cout := 8 }
+    let tSt : Tiling := { logNE := 3, f := 3, fat := 0, ocg := 0, shPref := 3, shMax := 3, tileHeight := 1 }
+    let cSt ← compileConvSingleWithTiling .h17 shSt (mkTaggedWeights 8 8) none .none tSt
+    let wBad ← encodeWord resCfgLayout #[("mode", 2), ("direct", 1), ("P", 1)]
+    let fOff ← findRegFileOffset cSt.hwx cSt.info regResCfg
+    let badHwx ← putU32LE cSt.hwx fOff wBad
+    let badInfo ← validateHwx badHwx
+    let _ ← verifyConvHwxTasks badHwx badInfo (requireConvTask := true)
+    pure ()
   ) "resCfg direct")
 
   tasks := tasks.push (fun () => checkErr "m2 neg verifier: resDep.direct mismatch vs resCfg.direct rejected" (do
@@ -993,9 +1000,14 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
     tamperGenericAndVerify basePe1.hwx basePe1.info regSrc1ChanStride 16
   ) "anti-hang")
 
-  tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): wrong peBcast bits rejected" (do
-    tamperGenericAndVerify basePe2.hwx basePe2.info regPeBcast 0
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): illegal peBcast (both sources on W) rejected" (do
+    let badBcast ← encodeWord peBcastLayout #[("src1W", 1), ("src2W", 1)]
+    tamperGenericAndVerify basePe2.hwx basePe2.info regPeBcast badBcast
   ) "peBcast")
+
+  tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): cleared peBcast breaks src2 anti-hang floor" (do
+    tamperGenericAndVerify basePe2.hwx basePe2.info regPeBcast 0
+  ) "anti-hang")
 
   tasks := tasks.push (fun () => checkErr "m3 neg verifier (PE): peTile m mismatch rejected" (do
     let curM := peTileM false basePe1.tiling.k basePe1.tiling.tileHeight

@@ -108,12 +108,12 @@ theorem verifyNeActTaskMulti_footprint
   extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 jpS1Tgt at hVer1b
   obtain ⟨hS1IsL2, hVer1b⟩ := ex_ite_infer_cond hVer1b (b := (m1V == portModeL2)) (by subst hS1CfgEq; rfl)
   obtain ⟨src1DmaTgt?, hS1TgtL2, hS1TgtDma, hVer2⟩ :=
-    vResolveDmaTarget32_step (isOut := false) (loAddr := regSrc1BaseLo) (hiAddr := regSrc1BaseHi) (k := jpS1Tgt)
+    vResolveDmaTarget22_step (isOut := false) (loAddr := regSrc1BaseLo) (hiAddr := regSrc1BaseHi) (k := jpS1Tgt)
       rfl (fun hne => (hS1DmaEx hne).2.2.2) hVer1b (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
   dsimp -zeta only [jpS1Tgt] at hVer2; clear hVer1b; try clear jpS1Tgt
   extract_lets -underBinder +onlyGivenNames jpResTgt at hVer2
   obtain ⟨resDmaTgt?, hResTgtL2, hResTgtDma, hVer3⟩ :=
-    vResolveDmaTarget32_step (isOut := true) (loAddr := regResBaseLo) (hiAddr := regResBaseHi) (k := jpResTgt)
+    vResolveDmaTarget22_step (isOut := true) (loAddr := regResBaseLo) (hiAddr := regResBaseHi) (k := jpResTgt)
       hResIsL2 (fun hne => (hResDmaEx hne).2.2.2) hVer2 (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
   dsimp -zeta only [jpResTgt] at hVer3; clear hVer2; try clear jpResTgt
   -- Step 6: skip NE act mode, input shift, kernelStage, standalone LUT (yielding `d0`)
@@ -196,7 +196,6 @@ theorem verifyNeActTaskMulti_footprint
   have hVer4 := (ex_ite_infer_cond hVer4 hS1IsL2).2
   obtain ⟨l2_1, hL2_1_res, hL2_1_stg, hVer5⟩ :=
     vL2Src1_step (t := t) (c := wCin.value.toNat) (h := hU.toNat) (w := wU.toNat)
-      (l2RowBytes := wCin.value.toNat * (2 * alignUp wU.toNat 8))
       (stgBytes := thU.toNat * wSrc1Row.value.toNat)
       (k := jpL2_1) hfS1B hfS1C hfS1R hS1L2Ex (fun hne => (hS1DmaEx hne).2.1)
       (decodeSrcStage_props hSS).1 (decodeSrcStage_l2_bounds hfS1B hfS1R hSS) hVer4

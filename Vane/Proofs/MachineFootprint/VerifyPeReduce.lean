@@ -63,8 +63,8 @@ private theorem peRed_resTgt_step
     {mOmit : Except String Unit}
     {eDir : String}
     {mBp : Except String (UInt8 × BarTarget × Nat × Nat)}
-    {sC1 sC2 sC3 : ValidatedSurface → Bool}
-    {sE1 sE2 sE3 : (UInt8 × BarTarget × Nat × Nat) → ValidatedSurface → String}
+    {sC1 sC2 : ValidatedSurface → Bool}
+    {sE1 sE2 : (UInt8 × BarTarget × Nat × Nat) → ValidatedSurface → String}
     {scC1 scC2 : (UInt8 × BarTarget × Nat × Nat) → Bool}
     {scE1 scE2 othE : (UInt8 × BarTarget × Nat × Nat) → String}
     {k : Option (UInt8 × BarTarget × Nat) → Except String VerifiedTaskFootprint}
@@ -92,7 +92,6 @@ private theorem peRed_resTgt_step
          | .surface s =>
            if sC1 s then throw (sE1 x s)
            if sC2 s then throw (sE2 x s)
-           if sC3 s then throw (sE3 x s)
            let r ← (pure (some (x.1, x.2.1, x.2.2.1)) : Except String (Option (UInt8 × BarTarget × Nat)))
            k r
          | .scratch _ =>
@@ -138,7 +137,6 @@ private theorem peRed_resTgt_step
     cases tgt with
     | surface s =>
       dsimp -zeta only at hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
       have ⟨_, hVer⟩ := ex_throw_ite hVer
       have ⟨_, hVer⟩ := ex_throw_ite hVer
       obtain ⟨_, hP, hVer⟩ := ex_bind_mf hVer; cases hP
@@ -272,7 +270,7 @@ theorem verifyPeReduceTaskMulti_footprint
   extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 jpS1Tgt at hVer1
   obtain ⟨hS1IsL2, hVer1⟩ := ex_ite_infer_cond hVer1 (b := (m1V == portModeL2)) (by subst hS1CfgEq; rfl)
   obtain ⟨src1DmaTgt?, hS1TgtL2, hS1TgtDma, hVer2⟩ :=
-    vResolveDmaTarget32_step (isOut := false) (loAddr := regSrc1BaseLo) (hiAddr := regSrc1BaseHi) (k := jpS1Tgt)
+    vResolveDmaTarget22_step (isOut := false) (loAddr := regSrc1BaseLo) (hiAddr := regSrc1BaseHi) (k := jpS1Tgt)
       rfl (fun hne => (hS1DmaEx hne).2.2.2.2.2.2.2.2.2.2.2) hVer1 (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
   dsimp -zeta only [jpS1Tgt] at hVer2; clear hVer1; try clear jpS1Tgt
   -- Resolve `resDmaTarget?`
