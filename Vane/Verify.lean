@@ -141,6 +141,7 @@ private def vCheckAllowedRegsAndBars
     (info : HwxInfo) (writes : Array DecodedWrite)
     (allowed barAllowed : Array Nat) (allowedRelocs : Array UInt32) (prefixMsg : String) :
     Except String Unit := do
+  vCheckNoUnmodelledDmaRegs writes prefixMsg
   for w in writes do
     if !allowed.contains w.byteAddr then
       throw s!"{prefixMsg}: disallowed register write at {toHex w.byteAddr}"
@@ -1175,9 +1176,8 @@ def verifyConvTaskMulti
   let (taskId, ene, h7) ← vVerifyTaskHeader9 target task taskCount false false prefixMsg
   let logNE := ene - 1
 
-  -- 2. Reject duplicate register writes and unmodelled DMA registers
+  -- 2. Reject duplicate register writes
   vCheckNoDuplicateWrites task.writes prefixMsg
-  vCheckNoUnmodelledDmaRegs task.writes prefixMsg
 
   -- 3. Decode common shape & control registers
   let wWin ← requireDecodedWrite task.writes regWin "Win"
@@ -1957,9 +1957,8 @@ def verifyPeTaskMulti
   -- 1. Verify 9-word header with ene == 0
   let (taskId, _, h7) ← vVerifyTaskHeader9 target task taskCount true false prefixMsg
 
-  -- 2. Reject duplicate register writes and unmodelled DMA registers
+  -- 2. Reject duplicate register writes
   vCheckNoDuplicateWrites task.writes prefixMsg
-  vCheckNoUnmodelledDmaRegs task.writes prefixMsg
 
   -- 3. Common block & PE control registers
   vCheckOmitted task.writes #[
@@ -3660,8 +3659,8 @@ def verifyNePoolTaskMulti
   let vy := (← decodeFieldChecked convCfgLayout wConvCfg.value "vy").toNat
   if hx != 1 || vy != 1 then
     throw s!"{prefixMsg}: convCfg hx={hx}, vy={vy} must both be 1"
-  if kh == 0 || kh > 15 || kw == 0 || kw > 15 then
-    throw s!"{prefixMsg}: NE pool kernel ({kh}x{kw}) must be in 1..15"
+  if kh == 0 || kh > 15 || kw == 0 || kw > 8 then
+    throw s!"{prefixMsg}: NE pool kernel ({kh}x{kw}) must be in 1..15 x 1..8"
   if (sx != 1 && sx != 2) || (sy != 1 && sy != 2) then
     throw s!"{prefixMsg}: NE pool strides (sy={sy}, sx={sx}) must be 1 or 2"
   if pl >= kw || pt >= kh then
@@ -4064,6 +4063,8 @@ def verifyNeChannelReduceTaskMulti
       let wEn ← requireDecodedWrite task.writes regNeActShiftEn "neActShiftEn"
       if (← decodeFieldChecked neActShiftEnLayout wEn.value "enable") != 1 then
         throw s!"{prefixMsg}: NE channel reduce sum/mean requires 0x0050=1"
+      if !vNeIsFiniteNorm neScaleVal.toUInt16 then
+        throw s!"{prefixMsg}: NE channel reduce sum/mean neScale {toHex neScaleVal.toNat} must be finite normalized fp16"
       pure false
     else
       throw s!"{prefixMsg}: unknown NE channel reduce neOp (0x4904) {toHex wNeOp.value.toNat}"
@@ -4331,11 +4332,10 @@ def verifyNeViewTaskMulti
   let isFirst := task.taskIndex == 0
   let isLast := task.taskIndex + 1 == taskCount
 
-  -- 1. Verify 9-word header, no duplicate writes, no unmodelled DMA registers
+  -- 1. Verify 9-word header and reject duplicate writes
   let (taskId, ene, h7) ← vVerifyTaskHeader9 target task taskCount false false prefixMsg
   let logNE := ene - 1
   vCheckNoDuplicateWrites task.writes prefixMsg
-  vCheckNoUnmodelledDmaRegs task.writes prefixMsg
 
   vCheckOmitted task.writes #[
     (regConvCfg, "convCfg"), (regNeCfg, "neCfg"),
@@ -4752,9 +4752,8 @@ def verifyNeMatmulTaskMulti
   let (taskId, ene, h7, extProd?) ← vVerifyTaskHeaderMatmul target task taskCount prefixMsg
   let logNE := ene - 1
 
-  -- 2. Reject duplicate writes and unmodelled DMA registers
+  -- 2. Reject duplicate writes
   vCheckNoDuplicateWrites task.writes prefixMsg
-  vCheckNoUnmodelledDmaRegs task.writes prefixMsg
 
   -- 3. Decode common dimensions, convCfg, TH, neCommon, neTile, targetCfg
   let wWin ← requireDecodedWrite task.writes regWin "Win"
@@ -4819,7 +4818,7 @@ def verifyNeMatmulTaskMulti
   let expDyn := if isDyn then 1 else 0
   if dynBit != expDyn then
     throw s!"{prefixMsg}: neMatmul common dynKern={dynBit} != expected {expDyn} (M={m}, B={b})"
-  if shMin != shPref || shPref > shMax || shMax > 4 then
+  if shMin != shPref || shPref > shMax || shMax > 1 then
     throw s!"{prefixMsg}: neMatmul invalid shifts (shPref={shPref}, shMin={shMin}, shMax={shMax})"
 
   let ocg := (← decodeFieldChecked neTileLayout wNeTile.value "ocg").toNat
@@ -4829,8 +4828,8 @@ def verifyNeMatmulTaskMulti
     throw s!"{prefixMsg}: neMatmul requires ocg=0, fat=0, WU=0 (got ocg={ocg}, fat={fat}, WU={wu})"
   if f > 4 || logNE != f then
     throw s!"{prefixMsg}: neMatmul requires F <= 4 and logNE == F (got F={f}, logNE={logNE})"
-  if ((1 : Nat) <<< f) < m then
-    throw s!"{prefixMsg}: neMatmul 2^F={(1 : Nat) <<< f} < M={m}"
+  if ((1 : Nat) <<< f) < m || (f > 0 && ((1 : Nat) <<< (f - 1)) >= m) then
+    throw s!"{prefixMsg}: neMatmul invalid F={f} for M={m} (2^F={(1 : Nat) <<< f} must be minimal >= M)"
 
   let stripW := vStripW 0 shPref
   if stripW < 8 || stripW > 256 then
@@ -5031,6 +5030,8 @@ def verifyNeMatmulTaskMulti
 
   let wResCfg ← requireDecodedWrite task.writes regResCfg "resCfg"
   let (resIsL2, direct) ← vDecodeResPortCfg wResCfg.value isFirst isLast prefixMsg
+  if (src1Cfg.isL2 || resIsL2) && b != 1 then
+    throw s!"{prefixMsg}: L2-resident neMatmul requires B=1 (got B={b})"
 
   let mut sync : TaskSyncInfo := {
     src1WaitNe5 := src1Cfg.waitNe5
@@ -5108,13 +5109,9 @@ def verifyNeMatmulTaskMulti
     if let some wRow := findDecodedWrite task.writes regSrc1RowStride then
       if wRow.value.toNat != expBatch then
         throw s!"{prefixMsg}: neMatmul L2 src1RowStride {wRow.value} != expected {expBatch}"
-    vCheckOmitted task.writes #[(regSrc1RowBytesA, "src1RowBytesA")] "L2-resident neMatmul src1" prefixMsg
-    if b > 1 then
-      let wB ← requireDecodedWrite task.writes regSrc1RowBytesB "src1RowBytesB"
-      if wB.value.toNat != expBatch then
-        throw s!"{prefixMsg}: neMatmul L2 src1RowBytesB {wB.value} != expected {expBatch}"
-    else
-      vCheckOmitted task.writes #[(regSrc1RowBytesB, "src1RowBytesB")] "L2-resident neMatmul src1 B=1" prefixMsg
+    vCheckOmitted task.writes #[
+      (regSrc1RowBytesA, "src1RowBytesA"), (regSrc1RowBytesB, "src1RowBytesB")
+    ] "L2-resident neMatmul src1 B=1" prefixMsg
     l2Accs := l2Accs.push { lo := srcL2Base, hi := srcL2Base + l2Bytes, isWrite := false, role := .src1L2 }
   else
     let wSrc1Chs ← requireDecodedWrite task.writes regSrc1ChanStride "src1ChanStride"
@@ -5146,40 +5143,22 @@ def verifyNeMatmulTaskMulti
     if let some wRow := findDecodedWrite task.writes regResRowStride then
       if wRow.value.toNat != expBatch then
         throw s!"{prefixMsg}: neMatmul L2 resRowStride {wRow.value} != expected {expBatch}"
-    vCheckOmitted task.writes #[(regResRowBytesA, "resRowBytesA")] "L2-resident neMatmul res" prefixMsg
-    if b > 1 then
-      let wB ← requireDecodedWrite task.writes regResRowBytesB "resRowBytesB"
-      if wB.value.toNat != expBatch then
-        throw s!"{prefixMsg}: neMatmul L2 resRowBytesB {wB.value} != expected {expBatch}"
-    else
-      vCheckOmitted task.writes #[(regResRowBytesB, "resRowBytesB")] "L2-resident neMatmul res B=1" prefixMsg
+    vCheckOmitted task.writes #[
+      (regResRowBytesA, "resRowBytesA"), (regResRowBytesB, "resRowBytesB")
+    ] "L2-resident neMatmul res B=1" prefixMsg
     l2Accs := l2Accs.push { lo := resL2Base, hi := resL2Base + l2Bytes, isWrite := true, role := .resL2 }
   else
+    if !direct then
+      throw s!"{prefixMsg}: staged neMatmul (direct=false) is not supported"
     let expDirect := vIsDirect target 0 shMax n
     if direct != expDirect then
       throw s!"{prefixMsg}: neMatmul resCfg direct={direct} disagrees with expected direct={expDirect}"
-    if direct then
-      vCheckOmitted task.writes #[
-        (regResChanStride, "resChanStride"), (regResRowStride, "resRowStride"),
-        (regResRowBytesA, "resRowBytesA"), (regResRowBytesB, "resRowBytesB")
-      ] "direct mode" prefixMsg
-      let resBytes := vNeDirectResBytes f fat wu 0
-      l2Accs := l2Accs.push { lo := resL2Base, hi := resL2Base + resBytes, isWrite := true, role := .resStage }
-    else
-      let wResChs ← requireDecodedWrite task.writes regResChanStride "resChanStride"
-      let wResRow ← requireDecodedWrite task.writes regResRowStride "resRowStride"
-      let wResRowA ← requireDecodedWrite task.writes regResRowBytesA "resRowBytesA"
-      let wResRowB ← requireDecodedWrite task.writes regResRowBytesB "resRowBytesB"
-      let expDchs := vDchs n stripW
-      if wResChs.value.toNat != expDchs then
-        throw s!"{prefixMsg}: neMatmul staged resChanStride {wResChs.value} != expected {expDchs}"
-      let minResRow := m * expDchs
-      let resRow := wResRow.value.toNat
-      if resRow < minResRow || (resRow - minResRow) % 16 != 0 then
-        throw s!"{prefixMsg}: neMatmul staged resRowStride {resRow} incompatible with M*dchs={minResRow} + 16*resSkew"
-      if wResRowA.value.toNat != minResRow || wResRowB.value.toNat != minResRow then
-        throw s!"{prefixMsg}: neMatmul staged resRowBytesA/B ({wResRowA.value}, {wResRowB.value}) != M*dchs ({minResRow})"
-      l2Accs := l2Accs.push { lo := resL2Base, hi := resL2Base + resRow, isWrite := true, role := .resStage }
+    vCheckOmitted task.writes #[
+      (regResChanStride, "resChanStride"), (regResRowStride, "resRowStride"),
+      (regResRowBytesA, "resRowBytesA"), (regResRowBytesB, "resRowBytesB")
+    ] "direct mode" prefixMsg
+    let resBytes := vNeDirectResBytes f fat wu 0
+    l2Accs := l2Accs.push { lo := resL2Base, hi := resL2Base + resBytes, isWrite := true, role := .resStage }
 
   vCheckTaskL2Accesses l2Accs prefixMsg
 
@@ -5320,8 +5299,6 @@ def verifyNeMatmulTaskMulti
     allowed := allowed.push regSrc2Cfg
   if src1Cfg.isL2 then
     allowed := allowed ++ #[regSrc1ChanStride, regSrc1RowStride]
-    if b > 1 then
-      allowed := allowed.push regSrc1RowBytesB
   else
     allowed := allowed ++ #[
       regSrc1ChanStride, regSrc1RowStride, regSrc1RowBytesA, regSrc1RowBytesB,
@@ -5330,17 +5307,11 @@ def verifyNeMatmulTaskMulti
     ]
   if resIsL2 then
     allowed := allowed ++ #[regResChanStride, regResRowStride]
-    if b > 1 then
-      allowed := allowed.push regResRowBytesB
   else
     allowed := allowed ++ #[
       regResDep, regResBaseLo, regResBaseHi,
       regResDmaRowStride, regResDmaPlaneStride, regResDmaNStride, regResFmt
     ]
-    if !direct then
-      allowed := allowed ++ #[
-        regResChanStride, regResRowStride, regResRowBytesA, regResRowBytesB
-      ]
   if isLast then
     allowed := allowed ++ #[regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
   for s in [:16] do

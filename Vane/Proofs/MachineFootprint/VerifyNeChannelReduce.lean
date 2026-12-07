@@ -119,6 +119,7 @@ theorem verifyNeChannelReduceTaskMulti_footprint
           obtain ⟨_, _, hVerB⟩ := ex_bind_mf hVerB -- wEn
           obtain ⟨_, _, hVerB⟩ := ex_bind_mf hVerB -- enable
           have ⟨_, hVerB⟩ := ex_throw_ite hVerB
+          have ⟨_, hVerB⟩ := ex_throw_ite hVerB
           obtain ⟨b, hb, hVerB⟩ := ex_bind_mf hVerB; cases hb
           exact ⟨false, hVerB⟩
         · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVerB

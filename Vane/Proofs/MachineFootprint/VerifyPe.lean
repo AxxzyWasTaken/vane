@@ -452,7 +452,7 @@ private theorem verifyPeTaskMulti_footprint_twoSrc
       decodeFieldChecked peCommonLayout wPc.value "mode" = .ok peCommonTwoSrcValue) :
     TaskOpWithinFootprint info (mySurfRes info) t op fp := by
   unfold verifyPeTaskMulti at hVer
-  obtain ⟨⟨taskId, _, h7⟩, ⟨⟩, ⟨⟩, ⟨⟩, _, _, _, _, hVer⟩ := except_bind_4 hVer
+  obtain ⟨⟨taskId, _, h7⟩, ⟨⟩, ⟨⟩, _, _, _, hVer⟩ := ex_bind_3 hVer
   obtain ⟨wWin, wHin, wCin, wWout, wHout, hWinW, hHinW, hCinW, _, _, hVer⟩ := except_bind_5 hVer
   obtain ⟨wCout, wTH, wPeCommon, wPeTile, wTargetCfg, _, hThW, hPcW, hPtW, _, hVer⟩ := except_bind_5 hVer
   have hfWin := myRequireDecodedWrite_ok hWinW
@@ -707,7 +707,7 @@ private theorem verifyPeTaskMulti_footprint_oneSrc
       (peMode == peCommonTwoSrcValue) = false) :
     TaskOpWithinFootprint info (mySurfRes info) t op fp := by
   unfold verifyPeTaskMulti at hVer
-  obtain ⟨⟨taskId, _, h7⟩, ⟨⟩, ⟨⟩, ⟨⟩, _, _, _, _, hVer⟩ := except_bind_4 hVer
+  obtain ⟨⟨taskId, _, h7⟩, ⟨⟩, ⟨⟩, _, _, _, hVer⟩ := ex_bind_3 hVer
   obtain ⟨wWin, wHin, wCin, wWout, wHout, hWinW, hHinW, hCinW, _, _, hVer⟩ := except_bind_5 hVer
   obtain ⟨wCout, wTH, wPeCommon, wPeTile, wTargetCfg, _, hThW, hPcW, hPtW, _, hVer⟩ := except_bind_5 hVer
   have hfWin := myRequireDecodedWrite_ok hWinW

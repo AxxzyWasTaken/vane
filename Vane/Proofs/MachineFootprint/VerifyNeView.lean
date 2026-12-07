@@ -675,7 +675,7 @@ theorem verifyNeViewTaskMulti_footprint
   obtain ⟨batchN, c, h, w, th, ctrl, src, dst, srcStage?, dstStage?,
     hDims, hTh, hCtrl, hSrc, hDst, hSS, hDS, rfl⟩ := decodeNeViewOp_extract hDec
   unfold verifyNeViewTaskMulti at hVer
-  obtain ⟨⟨taskId, _, h7⟩, ⟨⟩, ⟨⟩, ⟨⟩, _, _, _, _, hVer⟩ := ex_bind_4 hVer
+  obtain ⟨⟨taskId, _, h7⟩, ⟨⟩, ⟨⟩, _, _, _, hVer⟩ := ex_bind_3 hVer
   obtain ⟨wWin, wHin, wCin, wWout, wHout, hWinW, hHinW, hCinW, _, _, hVer⟩ := ex_bind_5 hVer
   obtain ⟨wCout, wDw, wTH, wNeCommon, wNeTile, wTargetCfg, _, _, hThW, hNCW, hNTW, _, hVer⟩ := ex_bind_6 hVer
   have hfWin := myRequireDecodedWrite_ok hWinW

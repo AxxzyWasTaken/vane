@@ -30,6 +30,7 @@ import Test.VerifyLutQuantHardening
 import Test.MultiBatchL2Sync
 import Test.VerifyS5Hardening
 import Test.VerifyPeReduceViewHardening
+import Test.VerifyS8ParityHardening
 
 public def main (args : List String) : IO UInt32 := do
   let mut parallel := true
@@ -85,6 +86,8 @@ public def main (args : List String) : IO UInt32 := do
     timedSuite "MultiBatchL2SyncTests.runMultiBatchL2SyncTests" (fun () => MultiBatchL2SyncTests.runMultiBatchL2SyncTests parallel),
     timedSuite "VerifyPeReduceViewHardeningTests.runVerifyPeReduceViewHardeningTests"
       (fun () => VerifyPeReduceViewHardeningTests.runVerifyPeReduceViewHardeningTests parallel),
+    timedSuite "VerifyS8ParityHardeningTests.runVerifyS8ParityHardeningTests"
+      (fun () => VerifyS8ParityHardeningTests.runVerifyS8ParityHardeningTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
   let results ← runSuites parallel suites
