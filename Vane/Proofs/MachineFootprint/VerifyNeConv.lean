@@ -472,37 +472,34 @@ theorem verifyConvTaskMulti_footprint
       exact (ex_throw_ite hVer6e).2
     · exact (ex_throw_ite hVer6e).2
   dsimp -zeta only [jpOpSc] at hVer6a; clear hVer6e; try clear biasInKernel perLaneScale hasLut jpOpSc
+  have hVer6a_ := (ex_throw_ite hVer6a).2; clear hVer6a; revert hVer6a_; intro hVer6a
+  dsimp -zeta only at hVer6a
   extract_lets -underBinder +onlyGivenNames sbMode jpSb at hVer6a
   have hVer6b : jpSb () = Except.ok fp := by
     split at hVer6a
     · split at hVer6a
       · obtain ⟨_, _, hVer6a_⟩ := ex_bind_mf hVer6a; clear hVer6a; revert hVer6a_; intro hVer6a
         obtain ⟨_, _, hVer6a_⟩ := ex_bind_mf hVer6a; clear hVer6a; revert hVer6a_; intro hVer6a
+        have hVer6a_ := (ex_throw_ite hVer6a).2; clear hVer6a; revert hVer6a_; intro hVer6a
         exact (ex_throw_ite hVer6a).2
       · exact (ex_throw_ite hVer6a).2
     · split at hVer6a
       · obtain ⟨_, _, _, _, _, _, hVer6a_⟩ := ex_bind_3 hVer6a; clear hVer6a; revert hVer6a_; intro hVer6a
         have hVer6a_ := (ex_throw_ite hVer6a).2; clear hVer6a; revert hVer6a_; intro hVer6a
-        dsimp -zeta only at hVer6a
-        split at hVer6a
-        · have hVer6a_ := (ex_throw_ite hVer6a).2; clear hVer6a; revert hVer6a_; intro hVer6a
-          exact (ex_throw_ite hVer6a).2
-        · exact hVer6a
+        exact (ex_throw_ite hVer6a).2
       · obtain ⟨_, _, _, _, _, _, hVer6a_⟩ := ex_bind_3 hVer6a; clear hVer6a; revert hVer6a_; intro hVer6a
         have hVer6a_ := (ex_throw_ite_prop hVer6a).2; clear hVer6a; revert hVer6a_; intro hVer6a; dsimp -zeta only at hVer6a
         have hVer6a_ := (ex_throw_ite hVer6a).2; clear hVer6a; revert hVer6a_; intro hVer6a
-        dsimp -zeta only at hVer6a
-        split at hVer6a
-        · have hVer6a_ := (ex_throw_ite hVer6a).2; clear hVer6a; revert hVer6a_; intro hVer6a
-          exact (ex_throw_ite hVer6a).2
-        · exact hVer6a
+        exact (ex_throw_ite hVer6a).2
   dsimp -zeta only [jpSb] at hVer6b; clear hVer6a; try clear sbMode jpSb
   obtain ⟨_, _, _, _, _, _, hVer6b_⟩ := ex_bind_3 hVer6b; clear hVer6b; revert hVer6b_; intro hVer6b -- wNeScale, neScaleVal, neScalePexp
   extract_lets -underBinder +onlyGivenNames jpNs at hVer6b
   have hVer6c : jpNs () = Except.ok fp := by
     split at hVer6b
     · have hVer6b_ := (ex_throw_ite hVer6b).2; clear hVer6b; revert hVer6b_; intro hVer6b
-      exact (ex_throw_ite hVer6b).2
+      split at hVer6b
+      · exact (ex_throw_ite hVer6b).2
+      · exact (ex_throw_ite hVer6b).2
     · split at hVer6b
       · have hVer6b_ := (ex_throw_ite hVer6b).2; clear hVer6b; revert hVer6b_; intro hVer6b
         split at hVer6b
@@ -532,7 +529,7 @@ theorem verifyConvTaskMulti_footprint
   have hVer6c_ := (ex_throw_ite hVer6c).2; clear hVer6c; revert hVer6c_; intro hVer6c -- kernBaseOff % 64
   have hVer6c_ := (ex_throw_ite hVer6c).2; clear hVer6c; revert hVer6c_; intro hVer6c -- groups * rep
   obtain ⟨expectedSlotMap, _, hVer6c_⟩ := ex_bind_mf hVer6c; clear hVer6c; revert hVer6c_; intro hVer6c -- for g in [:groups]
-  obtain ⟨⟨dAfter9, activeChunks⟩, _, hVer6c⟩ := ex_bind_mf hVer6c -- for s in [:16]
+  obtain ⟨⟨dAfter9, activeChunks, _, _⟩, _, hVer6c⟩ := ex_bind_mf hVer6c -- for s in [:16]
   have hVer6c_ := (ex_throw_ite hVer6c).2; clear hVer6c; revert hVer6c_; intro hVer6c -- activeChunks == 0
   -- Step 10: DMA accesses (`src1Dma`, `resDma`)
   dsimp -zeta only at hVer6c
