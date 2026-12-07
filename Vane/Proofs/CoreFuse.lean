@@ -3,6 +3,7 @@ module
 public import Vane.Spec.FrozenCoreFuse
 import all Vane.IR.Passes.CoreFuse
 import Vane.Proofs.CoreIR
+import Vane.Proofs.ProofHelpers
 import Vane.Proofs.ViewSimplify
 
 public section
@@ -14,84 +15,20 @@ open Vane.Conv
 open Vane.Lut
 open Vane.Spec
 open Vane.Proofs
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- 1. Shared In-Place Multi-Input Node Rewrite & Producer Evaluation Lemmas
 -- ============================================================================
 
-private theorem allDefinedIdsBefore_mono {Op : Type} {g : SSAGraph Op} {j k : Nat}
-    (hjk : j ≤ k) {v : ValueId} (hv : v ∈ g.allDefinedIdsBefore j) :
-    v ∈ g.allDefinedIdsBefore k := by
-  unfold SSAGraph.allDefinedIdsBefore at hv ⊢
-  rcases List.mem_append.mp hv with h1 | h2
-  · exact List.mem_append_left _ h1
-  · refine List.mem_append_right _ ?_
-    have hsubT : (g.nodes.toList.take j).Sublist (g.nodes.toList.take k) := by
-      have : g.nodes.toList.take j = (g.nodes.toList.take k).take j := by
-        rw [List.take_take, Nat.min_eq_left hjk]
-      rw [this]; exact List.take_sublist _ _
-    exact (sublist_flatMap IRNode.outputIds hsubT).subset h2
-
-private theorem flatMap_outputIds_eq_of_outputs_eq {Op : Type} (l1 l2 : List (IRNode Op))
-    (hl : l1.length = l2.length)
-    (hall : ∀ i (h1 : i < l1.length) (h2 : i < l2.length), l1[i].outputs = l2[i].outputs) :
-    l1.flatMap IRNode.outputIds = l2.flatMap IRNode.outputIds := by
-  induction l1 generalizing l2 with
-  | nil => cases l2 with | nil => rfl | cons _ _ => simp at hl
-  | cons a1 r1 ih =>
-    cases l2 with
-    | nil => simp at hl
-    | cons a2 r2 =>
-      simp only [List.flatMap_cons]
-      have hhd : a1.outputs = a2.outputs := hall 0 (by simp) (by simp)
-      rw [show a1.outputIds = a2.outputIds by unfold IRNode.outputIds; rw [hhd]]
-      congr 1
-      exact ih r2 (by simpa using hl) (fun i h1 h2 => hall (i + 1) (by simp; omega) (by simp; omega))
-
 theorem rewriteNodeInPlace_preservesWF {Op : Type}
     {g : SSAGraph Op} (hwf : WellFormed g) {idx : Nat} (_hidx : idx < g.nodes.size)
     (newOp : Op) (newInputs : Array ValueId) (newName? : Option String := none)
     (hnewDef : ∀ v ∈ newInputs.toList, v ∈ g.allDefinedIdsBefore idx) :
-    WellFormed (rewriteNodeInPlace g idx newOp newInputs newName?) := by
-  let modFn : IRNode Op → IRNode Op := fun nd =>
-    { nd with name := newName?.getD nd.name, op := newOp, inputs := newInputs }
-  let g' := rewriteNodeInPlace g idx newOp newInputs newName?
-  have hsz : g'.nodes.size = g.nodes.size := by simp [g', rewriteNodeInPlace]
-  have houtSame : ∀ k (hk : k < g.nodes.size), (g'.nodes[k]'(by omega)).outputs = g.nodes[k].outputs := by
-    intro k hk
-    change ((g.nodes.modify idx modFn)[k]'(by simp [hk])).outputs = g.nodes[k].outputs
-    rw [Array.getElem_modify]; split <;> rfl
-  have hallBeforeEq : ∀ k, g'.allDefinedIdsBefore k = g.allDefinedIdsBefore k := by
-    intro k
-    unfold SSAGraph.allDefinedIdsBefore SSAGraph.inputIds
-    congr 1
-    apply flatMap_outputIds_eq_of_outputs_eq _ _ (by simp [hsz])
-    intro i _ h2
-    simp only [List.getElem_take]
-    exact houtSame i (by simp at h2; omega)
-  have hallEq : g'.allDefinedIds = g.allDefinedIds := by
-    have h1 : g'.allDefinedIds = g'.allDefinedIdsBefore g.nodes.size := by
-      unfold SSAGraph.allDefinedIds SSAGraph.allDefinedIdsBefore
-      rw [List.take_of_length_le (by simp [hsz])]
-    have h2 : g.allDefinedIds = g.allDefinedIdsBefore g.nodes.size := by
-      unfold SSAGraph.allDefinedIds SSAGraph.allDefinedIdsBefore
-      rw [List.take_of_length_le (by simp)]
-    rw [h1, h2, hallBeforeEq]
-  refine ⟨hwf.inputsDense, hwf.inputsPositive, by rw [hallEq]; exact hwf.uniqueIds, ?_, ?_, ?_⟩
-  · intro k hk v hv
-    have hkSz : k < g.nodes.size := by simpa [rewriteNodeInPlace] using hk
-    change v ∈ g'.allDefinedIdsBefore k; rw [hallBeforeEq]
-    have hget : (rewriteNodeInPlace g idx newOp newInputs newName?).nodes[k]'hk =
-        if idx = k then modFn (g.nodes[k]'hkSz) else g.nodes[k]'hkSz := by
-      change (g.nodes.modify idx modFn)[k]'(by simp [hkSz]) = _; rw [Array.getElem_modify]
-    rw [hget] at hv
-    by_cases hke : idx = k
-    · subst hke; simp only [↓reduceIte, modFn] at hv; exact hnewDef v hv
-    · simp only [hke, ↓reduceIte] at hv; exact hwf.defBeforeUse k hkSz v hv
-  · intro k hk o ho d hd
-    have hkSz : k < g.nodes.size := by simpa [rewriteNodeInPlace] using hk
-    exact hwf.nodeOutputsPositive k hkSz o (by rw [← houtSame k hkSz]; exact ho) d hd
-  · intro v hv; change v ∈ g'.allDefinedIds; rw [hallEq]; exact hwf.outputsValid v hv
+    WellFormed (rewriteNodeInPlace g idx newOp newInputs newName?) :=
+  modifyNode_preservesWF hwf
+    (fun nd => { nd with name := newName?.getD nd.name, op := newOp, inputs := newInputs })
+    (fun _ => rfl) (fun _ => hnewDef)
 
 theorem rewriteNodeInPlace_preservesSem {Op α : Type} (sem : OpSemantics Op α)
     {g : SSAGraph Op} {idx : Nat} (hidx : idx < g.nodes.size)
@@ -104,64 +41,14 @@ theorem rewriteNodeInPlace_preservesSem {Op α : Type} (sem : OpSemantics Op α)
         name := newName?.getD g.nodes[idx].name
         op := newOp
         inputs := newInputs } = some envAfter) :
-    SemRefines sem g (rewriteNodeInPlace g idx newOp newInputs newName?) := by
-  intro env outs hout
-  unfold evalGraphOutputs evalGraph at hout ⊢
-  cases hInMatch : inputShapesMatch env g.inputs.toList with
-  | false => simp [hInMatch] at hout
-  | true =>
-    simp only [hInMatch, ↓reduceIte] at hout
-    simp only [rewriteNodeInPlace, hInMatch, ↓reduceIte]
-    cases hev : evalNodes sem env g.nodes.toList with
-    | none => simp [hev] at hout
-    | some final1 =>
-      simp only [hev] at hout
-      have hsplit : g.nodes.toList =
-          g.nodes.toList.take idx ++ [g.nodes[idx]] ++ g.nodes.toList.drop (idx + 1) := by
-        have hdrop : g.nodes.toList.drop idx = g.nodes[idx] :: g.nodes.toList.drop (idx + 1) := by
-          rw [List.drop_eq_getElem_cons (by simpa using hidx)]; rfl
-        calc g.nodes.toList
-            = g.nodes.toList.take idx ++ g.nodes.toList.drop idx := (List.take_append_drop idx _).symm
-          _ = g.nodes.toList.take idx ++ (g.nodes[idx] :: g.nodes.toList.drop (idx + 1)) := by rw [hdrop]
-          _ = g.nodes.toList.take idx ++ [g.nodes[idx]] ++ g.nodes.toList.drop (idx + 1) := by simp [List.append_assoc]
-      let newNd : IRNode Op := { g.nodes[idx] with
-        name := newName?.getD g.nodes[idx].name, op := newOp, inputs := newInputs }
-      have hsplit' : (g.nodes.modify idx fun nd =>
-            { nd with name := newName?.getD nd.name, op := newOp, inputs := newInputs }).toList =
-          g.nodes.toList.take idx ++ [newNd] ++ g.nodes.toList.drop (idx + 1) := by
-        apply List.ext_getElem
-        · simp [Nat.min_eq_left (Nat.le_of_lt hidx)]; omega
-        · intro k hk1 _
-          have hkSz : k < g.nodes.size := by simpa using hk1
-          simp only [Array.getElem_toList, Array.getElem_modify]
-          by_cases hlt : k < idx
-          · have hne : idx ≠ k := by omega
-            simp only [hne, ↓reduceIte]
-            rw [List.getElem_append_left (by simp [Nat.min_eq_left (Nat.le_of_lt hidx)]; omega),
-                List.getElem_append_left (by simp; omega), List.getElem_take]; rfl
-          · by_cases heq : idx = k
-            · subst heq; simp only [↓reduceIte]
-              rw [List.getElem_append_left (by simp [Nat.min_eq_left (Nat.le_of_lt hidx)]),
-                  List.getElem_append_right (by simp; omega)]
-              simp [Nat.min_eq_left (Nat.le_of_lt hidx), newNd]
-            · simp only [heq, ↓reduceIte]
-              rw [List.getElem_append_right (by simp [Nat.min_eq_left (Nat.le_of_lt hidx)]; omega)]
-              have hlenPre : (g.nodes.toList.take idx ++ [newNd]).length = idx + 1 := by
-                simp [Nat.min_eq_left (Nat.le_of_lt hidx)]
-              simp only [hlenPre, List.getElem_drop, Nat.add_sub_cancel' (by omega : idx + 1 ≤ k)]; rfl
-      rw [hsplit, evalNodes_append, evalNodes_append] at hev
-      rw [hsplit', evalNodes_append, evalNodes_append]
-      cases hevPre : evalNodes sem env (g.nodes.toList.take idx) with
-      | none => simp [hevPre] at hev
-      | some envIdx =>
-        simp only [hevPre] at hev
-        cases hevI : evalNode sem envIdx g.nodes[idx] with
-        | none => simp [evalNodes, hevI] at hev
-        | some envAfter =>
-          simp only [evalNodes, hevI] at hev
-          have hevNew := hstep env envIdx envAfter hInMatch hevPre hevI
-          simp only [evalNodes, newNd, hevNew, hev]
-          exact hout
+    SemRefines sem g (rewriteNodeInPlace g idx newOp newInputs newName?) :=
+  semRefines_of_same_inputs rfl fun env final1 hInMatch hev => by
+    obtain ⟨envIdx, envAfter, hevPre, hevI, hevPost⟩ := evalNodes_split_at (Array.length_toList.symm ▸ hidx) hev
+    have hevNew := hstep env envIdx envAfter hInMatch hevPre hevI
+    refine ⟨final1, ?_, rfl⟩
+    dsimp only [rewriteNodeInPlace]
+    rw [array_toList_modify_split hidx, evalNodes_append, evalNodes_append, hevPre]
+    simp only [evalNodes, hevNew, hevPost]
 
 theorem evalNodes_take_node_at_j {Op α : Type} (sem : OpSemantics Op α)
     {g : SSAGraph Op} (hwf : WellFormed g) {env envIdx : Env α}
@@ -172,85 +59,8 @@ theorem evalNodes_take_node_at_j {Op α : Type} (sem : OpSemantics Op α)
     ∃ inVals tmid,
       lookupAll envIdx (g.nodes[j]'(by omega)).inputs.toList = some inVals ∧
       envIdx midId = some tmid ∧
-      sem.evalOp (g.nodes[j]'(by omega)).op inVals [midTy] = some [tmid] := by
-  have hjSz : j < g.nodes.size := by omega
-  have hsplitPre : g.nodes.toList.take idx =
-      g.nodes.toList.take j ++ [g.nodes[j]] ++ (g.nodes.toList.take idx).drop (j + 1) := by
-    have hjTake : j < (g.nodes.toList.take idx).length := by simp; omega
-    have hdrop : (g.nodes.toList.take idx).drop j = g.nodes[j] :: (g.nodes.toList.take idx).drop (j + 1) := by
-      rw [List.drop_eq_getElem_cons hjTake]; simp [List.getElem_take]
-    calc g.nodes.toList.take idx
-        = (g.nodes.toList.take idx).take j ++ (g.nodes.toList.take idx).drop j := (List.take_append_drop j _).symm
-      _ = g.nodes.toList.take j ++ (g.nodes[j] :: (g.nodes.toList.take idx).drop (j + 1)) := by
-          rw [List.take_take, Nat.min_eq_left (Nat.le_of_lt hj), hdrop]
-      _ = g.nodes.toList.take j ++ [g.nodes[j]] ++ (g.nodes.toList.take idx).drop (j + 1) := by
-          simp [List.append_assoc]
-  rw [hsplitPre, evalNodes_append, evalNodes_append] at hevPre
-  cases hevJPre : evalNodes sem env (g.nodes.toList.take j) with
-  | none => simp [hevJPre] at hevPre
-  | some envJ =>
-    simp only [hevJPre] at hevPre
-    cases hevJNd : evalNode sem envJ g.nodes[j] with
-    | none => simp [evalNodes, hevJNd] at hevPre
-    | some envAfterJ =>
-      simp only [evalNodes, hevJNd] at hevPre
-      unfold evalNode at hevJNd
-      rw [hJOut] at hevJNd
-      simp only [List.map_cons, List.map_nil] at hevJNd
-      cases hlu : lookupAll envJ g.nodes[j].inputs.toList with
-      | none => simp [hlu] at hevJNd
-      | some inVals =>
-        simp only [hlu] at hevJNd
-        cases hopJ : sem.evalOp g.nodes[j].op inVals [midTy] with
-        | none => simp [hopJ] at hevJNd
-        | some outJ =>
-          simp only [hopJ] at hevJNd
-          cases outJ with
-          | nil => simp [shapesMatch] at hevJNd
-          | cons tmid restJ =>
-            cases restJ with
-            | cons _ _ => simp [shapesMatch] at hevJNd
-            | nil =>
-              split at hevJNd
-              · simp only [Option.some.injEq] at hevJNd
-                subst hevJNd
-                have hnodupJ : (g.allDefinedIdsBefore (j + 1) ++
-                    (g.nodes.toList.drop (j + 1)).flatMap IRNode.outputIds).Nodup := by
-                  rw [← allDefinedIds_split g (j + 1)]; exact hwf.uniqueIds
-                have hsubMid : ((g.nodes.toList.take idx).drop (j + 1)).Sublist (g.nodes.toList.drop (j + 1)) := by
-                  rw [List.drop_take]; exact List.take_sublist _ _
-                have hnotMidMid : midId ∉ ((g.nodes.toList.take idx).drop (j + 1)).flatMap IRNode.outputIds := by
-                  intro hmem
-                  apply nodup_append_disjoint hnodupJ midId _ ((sublist_flatMap IRNode.outputIds hsubMid).subset hmem)
-                  unfold SSAGraph.allDefinedIdsBefore
-                  refine List.mem_append_right _ (List.mem_flatMap.mpr ⟨g.nodes[j], ?_, ?_⟩)
-                  · have : (g.nodes.toList.take (j + 1))[j]'(by simp; omega) = g.nodes[j] := by simp [List.getElem_take]
-                    rw [← this]; exact List.getElem_mem _
-                  · unfold IRNode.outputIds; rw [hJOut]; exact List.mem_cons_self ..
-                have hEnvMid : envIdx midId = some tmid := by
-                  rw [evalNodes_not_mem_preserved sem _ _ _ midId hnotMidMid hevPre]
-                  simp [bindOutputs, Env.set]
-                have hAgreeIns : ∀ v ∈ g.nodes[j].inputs.toList, envIdx v = envJ v := by
-                  intro v hv
-                  have hvBeforeJ : v ∈ g.allDefinedIdsBefore j := hwf.defBeforeUse j hjSz v hv
-                  have hvNeMid : v ≠ midId := by
-                    intro heq
-                    have hnodupJ0 := hwf.uniqueIds
-                    rw [allDefinedIds_split g j] at hnodupJ0
-                    have hInDrop : midId ∈ (g.nodes.toList.drop j).flatMap IRNode.outputIds :=
-                      List.mem_flatMap.mpr ⟨g.nodes[j], by
-                        have : (g.nodes.toList.drop j)[0]'(by simp; omega) = g.nodes[j] := by simp [List.getElem_drop]
-                        rw [← this]; exact List.getElem_mem _, by
-                          unfold IRNode.outputIds; rw [hJOut]; exact List.mem_cons_self ..⟩
-                    exact nodup_append_disjoint hnodupJ0 v hvBeforeJ (heq ▸ hInDrop)
-                  have hnotVMid : v ∉ ((g.nodes.toList.take idx).drop (j + 1)).flatMap IRNode.outputIds := by
-                    intro hmem
-                    exact nodup_append_disjoint hnodupJ v (allDefinedIdsBefore_mono (by omega) hvBeforeJ)
-                      ((sublist_flatMap IRNode.outputIds hsubMid).subset hmem)
-                  rw [evalNodes_not_mem_preserved sem _ _ _ v hnotVMid hevPre]
-                  simp [bindOutputs, Env.set, hvNeMid]
-                exact ⟨inVals, tmid, by rw [lookupAll_congr hAgreeIns]; exact hlu, hEnvMid, hopJ⟩
-              · cases hevJNd
+      sem.evalOp (g.nodes[j]'(by omega)).op inVals [midTy] = some [tmid] :=
+  evalNodes_producer_at_j sem hwf hj hidx hJOut hevPre
 
 -- ============================================================================
 -- 2. Non-Vacuity Witness (`CoreFuseLawsInhabited`) over `Rat`
@@ -296,11 +106,10 @@ private def ratCoreSemantics : OpSemantics CoreOp Rat where
   evalOp_len op ins outTys outs h := by
     unfold ratCoreEvalOp at h
     split at h
-    · split at h <;> cases h; rfl
-    · split at h
-      · split at h <;> cases h; rfl
-      · cases h
-    · split at h <;> cases h; rfl
+    · obtain ⟨_, heq⟩ := option_ite_some_none h; cases heq; rfl
+    · obtain ⟨_, h'⟩ := option_dite_some h
+      obtain ⟨_, heq⟩ := option_ite_some_none h'; cases heq; rfl
+    · obtain ⟨_, heq⟩ := option_ite_some_none h; cases heq; rfl
     · cases h
 
 theorem coreFuseLawsInhabited : CoreFuseLawsInhabited := by
@@ -309,40 +118,33 @@ theorem coreFuseLawsInhabited : CoreFuseLawsInhabited := by
   refine ⟨ratCoreSemantics, ?_, ?_, ?_, ?_, ?_⟩
   · -- SiluFusionLaw
     intro x s y sigTy outTy _ hsig hmul
-    dsimp only [ratCoreSemantics, ratCoreEvalOp] at hsig
-    split at hsig
-    · simp only [Option.some.injEq, List.cons.injEq, and_true] at hsig; subst hsig
-      have hsh : (ratMapTensor (ratNeActFn (.lut .sigmoid)) x).shape = x.shape := rfl
-      rcases hmul with hmul | hmul <;>
-        (dsimp only [ratCoreSemantics, ratCoreEvalOp] at hmul; simp only [hsh, ↓reduceDIte] at hmul)
-      · split at hmul
-        · rename_i hEqTy; simp only [Option.some.injEq, List.cons.injEq, and_true] at hmul; subst hmul
-          simp only [ratCoreSemantics, ratCoreEvalOp, hEqTy, ↓reduceIte]; rfl
-        · cases hmul
-      · split at hmul
-        · rename_i hEqTy; simp only [Option.some.injEq, List.cons.injEq, and_true] at hmul; subst hmul
-          simp only [ratCoreSemantics, ratCoreEvalOp, hEqTy, ↓reduceIte,
-            Option.some.injEq, List.cons.injEq, and_true, ratMapTensor, ratNeActFn, ratActFn]
-          congr 1; funext i; exact Rat.mul_comm (x.data i) (ratSig (x.data i))
-        · cases hmul
-    · cases hsig
+    obtain ⟨_, hsig⟩ := option_ite_some_none hsig
+    simp only [Option.some.injEq, List.cons.injEq, and_true] at hsig; subst hsig
+    have hsh : (ratMapTensor (ratNeActFn (.lut .sigmoid)) x).shape = x.shape := rfl
+    rcases hmul with hmul | hmul <;>
+      (dsimp only [ratCoreSemantics, ratCoreEvalOp] at hmul; simp only [hsh, ↓reduceDIte] at hmul)
+    · obtain ⟨hEqTy, hmul⟩ := option_ite_some_none hmul
+      simp only [Option.some.injEq, List.cons.injEq, and_true] at hmul; subst hmul
+      simp only [ratCoreSemantics, ratCoreEvalOp, hEqTy, ↓reduceIte]; rfl
+    · obtain ⟨hEqTy, hmul⟩ := option_ite_some_none hmul
+      simp only [Option.some.injEq, List.cons.injEq, and_true] at hmul; subst hmul
+      simp only [ratCoreSemantics, ratCoreEvalOp, hEqTy, ↓reduceIte,
+        Option.some.injEq, List.cons.injEq, and_true, ratMapTensor, ratNeActFn, ratActFn]
+      congr 1; funext i; exact Rat.mul_comm (x.data i) (ratSig (x.data i))
   · -- ConvActFusionLaw
     intro kh kw sh sw pads groups hasBias neAct convAct convIns c y convTy outTy hAct hTyEq hConv hLut
     subst hTyEq
     cases convIns with
-    | nil => simp [ratCoreSemantics, ratCoreEvalOp] at hConv
+    | nil => cases hConv
     | cons x rest =>
-      dsimp only [ratCoreSemantics, ratCoreEvalOp] at hConv
-      split at hConv
-      · rename_i hShapeEq
-        simp only [Option.some.injEq, List.cons.injEq, and_true] at hConv; subst hConv
-        dsimp only [ratCoreSemantics, ratCoreEvalOp] at hLut
-        have hsh : (ratMapTensor (ratActFn .none) x).shape == convTy.shape.toList := hShapeEq
-        simp only [hsh, ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true] at hLut; subst hLut
-        have hfn : ratNeActFn neAct = ratActFn convAct := by
-          cases neAct <;> simp [neActToConvAct] at hAct <;> subst hAct <;> rfl
-        simp only [ratCoreSemantics, ratCoreEvalOp, hShapeEq, ↓reduceIte, hfn]; rfl
-      · cases hConv
+      obtain ⟨hShapeEq, hConv⟩ := option_ite_some_none hConv
+      simp only [Option.some.injEq, List.cons.injEq, and_true] at hConv; subst hConv
+      dsimp only [ratCoreSemantics, ratCoreEvalOp] at hLut
+      have hsh : (ratMapTensor (ratActFn .none) x).shape == convTy.shape.toList := hShapeEq
+      simp only [hsh, ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true] at hLut; subst hLut
+      have hfn : ratNeActFn neAct = ratActFn convAct := by
+        cases neAct <;> simp only [neActToConvAct, Option.some.injEq] at hAct <;> (try cases hAct) <;> rfl
+      simp only [ratCoreSemantics, ratCoreEvalOp, hShapeEq, ↓reduceIte, hfn]; rfl
   · -- Non-vacuity 1: SiluFusionLaw hypotheses fire on concrete tensors
     let s := ratMapTensor (ratNeActFn (.lut .sigmoid)) x1
     exact ⟨x1, s, { shape := [1, 1, 1, 1], data := fun i => x1.data i * s.data i }, ty1, rfl, rfl⟩
@@ -356,56 +158,75 @@ theorem coreFuseLawsInhabited : CoreFuseLawsInhabited := by
     refine ⟨1, 1, 1, 1, #[0, 0, 0, 0], 1, false, [x1, x1], [x2, x1], c1, c2, ty1, rfl, rfl, ?_⟩
     intro heq
     have h0 := congrArg (fun t : TensorVal Rat => if h : 0 < shapeProd t.shape then t.data ⟨0, h⟩ else 0) heq
-    simp [c1, c2, x1, x2, ratMapTensor, ratActFn, ratConstTensor, shapeProd] at h0
-
-private theorem dtype_eq_of_beq {a b : DType} (h : (a == b) = true) : a = b := by
-  cases a <;> cases b <;> first | rfl | cases h | exact congrArg DType.pal (beq_iff_eq.mp h)
-
-private theorem tensorType_eq_of_beq {a b : TensorType} (h : (a == b) = true) : a = b := by
-  cases a with
-  | mk sa da =>
-    cases b with
-    | mk sb db =>
-      change ((sa == sb) && (da == db)) = true at h
-      rw [Bool.and_eq_true] at h
-      rw [beq_iff_eq.mp h.1, dtype_eq_of_beq h.2]
+    have h12 : (1 : Rat) = 2 := by
+      simpa only [c1, c2, x1, x2, ratMapTensor, ratActFn, ratConstTensor, shapeProd, id,
+        Nat.mul_one, Nat.zero_lt_one, ↓reduceDIte] using h0
+    cases congrArg Rat.num h12
 
 -- ============================================================================
 -- 3. `ruleFuseSilu` & `fuseSiluCore` Soundness + WF Preservation
 -- ============================================================================
+
+private theorem siluCheckSide_some {g : SSAGraph CoreOp} {idx : Nat}
+    {sigId xId : ValueId} {outTy : TensorType} {g' : SSAGraph CoreOp}
+    (h : siluCheckSide g idx outTy sigId xId = some g') :
+    ∃ j, ∃ (_ : j < idx), ∃ (hjSz : j < g.nodes.size), ∃ sigTy,
+      (g.nodes[j]'hjSz).op = .lut (.lut .sigmoid) ∧
+      (g.nodes[j]'hjSz).inputs.toList = [xId] ∧
+      (g.nodes[j]'hjSz).outputs.toList = [(sigId, sigTy)] ∧
+      sigTy = outTy ∧
+      g' = rewriteNodeInPlace g idx (.lut (.lut .silu)) #[xId] := by
+  unfold siluCheckSide at h
+  obtain ⟨_, h⟩ := option_ite_some_none h
+  cases hfp : findSoleProducerBefore g.nodes.toList idx sigId <;> simp only [hfp] at h
+  · cases h
+  · rename_i pnd
+    obtain ⟨j, hjLt, hjLen, midTy, hgetJ, hJOut0⟩ := findSoleProducerBefore_some hfp
+    have hjSz : j < g.nodes.size := Array.length_toList ▸ hjLen
+    have hgetJ' : g.nodes[j]'hjSz = pnd := hgetJ
+    split at h
+    · rename_i inId outIdJ sigTy hJOp hJIn hJOut1
+      obtain ⟨hcond, heq⟩ := option_ite_some_none h
+      simp only [Bool.and_eq_true] at hcond
+      obtain rfl : inId = xId := beq_iff_eq.mp hcond.1
+      have hMidEq : midTy = sigTy := by
+        rw [hJOut0] at hJOut1; exact congrArg Prod.snd (List.cons.inj hJOut1).1
+      exact ⟨j, hjLt, hjSz, midTy, hgetJ'.symm ▸ hJOp, hgetJ'.symm ▸ hJIn,
+        hgetJ'.symm ▸ hJOut0, hMidEq.trans (tensorType_eq_of_beq hcond.2), (Option.some.inj heq).symm⟩
+    · cases h
+
+private theorem ruleFuseSilu_apply_some {g g' : SSAGraph CoreOp}
+    (happ : ruleFuseSilu.apply g = some g') :
+    ∃ idx, ∃ (hidx : idx < g.nodes.size), ∃ a b outId outTy,
+      (g.nodes[idx]'hidx).op = .elemBinary .mul ∧
+      (g.nodes[idx]'hidx).inputs.toList = [a, b] ∧
+      (g.nodes[idx]'hidx).outputs.toList = [(outId, outTy)] ∧
+      (siluCheckSide g idx outTy b a = some g' ∨ siluCheckSide g idx outTy a b = some g') := by
+  unfold ruleFuseSilu at happ
+  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
+  have hidx' : idx < g.nodes.size := Array.length_toList ▸ hidx
+  simp only [Nat.zero_add, Array.getElem_toList] at hmatch
+  split at hmatch
+  · rename_i a b outId outTy hOp hIn hOut
+    cases h1 : siluCheckSide g idx outTy b a with
+    | some g1 =>
+      rw [h1] at hmatch; cases hmatch
+      exact ⟨idx, hidx', a, b, outId, outTy, hOp, hIn, hOut, Or.inl h1⟩
+    | none =>
+      rw [h1] at hmatch
+      exact ⟨idx, hidx', a, b, outId, outTy, hOp, hIn, hOut, Or.inr hmatch⟩
+  · cases hmatch
 
 private theorem siluCheckSide_wf {g : SSAGraph CoreOp} (hwf : WellFormed g)
     {idx : Nat} (hidx : idx < g.nodes.size)
     {sigId xId : ValueId} {outTy : TensorType} {g' : SSAGraph CoreOp}
     (h : siluCheckSide g idx outTy sigId xId = some g') :
     WellFormed g' := by
-  unfold siluCheckSide at h
-  split at h
-  · cases hfp : findSoleProducerBefore g.nodes.toList idx sigId with
-    | none => simp [hfp] at h
-    | some pnd =>
-      simp only [hfp] at h
-      obtain ⟨j, hjLt, hjLen, _, hgetJ, _⟩ := findSoleProducerBefore_some hfp
-      split at h
-      · rename_i inId outIdJ sigTy _ hJIn _
-        split at h
-        · rename_i hcond
-          simp only [Bool.and_eq_true] at hcond
-          have hInEq : inId = xId := beq_iff_eq.mp hcond.1
-          subst hInEq
-          simp only [Option.some.injEq] at h
-          subst h
-          have hjSz : j < g.nodes.size := by simpa using hjLen
-          have hxDefJ : inId ∈ g.allDefinedIdsBefore j := by
-            have hJIn' : (g.nodes[j]'hjSz).inputs.toList = [inId] := by rw [show g.nodes[j]'hjSz = pnd from hgetJ]; exact hJIn
-            exact hwf.defBeforeUse j hjSz inId (by rw [hJIn']; exact List.mem_cons_self ..)
-          apply rewriteNodeInPlace_preservesWF hwf hidx (.lut (.lut .silu)) #[inId]
-          intro v hv
-          have hvEq : v = inId := by simpa using hv
-          subst hvEq; exact allDefinedIdsBefore_mono (Nat.le_of_lt hjLt) hxDefJ
-        · cases h
-      · cases h
-  · cases h
+  obtain ⟨j, hjLt, hjSz, _, _, hJIn, _, _, rfl⟩ := siluCheckSide_some h
+  refine rewriteNodeInPlace_preservesWF hwf hidx (.lut (.lut .silu)) #[xId] none fun v hv => ?_
+  rw [List.mem_singleton.mp hv]
+  exact allDefinedIdsBefore_mono (Nat.le_of_lt hjLt)
+    (hwf.defBeforeUse j hjSz xId (by rw [hJIn]; exact List.mem_cons_self ..))
 
 private theorem siluCheckSide_sem {α : Type} (sem : OpSemantics CoreOp α)
     (hlaw : SiluFusionLaw sem)
@@ -417,242 +238,138 @@ private theorem siluCheckSide_sem {α : Type} (sem : OpSemantics CoreOp α)
     (hOut : g.nodes[idx].outputs.toList = [(outId, outTy)])
     (h : siluCheckSide g idx outTy sigId xId = some g') :
     SemRefines sem g g' := by
-  unfold siluCheckSide at h
-  split at h
-  · cases hfp : findSoleProducerBefore g.nodes.toList idx sigId with
-    | none => simp [hfp] at h
-    | some pnd =>
-      simp only [hfp] at h
-      obtain ⟨j, hjLt, hjLen, midTy, hgetJ, hJOut0⟩ := findSoleProducerBefore_some hfp
-      have hjSz : j < g.nodes.size := by simpa using hjLen
-      have hgetJ' : g.nodes[j]'hjSz = pnd := hgetJ
-      split at h
-      · rename_i inId outIdJ sigTy hJOp hJIn hJOut1
-        split at h
-        · rename_i hcond
-          simp only [Bool.and_eq_true] at hcond
-          have hInEq : inId = xId := beq_iff_eq.mp hcond.1
-          have hSigOutEq : sigTy = outTy := tensorType_eq_of_beq hcond.2
-          have hMidEq : midTy = sigTy := by
-            rw [hJOut0] at hJOut1
-            exact congrArg Prod.snd (List.cons.inj hJOut1).1
-          have hMidOutEq : midTy = outTy := hMidEq.trans hSigOutEq
-          subst hInEq
-          simp only [Option.some.injEq] at h
-          subst h
-          apply rewriteNodeInPlace_preservesSem sem hidx (.lut (.lut .silu)) #[inId]
-          intro env envIdx envAfter _ hevPre hevI
-          obtain ⟨inVals, ts, hluJ, hEnvSig, hopJ⟩ :=
-            evalNodes_take_node_at_j sem hwf hjLt hidx (hgetJ'.symm ▸ hJOut0) hevPre
-          rw [hgetJ', hJIn] at hluJ
-          rw [hgetJ', hJOp] at hopJ
-          cases hEnvX : envIdx inId with
-          | none => simp [lookupAll, hEnvX] at hluJ
-          | some tx =>
-            simp only [lookupAll, hEnvX, Option.some.injEq] at hluJ
-            subst hluJ
-            unfold evalNode at hevI ⊢
-            rw [hOp, hOut] at hevI
-            rw [hOut]
-            simp only [List.map_cons, List.map_nil] at hevI ⊢
-            have hmulIn : ∃ mulIns, lookupAll envIdx g.nodes[idx].inputs.toList = some mulIns ∧
-                (mulIns = [tx, ts] ∨ mulIns = [ts, tx]) := by
-              rcases hIn with hIn1 | hIn2
-              · exact ⟨[tx, ts], by simp [hIn1, lookupAll, hEnvX, hEnvSig], Or.inl rfl⟩
-              · exact ⟨[ts, tx], by simp [hIn2, lookupAll, hEnvX, hEnvSig], Or.inr rfl⟩
-            obtain ⟨mulIns, hluI, hmulIns⟩ := hmulIn
-            rw [hluI] at hevI
-            cases hopI : sem.evalOp (.elemBinary .mul) mulIns [outTy] with
-            | none => simp [hopI] at hevI
-            | some outI =>
-              simp only [hopI] at hevI
-              match outI, hevI with
-              | [ty], hevI =>
-                split at hevI
-                · rename_i hsmI; simp only [Option.some.injEq] at hevI; subst hevI
-                  have hmulOp : sem.evalOp (.elemBinary .mul) [tx, ts] [outTy] = some [ty] ∨
-                      sem.evalOp (.elemBinary .mul) [ts, tx] [outTy] = some [ty] := by
-                    rcases hmulIns with rfl | rfl <;> simp [hopI]
-                  have hsilu := hlaw tx ts ty midTy outTy hMidOutEq hopJ hmulOp
-                  simp only [lookupAll, hEnvX, hsilu, hsmI, ↓reduceIte]
-                · cases hevI
-              | [], hevI | _ :: _ :: _, hevI => simp [shapesMatch] at hevI
-        · cases h
-      · cases h
-  · cases h
+  obtain ⟨j, hjLt, hjSz, midTy, hJOp, hJIn, hJOut, hMidOutEq, rfl⟩ := siluCheckSide_some h
+  refine rewriteNodeInPlace_preservesSem sem hidx (.lut (.lut .silu)) #[xId] none fun env envIdx envAfter _ hevPre hevI => ?_
+  obtain ⟨inVals, ts, hluJ, hEnvSig, hopJ⟩ := evalNodes_producer_at_j sem hwf hjLt hidx hJOut hevPre
+  rw [hJIn] at hluJ; rw [hJOp] at hopJ
+  cases hEnvX : envIdx xId <;> simp only [lookupAll, hEnvX, Option.some.injEq] at hluJ
+  · cases hluJ
+  · rename_i tx; subst hluJ
+    obtain ⟨mulIns, ty, hluI, hopI, hsmI, rfl⟩ := evalNode_single_some hOut hevI
+    rw [hOp] at hopI
+    have hmulOp : sem.evalOp (.elemBinary .mul) [tx, ts] [outTy] = some [ty] ∨
+        sem.evalOp (.elemBinary .mul) [ts, tx] [outTy] = some [ty] := by
+      rcases hIn with hIn1 | hIn2
+      · rw [hIn1] at hluI
+        have hEq : mulIns = [tx, ts] := by
+          simp only [lookupAll, hEnvX, hEnvSig, Option.some.injEq] at hluI; exact hluI.symm
+        exact Or.inl (hEq ▸ hopI)
+      · rw [hIn2] at hluI
+        have hEq : mulIns = [ts, tx] := by
+          simp only [lookupAll, hEnvX, hEnvSig, Option.some.injEq] at hluI; exact hluI.symm
+        exact Or.inr (hEq ▸ hopI)
+    have hsilu := hlaw tx ts ty midTy outTy hMidOutEq hopJ hmulOp
+    unfold evalNode
+    rw [hOut]
+    simp only [lookupAll, hEnvX, List.map_cons, List.map_nil, hsilu, hsmI, ↓reduceIte]
 
-theorem ruleFuseSilu_preservesWF : ruleFuseSilu.PreservesWF := by
-  intro g g' hwf happ
-  unfold ruleFuseSilu at happ
-  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
-  have hidx' : idx < g.nodes.size := by simpa using hidx
-  simp only [Nat.zero_add] at hmatch
-  rw [show g.nodes.toList[idx] = g.nodes[idx] from rfl] at hmatch
-  split at hmatch
-  · rename_i a b outId outTy _ _ _
-    cases h1 : siluCheckSide g idx outTy b a with
-    | some g1 => rw [h1] at hmatch; cases hmatch; exact siluCheckSide_wf hwf hidx' h1
-    | none => rw [h1] at hmatch; exact siluCheckSide_wf hwf hidx' hmatch
-  · cases hmatch
+theorem ruleFuseSilu_preservesWF : ruleFuseSilu.PreservesWF := fun _ _ hwf happ => by
+  obtain ⟨_, hidx, _, _, _, _, _, _, _, hside | hside⟩ := ruleFuseSilu_apply_some happ <;>
+    exact siluCheckSide_wf hwf hidx hside
 
 theorem ruleFuseSilu_preservesSem {α : Type} (sem : OpSemantics CoreOp α)
-    (hlaw : SiluFusionLaw sem) : ruleFuseSilu.PreservesSem sem := by
-  intro g g' hwf happ
-  unfold ruleFuseSilu at happ
-  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
-  have hidx' : idx < g.nodes.size := by simpa using hidx
-  simp only [Nat.zero_add] at hmatch
-  rw [show g.nodes.toList[idx] = g.nodes[idx] from rfl] at hmatch
-  split at hmatch
-  · rename_i a b outId outTy hOp hIn hOut
-    cases h1 : siluCheckSide g idx outTy b a with
-    | some g1 =>
-      rw [h1] at hmatch; cases hmatch
-      exact siluCheckSide_sem sem hlaw hwf hidx' hOp (Or.inl hIn) hOut h1
-    | none =>
-      rw [h1] at hmatch
-      exact siluCheckSide_sem sem hlaw hwf hidx' hOp (Or.inr hIn) hOut hmatch
-  · cases hmatch
+    (hlaw : SiluFusionLaw sem) : ruleFuseSilu.PreservesSem sem := fun _ _ hwf happ => by
+  obtain ⟨_, hidx, _, _, _, _, hOp, hIn, hOut, hside | hside⟩ := ruleFuseSilu_apply_some happ
+  · exact siluCheckSide_sem sem hlaw hwf hidx hOp (Or.inl hIn) hOut hside
+  · exact siluCheckSide_sem sem hlaw hwf hidx hOp (Or.inr hIn) hOut hside
 
 -- ============================================================================
 -- 4. `ruleFuseConvAct` & `fuseConvActCore` Soundness + WF Preservation
 -- ============================================================================
 
-theorem ruleFuseConvAct_preservesWF : ruleFuseConvAct.PreservesWF := by
-  intro g g' hwf happ
+private theorem ruleFuseConvAct_apply_some {g g' : SSAGraph CoreOp}
+    (happ : ruleFuseConvAct.apply g = some g') :
+    ∃ idx, ∃ (hidx : idx < g.nodes.size),
+    ∃ j, ∃ (_ : j < idx), ∃ (hjSz : j < g.nodes.size),
+    ∃ neAct convAct inId actOutId actOutTy kh kw sh sw pads groups hasBias convOutTy,
+      (g.nodes[idx]'hidx).op = .lut neAct ∧
+      (g.nodes[idx]'hidx).inputs.toList = [inId] ∧
+      (g.nodes[idx]'hidx).outputs.toList = [(actOutId, actOutTy)] ∧
+      neActToConvAct neAct = some convAct ∧
+      (g.nodes[j]'hjSz).op = .conv kh kw sh sw pads groups hasBias .none ∧
+      (g.nodes[j]'hjSz).outputs.toList = [(inId, convOutTy)] ∧
+      convOutTy = actOutTy ∧
+      g' = rewriteNodeInPlace g idx
+        (.conv kh kw sh sw pads groups hasBias convAct) (g.nodes[j]'hjSz).inputs (some (g.nodes[j]'hjSz).name) := by
   unfold ruleFuseConvAct at happ
   obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
-  have hidx' : idx < g.nodes.size := by simpa using hidx
-  simp only [Nat.zero_add] at hmatch
-  rw [show g.nodes.toList[idx] = g.nodes[idx] from rfl] at hmatch
+  have hidx' : idx < g.nodes.size := Array.length_toList ▸ hidx
+  simp only [Nat.zero_add, Array.getElem_toList] at hmatch
   split at hmatch
-  · rename_i neAct inId actOutId actOutTy _ _ _
-    cases hna : neActToConvAct neAct with
-    | none => simp [hna] at hmatch
-    | some convAct =>
-      simp only [hna] at hmatch
-      split at hmatch
-      · cases hfp : findSoleProducerBefore g.nodes.toList idx inId with
-        | none => simp [hfp] at hmatch
-        | some convNd =>
-          simp only [hfp] at hmatch
-          obtain ⟨j, hjLt, hjLen, _, hgetJ, _⟩ := findSoleProducerBefore_some hfp
-          have hjSz : j < g.nodes.size := by simpa using hjLen
-          have hgetJ' : g.nodes[j]'hjSz = convNd := hgetJ
-          split at hmatch
-          · rename_i kh kw sh sw pads groups hasBias convOutId convOutTy _ _
-            split at hmatch
-            · simp only [Option.some.injEq] at hmatch
-              subst hmatch
-              apply rewriteNodeInPlace_preservesWF hwf hidx'
-                (.conv kh kw sh sw pads groups hasBias convAct) convNd.inputs (some convNd.name)
-              intro v hv
-              exact allDefinedIdsBefore_mono (Nat.le_of_lt hjLt) (hwf.defBeforeUse j hjSz v (by rw [hgetJ']; exact hv))
-            · cases hmatch
-          · cases hmatch
+  · rename_i neAct inId actOutId actOutTy hIOp hIIn hIOut
+    cases hna : neActToConvAct neAct <;> simp only [hna] at hmatch
+    · cases hmatch
+    · rename_i convAct
+      obtain ⟨_, hmatch⟩ := option_ite_some_none hmatch
+      cases hfp : findSoleProducerBefore g.nodes.toList idx inId <;> simp only [hfp] at hmatch
       · cases hmatch
+      · rename_i convNd
+        obtain ⟨j, hjLt, hjLen, midTy, hgetJ, hJOut0⟩ := findSoleProducerBefore_some hfp
+        have hjSz : j < g.nodes.size := Array.length_toList ▸ hjLen
+        have hgetJ' : g.nodes[j]'hjSz = convNd := hgetJ
+        split at hmatch
+        · rename_i kh kw sh sw pads groups hasBias convOutId convOutTy hJOp hJOut1
+          obtain ⟨hcond, heq⟩ := option_ite_some_none hmatch
+          simp only [Bool.and_eq_true] at hcond
+          have hMidEq : midTy = convOutTy := by
+            rw [hJOut0] at hJOut1; exact congrArg Prod.snd (List.cons.inj hJOut1).1
+          exact ⟨idx, hidx', j, hjLt, hjSz, neAct, convAct, inId, actOutId, actOutTy,
+            kh, kw, sh, sw, pads, groups, hasBias, midTy, hIOp, hIIn, hIOut, hna,
+            hgetJ'.symm ▸ hJOp, hgetJ'.symm ▸ hJOut0, hMidEq.trans (tensorType_eq_of_beq hcond.1),
+            hgetJ'.symm ▸ (Option.some.inj heq).symm⟩
+        · cases hmatch
   · cases hmatch
+
+theorem ruleFuseConvAct_preservesWF : ruleFuseConvAct.PreservesWF := by
+  intro g g' hwf happ
+  obtain ⟨idx, hidx, j, hjLt, hjSz, _, _, _, _, _, _, _, _, _, _, _, _, _,
+    _, _, _, _, _, _, _, rfl⟩ := ruleFuseConvAct_apply_some happ
+  exact rewriteNodeInPlace_preservesWF hwf hidx _ _ _ fun v hv =>
+    allDefinedIdsBefore_mono (Nat.le_of_lt hjLt) (hwf.defBeforeUse j hjSz v hv)
 
 theorem ruleFuseConvAct_preservesSem {α : Type} (sem : OpSemantics CoreOp α)
     (hlaw : ConvActFusionLaw sem) : ruleFuseConvAct.PreservesSem sem := by
   intro g g' hwf happ
-  unfold ruleFuseConvAct at happ
-  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
-  have hidx' : idx < g.nodes.size := by simpa using hidx
-  simp only [Nat.zero_add] at hmatch
-  rw [show g.nodes.toList[idx] = g.nodes[idx] from rfl] at hmatch
-  split at hmatch
-  · rename_i neAct inId actOutId actOutTy hIOp hIIn hIOut
-    cases hna : neActToConvAct neAct with
-    | none => simp [hna] at hmatch
-    | some convAct =>
-      simp only [hna] at hmatch
-      split at hmatch
-      · cases hfp : findSoleProducerBefore g.nodes.toList idx inId with
-        | none => simp [hfp] at hmatch
-        | some convNd =>
-          simp only [hfp] at hmatch
-          obtain ⟨j, hjLt, hjLen, midTy, hgetJ, hJOut0⟩ := findSoleProducerBefore_some hfp
-          have hjSz : j < g.nodes.size := by simpa using hjLen
-          have hgetJ' : g.nodes[j]'hjSz = convNd := hgetJ
-          split at hmatch
-          · rename_i kh kw sh sw pads groups hasBias convOutId convOutTy hJOp hJOut1
-            split at hmatch
-            · rename_i hcond
-              simp only [Bool.and_eq_true] at hcond
-              have hTyEq : convOutTy = actOutTy := tensorType_eq_of_beq hcond.1
-              have hMidEq : midTy = convOutTy := by
-                rw [hJOut0] at hJOut1
-                exact congrArg Prod.snd (List.cons.inj hJOut1).1
-              simp only [Option.some.injEq] at hmatch
-              subst hmatch
-              apply rewriteNodeInPlace_preservesSem sem hidx'
-                (.conv kh kw sh sw pads groups hasBias convAct) convNd.inputs (some convNd.name)
-              intro env envIdx envAfter _ hevPre hevI
-              obtain ⟨convIns, c, hluJ, hEnvIn, hopJ⟩ :=
-                evalNodes_take_node_at_j sem hwf hjLt hidx (hgetJ'.symm ▸ hJOut0) hevPre
-              rw [hgetJ'] at hluJ hopJ
-              rw [hJOp, hMidEq] at hopJ
-              unfold evalNode at hevI ⊢
-              rw [hIOp, hIIn, hIOut] at hevI
-              rw [hIOut]
-              simp only [lookupAll, hEnvIn, List.map_cons, List.map_nil] at hevI
-              cases hopI : sem.evalOp (.lut neAct) [c] [actOutTy] with
-              | none => simp [hopI] at hevI
-              | some outI =>
-                simp only [hopI] at hevI
-                cases outI with
-                | nil => simp [shapesMatch] at hevI
-                | cons y restI =>
-                  cases restI with
-                  | cons _ _ => simp [shapesMatch] at hevI
-                  | nil =>
-                    split at hevI
-                    · rename_i hsmI
-                      simp only [Option.some.injEq] at hevI
-                      subst hevI
-                      have hfused := hlaw kh kw sh sw pads groups hasBias neAct convAct
-                        convIns c y convOutTy actOutTy hna hTyEq hopJ hopI
-                      simp only [hluJ, List.map_cons, List.map_nil, hfused, hsmI, ↓reduceIte]
-                    · cases hevI
-            · cases hmatch
-          · cases hmatch
-      · cases hmatch
-  · cases hmatch
+  obtain ⟨idx, hidx, j, hjLt, hjSz, neAct, convAct, inId, actOutId, actOutTy,
+    kh, kw, sh, sw, pads, groups, hasBias, convOutTy,
+    hIOp, hIIn, hIOut, hna, hJOp, hJOut, hTyEq, rfl⟩ := ruleFuseConvAct_apply_some happ
+  refine rewriteNodeInPlace_preservesSem sem hidx _ _ _ fun env envIdx envAfter _ hevPre hevI => ?_
+  obtain ⟨convIns, c, hluJ, hEnvIn, hopJ⟩ := evalNodes_producer_at_j sem hwf hjLt hidx hJOut hevPre
+  rw [hJOp] at hopJ
+  obtain ⟨inVals, y, hluI, hopI, hsmI, rfl⟩ := evalNode_single_some hIOut hevI
+  rw [hIOp] at hopI
+  rw [hIIn] at hluI
+  simp only [lookupAll, hEnvIn, Option.some.injEq] at hluI
+  subst hluI
+  have hfused := hlaw kh kw sh sw pads groups hasBias neAct convAct
+    convIns c y convOutTy actOutTy hna hTyEq hopJ hopI
+  unfold evalNode
+  rw [hIOut]
+  simp only [hluJ, List.map_cons, List.map_nil, hfused, hsmI, ↓reduceIte]
 
 -- ============================================================================
 -- 5. Whole-Graph Soundness, WF Preservation & Spike Export Bundle
 -- ============================================================================
 
 theorem wellFormed_fuseSiluCore :
-    ∀ (g : SSAGraph CoreOp), WellFormed g → WellFormed (fuseSiluCore g) := by
-  intro g hwf; unfold fuseSiluCore
-  obtain ⟨sem, hsilu, _⟩ := coreFuseLawsInhabited
-  have hrules : ∀ r ∈ [ruleFuseSilu], r.PreservesWF ∧ r.PreservesSem sem := by
-    rintro r hr; simp only [List.mem_singleton] at hr; subst hr
-    exact ⟨ruleFuseSilu_preservesWF, ruleFuseSilu_preservesSem sem hsilu⟩
-  exact wellFormed_dce _ ((evalGraph_applyRewrites sem (g.nodes.size + 1) [ruleFuseSilu] hrules).1 g hwf)
+    ∀ (g : SSAGraph CoreOp), WellFormed g → WellFormed (fuseSiluCore g) := fun g hwf =>
+  wellFormed_dce _ (applyRewrites_preservesWF (g.nodes.size + 1) [ruleFuseSilu]
+    (fun _ hr => List.mem_singleton.mp hr ▸ ruleFuseSilu_preservesWF) g hwf)
 
 theorem wellFormed_fuseConvActCore :
-    ∀ (g : SSAGraph CoreOp), WellFormed g → WellFormed (fuseConvActCore g).1 := by
-  intro g hwf
+    ∀ (g : SSAGraph CoreOp), WellFormed g → WellFormed (fuseConvActCore g).1 := fun g hwf => by
   rw [show (fuseConvActCore g).1 = dce (applyRewrites (g.nodes.size + 1) [ruleFuseConvAct] g) by
     unfold fuseConvActCore; dsimp only; rw [applyRewritesCounted_fst]]
-  obtain ⟨sem, _, hconv, _⟩ := coreFuseLawsInhabited
-  have hrules : ∀ r ∈ [ruleFuseConvAct], r.PreservesWF ∧ r.PreservesSem sem := by
-    rintro r hr; simp only [List.mem_singleton] at hr; subst hr
-    exact ⟨ruleFuseConvAct_preservesWF, ruleFuseConvAct_preservesSem sem hconv⟩
-  exact wellFormed_dce _ ((evalGraph_applyRewrites sem (g.nodes.size + 1) [ruleFuseConvAct] hrules).1 g hwf)
+  exact wellFormed_dce _ (applyRewrites_preservesWF (g.nodes.size + 1) [ruleFuseConvAct]
+    (fun _ hr => List.mem_singleton.mp hr ▸ ruleFuseConvAct_preservesWF) g hwf)
 
 theorem s_fuseSiluCore_unfolded :
     ∀ {α : Type} (sem : OpSemantics CoreOp α),
       SiluFusionLaw sem →
       ∀ (g : SSAGraph CoreOp), WellFormed g → SemRefines sem g (fuseSiluCore g) := by
   intro α sem hlaw g hwf; unfold fuseSiluCore
-  have hrules : ∀ r ∈ [ruleFuseSilu], r.PreservesWF ∧ r.PreservesSem sem := by
-    rintro r hr; simp only [List.mem_singleton] at hr; subst hr
-    exact ⟨ruleFuseSilu_preservesWF, ruleFuseSilu_preservesSem sem hlaw⟩
-  have hrew := evalGraph_applyRewrites sem (g.nodes.size + 1) [ruleFuseSilu] hrules
+  have hrew := evalGraph_applyRewrites sem (g.nodes.size + 1) [ruleFuseSilu]
+    (fun _ hr => List.mem_singleton.mp hr ▸ ⟨ruleFuseSilu_preservesWF, ruleFuseSilu_preservesSem sem hlaw⟩)
   intro env outs hout; exact evalGraph_dce sem _ (hrew.1 g hwf) env outs (hrew.2 g hwf env outs hout)
 
 theorem s_fuseConvActCore_unfolded :
@@ -662,10 +379,8 @@ theorem s_fuseConvActCore_unfolded :
   intro α sem hlaw g hwf
   rw [show (fuseConvActCore g).1 = dce (applyRewrites (g.nodes.size + 1) [ruleFuseConvAct] g) by
     unfold fuseConvActCore; dsimp only; rw [applyRewritesCounted_fst]]
-  have hrules : ∀ r ∈ [ruleFuseConvAct], r.PreservesWF ∧ r.PreservesSem sem := by
-    rintro r hr; simp only [List.mem_singleton] at hr; subst hr
-    exact ⟨ruleFuseConvAct_preservesWF, ruleFuseConvAct_preservesSem sem hlaw⟩
-  have hrew := evalGraph_applyRewrites sem (g.nodes.size + 1) [ruleFuseConvAct] hrules
+  have hrew := evalGraph_applyRewrites sem (g.nodes.size + 1) [ruleFuseConvAct]
+    (fun _ hr => List.mem_singleton.mp hr ▸ ⟨ruleFuseConvAct_preservesWF, ruleFuseConvAct_preservesSem sem hlaw⟩)
   intro env outs hout; exact evalGraph_dce sem _ (hrew.1 g hwf) env outs (hrew.2 g hwf env outs hout)
 
 theorem coreFuse_spike :

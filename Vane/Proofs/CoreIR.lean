@@ -3,7 +3,6 @@ module
 public import Vane.IR.Rewrite
 public import Vane.IR.Passes.DCE
 import Vane.Proofs.ProofHelpers
-import Vane.Proofs.WordLayout
 
 public section
 
@@ -17,11 +16,11 @@ open Vane.IR
 
 private theorem arr_getD_eq {α : Type} (a : Array α) (i : Nat) (d : α) (h : i < a.size) :
     a.getD i d = a[i] := by
-  simp [Array.getD, h]
+  simp only [Array.getD, h, ↓reduceDIte]; rfl
 
 private theorem list_getD_eq {α : Type} (l : List α) (i : Nat) (d : α) (h : i < l.length) :
     l.getD i d = l[i] := by
-  simp [List.getD, h]
+  simp only [List.getD, List.getElem?_eq_getElem h, Option.getD_some]
 
 theorem list_nodup_getElem_inj {α : Type} {l : List α} (hnd : l.Nodup)
     {i j : Nat} (hi : i < l.length) (hj : j < l.length) (heq : l[i] = l[j]) : i = j :=
@@ -34,10 +33,8 @@ private theorem list_nodup_of_getElem_inj {α : Type} {l : List α}
   | cons x xs ih =>
     refine List.nodup_cons.mpr ⟨fun hmem => ?_, ih fun i j hi hj h => ?_⟩
     · obtain ⟨j, hj, hjeq⟩ := List.mem_iff_getElem.mp hmem
-      have := hinj 0 (j + 1) (by simp) (by simp; omega) (by simpa using hjeq.symm)
-      omega
-    · have := hinj (i + 1) (j + 1) (by simp; omega) (by simp; omega) (by simpa using h)
-      omega
+      exact Nat.noConfusion (hinj 0 (j + 1) (Nat.zero_lt_succ _) (Nat.succ_lt_succ hj) hjeq.symm)
+    · exact Nat.succ.inj (hinj (i + 1) (j + 1) (Nat.succ_lt_succ hi) (Nat.succ_lt_succ hj) h)
 
 private theorem list_nodup_map_on {α β : Type} {f : α → β} {l : List α}
     (hinj : ∀ x ∈ l, ∀ y ∈ l, f x = f y → x = y) (hnd : l.Nodup) : (l.map f).Nodup := by
@@ -49,6 +46,37 @@ private theorem list_nodup_map_on {α β : Type} {f : α → β} {l : List α}
       ih (fun a ha b hb => hinj a (List.mem_cons_of_mem _ ha) b (List.mem_cons_of_mem _ hb)) hnd.2⟩
     obtain ⟨y, hy, hfy⟩ := List.mem_map.mp hmem
     exact hnd.1 (hinj y (List.mem_cons_of_mem _ hy) x (List.mem_cons_self ..) hfy ▸ hy)
+
+private theorem flatMap_eq_of_map_eq {α β : Type} {f : α → List β} :
+    ∀ {l1 l2 : List α}, l1.map f = l2.map f → l1.flatMap f = l2.flatMap f
+  | [], [], _ => rfl
+  | _ :: _, _ :: _, h => by
+    have ⟨h1, h2⟩ := List.cons.inj h
+    simp only [List.flatMap_cons, h1, flatMap_eq_of_map_eq h2]
+
+private theorem dtype_eq_of_beq {a b : DType} (h : (a == b) = true) : a = b := by
+  cases a <;> cases b <;> first | rfl | cases h | exact congrArg DType.pal (beq_iff_eq.mp h)
+
+theorem tensorType_eq_of_beq {a b : TensorType} (h : (a == b) = true) : a = b := by
+  cases a; cases b
+  have ⟨h1, h2⟩ := (Bool.and_eq_true _ _).mp h
+  rw [beq_iff_eq.mp h1, dtype_eq_of_beq h2]
+
+theorem array_toList_modify_split {α : Type} {a : Array α} {idx : Nat}
+    (hidx : idx < a.size) (f : α → α) :
+    (a.modify idx f).toList = a.toList.take idx ++ [f a[idx]] ++ a.toList.drop (idx + 1) := by
+  have hlen : idx < (a.modify idx f).toList.length := by
+    rw [Array.length_toList, Array.size_modify]; exact hidx
+  rw [ProofHelpers.list_split_at hlen]
+  congr 1
+  · congr 1
+    · refine List.ext_getElem (by simp only [List.length_take, Array.length_toList, Array.size_modify]) fun k _ hk2 => ?_
+      have hne : idx ≠ k := Nat.ne_of_gt (Nat.lt_min.mp (List.length_take ▸ hk2)).1
+      simp only [List.getElem_take, Array.getElem_toList, Array.getElem_modify, hne, ↓reduceIte]
+    · simp only [Array.getElem_toList, Array.getElem_modify, ↓reduceIte]
+  · refine List.ext_getElem (by simp only [List.length_drop, Array.length_toList, Array.size_modify]) fun k _ _ => ?_
+    have hne : idx ≠ idx + 1 + k := Nat.ne_of_lt (Nat.lt_of_lt_of_le (Nat.lt_succ_self idx) (Nat.le_add_right _ k))
+    simp only [List.getElem_drop, Array.getElem_toList, Array.getElem_modify, hne, ↓reduceIte]
 
 -- 23.1 Validator soundness (`validateGraph_ok_implies_wellFormed`) & SSA acyclicity
 
@@ -71,17 +99,20 @@ private theorem checkIdxRange_ok {lo hi : Nat} {f : Nat → Except String Unit}
     ∀ i, lo ≤ i → i < hi → f i = .ok () := by
   intro i hlo hhi
   induction hd : hi - lo generalizing lo with
-  | zero => omega
+  | zero => exact absurd (Nat.sub_pos_of_lt (Nat.lt_of_le_of_lt hlo hhi)) (hd ▸ Nat.lt_irrefl 0)
   | succ r ih =>
-    have hlt : lo < hi := by omega
+    have hlt : lo < hi := Nat.lt_of_le_of_lt hlo hhi
     unfold checkIdxRange at h
     simp only [hlt, ↓reduceDIte] at h
     cases hflo : f lo with
-    | error _ => simp [hflo] at h
+    | error _ => simp only [hflo] at h; cases h
     | ok u =>
       cases u
       simp only [hflo] at h
-      exact if heq : i = lo then heq ▸ hflo else ih h (by omega) (by omega)
+      by_cases heq : i = lo
+      · exact heq ▸ hflo
+      · exact ih h (Nat.lt_of_le_of_ne hlo (Ne.symm heq))
+          (by rw [Nat.sub_add_eq, hd, Nat.add_sub_cancel])
 
 private theorem validateUniqueIds_nodup {ids : List ValueId}
     (h : validateUniqueIds ids = .ok ()) : ids.Nodup := by
@@ -104,9 +135,7 @@ private theorem hasPositiveDims_iff (ty : TensorType) :
 theorem validateGraph_ok_implies_wellFormed {Op : Type} (g : SSAGraph Op)
     (hok : validateGraph g = .ok ()) : WellFormed g := by
   unfold validateGraph at hok
-  obtain ⟨⟨⟩, hIn, hok⟩ := except_bind_ok hok
-  obtain ⟨⟨⟩, hUniq, hok⟩ := except_bind_ok hok
-  obtain ⟨⟨⟩, hNodes, hOuts⟩ := except_bind_ok hok
+  obtain ⟨⟨⟩, ⟨⟩, ⟨⟩, hIn, hUniq, hNodes, hOuts⟩ := ProofHelpers.except_bind_3 hok
   have hInAt : ∀ i (hi : i < g.inputs.size),
       g.inputs[i].1 = i ∧ g.inputs[i].2.2.hasPositiveDims = true := by
     intro i hi
@@ -147,21 +176,113 @@ theorem allDefinedIds_split {Op : Type} (g : SSAGraph Op) (k : Nat) :
   unfold SSAGraph.allDefinedIds SSAGraph.allDefinedIdsBefore
   rw [List.append_assoc, ← List.flatMap_append, List.take_append_drop]
 
+theorem sublist_flatMap {α β : Type} (f : α → List β) {l1 l2 : List α}
+    (h : l1.Sublist l2) : (l1.flatMap f).Sublist (l2.flatMap f) := by
+  induction h with
+  | slnil => exact .slnil
+  | cons _ _ ih => exact ih.trans (List.sublist_append_right _ _)
+  | cons_cons _ _ ih => exact (List.Sublist.refl _).append ih
+
+theorem allDefinedIds_eq_before_size {Op : Type} (g : SSAGraph Op) :
+    g.allDefinedIds = g.allDefinedIdsBefore g.nodes.size := by
+  unfold SSAGraph.allDefinedIds SSAGraph.allDefinedIdsBefore
+  rw [List.take_of_length_le (Nat.le_of_eq Array.length_toList)]
+
+theorem allDefinedIdsBefore_mono {Op : Type} {g : SSAGraph Op} {k m : Nat}
+    (hkm : k ≤ m) {v : ValueId} (hv : v ∈ g.allDefinedIdsBefore k) :
+    v ∈ g.allDefinedIdsBefore m := by
+  unfold SSAGraph.allDefinedIdsBefore at hv ⊢
+  rcases List.mem_append.mp hv with h1 | h2
+  · exact List.mem_append_left _ h1
+  · refine List.mem_append_right _ ?_
+    have hsub : (g.nodes.toList.take k).Sublist (g.nodes.toList.take m) := by
+      rw [← Nat.min_eq_left hkm, ← List.take_take]
+      exact List.take_sublist _ _
+    exact (sublist_flatMap IRNode.outputIds hsub).subset h2
+
+theorem mem_drop_outputIds {Op : Type} {g : SSAGraph Op} {k j : Nat}
+    (hkj : k ≤ j) (hj : j < g.nodes.size) {v : ValueId} (hv : v ∈ g.nodes[j].outputIds) :
+    v ∈ (g.nodes.toList.drop k).flatMap IRNode.outputIds :=
+  List.mem_flatMap.mpr ⟨g.nodes[j], by
+    have hlt : j - k < (g.nodes.toList.drop k).length := by
+      rw [List.length_drop, Array.length_toList]; exact Nat.sub_lt_sub_right hkj hj
+    have hget : (g.nodes.toList.drop k)[j - k]'hlt = g.nodes[j] := by
+      simp only [List.getElem_drop, Nat.add_sub_cancel' hkj, Array.getElem_toList]
+    exact hget ▸ List.getElem_mem hlt, hv⟩
+
+theorem mem_allDefinedIdsBefore_of_output {Op : Type} {g : SSAGraph Op} {j m : Nat}
+    (hjm : j < m) (hj : j < g.nodes.size) {v : ValueId} (hv : v ∈ g.nodes[j].outputIds) :
+    v ∈ g.allDefinedIdsBefore m :=
+  List.mem_append_right _ <| List.mem_flatMap.mpr ⟨g.nodes[j], by
+    have hlt : j < (g.nodes.toList.take m).length := by
+      rw [List.length_take, Array.length_toList]; exact Nat.lt_min.mpr ⟨hjm, hj⟩
+    have hget : (g.nodes.toList.take m)[j]'hlt = g.nodes[j] := by
+      simp only [List.getElem_take, Array.getElem_toList]
+    exact hget ▸ List.getElem_mem hlt, hv⟩
+
+theorem wellFormed_not_in_drop {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
+    {k : Nat} {v : ValueId} (hv : v ∈ g.allDefinedIdsBefore k) :
+    v ∉ (g.nodes.toList.drop k).flatMap IRNode.outputIds :=
+  nodup_append_disjoint (allDefinedIds_split g k ▸ hwf.uniqueIds) v hv
+
+theorem wellFormed_before_ne_output {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
+    {k j : Nat} (hkj : k ≤ j) (hj : j < g.nodes.size) {v w : ValueId}
+    (hv : v ∈ g.allDefinedIdsBefore k) (hw : w ∈ g.nodes[j].outputIds) : v ≠ w :=
+  fun heq => wellFormed_not_in_drop hwf (allDefinedIdsBefore_mono hkj hv)
+    (heq ▸ mem_drop_outputIds (Nat.le_refl j) hj hw)
+
+theorem wellFormed_not_in_take_drop {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
+    {k idx : Nat} {v : ValueId} (hv : v ∈ g.allDefinedIdsBefore k) :
+    v ∉ ((g.nodes.toList.take idx).drop k).flatMap IRNode.outputIds :=
+  fun hm => wellFormed_not_in_drop hwf hv
+    ((sublist_flatMap IRNode.outputIds (List.drop_take ▸ List.take_sublist _ _)).subset hm)
+
 /-- Strict SSA acyclicity: in any `WellFormed` graph, if node `i` consumes a value `v`
     produced by node `j`, then strictly `j < i`. -/
 theorem wellFormed_acyclic {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
     {i j : Nat} (hi : i < g.nodes.size) (hj : j < g.nodes.size)
     {v : ValueId} (huse : v ∈ g.nodes[i].inputs.toList) (hdef : v ∈ g.nodes[j].outputIds) :
-    j < i := by
-  refine Classical.byContradiction fun hge => ?_
-  have hmemDrop : g.nodes[j] ∈ g.nodes.toList.drop i := by
-    have hget : (g.nodes.toList.drop i)[j - i]'(by simp; omega) = g.nodes[j] := by
-      simp [List.getElem_drop, Nat.add_sub_cancel' (Nat.le_of_not_lt hge)]
-    exact hget ▸ List.getElem_mem _
-  have hnodup := hwf.uniqueIds
-  rw [allDefinedIds_split g i] at hnodup
-  exact nodup_append_disjoint hnodup v (hwf.defBeforeUse i hi v huse)
-    (List.mem_flatMap.mpr ⟨g.nodes[j], hmemDrop, hdef⟩)
+    j < i :=
+  Classical.byContradiction fun hge =>
+    wellFormed_not_in_drop hwf (hwf.defBeforeUse i hi v huse)
+      (mem_drop_outputIds (Nat.le_of_not_lt hge) hj hdef)
+
+theorem modifyNode_preservesWF {Op : Type} {g : SSAGraph Op} (hwf : WellFormed g)
+    {idx : Nat} (f : IRNode Op → IRNode Op)
+    (hOut : ∀ nd, (f nd).outputs = nd.outputs)
+    (hIn : ∀ (hidx : idx < g.nodes.size), ∀ v ∈ (f g.nodes[idx]).inputs.toList, v ∈ g.allDefinedIdsBefore idx) :
+    WellFormed { g with nodes := g.nodes.modify idx f } := by
+  let g' : SSAGraph Op := { g with nodes := g.nodes.modify idx f }
+  have hsz : g'.nodes.size = g.nodes.size := Array.size_modify
+  have houtSame : ∀ k (hk : k < g.nodes.size), (g'.nodes[k]'(hsz.symm ▸ hk)).outputs = g.nodes[k].outputs := by
+    intro k hk
+    change ((g.nodes.modify idx f)[k]'(hsz.symm ▸ hk)).outputs = g.nodes[k].outputs
+    rw [Array.getElem_modify]; split
+    · exact hOut _
+    · rfl
+  have houtIdsMap : g'.nodes.toList.map IRNode.outputIds = g.nodes.toList.map IRNode.outputIds :=
+    List.ext_getElem (by simp only [List.length_map, Array.length_toList, hsz]) fun i _ h2 => by
+      have hi : i < g.nodes.size := by simpa only [List.length_map, Array.length_toList] using h2
+      simp only [List.getElem_map, Array.getElem_toList, IRNode.outputIds, houtSame i hi]
+  have hallBeforeEq : ∀ k, g'.allDefinedIdsBefore k = g.allDefinedIdsBefore k := fun k => by
+    unfold SSAGraph.allDefinedIdsBefore SSAGraph.inputIds
+    exact congrArg (g.inputs.toList.map Prod.fst ++ ·)
+      (flatMap_eq_of_map_eq (by rw [List.map_take, List.map_take, houtIdsMap]))
+  have hallEq : g'.allDefinedIds = g.allDefinedIds := by
+    rw [allDefinedIds_eq_before_size, allDefinedIds_eq_before_size, hsz, hallBeforeEq]
+  refine ⟨hwf.inputsDense, hwf.inputsPositive, hallEq ▸ hwf.uniqueIds, ?_, ?_, ?_⟩
+  · intro k hk v hv
+    have hkSz : k < g.nodes.size := hsz ▸ hk
+    change v ∈ g'.allDefinedIdsBefore k; rw [hallBeforeEq]
+    change v ∈ ((g.nodes.modify idx f)[k]'hk).inputs.toList at hv
+    rw [Array.getElem_modify] at hv
+    by_cases hke : idx = k
+    · subst hke; simp only [↓reduceIte] at hv; exact hIn hkSz v hv
+    · simp only [hke, ↓reduceIte] at hv; exact hwf.defBeforeUse k hkSz v hv
+  · intro k hk o ho d hd
+    have hkSz : k < g.nodes.size := hsz ▸ hk
+    exact hwf.nodeOutputsPositive k hkSz o (houtSame k hkSz ▸ ho) d hd
+  · intro v hv; change v ∈ g'.allDefinedIds; rw [hallEq]; exact hwf.outputsValid v hv
 
 -- 23.2 Permutation algebra: identity, composition, associativity, bijectivity & inverses
 
@@ -175,10 +296,11 @@ theorem isIdentityPerm_iff (p : Array Nat) :
 theorem isIdentityPerm_iff_get (p : Array Nat) :
     isIdentityPerm p = true ↔ ∀ i (hi : i < p.size), p[i] = i := by
   rw [isIdentityPerm_iff]
-  refine ⟨fun h i hi => ?_, fun h => Array.ext (by simp [idPerm]) fun i hi _ => by simpa [idPerm] using h i hi⟩
+  refine ⟨fun h i hi => ?_, fun h => Array.ext (by simp only [idPerm, Array.size_ofFn]) fun i hi _ => by
+    simp only [idPerm, Array.getElem_ofFn]; exact h i hi⟩
   have hget := congrArg (fun a : Array Nat => a[i]?) h
-  rw [Array.getElem?_eq_getElem hi, idPerm, Array.getElem?_eq_getElem (by simp [hi])] at hget
-  simpa using hget
+  rw [Array.getElem?_eq_getElem hi, idPerm, Array.getElem?_eq_getElem (by rw [Array.size_ofFn]; exact hi)] at hget
+  simpa only [Array.getElem_ofFn, Option.some.injEq] using hget
 
 private theorem listNodupB_iff {α : Type} [BEq α] [LawfulBEq α] (l : List α) :
     listNodupB l = true ↔ l.Nodup := by
@@ -196,27 +318,29 @@ theorem isValidPerm_iff (p : Array Nat) :
 
 /-- `idPerm n` is always a valid permutation. -/
 theorem validPerm_idPerm (n : Nat) : ValidPerm (idPerm n) := by
-  refine ⟨fun i hi => by simp [idPerm] at hi ⊢; exact hi, ?_⟩
+  refine ⟨fun i hi => by simp only [idPerm, Array.size_ofFn, Array.getElem_ofFn] at hi ⊢; exact hi, ?_⟩
   have hlist : (idPerm n).toList = List.range n :=
-    List.ext_getElem (by simp [idPerm]) fun i _ _ => by simp [idPerm]
+    List.ext_getElem (by simp only [idPerm, Array.length_toList, Array.size_ofFn, List.length_range]) fun i _ _ => by
+      simp only [idPerm, Array.getElem_toList, Array.getElem_ofFn, List.getElem_range]
   exact hlist ▸ List.nodup_range
 
 private theorem composePerm_getElem (p1 p2 : Array Nat) (hp2 : ValidPerm p2)
     (hsz : p1.size = p2.size) (i : Nat) (hi : i < p2.size) :
-    (composePerm p1 p2)[i]'(by simp [composePerm, hi]) = p1[p2[i]]'(by rw [hsz]; exact hp2.1 i hi) := by
+    (composePerm p1 p2)[i]'(by rw [composePerm, Array.size_map]; exact hi) = p1[p2[i]]'(by rw [hsz]; exact hp2.1 i hi) := by
   simp only [composePerm, Array.getElem_map]
-  exact arr_getD_eq _ _ _ (by rw [hsz]; exact hp2.1 i hi)
+  exact arr_getD_eq _ _ _ (hsz.symm ▸ hp2.1 i hi)
 
 /-- Left identity law for `composePerm`. -/
 theorem composePerm_id_left (p : Array Nat) (hp : ValidPerm p) :
     composePerm (idPerm p.size) p = p :=
-  Array.ext (by simp [composePerm]) fun i _ hi => by
-    rw [composePerm_getElem _ _ hp (by simp [idPerm]) i hi]; simp [idPerm]
+  Array.ext (by simp only [composePerm, Array.size_map]) fun i _ hi => by
+    rw [composePerm_getElem _ _ hp (by simp only [idPerm, Array.size_ofFn]) i hi]
+    simp only [idPerm, Array.getElem_ofFn]
 
 /-- Right identity law for `composePerm`. -/
 theorem composePerm_id_right (p : Array Nat) :
     composePerm p (idPerm p.size) = p :=
-  Array.ext (by simp [composePerm, idPerm]) fun i _ hi => by
+  Array.ext (by simp only [composePerm, idPerm, Array.size_map, Array.size_ofFn]) fun i _ hi => by
     simp only [composePerm, idPerm, Array.getElem_map, Array.getElem_ofFn]
     exact arr_getD_eq _ _ _ hi
 
@@ -225,30 +349,32 @@ theorem composePerm_assoc (p1 p2 p3 : Array Nat)
     (_hp2 : ValidPerm p2) (hp3 : ValidPerm p3)
     (_h12 : p1.size = p2.size) (h23 : p2.size = p3.size) :
     composePerm (composePerm p1 p2) p3 = composePerm p1 (composePerm p2 p3) := by
-  refine Array.ext (by simp [composePerm]) fun i hi1 _ => ?_
-  have hi3 : i < p3.size := by simpa [composePerm] using hi1
+  refine Array.ext (by simp only [composePerm, Array.size_map]) fun i hi1 _ => ?_
+  have hi3 : i < p3.size := by simpa only [composePerm, Array.size_map] using hi1
   have h3lt : p3[i] < p2.size := h23 ▸ hp3.1 i hi3
   simp only [composePerm, Array.getElem_map]
-  rw [arr_getD_eq _ _ _ (by simp [h3lt]), Array.getElem_map, arr_getD_eq _ _ _ h3lt]
+  rw [arr_getD_eq _ _ _ (by rw [Array.size_map]; exact h3lt), Array.getElem_map, arr_getD_eq _ _ _ h3lt]
 
 /-- Bijectivity preservation: composing two valid equal-length permutations yields a valid permutation. -/
 theorem validPerm_composePerm (p1 p2 : Array Nat)
     (hp1 : ValidPerm p1) (hp2 : ValidPerm p2) (hsz : p1.size = p2.size) :
     ValidPerm (composePerm p1 p2) := by
   refine ⟨fun i hi => ?_, list_nodup_of_getElem_inj fun i j hi hj heq => ?_⟩
-  · have hi2 : i < p2.size := by simpa [composePerm] using hi
+  · have hi2 : i < p2.size := by simpa only [composePerm, Array.size_map] using hi
     have hp2i : p2[i] < p1.size := hsz ▸ hp2.1 i hi2
     rw [composePerm_getElem p1 p2 hp2 hsz i hi2]
-    simpa [composePerm, ← hsz] using hp1.1 _ hp2i
-  · have hi2 : i < p2.size := by simpa [composePerm] using hi
-    have hj2 : j < p2.size := by simpa [composePerm] using hj
+    simpa only [composePerm, Array.size_map, ← hsz] using hp1.1 _ hp2i
+  · have hi2 : i < p2.size := by simpa only [composePerm, Array.length_toList, Array.size_map] using hi
+    have hj2 : j < p2.size := by simpa only [composePerm, Array.length_toList, Array.size_map] using hj
     have hp2i : p2[i] < p1.size := hsz ▸ hp2.1 i hi2
     have hp2j : p2[j] < p1.size := hsz ▸ hp2.1 j hj2
-    have h1 : (composePerm p1 p2)[i]'(by simp [composePerm, hi2]) =
-        (composePerm p1 p2)[j]'(by simp [composePerm, hj2]) := heq
+    have h1 : (composePerm p1 p2)[i]'(by rw [composePerm, Array.size_map]; exact hi2) =
+        (composePerm p1 p2)[j]'(by rw [composePerm, Array.size_map]; exact hj2) := heq
     rw [composePerm_getElem p1 p2 hp2 hsz i hi2, composePerm_getElem p1 p2 hp2 hsz j hj2] at h1
-    exact list_nodup_getElem_inj hp2.2 (by simpa using hi2) (by simpa using hj2)
-      (list_nodup_getElem_inj hp1.2 (by simpa using hp2i) (by simpa using hp2j) h1)
+    exact list_nodup_getElem_inj hp2.2 (by rw [Array.length_toList]; exact hi2) (by rw [Array.length_toList]; exact hj2)
+      (list_nodup_getElem_inj hp1.2
+        (by simp only [Array.length_toList, Array.getElem_toList]; exact hp2i)
+        (by simp only [Array.length_toList, Array.getElem_toList]; exact hp2j) h1)
 
 -- Pigeonhole surjectivity for valid permutations (needed for `invPerm` and `evalTranspose`)
 
@@ -256,29 +382,48 @@ private theorem nodup_subset_range_perm (l : List Nat) (hnd : l.Nodup)
     (hlt : ∀ x ∈ l, x < l.length) : ∀ a < l.length, a ∈ l := by
   generalize hn : l.length = n
   induction n generalizing l with
-  | zero => intro _ ha; omega
+  | zero => intro _ ha; exact absurd ha (Nat.not_lt_zero _)
   | succ m ih =>
     intro a ha
     refine Classical.byContradiction fun haMem => ?_
     let f : Nat → Nat := fun x => if x < a then x else x - 1
     let ys := l.map f
-    have hysLen : ys.length = m + 1 := by simp [ys, hn]
+    have hysLen : ys.length = m + 1 := by rw [List.length_map, hn]
     have hysLt : ∀ y ∈ ys, y < m := by
       intro y hy
       obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hy
-      have : x < m + 1 := hn ▸ hlt x hx
-      have : x ≠ a := fun h => haMem (h ▸ hx)
-      dsimp only [f]; split <;> omega
+      have hxlt : x < m + 1 := hn ▸ hlt x hx
+      have hxne : x ≠ a := fun h => haMem (h ▸ hx)
+      dsimp only [f]
+      by_cases hxa : x < a
+      · simp only [hxa, ↓reduceIte]; exact Nat.lt_of_lt_of_le hxa (Nat.le_of_lt_succ ha)
+      · simp only [hxa, ↓reduceIte]
+        have hgt : a < x := Nat.lt_of_le_of_ne (Nat.le_of_not_lt hxa) (Ne.symm hxne)
+        have hxpos : 0 < x := Nat.lt_of_le_of_lt (Nat.zero_le a) hgt
+        exact Nat.sub_lt_right_of_lt_add hxpos hxlt
     have hysNd : ys.Nodup := list_nodup_map_on (fun x1 hx1 x2 hx2 h => by
-      have : x1 ≠ a := fun h' => haMem (h' ▸ hx1)
-      have : x2 ≠ a := fun h' => haMem (h' ▸ hx2)
-      dsimp only [f] at h; split at h <;> split at h <;> omega) hnd
+      have hx1ne : x1 ≠ a := fun h' => haMem (h' ▸ hx1)
+      have hx2ne : x2 ≠ a := fun h' => haMem (h' ▸ hx2)
+      dsimp only [f] at h
+      by_cases h1 : x1 < a <;> by_cases h2 : x2 < a
+      · simp only [h1, h2, ↓reduceIte] at h; exact h
+      · simp only [h1, h2, ↓reduceIte] at h
+        have hgt2 : a < x2 := Nat.lt_of_le_of_ne (Nat.le_of_not_lt h2) (Ne.symm hx2ne)
+        exact absurd (h ▸ h1) (Nat.not_lt_of_ge (Nat.le_sub_one_of_lt hgt2))
+      · simp only [h1, h2, ↓reduceIte] at h
+        have hgt1 : a < x1 := Nat.lt_of_le_of_ne (Nat.le_of_not_lt h1) (Ne.symm hx1ne)
+        exact absurd (h.symm ▸ h2) (Nat.not_lt_of_ge (Nat.le_sub_one_of_lt hgt1))
+      · simp only [h1, h2, ↓reduceIte] at h
+        have hpos1 : 1 ≤ x1 := Nat.lt_of_le_of_lt (Nat.zero_le a) (Nat.lt_of_le_of_ne (Nat.le_of_not_lt h1) (Ne.symm hx1ne))
+        have hpos2 : 1 ≤ x2 := Nat.lt_of_le_of_lt (Nat.zero_le a) (Nat.lt_of_le_of_ne (Nat.le_of_not_lt h2) (Ne.symm hx2ne))
+        have h' := congrArg (· + 1) h
+        rwa [Nat.sub_add_cancel hpos1, Nat.sub_add_cancel hpos2] at h') hnd
     cases hysEq : ys with
-    | nil => simp [hysEq] at hysLen
+    | nil => simp only [hysEq, List.length_nil] at hysLen; cases hysLen
     | cons y0 yrest =>
       rw [hysEq] at hysLen hysNd hysLt
       rw [List.nodup_cons] at hysNd
-      have hyrLen : yrest.length = m := by simpa using hysLen
+      have hyrLen : yrest.length = m := Nat.succ.inj hysLen
       exact hysNd.1 (ih yrest hysNd.2 (fun y hy => hyrLen ▸ hysLt y (List.mem_cons_of_mem _ hy))
         hyrLen y0 (hysLt y0 (List.mem_cons_self ..)))
 
@@ -288,11 +433,11 @@ private theorem findIdxNat_lt (l : List Nat) (target : Nat) (hmem : target ∈ l
   | nil => cases hmem
   | cons x xs ih =>
     unfold findIdxNat; split
-    · simp
+    · exact Nat.zero_lt_succ _
     · rename_i hne
       rcases List.mem_cons.mp hmem with rfl | hm
-      · simp at hne
-      · have := ih hm; simp; omega
+      · exact absurd (beq_self_eq_true target) hne
+      · exact Nat.add_comm 1 _ ▸ Nat.succ_lt_succ (ih hm)
 
 private theorem findIdxNat_lt_and_get (l : List Nat) (target : Nat) (hmem : target ∈ l) :
     findIdxNat l target < l.length ∧
@@ -302,10 +447,10 @@ private theorem findIdxNat_lt_and_get (l : List Nat) (target : Nat) (hmem : targ
   | nil => cases hmem
   | cons x xs ih =>
     unfold findIdxNat; split
-    · rename_i heq; simp [beq_iff_eq.mp heq]
+    · rename_i heq; simp only [List.getElem_cons_zero, beq_iff_eq.mp heq]
     · rename_i hne
       rcases List.mem_cons.mp hmem with rfl | hm
-      · simp at hne
+      · exact absurd (beq_self_eq_true target) hne
       · have hidx : 1 + findIdxNat xs target = findIdxNat xs target + 1 := Nat.add_comm 1 _
         simp only [hidx, List.getElem_cons_succ]
         exact ih hm
@@ -313,23 +458,24 @@ private theorem findIdxNat_lt_and_get (l : List Nat) (target : Nat) (hmem : targ
 private theorem findIdxNat_getElem (l : List Nat) (hnd : l.Nodup) (k : Nat) (hk : k < l.length) :
     findIdxNat l l[k] = k := by
   induction l generalizing k with
-  | nil => simp at hk
+  | nil => cases hk
   | cons x xs ih =>
     rw [List.nodup_cons] at hnd
     cases k with
-    | zero => simp [findIdxNat]
+    | zero => simp only [List.getElem_cons_zero, findIdxNat, beq_self_eq_true, ↓reduceIte]
     | succ k' =>
-      have hk' : k' < xs.length := by simpa using hk
+      have hk' : k' < xs.length := Nat.lt_of_succ_lt_succ hk
       have hne : x ≠ xs[k'] := fun h => hnd.1 (h ▸ List.getElem_mem hk')
       simp only [List.getElem_cons_succ, findIdxNat, beq_eq_false_iff_ne.mpr hne,
                  Bool.false_eq_true, ↓reduceIte]
-      rw [ih hnd.2 k' hk']; omega
+      rw [ih hnd.2 k' hk', Nat.add_comm]
 
 private theorem validPerm_mem_toList {p : Array Nat} (hp : ValidPerm p) {a : Nat} (ha : a < p.size) :
     a ∈ p.toList :=
   nodup_subset_range_perm p.toList hp.2 (fun _ hx => by
     obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hx
-    simpa using hp.1 i (by simpa using hi)) a (by simpa using ha)
+    rw [Array.getElem_toList, Array.length_toList]
+    exact hp.1 i (Array.length_toList ▸ hi)) a (Array.length_toList.symm ▸ ha)
 
 /-- For any valid permutation `p` and `a < p.size`, `invPerm p` satisfies `(invPerm p)[a] < p.size`
     and `p[(invPerm p)[a]] = a`. -/
@@ -345,18 +491,20 @@ theorem invPerm_right (p : Array Nat) (hp : ValidPerm p) (a : Nat) (ha : a < p.s
       have := (findIdxNat_lt_and_get p.toList a hmem).1
       simpa using this) = a := by
   obtain ⟨hlt, hget⟩ := findIdxNat_lt_and_get p.toList a (validPerm_mem_toList hp ha)
-  exact ⟨by simpa [invPerm] using hlt, by simpa [invPerm] using hget⟩
+  exact ⟨by simpa only [invPerm, Array.getElem_ofFn, Array.length_toList] using hlt,
+         by simpa only [invPerm, Array.getElem_ofFn, Array.getElem_toList] using hget⟩
 
 /-- For any valid permutation `p` and `k < p.size`, `(invPerm p)[p[k]] = k`. -/
 theorem invPerm_left (p : Array Nat) (hp : ValidPerm p) (k : Nat) (hk : k < p.size) :
     (invPerm p)[p[k]]'(by simp [invPerm]; exact hp.1 k hk) = k := by
-  have h := findIdxNat_getElem p.toList hp.2 k (by simpa using hk)
-  simpa [invPerm] using h
+  have h := findIdxNat_getElem p.toList hp.2 k (Array.length_toList.symm ▸ hk)
+  simpa only [invPerm, Array.getElem_ofFn, Array.getElem_toList] using h
 
 /-- `invPerm (idPerm n) = idPerm n`. -/
 theorem invPerm_idPerm (n : Nat) : invPerm (idPerm n) = idPerm n :=
-  Array.ext (by simp [invPerm, idPerm]) fun i _ hi => by
-    simpa [idPerm] using invPerm_left (idPerm n) (validPerm_idPerm n) i (by simpa [idPerm] using hi)
+  Array.ext (by simp only [invPerm, idPerm, Array.size_ofFn]) fun i _ hi => by
+    simpa only [idPerm, Array.getElem_ofFn] using
+      invPerm_left (idPerm n) (validPerm_idPerm n) i (by simpa only [idPerm, Array.size_ofFn] using hi)
 
 /-- For valid equal-length permutations `p1, p2`, `invPerm (composePerm p1 p2)` matches
     `composePerm (invPerm p2) (invPerm p1)`. -/
@@ -364,29 +512,29 @@ theorem invPerm_composePerm (p1 p2 : Array Nat) (hp1 : ValidPerm p1) (hp2 : Vali
     (hsz : p1.size = p2.size) :
     invPerm (composePerm p1 p2) = composePerm (invPerm p2) (invPerm p1) := by
   have hcomp := validPerm_composePerm p1 p2 hp1 hp2 hsz
-  refine Array.ext (by simp [invPerm, composePerm, hsz]) fun a ha1 ha2 => ?_
-  have ha : a < p1.size := by simpa [composePerm, invPerm] using ha2
-  let b := (invPerm p1)[a]'(by simp [invPerm, ha])
+  refine Array.ext (by simp only [invPerm, composePerm, Array.size_ofFn, Array.size_map, hsz]) fun a ha1 ha2 => ?_
+  have ha : a < p1.size := by simpa only [composePerm, invPerm, Array.size_map, Array.size_ofFn] using ha2
+  let b := (invPerm p1)[a]'(by simp only [invPerm, Array.size_ofFn]; exact ha)
   have hbLt1 : b < p1.size := (invPerm_right p1 hp1 a ha).1
   have hget1 : p1[b]'hbLt1 = a := (invPerm_right p1 hp1 a ha).2
   have hbLt2 : b < p2.size := hsz ▸ hbLt1
-  let k := (invPerm p2)[b]'(by simp [invPerm, hbLt2])
+  let k := (invPerm p2)[b]'(by simp only [invPerm, Array.size_ofFn]; exact hbLt2)
   have hkLt2 : k < p2.size := (invPerm_right p2 hp2 b hbLt2).1
   have hget2 : p2[k]'hkLt2 = b := (invPerm_right p2 hp2 b hbLt2).2
-  have hkComp : (composePerm p1 p2)[k]'(by simp [composePerm, hkLt2]) = a := by
-    rw [composePerm_getElem p1 p2 hp2 hsz k hkLt2]; simpa [hget2] using hget1
+  have hkComp : (composePerm p1 p2)[k]'(by rw [composePerm, Array.size_map]; exact hkLt2) = a := by
+    rw [composePerm_getElem p1 p2 hp2 hsz k hkLt2]; simpa only [hget2] using hget1
   have hEq : (invPerm (composePerm p1 p2))[a]'ha1 = k := by
-    simpa [hkComp] using invPerm_left (composePerm p1 p2) hcomp k (by simp [composePerm, hkLt2])
+    simpa only [hkComp] using invPerm_left (composePerm p1 p2) hcomp k (by rw [composePerm, Array.size_map]; exact hkLt2)
   rw [hEq]
   simp only [composePerm, Array.getElem_map]
-  exact (arr_getD_eq _ _ _ (by simp [invPerm, hbLt2])).symm
+  exact (arr_getD_eq _ _ _ (by simp only [invPerm, Array.size_ofFn]; exact hbLt2)).symm
 
 -- 23.3 Row-major index bijection & exact polymorphic tensor view equivalence
 
 /-- `shapeProd s > 0` whenever every dimension in `s` is strictly positive. -/
 theorem shapeProd_pos (s : List Nat) (h : ∀ d ∈ s, d > 0) : shapeProd s > 0 := by
   induction s with
-  | nil => simp [shapeProd]
+  | nil => exact Nat.zero_lt_one
   | cons d ds ih =>
     exact Nat.mul_pos (h d (List.mem_cons_self ..)) (ih fun x hx => h x (List.mem_cons_of_mem _ hx))
 
@@ -394,42 +542,38 @@ theorem shapeProd_pos (s : List Nat) (h : ∀ d ∈ s, d > 0) : shapeProd s > 0 
 theorem unflatten_length (s : List Nat) (idx : Nat) : (unflatten s idx).length = s.length := by
   induction s generalizing idx with
   | nil => rfl
-  | cons _ ds ih => simp [unflatten, ih]
+  | cons _ ds ih => simp only [unflatten, List.length_cons, ih]
 
 /-- Every coordinate produced by `unflatten s idx` (for `idx < shapeProd s`) is in-bounds `< s[i]`. -/
 theorem unflatten_lt (s : List Nat) (hpos : ∀ d ∈ s, d > 0) (idx : Nat) (hidx : idx < shapeProd s) :
     ∀ i (hi : i < s.length), (unflatten s idx)[i]'(by rw [unflatten_length]; exact hi) < s[i] := by
   induction s generalizing idx with
-  | nil => intro _ hi; simp at hi
+  | nil => intro _ hi; cases hi
   | cons d ds ih =>
     have hpos' := fun x hx => hpos x (List.mem_cons_of_mem _ hx)
     rintro (_ | i') hi
-    · exact Nat.div_lt_of_lt_mul (by simpa [shapeProd, Nat.mul_comm] using hidx)
-    · exact ih hpos' (idx % shapeProd ds) (Nat.mod_lt idx (shapeProd_pos ds hpos')) i' (by simpa using hi)
+    · exact Nat.div_lt_of_lt_mul (by simpa only [shapeProd, List.getElem_cons_zero, Nat.mul_comm] using hidx)
+    · exact ih hpos' (idx % shapeProd ds) (Nat.mod_lt idx (shapeProd_pos ds hpos')) i' (Nat.lt_of_succ_lt_succ hi)
 
 /-- `flatIndex s cs < shapeProd s` whenever `cs` has length `s.length` and every `cs[i] < s[i]`. -/
 theorem flatIndex_lt (s cs : List Nat) (hlen : cs.length = s.length)
     (hlt : ∀ i (hi : i < s.length), cs[i]'(by rw [hlen]; exact hi) < s[i]) :
     flatIndex s cs < shapeProd s := by
   induction s generalizing cs with
-  | nil => simp [flatIndex, shapeProd]
+  | nil => exact Nat.zero_lt_one
   | cons d ds ih =>
     cases cs with
-    | nil => simp at hlen
+    | nil => cases hlen
     | cons c rest =>
-      have hc : c < d := hlt 0 (by simp)
-      have hrest := ih rest (by simpa using hlen) fun i hi => by
-        have h := hlt (i + 1) (by simp; omega); simpa [List.getElem_cons_succ] using h
-      have hmul : (c + 1) * shapeProd ds ≤ d * shapeProd ds := Nat.mul_le_mul_right (shapeProd ds) hc
-      rw [Nat.add_mul, Nat.one_mul] at hmul
-      simp only [flatIndex, shapeProd]
-      omega
+      have hc : c < d := hlt 0 (Nat.zero_lt_succ _)
+      have hrest := ih rest (Nat.succ.inj hlen) fun i hi => hlt (i + 1) (Nat.succ_lt_succ hi)
+      exact ProofHelpers.mul_add_lt_mul hc hrest
 
 /-- Left inverse: `flatIndex s (unflatten s idx) = idx` for all `idx < shapeProd s`. -/
 theorem flatIndex_unflatten (s : List Nat) (hpos : ∀ d ∈ s, d > 0) (idx : Nat) (hidx : idx < shapeProd s) :
     flatIndex s (unflatten s idx) = idx := by
   induction s generalizing idx with
-  | nil => simp [shapeProd] at hidx; simp [flatIndex, hidx]
+  | nil => exact (Nat.lt_one_iff.mp hidx).symm
   | cons d ds ih =>
     have hpos' := fun x hx => hpos x (List.mem_cons_of_mem _ hx)
     simp only [unflatten, flatIndex]
@@ -442,25 +586,23 @@ theorem unflatten_flatIndex (s cs : List Nat) (hpos : ∀ d ∈ s, d > 0)
     (hlt : ∀ i (hi : i < s.length), cs[i]'(by rw [hlen]; exact hi) < s[i]) :
     unflatten s (flatIndex s cs) = cs := by
   induction s generalizing cs with
-  | nil => cases cs with | nil => rfl | cons _ _ => simp at hlen
+  | nil => cases cs with | nil => rfl | cons _ _ => cases hlen
   | cons d ds ih =>
     cases cs with
-    | nil => simp at hlen
+    | nil => cases hlen
     | cons c rest =>
       have hpos' := fun x hx => hpos x (List.mem_cons_of_mem _ hx)
-      have hdsPos := shapeProd_pos ds hpos'
-      have hlen' : rest.length = ds.length := by simpa using hlen
+      have hlen' : rest.length = ds.length := Nat.succ.inj hlen
       have hlt' : ∀ i (hi : i < ds.length), rest[i]'(by rw [hlen']; exact hi) < ds[i] :=
-        fun i hi => by have h := hlt (i + 1) (by simp; omega); simpa [List.getElem_cons_succ] using h
+        fun i hi => hlt (i + 1) (Nat.succ_lt_succ hi)
       have hrestLt := flatIndex_lt ds rest hlen' hlt'
       simp only [flatIndex, unflatten]
-      rw [Nat.mul_comm c (shapeProd ds), Nat.mul_add_div hdsPos, Nat.div_eq_of_lt hrestLt,
-          Nat.add_zero, Nat.mul_add_mod, Nat.mod_eq_of_lt hrestLt]
+      rw [ProofHelpers.mul_add_div hrestLt, ProofHelpers.mul_add_mod hrestLt]
       exact congrArg (c :: ·) (ih rest hpos' hlen' hlt')
 
 theorem list_all_pos_iff (s : List Nat) :
     s.all (· > 0) = true ↔ ∀ d ∈ s, d > 0 := by
-  simp [List.all_eq_true]
+  simp only [List.all_eq_true, decide_eq_true_eq]
 
 private theorem tensorVal_ext {α : Type} {t1 t2 : TensorVal α}
     (hsh : t1.shape = t2.shape)
@@ -474,12 +616,13 @@ theorem evalTranspose_id {α : Type} (t : TensorVal α) (hpos : ∀ d ∈ t.shap
     evalTranspose (idPerm t.shape.length) t = some t := by
   let id := idPerm t.shape.length
   have hv : isValidPerm id = true := (isValidPerm_iff _).mpr (validPerm_idPerm t.shape.length)
-  have hsz : id.size = t.shape.length := by simp [id, idPerm]
+  have hsz : id.size = t.shape.length := Array.size_ofFn
   have hall : t.shape.all (· > 0) = true := (list_all_pos_iff t.shape).mpr hpos
   have hn : 0 < shapeProd t.shape := shapeProd_pos t.shape hpos
   have houtSh : transposeShape t.shape id = t.shape :=
-    List.ext_getElem (by simp [transposeShape, id, idPerm]) fun i _ h2 => by
-      simpa [transposeShape, id, idPerm] using list_getD_eq t.shape i 0 h2
+    List.ext_getElem (by simp only [transposeShape, id, idPerm, List.length_map, Array.length_toList, Array.size_ofFn]) fun i _ h2 => by
+      simp only [transposeShape, id, idPerm, List.getElem_map, Array.getElem_toList, Array.getElem_ofFn]
+      exact list_getD_eq t.shape i 0 h2
   unfold evalTranspose
   simp only [show idPerm t.shape.length = id from rfl, hv, hsz, beq_self_eq_true, hall,
              Bool.and_self, ↓reduceIte, hn, ↓reduceDIte]
@@ -489,22 +632,24 @@ theorem evalTranspose_id {α : Type} (t : TensorVal α) (hpos : ∀ d ∈ t.shap
         (unflatten (transposeShape t.shape id) i).getD ((invPerm id).getD a 0) 0) =
       unflatten t.shape i := by
     rw [houtSh, show invPerm id = id from invPerm_idPerm _]
-    refine List.ext_getElem (by simp [unflatten_length]) fun k hk1 _ => ?_
-    have hk : k < t.shape.length := by simpa using hk1
+    refine List.ext_getElem (by rw [List.length_map, List.length_range, unflatten_length]) fun k hk1 _ => ?_
+    have hk : k < t.shape.length := by simpa only [List.length_map, List.length_range] using hk1
     simp only [List.getElem_map, List.getElem_range]
-    rw [arr_getD_eq _ _ _ (by simp [id, idPerm, hk])]
-    simpa [id, idPerm] using list_getD_eq (unflatten t.shape i) k 0 (by rw [unflatten_length]; exact hk)
+    rw [arr_getD_eq _ _ _ (by rw [hsz]; exact hk)]
+    simp only [id, idPerm, Array.getElem_ofFn]
+    exact list_getD_eq (unflatten t.shape i) k 0 (by rw [unflatten_length]; exact hk)
   dsimp only
   simp only [hcoords, flatIndex_unflatten t.shape hpos i h2, h2, ↓reduceDIte]
 
 private theorem transposeShape_compose (s : List Nat) (p1 p2 : Array Nat)
     (hp2 : ValidPerm p2) (hsz12 : p1.size = p2.size) :
     transposeShape (transposeShape s p1) p2 = transposeShape s (composePerm p1 p2) := by
-  refine List.ext_getElem (by simp [transposeShape, composePerm]) fun k hk1 _ => ?_
-  have hk : k < p2.size := by simpa [transposeShape] using hk1
+  refine List.ext_getElem (by simp only [transposeShape, composePerm, List.length_map, Array.length_toList, Array.size_map]) fun k hk1 _ => ?_
+  have hk : k < p2.size := by simpa only [transposeShape, List.length_map, Array.length_toList] using hk1
   have hp2k : p2[k] < p1.size := hsz12 ▸ hp2.1 k hk
   simp only [transposeShape, composePerm, List.getElem_map, Array.getElem_toList, Array.toList_map]
-  rw [list_getD_eq _ _ _ (by simp; omega), arr_getD_eq _ _ _ hp2k]; simp
+  rw [list_getD_eq _ _ _ (by simp only [List.length_map, Array.length_toList]; exact hp2k),
+      arr_getD_eq _ _ _ hp2k, List.getElem_map, Array.getElem_toList]
 
 private theorem transposeShape_pos (s : List Nat) (p : Array Nat)
     (hp : ValidPerm p) (hsz : p.size = s.length) (hpos : ∀ d ∈ s, d > 0) :
@@ -512,10 +657,9 @@ private theorem transposeShape_pos (s : List Nat) (p : Array Nat)
   intro d hd
   obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hd
   obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp ha
-  have hlt : p[k]'(by simpa using hk) < s.length := hsz ▸ hp.1 k (by simpa using hk)
-  have hEq : s.getD p.toList[k] 0 = s[p[k]'(by simpa using hk)] := by
-    simpa using list_getD_eq s (p[k]'(by simpa using hk)) 0 hlt
-  rw [hEq]
+  have hk' : k < p.size := Array.length_toList ▸ hk
+  have hlt : p[k]'hk' < s.length := hsz ▸ hp.1 k hk'
+  rw [Array.getElem_toList, list_getD_eq s (p[k]'hk') 0 hlt]
   exact hpos _ (List.getElem_mem hlt)
 
 private theorem transpose_unflatten_flatIndex (s : List Nat) (p : Array Nat)
@@ -525,20 +669,22 @@ private theorem transpose_unflatten_flatIndex (s : List Nat) (p : Array Nat)
       (unflatten (transposeShape s p) i).getD ((invPerm p).getD b 0) 0
     flatIndex s coords < shapeProd s ∧ unflatten s (flatIndex s coords) = coords := by
   intro coords
-  have hlen : coords.length = s.length := by simp [coords]
+  have hlen : coords.length = s.length := by rw [List.length_map, List.length_range]
   have hlt : ∀ b (hb : b < s.length), coords[b]'(by rw [hlen]; exact hb) < s[b] := by
     intro b hb
     have hbp : b < p.size := hsz ▸ hb
     have ⟨hinvLt, hinvGet⟩ := invPerm_right p hp b hbp
+    have htsLen : (invPerm p)[b]'(by rw [invPerm, Array.size_ofFn]; exact hbp) < (transposeShape s p).length := by
+      rw [transposeShape, List.length_map, Array.length_toList]; exact hinvLt
     simp only [coords, List.getElem_map, List.getElem_range]
-    rw [arr_getD_eq _ _ _ (by simp [invPerm, hbp])]
-    rw [list_getD_eq _ _ _ (by simp [unflatten_length, transposeShape, hinvLt])]
+    rw [arr_getD_eq _ _ _ (by rw [invPerm, Array.size_ofFn]; exact hbp)]
+    rw [list_getD_eq _ _ _ (by rw [unflatten_length]; exact htsLen)]
     have hltOut := unflatten_lt (transposeShape s p) (transposeShape_pos s p hp hsz hpos) i hi
-      ((invPerm p)[b]'(by simp [invPerm, hbp])) (by simp [transposeShape, hinvLt])
-    have hdimEq : (transposeShape s p)[(invPerm p)[b]'(by simp [invPerm, hbp])]'(by simp [transposeShape, hinvLt]) = s[b] := by
+      ((invPerm p)[b]'(by rw [invPerm, Array.size_ofFn]; exact hbp)) htsLen
+    have hdimEq : (transposeShape s p)[(invPerm p)[b]'(by rw [invPerm, Array.size_ofFn]; exact hbp)]'htsLen = s[b] := by
       simp only [transposeShape, List.getElem_map, Array.getElem_toList, hinvGet]
       exact list_getD_eq s b 0 hb
-    simpa [hdimEq] using hltOut
+    exact hdimEq ▸ hltOut
   exact ⟨flatIndex_lt s coords hlen hlt, unflatten_flatIndex s coords hpos hlen hlt⟩
 
 /-- Exact element-for-element composed transpose equivalence:
@@ -560,12 +706,14 @@ theorem evalTranspose_compose {α : Type} (p1 p2 : Array Nat) (t t1 : TensorVal 
     subst ht1
     have hpos1 := transposeShape_pos t.shape p1 hp1 hp1Len hpos
     have hall1 : (transposeShape t.shape p1).all (· > 0) = true := (list_all_pos_iff _).mpr hpos1
-    have hlen1 : (transposeShape t.shape p1).length = p2.size := by simp [transposeShape, hsz]
+    have hlen1 : (transposeShape t.shape p1).length = p2.size := by
+      rw [transposeShape, List.length_map, Array.length_toList, hsz]
     have hn1 : 0 < shapeProd (transposeShape t.shape p1) := shapeProd_pos _ hpos1
     have hv2 : isValidPerm p2 = true := (isValidPerm_iff p2).mpr hp2
     have hvC : isValidPerm (composePerm p1 p2) = true :=
       (isValidPerm_iff _).mpr (validPerm_composePerm p1 p2 hp1 hp2 hsz)
-    have hcompLen : (composePerm p1 p2).size = t.shape.length := by simp [composePerm, ← hsz, hp1Len]
+    have hcompLen : (composePerm p1 p2).size = t.shape.length := by
+      rw [composePerm, Array.size_map, ← hsz, hp1Len]
     unfold evalTranspose
     simp only [hv2, hlen1, beq_self_eq_true, hall1, Bool.and_self, ↓reduceIte, hn1, ↓reduceDIte,
                hvC, hcompLen, hallPos, hn]
@@ -585,16 +733,18 @@ theorem evalTranspose_compose {α : Type} (p1 p2 : Array Nat) (t t1 : TensorVal 
         ((List.range t.shape.length).map fun a =>
           (unflatten (transposeShape t.shape (composePerm p1 p2)) i).getD
             ((invPerm (composePerm p1 p2)).getD a 0) 0) := by
-      refine List.ext_getElem (by simp) fun a ha1 _ => ?_
-      have ha1' : a < p1.size := hp1Len.symm ▸ (by simpa using ha1)
-      have hinv1Lt : (invPerm p1)[a]'(by simp [invPerm, ha1']) < p1.size := (invPerm_right p1 hp1 a ha1').1
+      refine List.ext_getElem (by simp only [List.length_map, List.length_range]) fun a ha1 _ => ?_
+      have ha1' : a < p1.size := hp1Len.symm ▸ (by simpa only [List.length_map, List.length_range] using ha1)
+      have hinv1Lt : (invPerm p1)[a]'(by rw [invPerm, Array.size_ofFn]; exact ha1') < p1.size :=
+        (invPerm_right p1 hp1 a ha1').1
       simp only [List.getElem_map, List.getElem_range]
-      rw [arr_getD_eq _ _ _ (by simp [invPerm, ha1']),
-          list_getD_eq _ _ _ (by simp [← hsz, hinv1Lt])]
+      rw [arr_getD_eq _ _ _ (by rw [invPerm, Array.size_ofFn]; exact ha1'),
+          list_getD_eq _ _ _ (by rw [List.length_map, List.length_range, ← hsz]; exact hinv1Lt)]
       simp only [List.getElem_map, List.getElem_range, invPerm_composePerm p1 p2 hp1 hp2 hsz]
       have hcompIdx : (composePerm (invPerm p2) (invPerm p1)).getD a 0 =
-          (invPerm p2).getD ((invPerm p1)[a]'(by simp [invPerm, ha1'])) 0 := by
-        rw [arr_getD_eq _ _ _ (by simp [composePerm, invPerm, ha1'])]; simp [composePerm]
+          (invPerm p2).getD ((invPerm p1)[a]'(by rw [invPerm, Array.size_ofFn]; exact ha1')) 0 := by
+        rw [arr_getD_eq _ _ _ (by rw [composePerm, Array.size_map, invPerm, Array.size_ofFn]; exact ha1')]
+        simp only [composePerm, Array.getElem_map]
       rw [hcompIdx, hshEq]
     simp only [hfinalCoords]
   · cases ht1
@@ -602,8 +752,10 @@ theorem evalTranspose_compose {α : Type} (p1 p2 : Array Nat) (t t1 : TensorVal 
 /-- Exact identity `Reshape` equivalence over arbitrary scalar type `α`. -/
 theorem evalReshape_id {α : Type} (t : TensorVal α) (hpos : ∀ d ∈ t.shape, d > 0) :
     evalReshape t.shape.toArray t = some t := by
-  simp [evalReshape]
-  exact fun h0 => Nat.lt_irrefl 0 (hpos 0 h0)
+  unfold evalReshape
+  have hall : (t.shape.toArray.all fun x => decide (x > 0)) = true :=
+    Array.all_eq_true_iff_forall_mem.mpr fun d hd => decide_eq_true (hpos d (Array.mem_def.mp hd))
+  simp only [List.toList_toArray, ↓reduceDIte, hall, ↓reduceIte]
 
 /-- Exact composed `Reshape` equivalence: `evalReshape s2 (evalReshape s1 t) = evalReshape s2 t`. -/
 theorem evalReshape_compose {α : Type} (s1 s2 : Array Nat) (t t1 : TensorVal α)
@@ -626,9 +778,11 @@ theorem evalSlice_id {α : Type} (t : TensorVal α) (hpos : ∀ d ∈ t.shape, d
     evalSlice (Array.replicate t.shape.length 0) t.shape.toArray
       (Array.replicate t.shape.length 1) t = some t := by
   have hrep : ∀ v i, i < t.shape.length → (Array.replicate t.shape.length v).getD i 0 = v :=
-    fun v i hi => by rw [arr_getD_eq _ _ _ (by simp [hi])]; simp
+    fun v i hi => by
+      rw [arr_getD_eq _ _ _ (by rw [Array.size_replicate]; exact hi), Array.getElem_replicate]
   have he : ∀ i (hi : i < t.shape.length), t.shape.toArray.getD i 0 = t.shape[i] :=
-    fun i hi => by rw [arr_getD_eq _ _ _ (by simp [hi])]; simp
+    fun i hi => by
+      rw [arr_getD_eq _ _ _ (by rw [List.size_toArray]; exact hi), List.getElem_toArray]
   let b := Array.replicate t.shape.length 0
   let s := Array.replicate t.shape.length 1
   have hv : validSliceParams t.shape b t.shape.toArray s = true := by
@@ -637,16 +791,19 @@ theorem evalSlice_id {α : Type} (t : TensorVal α) (hpos : ∀ d ∈ t.shape, d
                List.all_eq_true, List.mem_range, Bool.and_eq_true, decide_eq_true_eq]
     intro i hi
     rw [hrep 0 i hi, he i hi, hrep 1 i hi, list_getD_eq t.shape i 0 hi]
-    exact ⟨⟨by omega, hpos _ (List.getElem_mem hi)⟩, Nat.le_refl _⟩
+    exact ⟨⟨Nat.zero_lt_one, hpos _ (List.getElem_mem hi)⟩, Nat.le_refl _⟩
   have hall : t.shape.all (· > 0) = true := (list_all_pos_iff t.shape).mpr hpos
   have hn : 0 < shapeProd t.shape := shapeProd_pos t.shape hpos
   have houtSh : sliceShape t.shape b t.shape.toArray s = t.shape :=
-    List.ext_getElem (by simp [sliceShape]) fun i _ h2 => by
+    List.ext_getElem (by simp only [sliceShape, List.length_map, List.length_range]) fun i _ h2 => by
       have hgt : t.shape[i] > 0 := hpos _ (List.getElem_mem h2)
       simp only [b, s, sliceShape, sliceAxisDim, List.getElem_map, List.getElem_range,
                  hrep 0 i h2, he i h2, hrep 1 i h2]
-      have hcond : (1 == 0 || decide (t.shape[i] ≤ 0)) = false := by simp; omega
-      simp only [hcond, Bool.false_eq_true, ↓reduceIte]; omega
+      have hnotle : ¬ t.shape[i] ≤ 0 := Nat.not_le_of_gt hgt
+      have hcond : (1 == 0 || decide (t.shape[i] ≤ 0)) = false := by
+        simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not]
+        exact ⟨Nat.one_ne_zero, hnotle⟩
+      simp only [hcond, Bool.false_eq_true, ↓reduceIte, Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one]
   unfold evalSlice
   simp only [show Array.replicate t.shape.length 0 = b from rfl,
              show Array.replicate t.shape.length 1 = s from rfl,
@@ -658,8 +815,8 @@ theorem evalSlice_id {α : Type} (t : TensorVal α) (hpos : ∀ d ∈ t.shape, d
         b.getD k 0 + (unflatten (sliceShape t.shape b t.shape.toArray s) i).getD k 0 * s.getD k 0) =
       unflatten t.shape i := by
     rw [houtSh]
-    refine List.ext_getElem (by simp [unflatten_length]) fun k hk1 _ => ?_
-    have hk : k < t.shape.length := by simpa using hk1
+    refine List.ext_getElem (by rw [List.length_map, List.length_range, unflatten_length]) fun k hk1 _ => ?_
+    have hk : k < t.shape.length := by simpa only [List.length_map, List.length_range] using hk1
     simp only [b, s, List.getElem_map, List.getElem_range, hrep 0 k hk, hrep 1 k hk,
                Nat.zero_add, Nat.mul_one]
     exact list_getD_eq _ _ _ (by rw [unflatten_length]; exact hk)
@@ -683,6 +840,20 @@ private theorem applyFirstRule_mem {Op : Type} {rules : List (RewriteRule Op)} {
       obtain ⟨r', hmem, happ⟩ := ih h
       exact ⟨r', List.mem_cons_of_mem _ hmem, happ⟩
 
+theorem applyRewrites_preservesWF {Op : Type} (fuel : Nat) (rules : List (RewriteRule Op))
+    (hrules : ∀ r ∈ rules, r.PreservesWF) :
+    PreservesWF (applyRewrites fuel rules) := by
+  induction fuel with
+  | zero => exact fun _ h => h
+  | succ _ ih =>
+    intro g hwf
+    unfold applyRewrites
+    cases hstep : applyFirstRule rules g with
+    | none => exact hwf
+    | some g' =>
+      obtain ⟨r, hmem, happ⟩ := applyFirstRule_mem hstep
+      exact ih g' (hrules r hmem g g' hwf happ)
+
 /-- Generic `applyRewrites` soundness combinator: if every rule in `rules` preserves
     `WellFormed` and `SemRefines sem`, then `applyRewrites fuel rules` preserves both
     `WellFormed` and `SemRefines sem` for any fuel bound `fuel`. -/
@@ -690,23 +861,18 @@ theorem evalGraph_applyRewrites {Op α : Type} (sem : OpSemantics Op α)
     (fuel : Nat) (rules : List (RewriteRule Op))
     (hrules : ∀ r ∈ rules, r.PreservesWF ∧ r.PreservesSem sem) :
     PreservesWF (applyRewrites fuel rules) ∧ PreservesSem sem (applyRewrites fuel rules) := by
+  refine ⟨applyRewrites_preservesWF fuel rules (fun r hr => (hrules r hr).1), ?_⟩
   induction fuel with
-  | zero => exact ⟨fun _ h => h, fun _ _ _ _ h => h⟩
+  | zero => exact fun _ _ _ _ h => h
   | succ _ ih =>
-    refine ⟨fun g hwf => ?_, fun g hwf env outs hout => ?_⟩
-    · unfold applyRewrites
-      cases hstep : applyFirstRule rules g with
-      | none => exact hwf
-      | some g' =>
-        obtain ⟨r, hmem, happ⟩ := applyFirstRule_mem hstep
-        exact ih.1 g' ((hrules r hmem).1 g g' hwf happ)
-    · unfold applyRewrites
-      cases hstep : applyFirstRule rules g with
-      | none => exact hout
-      | some g' =>
-        obtain ⟨r, hmem, happ⟩ := applyFirstRule_mem hstep
-        exact ih.2 g' ((hrules r hmem).1 g g' hwf happ) env outs
-          ((hrules r hmem).2 g g' hwf happ env outs hout)
+    intro g hwf env outs hout
+    unfold applyRewrites
+    cases hstep : applyFirstRule rules g with
+    | none => exact hout
+    | some g' =>
+      obtain ⟨r, hmem, happ⟩ := applyFirstRule_mem hstep
+      exact ih g' ((hrules r hmem).1 g g' hwf happ) env outs
+        ((hrules r hmem).2 g g' hwf happ env outs hout)
 
 /-- The graph component of `applyRewritesCounted` is identical to `applyRewrites`. -/
 theorem applyRewritesCounted_fst {Op : Type} (fuel : Nat) (rules : List (RewriteRule Op))
@@ -765,7 +931,8 @@ theorem bindOutputs_not_mem {α : Type} (env : Env α)
     | nil => rfl
     | cons t ts' =>
       rw [bindOutputs, ih (Env.set env o.1 t) ts' (fun x hx => hnot x (List.mem_cons_of_mem _ hx))]
-      simp [Env.set, beq_eq_false_iff_ne.mpr (Ne.symm (hnot o (List.mem_cons_self ..)))]
+      simp only [Env.set, beq_eq_false_iff_ne.mpr (Ne.symm (hnot o (List.mem_cons_self ..))),
+        Bool.false_eq_true, ↓reduceIte]
 
 theorem bindOutputs_agree {α : Type} (env1 env2 : Env α)
     (os : List (ValueId × TensorType)) (ts : List (TensorVal α))
@@ -783,7 +950,7 @@ theorem bindOutputs_agree {α : Type} (env1 env2 : Env α)
       · rfl
       · exact hagree
 
-private theorem evalNode_some {Op α : Type} {sem : OpSemantics Op α} {env env' : Env α} {nd : IRNode Op}
+theorem evalNode_some {Op α : Type} {sem : OpSemantics Op α} {env env' : Env α} {nd : IRNode Op}
     (h : evalNode sem env nd = some env') :
     ∃ inVals outVals,
       lookupAll env nd.inputs.toList = some inVals ∧
@@ -791,19 +958,52 @@ private theorem evalNode_some {Op α : Type} {sem : OpSemantics Op α} {env env'
       shapesMatch nd.outputs.toList outVals = true ∧
       env' = bindOutputs env nd.outputs.toList outVals := by
   unfold evalNode at h
-  cases hlu : lookupAll env nd.inputs.toList with
-  | none => simp [hlu] at h
-  | some inVals =>
-    simp only [hlu] at h
-    cases hop : sem.evalOp nd.op inVals (nd.outputs.toList.map Prod.snd) with
-    | none => simp [hop] at h
-    | some outVals =>
-      simp only [hop] at h
+  cases hlu : lookupAll env nd.inputs.toList <;> simp only [hlu] at h
+  · cases h
+  · rename_i inVals
+    cases hop : sem.evalOp nd.op inVals (nd.outputs.toList.map Prod.snd) <;> simp only [hop] at h
+    · cases h
+    · rename_i outVals
       split at h
       · rename_i hsm
-        simp only [Option.some.injEq] at h
-        exact ⟨inVals, outVals, rfl, hop, hsm, h.symm⟩
+        exact ⟨inVals, outVals, rfl, hop, hsm, (Option.some.inj h).symm⟩
       · cases h
+
+theorem evalNode_single_some {Op α : Type} {sem : OpSemantics Op α} {env env' : Env α}
+    {nd : IRNode Op} {outId : ValueId} {outTy : TensorType}
+    (hOut : nd.outputs.toList = [(outId, outTy)])
+    (h : evalNode sem env nd = some env') :
+    ∃ inVals res,
+      lookupAll env nd.inputs.toList = some inVals ∧
+      sem.evalOp nd.op inVals [outTy] = some [res] ∧
+      shapesMatch [(outId, outTy)] [res] = true ∧
+      env' = bindOutputs env [(outId, outTy)] [res] := by
+  obtain ⟨inVals, outVals, hlu, hop, hsm, rfl⟩ := evalNode_some h
+  rw [hOut] at hop hsm ⊢
+  match outVals, hsm, hop with
+  | [res], hsm, hop => exact ⟨inVals, res, hlu, hop, hsm, rfl⟩
+  | [], hsm, _ | _ :: _ :: _, hsm, _ => simp only [shapesMatch, Bool.and_false] at hsm; cases hsm
+
+theorem semRefines_of_same_inputs {Op α : Type} {sem : OpSemantics Op α}
+    {g g' : SSAGraph Op} (hInEq : g'.inputs = g.inputs)
+    (h : ∀ env final1, inputShapesMatch env g.inputs.toList = true →
+      evalNodes sem env g.nodes.toList = some final1 →
+      ∃ final2, evalNodes sem env g'.nodes.toList = some final2 ∧
+        lookupAll final2 g'.outputs.toList = lookupAll final1 g.outputs.toList) :
+    SemRefines sem g g' := by
+  intro env outs hout
+  unfold evalGraphOutputs evalGraph at hout ⊢
+  rw [hInEq]
+  cases hInMatch : inputShapesMatch env g.inputs.toList with
+  | false => simp only [hInMatch, Bool.false_eq_true, ↓reduceIte] at hout; cases hout
+  | true =>
+    simp only [hInMatch, ↓reduceIte] at hout ⊢
+    cases hev : evalNodes sem env g.nodes.toList with
+    | none => simp only [hev] at hout; cases hout
+    | some final1 =>
+      obtain ⟨final2, hev2, hlu⟩ := h env final1 hInMatch hev
+      simp only [hev] at hout
+      simp only [hev2, hlu, hout]
 
 private theorem dce_dead_not_mem {Op : Type} {nd : IRNode Op} {s : List ValueId}
     (hdead : ¬(nd.outputs.toList.any (fun o => s.elem o.1) = true)) {v : ValueId} (hv : v ∈ s) :
@@ -824,7 +1024,7 @@ private theorem evalNodes_dceNodes {Op α : Type} (sem : OpSemantics Op α)
   | cons nd rest ih =>
     simp only [evalNodes] at heval
     cases hnd : evalNode sem env1 nd with
-    | none => simp [hnd] at heval
+    | none => simp only [hnd] at heval; cases heval
     | some env1' =>
       simp only [hnd] at heval
       obtain ⟨inVals, outVals, hlu, hop, hsm, rfl⟩ := evalNode_some hnd
@@ -834,7 +1034,9 @@ private theorem evalNodes_dceNodes {Op α : Type} (sem : OpSemantics Op α)
       · rename_i hlive
         simp only [dceNodes, hlive, ↓reduceIte, List.mem_append] at hagree
         have hnd2 : evalNode sem env2 nd = some (bindOutputs env2 nd.outputs.toList outVals) := by
-          simp [evalNode, lookupAll_congr (fun v hv => hagree v (Or.inl hv)), hlu, hop, hsm]
+          unfold evalNode
+          rw [lookupAll_congr (fun v hv => hagree v (Or.inl hv)), hlu]
+          simp only [hop, hsm, ↓reduceIte]
         simp only [evalNodes, hnd2]
         exact ih _ _ (fun v hv => bindOutputs_agree env1 env2 _ outVals v (hagree v (Or.inr hv))) heval
       · rename_i hdead
@@ -846,7 +1048,7 @@ private theorem evalNodes_dceNodes {Op α : Type} (sem : OpSemantics Op α)
 private theorem dceNodes_sublist {Op : Type} (nodes : List (IRNode Op)) (needed : List ValueId) :
     (dceNodes nodes needed).1.Sublist nodes := by
   induction nodes with
-  | nil => simp [dceNodes]
+  | nil => exact .slnil
   | cons nd rest ih =>
     unfold dceNodes; dsimp only
     split
@@ -866,7 +1068,7 @@ private theorem dceNodes_needed_sub {Op : Type} (nodes : List (IRNode Op)) (need
 private theorem dceNodes_kept_inputs_in_needed {Op : Type} (nodes : List (IRNode Op)) (needed : List ValueId) :
     ∀ nd ∈ (dceNodes nodes needed).1, ∀ v ∈ nd.inputs.toList, v ∈ (dceNodes nodes needed).2 := by
   induction nodes with
-  | nil => intro _ hnd; simp [dceNodes] at hnd
+  | nil => intro _ hnd; cases hnd
   | cons a rest ih =>
     intro nd hnd v hv
     unfold dceNodes at hnd ⊢; dsimp only at hnd ⊢
@@ -891,15 +1093,16 @@ private theorem dceNodes_covers_needed {Op : Type} (nodes : List (IRNode Op)) (n
   induction nodes generalizing avail with
   | nil =>
     simp only [dceNodes, List.flatMap_nil, List.append_nil] at hroot ⊢
-    exact ⟨hroot, fun _ hi => by simp at hi⟩
+    exact ⟨hroot, fun _ hi => nomatch hi⟩
   | cons nd rest ih =>
     obtain ⟨hNeedR, hDefR⟩ := ih (avail ++ nd.outputIds)
       (fun i hi v hv => by
-        simpa [List.take_succ_cons, List.flatMap_cons, List.append_assoc] using
-          hdef (i + 1) (by simp; omega) v (by simpa using hv))
-      (fun v hv => by simpa [List.flatMap_cons, List.append_assoc] using hroot v hv)
-    have hndIn : ∀ v ∈ nd.inputs.toList, v ∈ avail :=
-      fun v hv => by simpa using hdef 0 (by simp) v (by simpa using hv)
+        simpa only [List.take_succ_cons, List.flatMap_cons, List.append_assoc] using
+          hdef (i + 1) (Nat.succ_lt_succ hi) v (by simpa only [List.getElem_cons_succ] using hv))
+      (fun v hv => by simpa only [List.flatMap_cons, List.append_assoc] using hroot v hv)
+    have hndIn : ∀ v ∈ nd.inputs.toList, v ∈ avail := fun v hv => by
+      simpa only [List.take_zero, List.flatMap_nil, List.append_nil] using
+        hdef 0 (Nat.zero_lt_succ _) v (by simpa only [List.getElem_cons_zero] using hv)
     unfold dceNodes; dsimp only
     split
     · refine ⟨fun v hv => ?_, fun i hi v hv => ?_⟩
@@ -908,10 +1111,12 @@ private theorem dceNodes_covers_needed {Op : Type} (nodes : List (IRNode Op)) (n
         · exact List.mem_append_left _ (List.mem_append_left _ (hndIn v hvIn))
         · exact hNeedR v hvAfter
       · cases i with
-        | zero => simpa using hndIn v (by simpa using hv)
+        | zero =>
+          simpa only [List.take_zero, List.flatMap_nil, List.append_nil] using
+            hndIn v (by simpa only [List.getElem_cons_zero] using hv)
         | succ i' =>
-          simpa [List.take_succ_cons, List.flatMap_cons, List.append_assoc] using
-            hDefR i' (by simpa using hi) v (by simpa using hv)
+          simpa only [List.take_succ_cons, List.flatMap_cons, List.append_assoc] using
+            hDefR i' (Nat.lt_of_succ_lt_succ hi) v (by simpa only [List.getElem_cons_succ] using hv)
     · rename_i hdead
       have dropOut : ∀ {v xs}, v ∈ (dceNodes rest needed).2 →
           v ∈ (avail ++ nd.outputIds) ++ xs → v ∈ avail ++ xs := by
@@ -927,18 +1132,11 @@ private theorem dceNodes_covers_needed {Op : Type} (nodes : List (IRNode Op)) (n
                (dceNodes_kept_inputs_in_needed rest needed _ (List.getElem_mem hi) v hv)
                (hDefR i hi v hv)⟩
 
-theorem sublist_flatMap {α β : Type} (f : α → List β) {l1 l2 : List α}
-    (h : l1.Sublist l2) : (l1.flatMap f).Sublist (l2.flatMap f) := by
-  induction h with
-  | slnil => exact .slnil
-  | cons _ _ ih => exact ih.trans (List.sublist_append_right _ _)
-  | cons_cons _ _ ih => exact (List.Sublist.refl _).append ih
-
 /-- `DCE` preserves `WellFormed` for every `SSAGraph Op`. -/
 theorem wellFormed_dce {Op : Type} : PreservesWF (dce (Op := Op)) := by
   intro g hwf
   have hcov := dceNodes_covers_needed g.nodes.toList g.outputs.toList g.inputIds
-    (fun i hi v hv => hwf.defBeforeUse i (by simpa using hi) v (by simpa using hv))
+    (fun i hi v hv => hwf.defBeforeUse i (Array.length_toList ▸ hi) v hv)
     hwf.outputsValid
   have hsubNodes := dceNodes_sublist g.nodes.toList g.outputs.toList
   refine {
@@ -953,32 +1151,26 @@ theorem wellFormed_dce {Op : Type} : PreservesWF (dce (Op := Op)) := by
     exact List.Nodup.sublist
       ((List.Sublist.refl _).append (sublist_flatMap IRNode.outputIds hsubNodes)) hwf.uniqueIds
   · unfold SSAGraph.allDefinedIdsBefore dce at hi hv ⊢
-    unfold SSAGraph.inputIds
     simp only [List.size_toArray] at hi
-    simpa [SSAGraph.inputIds] using hcov.2 i hi v (by simpa using hv)
-  · obtain ⟨j, hj, hjeq⟩ := List.mem_iff_getElem.mp (hsubNodes.subset (by simp [dce] : (dce g).nodes[i] ∈ _))
-    have hEq : g.nodes[j]'(by simpa using hj) = (dce g).nodes[i] := by simpa using hjeq
-    exact hwf.nodeOutputsPositive j (by simpa using hj) o (hEq ▸ ho) d hd
+    simpa only [SSAGraph.inputIds, List.toList_toArray] using hcov.2 i hi v hv
+  · have hmem : (dce g).nodes[i] ∈ (dceNodes g.nodes.toList g.outputs.toList).1 := by
+      simp only [dce, List.getElem_toArray]; exact List.getElem_mem _
+    obtain ⟨j, hj, hjeq⟩ := List.mem_iff_getElem.mp (hsubNodes.subset hmem)
+    have hj' : j < g.nodes.size := Array.length_toList ▸ hj
+    have hEq : g.nodes[j]'hj' = (dce g).nodes[i] := (Array.getElem_toList (xs := g.nodes) (i := j) hj).symm.trans hjeq
+    exact hwf.nodeOutputsPositive j hj' o (hEq ▸ ho) d hd
   · unfold SSAGraph.allDefinedIds SSAGraph.inputIds dce
-    simpa [SSAGraph.inputIds] using hcov.1 v (dceNodes_needed_sub g.nodes.toList g.outputs.toList v hv)
+    simpa only [SSAGraph.inputIds, List.toList_toArray] using
+      hcov.1 v (dceNodes_needed_sub g.nodes.toList g.outputs.toList v hv)
 
 /-- Forward semantic refinement (`SemRefines`) of `DCE`: for every `WellFormed` graph `g` and every
     input environment `env`, if `evalGraphOutputs sem g env = some outs`, then
     `evalGraphOutputs sem (dce g) env = some outs`. -/
 theorem evalGraph_dce {Op α : Type} (sem : OpSemantics Op α) :
-    PreservesSem sem (dce (Op := Op)) := by
-  intro g _ env outs hout
-  unfold evalGraphOutputs evalGraph at hout ⊢
-  dsimp only [dce]
-  by_cases hInMatch : inputShapesMatch env g.inputs.toList = true
-  · simp only [hInMatch, ↓reduceIte] at hout ⊢
-    cases hev : evalNodes sem env g.nodes.toList with
-    | none => simp [hev] at hout
-    | some final1 =>
-      simp only [hev] at hout
-      obtain ⟨final2, hev2, hagree⟩ := evalNodes_dceNodes sem g.nodes.toList g.outputs.toList env env final1
-        (fun _ _ => rfl) hev
-      simpa [hev2, lookupAll_congr hagree] using hout
-  · simp [hInMatch] at hout
+    PreservesSem sem (dce (Op := Op)) := fun g _ =>
+  semRefines_of_same_inputs rfl fun env final1 _ hev =>
+    let ⟨final2, hev2, hagree⟩ := evalNodes_dceNodes sem g.nodes.toList g.outputs.toList env env final1
+      (fun _ _ => rfl) hev
+    ⟨final2, by simpa only [dce, List.toList_toArray] using hev2, lookupAll_congr hagree⟩
 
 end Vane.Proofs
