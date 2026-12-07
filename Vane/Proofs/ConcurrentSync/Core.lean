@@ -1563,6 +1563,13 @@ private theorem except_bind_ok_cs {α β : Type} {x : Except String α} {f : α 
   | error e => simp [bind, Except.bind] at h
   | ok a => exact ⟨a, rfl, h⟩
 
+private theorem except_ite_throw_prop_cs {α : Type} {p : Prop} [Decidable p]
+    {e : String} {k : Unit → Except String α} {r : α}
+    (h : (if p then throw e >>= k else k ()) = .ok r) : ¬ p ∧ k () = .ok r := by
+  by_cases hp : p
+  · simp [hp, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+  · exact ⟨hp, by simpa [hp] using h⟩
+
 private theorem checkRange_ok_cs {lo hi : Nat} {f : Nat → Except String Unit}
     (h : checkRange lo hi f = .ok ()) :
     ∀ i, lo ≤ i → i < hi → f i = .ok () := by
@@ -1598,118 +1605,120 @@ theorem verifyHwxTasksWithFootprints_props
   obtain ⟨textBytes, _, hOk⟩ := except_bind_ok_cs hOk
   obtain ⟨tasks, _, hOk⟩ := except_bind_ok_cs hOk
   -- Unpack `if tasks.size > vMaxTasks then throw ...`
+  extract_lets -underBinder +onlyGivenNames jpMax at hOk
+  have ⟨_, hOk⟩ := except_ite_throw_prop_cs hOk
+  dsimp -zeta only [jpMax] at hOk
+  -- Unpack `kernelBytes? ← match info.kernelSection with ...`
+  have hAfterKernel : ∃ (kBytes : Option ByteArray),
+      (do
+        let stLoop ← forIn tasks (0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, Array.mkEmpty tasks.size)
+          (fun task __s =>
+            let nConv := __s.1
+            let nAct := __s.2.1
+            let nView := __s.2.2.1
+            let nMatmul := __s.2.2.2.1
+            let nPe := __s.2.2.2.2.1
+            let nPePool := __s.2.2.2.2.2.1
+            let nPeReduce := __s.2.2.2.2.2.2.1
+            let nNePool := __s.2.2.2.2.2.2.2.1
+            let nNeChanRed := __s.2.2.2.2.2.2.2.2.1
+            let hasPriorNe := __s.2.2.2.2.2.2.2.2.2.1
+            let hasPriorPe := __s.2.2.2.2.2.2.2.2.2.2.1
+            let footprints := __s.2.2.2.2.2.2.2.2.2.2.2
+            match classifyTask task with
+            | .neConv => do
+              let fp ← verifyConvTaskMulti tasks.size hasPriorNe hasPriorPe info task kBytes
+              pure (ForInStep.yield (nConv + 1, nAct, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
+            | .neAct => do
+              let fp ← verifyNeActTaskMulti tasks.size hasPriorNe hasPriorPe info task kBytes
+              pure (ForInStep.yield (nConv, nAct + 1, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
+            | .neView => do
+              let fp ← verifyNeViewTaskMulti tasks.size hasPriorNe hasPriorPe info task
+              pure (ForInStep.yield (nConv, nAct, nView + 1, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
+            | .neMatmul => do
+              let fp ← verifyNeMatmulTaskMulti tasks.size hasPriorNe hasPriorPe info task
+              pure (ForInStep.yield (nConv, nAct, nView, nMatmul + 1, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
+            | .peOp => do
+              let fp ← verifyPeTaskMulti tasks.size hasPriorNe hasPriorPe info task
+              pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe + 1, nPePool, nPeReduce, nNePool, nNeChanRed, hasPriorNe, true, footprints.push fp))
+            | .pePool => do
+              let fp ← verifyPePoolTaskMulti tasks.size hasPriorNe hasPriorPe info task
+              pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool + 1, nPeReduce, nNePool, nNeChanRed, hasPriorNe, true, footprints.push fp))
+            | .peReduce => do
+              let fp ← verifyPeReduceTaskMulti tasks.size hasPriorNe hasPriorPe info task
+              pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool, nPeReduce + 1, nNePool, nNeChanRed, hasPriorNe, true, footprints.push fp))
+            | .nePool => do
+              let fp ← verifyNePoolTaskMulti tasks.size hasPriorNe hasPriorPe info task
+              pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool + 1, nNeChanRed, true, hasPriorPe, footprints.push fp))
+            | .neChannelReduce => do
+              let fp ← verifyNeChannelReduceTaskMulti tasks.size hasPriorNe hasPriorPe info task
+              pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed + 1, true, hasPriorPe, footprints.push fp))
+            | .unknown =>
+              throw s!"task {task.taskIndex}: unrecognized task kind (missing conv, NE activation, view, matmul, pooling/reduction, and PE configuration registers)")
+        let total := stLoop.1 + stLoop.2.1 + stLoop.2.2.1 + stLoop.2.2.2.1 + stLoop.2.2.2.2.1 + stLoop.2.2.2.2.2.1 + stLoop.2.2.2.2.2.2.1 + stLoop.2.2.2.2.2.2.2.1 + stLoop.2.2.2.2.2.2.2.2.1
+        let footprints := stLoop.2.2.2.2.2.2.2.2.2.2.2
+        if true && total == 0 then
+          throw "HWX contains no recognized tasks"
+        if true && (footprints.size != total || footprints.size != tasks.size) then
+          throw s!"internal error: footprint count {footprints.size} mismatches verified task count {total}/{tasks.size}"
+        if footprints.size == tasks.size && footprints.size > 0 then
+          verifyProgramHazards footprints
+        checkRange 0 footprints.size fun i =>
+          match footprints[i]!.extProducerTask with
+          | some p =>
+            if p < i then .ok ()
+            else .error s!"task {i}: extended header producerTaskId={p} must be < {i}"
+          | none => .ok ()
+        vCheckProgramRelocs (true || footprints.size == tasks.size) info footprints
+        pure (({
+          total := total
+          neConv := stLoop.1
+          neAct := stLoop.2.1
+          peOp := stLoop.2.2.2.2.1
+          pePool := stLoop.2.2.2.2.2.1
+          peReduce := stLoop.2.2.2.2.2.2.1
+          nePool := stLoop.2.2.2.2.2.2.2.1
+          neChannelReduce := stLoop.2.2.2.2.2.2.2.2.1
+          neView := stLoop.2.2.1
+          neMatmul := stLoop.2.2.2.1
+        } : TaskVerifySummary), footprints)) = .ok (summary, fps) := by
+    cases hk : info.kernelSection with
+    | none =>
+      rw [hk] at hOk
+      exact ⟨none, hOk⟩
+    | some kSec =>
+      rw [hk] at hOk
+      obtain ⟨kb, _, hOk⟩ := except_bind_ok_cs hOk
+      exact ⟨kb, hOk⟩
+  obtain ⟨_, hOk⟩ := hAfterKernel
+  obtain ⟨stLoop, _, hOk⟩ := except_bind_ok_cs hOk
   dsimp only at hOk
   split at hOk
   · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hOk
-  · -- Unpack `kernelBytes? ← match info.kernelSection with ...`
-    have hAfterKernel : ∃ (kBytes : Option ByteArray),
-        (do
-          let stLoop ← forIn tasks (0, 0, 0, 0, 0, 0, 0, 0, 0, false, false, Array.mkEmpty tasks.size)
-            (fun task __s =>
-              let nConv := __s.1
-              let nAct := __s.2.1
-              let nView := __s.2.2.1
-              let nMatmul := __s.2.2.2.1
-              let nPe := __s.2.2.2.2.1
-              let nPePool := __s.2.2.2.2.2.1
-              let nPeReduce := __s.2.2.2.2.2.2.1
-              let nNePool := __s.2.2.2.2.2.2.2.1
-              let nNeChanRed := __s.2.2.2.2.2.2.2.2.1
-              let hasPriorNe := __s.2.2.2.2.2.2.2.2.2.1
-              let hasPriorPe := __s.2.2.2.2.2.2.2.2.2.2.1
-              let footprints := __s.2.2.2.2.2.2.2.2.2.2.2
-              match classifyTask task with
-              | .neConv => do
-                let fp ← verifyConvTaskMulti tasks.size hasPriorNe hasPriorPe info task kBytes
-                pure (ForInStep.yield (nConv + 1, nAct, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
-              | .neAct => do
-                let fp ← verifyNeActTaskMulti tasks.size hasPriorNe hasPriorPe info task kBytes
-                pure (ForInStep.yield (nConv, nAct + 1, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
-              | .neView => do
-                let fp ← verifyNeViewTaskMulti tasks.size hasPriorNe hasPriorPe info task
-                pure (ForInStep.yield (nConv, nAct, nView + 1, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
-              | .neMatmul => do
-                let fp ← verifyNeMatmulTaskMulti tasks.size hasPriorNe hasPriorPe info task
-                pure (ForInStep.yield (nConv, nAct, nView, nMatmul + 1, nPe, nPePool, nPeReduce, nNePool, nNeChanRed, true, hasPriorPe, footprints.push fp))
-              | .peOp => do
-                let fp ← verifyPeTaskMulti tasks.size hasPriorNe hasPriorPe info task
-                pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe + 1, nPePool, nPeReduce, nNePool, nNeChanRed, hasPriorNe, true, footprints.push fp))
-              | .pePool => do
-                let fp ← verifyPePoolTaskMulti tasks.size hasPriorNe hasPriorPe info task
-                pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool + 1, nPeReduce, nNePool, nNeChanRed, hasPriorNe, true, footprints.push fp))
-              | .peReduce => do
-                let fp ← verifyPeReduceTaskMulti tasks.size hasPriorNe hasPriorPe info task
-                pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool, nPeReduce + 1, nNePool, nNeChanRed, hasPriorNe, true, footprints.push fp))
-              | .nePool => do
-                let fp ← verifyNePoolTaskMulti tasks.size hasPriorNe hasPriorPe info task
-                pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool + 1, nNeChanRed, true, hasPriorPe, footprints.push fp))
-              | .neChannelReduce => do
-                let fp ← verifyNeChannelReduceTaskMulti tasks.size hasPriorNe hasPriorPe info task
-                pure (ForInStep.yield (nConv, nAct, nView, nMatmul, nPe, nPePool, nPeReduce, nNePool, nNeChanRed + 1, true, hasPriorPe, footprints.push fp))
-              | .unknown =>
-                throw s!"task {task.taskIndex}: unrecognized task kind (missing conv, NE activation, view, matmul, pooling/reduction, and PE configuration registers)")
-          let total := stLoop.1 + stLoop.2.1 + stLoop.2.2.1 + stLoop.2.2.2.1 + stLoop.2.2.2.2.1 + stLoop.2.2.2.2.2.1 + stLoop.2.2.2.2.2.2.1 + stLoop.2.2.2.2.2.2.2.1 + stLoop.2.2.2.2.2.2.2.2.1
-          let footprints := stLoop.2.2.2.2.2.2.2.2.2.2.2
-          if true && total == 0 then
-            throw "HWX contains no recognized tasks"
-          if true && (footprints.size != total || footprints.size != tasks.size) then
-            throw s!"internal error: footprint count {footprints.size} mismatches verified task count {total}/{tasks.size}"
-          if footprints.size == tasks.size && footprints.size > 0 then
-            verifyProgramHazards footprints
-          checkRange 0 footprints.size fun i =>
-            match footprints[i]!.extProducerTask with
-            | some p =>
-              if p < i then .ok ()
-              else .error s!"task {i}: extended header producerTaskId={p} must be < {i}"
-            | none => .ok ()
-          pure (({
-            total := total
-            neConv := stLoop.1
-            neAct := stLoop.2.1
-            peOp := stLoop.2.2.2.2.1
-            pePool := stLoop.2.2.2.2.2.1
-            peReduce := stLoop.2.2.2.2.2.2.1
-            nePool := stLoop.2.2.2.2.2.2.2.1
-            neChannelReduce := stLoop.2.2.2.2.2.2.2.2.1
-            neView := stLoop.2.2.1
-            neMatmul := stLoop.2.2.2.1
-          } : TaskVerifySummary), footprints)) = .ok (summary, fps) := by
-      cases hk : info.kernelSection with
-      | none =>
-        rw [hk] at hOk
-        exact ⟨none, hOk⟩
-      | some kSec =>
-        rw [hk] at hOk
-        obtain ⟨kb, _, hOk⟩ := except_bind_ok_cs hOk
-        exact ⟨kb, hOk⟩
-    obtain ⟨_, hOk⟩ := hAfterKernel
-    obtain ⟨stLoop, _, hOk⟩ := except_bind_ok_cs hOk
-    dsimp only at hOk
+  · rename_i hTotPos
     split at hOk
     · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hOk
-    · rename_i hTotPos
-      split at hOk
-      · simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hOk
-      · rename_i hSzMatch
-        simp only [Bool.true_and, Bool.or_eq_true, bne_iff_ne, beq_iff_eq, not_or,
-                   Classical.not_not] at hTotPos hSzMatch
-        have hGt0 : 0 < stLoop.2.2.2.2.2.2.2.2.2.2.2.size := by omega
-        have hCondHaz : (stLoop.2.2.2.2.2.2.2.2.2.2.2.size == tasks.size &&
-            stLoop.2.2.2.2.2.2.2.2.2.2.2.size > 0) = true := by
-          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]
-          exact ⟨hSzMatch.2, hGt0⟩
-        simp only [hCondHaz, ↓reduceIte] at hOk
-        obtain ⟨⟨⟩, hHaz, hOk⟩ := except_bind_ok_cs hOk
-        obtain ⟨⟨⟩, hExtChk, hPure⟩ := except_bind_ok_cs hOk
-        cases hPure
-        refine ⟨hSzMatch.1, ?_, hHaz⟩
-        intro i hi p hp
-        have hiOk := checkRange_ok_cs hExtChk i (Nat.zero_le i) hi
-        rw [hp] at hiOk
-        dsimp only at hiOk
-        split at hiOk
-        · assumption
-        · cases hiOk
+    · rename_i hSzMatch
+      simp only [Bool.true_and, Bool.or_eq_true, bne_iff_ne, beq_iff_eq, not_or,
+                 Classical.not_not] at hTotPos hSzMatch
+      have hGt0 : 0 < stLoop.2.2.2.2.2.2.2.2.2.2.2.size := by omega
+      have hCondHaz : (stLoop.2.2.2.2.2.2.2.2.2.2.2.size == tasks.size &&
+          stLoop.2.2.2.2.2.2.2.2.2.2.2.size > 0) = true := by
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]
+        exact ⟨hSzMatch.2, hGt0⟩
+      simp only [hCondHaz, ↓reduceIte] at hOk
+      obtain ⟨⟨⟩, hHaz, hOk⟩ := except_bind_ok_cs hOk
+      obtain ⟨⟨⟩, hExtChk, hOk⟩ := except_bind_ok_cs hOk
+      obtain ⟨⟨⟩, _, hPure⟩ := except_bind_ok_cs hOk
+      cases hPure
+      refine ⟨hSzMatch.1, ?_, hHaz⟩
+      intro i hi p hp
+      have hiOk := checkRange_ok_cs hExtChk i (Nat.zero_le i) hi
+      rw [hp] at hiOk
+      dsimp only at hiOk
+      split at hiOk
+      · assumption
+      · cases hiOk
 
 private theorem syncAndEmit_verified (mp : Vane.Machine.MachineProgram) (cm : CompiledMachineProgram)
     (h : syncAndEmit mp = .ok cm) :

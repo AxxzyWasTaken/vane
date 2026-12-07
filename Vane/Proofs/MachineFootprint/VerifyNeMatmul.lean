@@ -87,7 +87,7 @@ theorem verifyNeMatmulTaskMulti_footprint
     hDims, hCtrl, hKern, hSrc, hDst, hSS, hDS, rfl⟩ := decodeNeMatmulOp_extract hDec
   have ⟨hbPos, _, _, _⟩ := decodeNeMatmulDims_pos hDims
   unfold verifyNeMatmulTaskMulti at hVer
-  obtain ⟨⟨taskId, _, h7, extProd?⟩, ⟨⟩, ⟨⟩, ⟨⟩, _, _, _, _, hVer⟩ := ex_bind_4 hVer
+  obtain ⟨⟨taskId, _, h7, extProd?⟩, ⟨⟩, ⟨⟩, _, _, _, hVer⟩ := ex_bind_3 hVer
   -- Step 3: dims, convCfg, TH, neCommon, neTile, targetCfg
   obtain ⟨wWin, wHin, wCin, wWout, wHout, hWinW, _, hCinW, _, _, hVer_⟩ := ex_bind_5 hVer; clear hVer; revert hVer_; intro hVer
   obtain ⟨wCout, wConvCfg, wTH, wNeCommon, wNeTile, wTargetCfg, hCoutW, _, _, hNCW, hNTW, _, hVer_⟩ := ex_bind_6 hVer; clear hVer; revert hVer_; intro hVer
@@ -801,19 +801,6 @@ theorem verifyNeMatmulTaskMulti_footprint
     have hAl6 : ∃ a, jpAl6 () a = Except.ok fp := by split at hVer9 <;> exact ⟨_, hVer9⟩
     obtain ⟨_, hVer9⟩ := hAl6; dsimp -zeta only [jpAl6] at hVer9
     obtain ⟨_, _, hVer9_⟩ := ex_bind_mf hVer9; clear hVer9; revert hVer9_; intro hVer9
-    obtain ⟨_, _, hVer9_⟩ := ex_bind_mf hVer9; clear hVer9; revert hVer9_; intro hVer9
-    extract_lets -underBinder +onlyGivenNames barAl0 jpBAl1 at hVer9
-    have hBAl1 : ∃ a, jpBAl1 () a = Except.ok fp := by split at hVer9 <;> exact ⟨_, hVer9⟩
-    obtain ⟨_, hVer9⟩ := hBAl1; dsimp -zeta only [jpBAl1] at hVer9
-    extract_lets -underBinder +onlyGivenNames jpBAl2 at hVer9
-    have hBAl2 : ∃ a, jpBAl2 () a = Except.ok fp := by split at hVer9 <;> exact ⟨_, hVer9⟩
-    obtain ⟨_, hVer9⟩ := hBAl2; dsimp -zeta only [jpBAl2] at hVer9
-    extract_lets -underBinder +onlyGivenNames jpBAl3 at hVer9
-    have hBAl3 : ∃ a, jpBAl3 () a = Except.ok fp := by
-      split at hVer9
-      · obtain ⟨_, _, hVer9_⟩ := ex_bind_mf hVer9; clear hVer9; revert hVer9_; intro hVer9; exact ⟨_, hVer9⟩
-      · exact ⟨_, hVer9⟩
-    obtain ⟨_, hVer9⟩ := hBAl3; dsimp -zeta only [jpBAl3] at hVer9
     obtain ⟨⟨⟩, _, hPureFp⟩ := ex_bind_mf hVer9
     cases hPureFp; exact ⟨rfl, rfl⟩
   rcases hFpEq with ⟨hFpL2, hFpD⟩

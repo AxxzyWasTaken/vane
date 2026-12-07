@@ -261,8 +261,8 @@ theorem myDecodeResPortCfg_ok {word : UInt32} {isFirst isLast : Bool} {prefixMsg
   let planeStride ← match writes.find? (fun w => w.byteAddr == planeAddr) with
     | some wp =>
       let ps := wp.value.toNat
-      if ps < h * rowStride then
-        throw s!"{prefixMsg}: {dirLabel} plane stride ({planeName}={ps}) < H * rowStride ({h * rowStride})"
+      if ps < h * rowStride || ps % 64 != 0 then
+        throw s!"{prefixMsg}: {dirLabel} plane stride {planeName} ({ps}) must be >= H * rowStride ({h * rowStride}) and {64}-byte aligned"
       pure ps
     | none =>
       if c == 1 then pure (h * rowStride)
@@ -349,13 +349,11 @@ theorem myVerifyDmaStridesAndBounds_extent_ge
     cases hPlane : ws.find? (fun x => x.byteAddr == planeAddr) with
     | some wp =>
       rw [hPlane] at hPlaneSpec hVer1
-      by_cases hPsLt : wp.value.toNat < hV * rs
-      · simp [hPsLt, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVer1
-      · simp only [hPsLt, ↓reduceIte] at hVer1
-        obtain ⟨ps, hPsEq, hVer2⟩ := ex_bind_mf hVer1
-        cases hPsEq
-        have h3 : (c - 1) * p.chanStride ≤ (cV - 1) * p.chanStride := Nat.mul_le_mul_right _ (by omega)
-        exact ⟨wp.value.toNat, by rw [← hPlaneSpec]; exact hPlaneDvd, by rw [← hPlaneSpec]; exact h3, hVer2⟩
+      have ⟨_, hVer2⟩ := ex_throw_ite hVer1
+      obtain ⟨ps, hPsEq, hVer2⟩ := ex_bind_mf hVer2
+      cases hPsEq
+      have h3 : (c - 1) * p.chanStride ≤ (cV - 1) * p.chanStride := Nat.mul_le_mul_right _ (by omega)
+      exact ⟨wp.value.toNat, by rw [← hPlaneSpec]; exact hPlaneDvd, by rw [← hPlaneSpec]; exact h3, hVer2⟩
     | none =>
       rw [hPlane] at hPlaneSpec hVer1
       rcases hPlaneSpec with ⟨hc1, _⟩

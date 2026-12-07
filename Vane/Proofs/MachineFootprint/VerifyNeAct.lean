@@ -40,22 +40,12 @@ theorem verifyNeActTaskMulti_footprint
   have ⟨hsSrc, _⟩ := decodeSrcMemPort_props hSrc
   have ⟨hsDst, _⟩ := decodeResMemPort_props hDst
   unfold verifyNeActTaskMulti at hVer
-  obtain ⟨⟨taskId, _, h7⟩, _, hVer⟩ := ex_bind_mf hVer
-  obtain ⟨⟨⟩, _, hVer⟩ := ex_bind_mf hVer -- vCheckNoDuplicateWrites
-  have ⟨_, hVer⟩ := ex_throw_ite hVer -- convCfg omitted
-  obtain ⟨wDw, _, hVer⟩ := ex_bind_mf hVer
-  obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer -- perGroupIn
-  have ⟨_, hVer⟩ := ex_throw_ite hVer -- perGroupIn == 1
-  obtain ⟨wWin, hWinW, hVer⟩ := ex_bind_mf hVer
-  obtain ⟨wHin, hHinW, hVer⟩ := ex_bind_mf hVer
-  obtain ⟨wCin, hCinW, hVer⟩ := ex_bind_mf hVer
-  obtain ⟨wWout, _, hVer⟩ := ex_bind_mf hVer
-  obtain ⟨wHout, _, hVer⟩ := ex_bind_mf hVer
-  obtain ⟨wCout, _, hVer⟩ := ex_bind_mf hVer
-  obtain ⟨wTH, hThW, hVer⟩ := ex_bind_mf hVer
-  obtain ⟨wNeCommon, hNCW, hVer⟩ := ex_bind_mf hVer
-  obtain ⟨wNeTile, hNTW, hVer⟩ := ex_bind_mf hVer
-  obtain ⟨wTargetCfg, _, hVer⟩ := ex_bind_mf hVer
+  obtain ⟨⟨taskId, _, h7⟩, ⟨⟩, _, _, hVer_⟩ := ex_bind_2 hVer; clear hVer; revert hVer_; intro hVer
+  have hVer_ := (ex_throw_ite hVer).2; clear hVer; revert hVer_; intro hVer -- convCfg omitted
+  obtain ⟨_, _, _, _, hVer_⟩ := ex_bind_2 hVer; clear hVer; revert hVer_; intro hVer
+  have hVer_ := (ex_throw_ite hVer).2; clear hVer; revert hVer_; intro hVer -- perGroupIn == 1
+  obtain ⟨wWin, wHin, wCin, _, _, hWinW, hHinW, hCinW, _, _, hVer_⟩ := ex_bind_5 hVer; clear hVer; revert hVer_; intro hVer
+  obtain ⟨_, wTH, wNeCommon, wNeTile, _, _, hThW, hNCW, hNTW, _, hVer_⟩ := ex_bind_5 hVer; clear hVer; revert hVer_; intro hVer
   have hfWin := myRequireDecodedWrite_ok hWinW
   have hfHin := myRequireDecodedWrite_ok hHinW
   have hfCin := myRequireDecodedWrite_ok hCinW
@@ -69,32 +59,20 @@ theorem verifyNeActTaskMulti_footprint
     · exact (ex_throw_ite hVer).2
     · exact hVer
   dsimp -zeta only [jpBatch] at hVer1; clear hVer; try clear jpBatch
-  obtain ⟨wU, hWU, hVer1⟩ := ex_bind_mf hVer1
-  obtain ⟨hU, hHU, hVer1⟩ := ex_bind_mf hVer1
-  obtain ⟨woutU, _, hVer1⟩ := ex_bind_mf hVer1
-  obtain ⟨houtU, _, hVer1⟩ := ex_bind_mf hVer1
-  obtain ⟨thU, hThU, hVer1⟩ := ex_bind_mf hVer1
-  have ⟨_, hVer1⟩ := ex_throw_ite hVer1 -- dims pos
-  have ⟨_, hVer1⟩ := ex_throw_ite hVer1 -- out == in
-  have ⟨_, hVer1⟩ := ex_throw_ite hVer1 -- th range
-  have ⟨_, hVer1⟩ := ex_throw_ite hVer1 -- targetCfg
-  obtain ⟨_, _, hVer1⟩ := ex_bind_mf hVer1 -- kind
-  obtain ⟨_, _, hVer1⟩ := ex_bind_mf hVer1 -- shPref
-  obtain ⟨_, _, hVer1⟩ := ex_bind_mf hVer1 -- shMin
-  obtain ⟨_, _, hVer1⟩ := ex_bind_mf hVer1 -- shMax
-  obtain ⟨fU, hFU, hVer1⟩ := ex_bind_mf hVer1 -- F
-  obtain ⟨_, _, hVer1⟩ := ex_bind_mf hVer1 -- wide3x3
-  have ⟨_, hVer1⟩ := ex_throw_ite hVer1 -- kind/wide3x3
-  have ⟨_, hVer1⟩ := ex_throw_ite hVer1 -- shifts
-  obtain ⟨_, _, hVer1⟩ := ex_bind_mf hVer1 -- ocg
-  obtain ⟨fatU, hFatU, hVer1⟩ := ex_bind_mf hVer1 -- fat
-  obtain ⟨wuU, hWuU, hVer1⟩ := ex_bind_mf hVer1 -- wu
-  have ⟨_, hVer1⟩ := ex_throw_ite hVer1 -- ocg == 0
-  have ⟨_, hVer1⟩ := ex_throw_ite hVer1 -- fat/wu
-  have ⟨_, hVer1⟩ := ex_throw_ite hVer1 -- stripW
-  obtain ⟨wSrc1Cfg, hS1CfgW, hVer1⟩ := ex_bind_mf hVer1
+  obtain ⟨wU, hU, _, _, thU, hWU, hHU, _, _, hThU, hVer1_⟩ := ex_bind_5 hVer1; clear hVer1; revert hVer1_; intro hVer1
+  have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- dims pos
+  have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- out == in
+  have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- th range
+  have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- targetCfg
+  obtain ⟨_, _, _, _, fU, _, _, _, _, _, hFU, _, hVer1_⟩ := ex_bind_6 hVer1; clear hVer1; revert hVer1_; intro hVer1
+  have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- kind/wide3x3
+  have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- shifts
+  obtain ⟨_, fatU, wuU, _, hFatU, hWuU, hVer1_⟩ := ex_bind_3 hVer1; clear hVer1; revert hVer1_; intro hVer1
+  have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- ocg == 0
+  have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- fat/wu
+  have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- stripW
+  obtain ⟨wSrc1Cfg, src1Cfg, hS1CfgW, hS1Cfg, hVer1_⟩ := ex_bind_2 hVer1; clear hVer1; revert hVer1_; intro hVer1
   have hfS1Cfg := myRequireDecodedWrite_ok hS1CfgW; clear hS1CfgW
-  obtain ⟨src1Cfg, hS1Cfg, hVer1⟩ := ex_bind_mf hVer1
   obtain ⟨m1V, _, _, _, _, hm1V, hS1CfgEq⟩ := myDecodeSrcPortCfgGen_eq hS1Cfg
   clear hS1Cfg
   extract_lets -underBinder +onlyGivenNames jpS2Cfg at hVer1
@@ -265,35 +243,35 @@ theorem verifyNeActTaskMulti_footprint
       hResIsL2 (fun h => (hResL2Ex h).1) hResTgtL2 hResTgtDma hVer7
       (by intro h _ _ _ _ hExt; exact myVerifyDmaStridesAndBounds_extent_ge hExt (hResDmaEx h).2.2.1 hsDst hc0 hh0 (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _))
   dsimp -zeta only [jpD2] at hVer8; clear hVer7; try clear resDmaTgt? hResTgtL2 hResTgtDma hResL2Ex hResDmaEx jpD2
-  obtain ⟨⟨⟩, _, hVer8⟩ := ex_bind_mf hVer8 -- vVerifyOutputStageMulti
+  obtain ⟨⟨⟩, _, hVer8_⟩ := ex_bind_mf hVer8; clear hVer8; revert hVer8_; intro hVer8 -- vVerifyOutputStageMulti
   have hFpEq : fp.l2Accesses = l2_2 ∧ fp.dramAccesses = d2 := by
+    clear hL2_1_res hL2_1_stg hL2_12 hL2_2_res hL2_2_stg hD1Cov hD12 hD2Cov hc0 hh0 hsSrc hsDst
     extract_lets -underBinder +onlyGivenNames allow0 jpAl1 at hVer8
     have hAl1 : ∃ a, jpAl1 () a = Except.ok fp := by split at hVer8 <;> exact ⟨_, hVer8⟩
-    obtain ⟨_, hVer8⟩ := hAl1; dsimp -zeta only [jpAl1] at hVer8
+    obtain ⟨_, hVer8_⟩ := hAl1; clear hVer8; revert hVer8_; intro hVer8; dsimp -zeta only [jpAl1] at hVer8; try clear jpAl1
     extract_lets -underBinder +onlyGivenNames jpAl2 at hVer8
     have hAl2 : ∃ a, jpAl2 () a = Except.ok fp := by split at hVer8 <;> exact ⟨_, hVer8⟩
-    obtain ⟨_, hVer8⟩ := hAl2; dsimp -zeta only [jpAl2] at hVer8
+    obtain ⟨_, hVer8_⟩ := hAl2; clear hVer8; revert hVer8_; intro hVer8; dsimp -zeta only [jpAl2] at hVer8; try clear jpAl2
     extract_lets -underBinder +onlyGivenNames jpAl3 at hVer8
     have hAl3 : ∃ a, jpAl3 () a = Except.ok fp := by
       split at hVer8
       · exact ⟨_, hVer8⟩
       · split at hVer8 <;> exact ⟨_, hVer8⟩
-    obtain ⟨_, hVer8⟩ := hAl3; dsimp -zeta only [jpAl3] at hVer8
+    obtain ⟨_, hVer8_⟩ := hAl3; clear hVer8; revert hVer8_; intro hVer8; dsimp -zeta only [jpAl3] at hVer8; try clear jpAl3
     extract_lets -underBinder +onlyGivenNames jpAl4 at hVer8
     have hAl4 : ∃ a, jpAl4 () a = Except.ok fp := by
       split at hVer8
       · exact ⟨_, hVer8⟩
       · split at hVer8 <;> exact ⟨_, hVer8⟩
-    obtain ⟨_, hVer8⟩ := hAl4; dsimp -zeta only [jpAl4] at hVer8
+    obtain ⟨_, hVer8_⟩ := hAl4; clear hVer8; revert hVer8_; intro hVer8; dsimp -zeta only [jpAl4] at hVer8; try clear jpAl4
     extract_lets -underBinder +onlyGivenNames jpAl5 at hVer8
     have hAl5 : ∃ a, jpAl5 () a = Except.ok fp := by split at hVer8 <;> exact ⟨_, hVer8⟩
-    obtain ⟨_, hVer8⟩ := hAl5; dsimp -zeta only [jpAl5] at hVer8
+    obtain ⟨_, hVer8_⟩ := hAl5; clear hVer8; revert hVer8_; intro hVer8; dsimp -zeta only [jpAl5] at hVer8; try clear jpAl5
     extract_lets -underBinder +onlyGivenNames jpAl6 at hVer8
     have hAl6 : ∃ a, jpAl6 () a = Except.ok fp := by split at hVer8 <;> exact ⟨_, hVer8⟩
-    obtain ⟨_, hVer8⟩ := hAl6; dsimp -zeta only [jpAl6] at hVer8
+    obtain ⟨_, hVer8_⟩ := hAl6; clear hVer8; revert hVer8_; intro hVer8; dsimp -zeta only [jpAl6] at hVer8; try clear jpAl6
     obtain ⟨⟨⟩, _, hPureFp⟩ := ex_bind_mf hVer8
-    simp only [pure, Except.pure, Except.ok.injEq] at hPureFp
-    subst hPureFp; exact ⟨rfl, rfl⟩
+    cases hPureFp; exact ⟨rfl, rfl⟩
   rcases hFpEq with ⟨hFpL2, hFpD⟩
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hEq; obtain ⟨a, ha, ht, hlo, hhi⟩ := hL2_1_res hEq
