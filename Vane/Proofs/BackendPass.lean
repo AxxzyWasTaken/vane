@@ -9,6 +9,7 @@ import all Vane.View
 import all Vane.Backend.ChannelSplit
 import all Vane.Backend.Cascade
 import Vane.Proofs.ProofHelpers
+import Vane.Proofs.StripHelpers
 
 public section
 
@@ -235,15 +236,8 @@ private theorem forall_mem_arr4 {α : Type} {P : α → Prop} {a b c d : α}
   simp at hx; rcases hx with rfl | rfl | rfl | rfl <;> assumption
 
 private theorem array_toList_of_size_one {α : Type} {a : Array α} (h : a.size = 1) :
-    a.toList = [a[0]'(by omega)] := by
-  cases hl : a.toList with
-  | nil => have : a.size = 0 := by rw [← Array.length_toList, hl]; rfl
-           omega
-  | cons x tl =>
-    cases tl with
-    | nil => simp [← Array.getElem_toList, hl]
-    | cons _ _ => have : a.size ≥ 2 := by rw [← Array.length_toList, hl]; simp
-                  omega
+    a.toList = [a[0]'(by omega)] :=
+  congrArg Array.toList (array_eq_singleton_of_size_one h (Array.getElem?_eq_getElem (by omega)))
 
 private theorem mem_allDefinedIds_of_before {Op : Type} {g : SSAGraph Op} {k : Nat} {v : ValueId}
     (h : v ∈ g.allDefinedIdsBefore k) : v ∈ g.allDefinedIds := by
@@ -1050,7 +1044,10 @@ private theorem decomposeLayerNormTail_preserves_inv
           ndName (.elemBinary .add) #[nextId + 1, inps[2]!] yOut
           (forall_mem_arr2 hPScaled.2.1 (hPScaled.2.2 _ (hPNorm.2.2 _ hBDef)))
           hyLt hyNotPrior hyNotUsed hyPos
-      · have hCond : (hasBias && decide (inps.size ≥ 3)) = false := by cases hasBias <;> simp_all
+      · have hCond : (hasBias && decide (inps.size ≥ 3)) = false := by
+          cases hasBias with
+          | false => rfl
+          | true => simp [show ¬(inps.size ≥ 3) from fun h => hBiasRun ⟨rfl, h⟩]
         simp only [hCond, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hOk
         rcases hOk with ⟨rfl, rfl⟩
         exact stepInv_pushSingleOrig hPNorm.1 hPNorm.2.2 ndName (.elemBinary .mul) #[nextId, inps[1]!] yOut
@@ -1490,25 +1487,6 @@ theorem decomposeGraph_preserves_wellFormed
 -- 1B. Backend/ChannelSplit (SOK) Soundness & Semantic Equivalence
 -- ============================================================================
 
-private theorem ceilDiv_eq_of_pos (a b : Nat) (hb : b > 0) :
-    ceilDiv a b = (a + b - 1) / b := by
-  unfold ceilDiv; simp [Nat.ne_of_gt hb]
-
-private theorem le_ceilDiv_mul (a b : Nat) (hb : b > 0) :
-    a ≤ ceilDiv a b * b := by
-  rw [ceilDiv_eq_of_pos a b hb]
-  have h1 := Nat.div_add_mod' (a + b - 1) b
-  have h2 := Nat.mod_lt (a + b - 1) hb
-  omega
-
-private theorem mul_lt_of_lt_ceilDiv (a b s : Nat) (hb : b > 0) (hs : s < ceilDiv a b) :
-    s * b < a := by
-  rw [ceilDiv_eq_of_pos a b hb] at hs
-  have h1 := Nat.mul_le_mul_right b (Nat.succ_le_of_lt hs)
-  have h2 := Nat.div_mul_le_self (a + b - 1) b
-  rw [Nat.succ_mul] at h1
-  omega
-
 private theorem sumSizes_append (xs ys : List Nat) :
     sumSizes (xs ++ ys) = sumSizes xs + sumSizes ys := by
   induction xs with
@@ -1555,8 +1533,8 @@ theorem balancedSlices_le_cap (cout bestDc : Nat) (hCap : bestDc > 0) (hCout : c
   intro dc hdc
   obtain ⟨_, _, rfl⟩ := List.mem_map.mp (by unfold balancedSlices at hdc; exact hdc)
   have hkPos : ceilDiv cout bestDc > 0 := by
-    rw [ceilDiv_eq_of_pos cout bestDc hCap]; exact Nat.div_pos (by omega) hCap
-  have hProd := le_ceilDiv_mul cout bestDc hCap
+    rw [StripHelpers.ceilDiv_eq_of_pos cout bestDc hCap]; exact Nat.div_pos (by omega) hCap
+  have hProd := StripHelpers.ceilDiv_mul_ge (a := cout) hCap
   generalize ceilDiv cout bestDc = k at hkPos hProd ⊢
   by_cases hlt : cout < k * bestDc
   · have := Nat.div_lt_of_lt_mul hlt; split <;> omega
@@ -1792,14 +1770,14 @@ theorem stripOutBand_valid (full step s : Nat) (hFull : full > 0) (hStep : step 
     let (lo, hi) := stripOutBand full step s
     lo < hi ∧ hi ≤ full ∧ hi - lo ≤ step := by
   have _ := hFull
-  have := mul_lt_of_lt_ceilDiv full step s hStep hs
+  have := StripHelpers.stripOutBand_lt_full hStep hs
   simp only [stripOutBand]; omega
 
 /-- Adjacent strips are strictly contiguous: strip `s` ends at the exact row where strip `s + 1` begins. -/
 theorem stripOutBand_contiguous (full step s : Nat) (hStep : step > 0)
     (hs : s + 1 < ceilDiv full step) :
     (stripOutBand full step s).2 = (stripOutBand full step (s + 1)).1 := by
-  have hNextLt := mul_lt_of_lt_ceilDiv full step (s + 1) hStep hs
+  have hNextLt := StripHelpers.stripOutBand_lt_full hStep hs
   simp only [stripOutBand]; rw [Nat.add_mul, Nat.one_mul] at hNextLt ⊢; omega
 
 /-- Distinct strips `s1 < s2` are strictly pairwise disjoint (`hi(s1) ≤ lo(s2)`). -/
@@ -1821,7 +1799,7 @@ theorem stripOutBand_unique_coverage (full step r : Nat) (hStep : step > 0) (hr 
   have hDivMod : s * step + r % step = r := Nat.div_add_mod' r step
   have hModLt : r % step < step := Nat.mod_lt r hStep
   have hsLt : s < ceilDiv full step := by
-    rw [ceilDiv_eq_of_pos full step hStep]
+    rw [StripHelpers.ceilDiv_eq_of_pos full step hStep]
     have hLe : (s + 1) * step ≤ full + step - 1 := by rw [Nat.add_mul, Nat.one_mul]; omega
     have := (Nat.le_div_iff_mul_le hStep).mpr hLe
     omega
@@ -1846,7 +1824,7 @@ theorem stripOutBand_total_sum (full step : Nat) (hStep : step > 0) :
                  Nat.add_mul, Nat.one_mul]
       omega
   rw [hPrefix]
-  exact Nat.min_eq_left (le_ceilDiv_mul full step hStep)
+  exact Nat.min_eq_left (StripHelpers.ceilDiv_mul_ge hStep)
 
 /-- Every halo input interval `haloInBand hFull rad lo hi` is non-empty, stays strictly within
     `[0, hFull]`, and encloses `[lo, hi)`. -/
@@ -1908,7 +1886,7 @@ theorem rollingHalo_stitch_bounds (hFull hOut s : Nat) (hFullPos : hFull > 0)
   have hTopIff : (s > 0) ↔ (stripOutBand hFull hOut s).1 ≥ 1 := by
     simp only [stripOutBand]
     exact ⟨fun hgt => by have := Nat.mul_le_mul_right hOut hgt; omega,
-           fun hge => by cases s <;> simp_all⟩
+           fun hge => by cases s with | zero => simp at hge | succ _ => exact Nat.zero_lt_succ _⟩
   have hBotIff : (s + 1 < ceilDiv hFull hOut) ↔ (stripOutBand hFull hOut s).2 < hFull := by
     constructor
     · intro hnext
@@ -1917,7 +1895,7 @@ theorem rollingHalo_stitch_bounds (hFull hOut s : Nat) (hFullPos : hFull > 0)
       omega
     · intro hlt
       simp only [stripOutBand] at hlt
-      rw [ceilDiv_eq_of_pos hFull hOut hStepPos]
+      rw [StripHelpers.ceilDiv_eq_of_pos hFull hOut hStepPos]
       have h2 : (s + 2) * hOut ≤ hFull + hOut - 1 := by
         rw [show s + 2 = (s + 1) + 1 by omega, Nat.add_mul, Nat.add_mul, Nat.one_mul]; omega
       have := (Nat.le_div_iff_mul_le hStepPos).mpr h2; omega
