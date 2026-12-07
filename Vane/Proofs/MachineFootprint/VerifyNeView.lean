@@ -250,210 +250,16 @@ private theorem neView_l2_res_step
         refine ⟨_, mem_toList_push_right _ _, trivial, rfl, by simp [hLo], ?_⟩
         rw [hHi, hLo]; simp
 
-private theorem neView_s1Tgt_step
-    {info : HwxInfo} {ws : Array DecodedWrite} {m1V : UInt32}
-    {src : NeViewSrcPort} {fp : VerifiedTaskFootprint}
-    {cL2 : Bool} {eL2 : String} {mOmit : Except String Unit}
-    {mBp : Except String (UInt8 × BarTarget × Nat × Nat)}
-    {sC1 : ValidatedSurface → Bool} {sE1 : (UInt8 × BarTarget × Nat × Nat) → ValidatedSurface → String}
-    {scC1 scC2 : (UInt8 × BarTarget × Nat × Nat) → Bool}
-    {scE1 scE2 othE : (UInt8 × BarTarget × Nat × Nat) → String}
-    {k : Option (UInt8 × BarTarget × Nat) → Except String VerifiedTaskFootprint}
-    (hS1Dma : m1V ≠ portModeL2 →
-      ∃ wLo wHi slot tgt,
-        ws.find? (fun w => w.byteAddr == regSrc1BaseLo) = some wLo ∧
-        ws.find? (fun w => w.byteAddr == regSrc1BaseHi) = some wHi ∧
-        wLo.barSlot = some slot ∧ wHi.barSlot = some slot ∧
-        resolveBarTarget info slot = .ok tgt ∧
-        src.base = ((wHi.value.toNat <<< 32) ||| wLo.value.toNat) ∧
-        match tgt with
-        | .surface s => src.target = .inputSurf s.sect.addr s.span.toNat
-        | .scratch sc => src.target = .scratch sc.size.toNat
-        | _ => False)
-    (hVer :
-      (if (m1V == portModeL2) = true then do
-         if cL2 then throw eL2
-         mOmit
-         let r ← (pure none : Except String (Option (UInt8 × BarTarget × Nat)))
-         k r
-       else do
-         let x ← mBp
-         match x.2.1 with
-         | .surface s =>
-           if sC1 s then throw (sE1 x s)
-           let r ← (pure (some (x.1, x.2.1, x.2.2.1)) : Except String (Option (UInt8 × BarTarget × Nat)))
-           k r
-         | .scratch _ =>
-           if scC1 x then throw (scE1 x)
-           if scC2 x then throw (scE2 x)
-           let r ← (pure (some (x.1, x.2.1, x.2.2.1)) : Except String (Option (UInt8 × BarTarget × Nat)))
-           k r
-         | _ =>
-           let r ← (throw (othE x) : Except String (Option (UInt8 × BarTarget × Nat)))
-           k r) = .ok fp)
-    (hBpOk : ∀ slot tgt off hi, mBp = .ok (slot, tgt, off, hi) →
-      ∃ wLo wHi,
-        ws.find? (fun w => w.byteAddr == regSrc1BaseLo) = some wLo ∧
-        ws.find? (fun w => w.byteAddr == regSrc1BaseHi) = some wHi ∧
-        wLo.barSlot = some slot ∧ wHi.barSlot = some slot ∧
-        resolveBarTarget info slot = .ok tgt ∧
-        off = ((wHi.value.toNat <<< 32) ||| wLo.value.toNat)) :
-    ∃ s1Tgt,
-      (m1V = portModeL2 → s1Tgt = none) ∧
-      (m1V ≠ portModeL2 → ∃ slot tgt off, s1Tgt = some (slot, tgt, off) ∧
-        resolveBarTarget info slot = .ok tgt ∧
-        src.base = off ∧
-        match tgt with
-        | .surface s => src.target = .inputSurf s.sect.addr s.span.toNat
-        | .scratch sc => src.target = .scratch sc.size.toNat
-        | _ => False) ∧
-      k s1Tgt = .ok fp := by
-  cases hL2 : (m1V == portModeL2) with
-  | true =>
-    simp -zeta only [hL2, ↓reduceIte] at hVer
-    have ⟨_, hVer⟩ := ex_throw_ite hVer
-    obtain ⟨⟨⟩, _, hVer⟩ := ex_bind_mf hVer
-    obtain ⟨_, hP, hVer⟩ := ex_bind_mf hVer; cases hP
-    have hEq := beq_iff_eq.mp hL2
-    exact ⟨none, fun _ => rfl, fun hne => absurd hEq hne, hVer⟩
-  | false =>
-    simp -zeta only [hL2, Bool.false_eq_true, ↓reduceIte] at hVer
-    obtain ⟨⟨slot, tgt, off, hi⟩, hBp, hVer⟩ := ex_bind_mf hVer
-    obtain ⟨wLo, wHi, hfLo, hfHi, hSLo, hSHi, hResT, hOff⟩ := hBpOk slot tgt off hi hBp
-    have hNe := beq_eq_false_iff_ne.mp hL2
-    obtain ⟨wLo', wHi', slot', tgt', hfLo', hfHi', hSLo', hSHi', hResT', hB1, hTgtMatch⟩ := hS1Dma hNe
-    rw [hfLo] at hfLo'; cases hfLo'; rw [hfHi] at hfHi'; cases hfHi'
-    rw [hSLo] at hSLo'; cases hSLo'; rw [hResT] at hResT'; cases hResT'
-    cases tgt with
-    | surface s =>
-      dsimp -zeta only at hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨_, hP, hVer⟩ := ex_bind_mf hVer; cases hP
-      exact ⟨some (slot, .surface s, off), fun heq => absurd heq hNe,
-        fun _ => ⟨slot, .surface s, off, rfl, hResT, hB1.trans hOff.symm, hTgtMatch⟩, hVer⟩
-    | scratch sc =>
-      dsimp -zeta only at hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨_, hP, hVer⟩ := ex_bind_mf hVer; cases hP
-      exact ⟨some (slot, .scratch sc, off), fun heq => absurd heq hNe,
-        fun _ => ⟨slot, .scratch sc, off, rfl, hResT, hB1.trans hOff.symm, hTgtMatch⟩, hVer⟩
-    | kernel _ => exact False.elim hTgtMatch
-    | configZero => exact False.elim hTgtMatch
-
-private theorem neView_resTgt_step
-    {info : HwxInfo} {ws : Array DecodedWrite} {mResV : UInt32} {resIsL2 : Bool}
-    {dst : NeViewDstPort} {fp : VerifiedTaskFootprint}
-    {src1DmaTarget? : Option (UInt8 × BarTarget × Nat)}
-    {cL2 : Bool} {eL2 : String} {mOmit : Except String Unit}
-    {mBp : Except String (UInt8 × BarTarget × Nat × Nat)}
-    {sC1 : ValidatedSurface → Bool} {sE1 : (UInt8 × BarTarget × Nat × Nat) → ValidatedSurface → String}
-    {sA1 : (UInt8 × BarTarget × Nat × Nat) → String}
-    {scC1 scC2 : (UInt8 × BarTarget × Nat × Nat) → Bool}
-    {scE1 scE2 othE : (UInt8 × BarTarget × Nat × Nat) → String}
-    {k : Option (UInt8 × BarTarget × Nat) → Except String VerifiedTaskFootprint}
-    (hResIsL2 : resIsL2 = (mResV == portModeL2))
-    (hResDma : mResV ≠ portModeL2 →
-      ∃ wLo wHi slot tgt,
-        ws.find? (fun w => w.byteAddr == regResBaseLo) = some wLo ∧
-        ws.find? (fun w => w.byteAddr == regResBaseHi) = some wHi ∧
-        wLo.barSlot = some slot ∧ wHi.barSlot = some slot ∧
-        resolveBarTarget info slot = .ok tgt ∧
-        dst.base = ((wHi.value.toNat <<< 32) ||| wLo.value.toNat) ∧
-        match tgt with
-        | .surface s => dst.target = .outputSurf s.sect.addr s.span.toNat
-        | .scratch sc => dst.target = .scratch sc.size.toNat
-        | _ => False)
-    (hVer :
-      (if resIsL2 then do
-         if cL2 then throw eL2
-         mOmit
-         let r ← (pure none : Except String (Option (UInt8 × BarTarget × Nat)))
-         k r
-       else do
-         let x ← mBp
-         match x.2.1 with
-         | .surface s =>
-           if sC1 s then throw (sE1 x s)
-           if let some (s1Slot, .surface _, _) := src1DmaTarget? then
-             if x.1 == s1Slot then throw (sA1 x)
-           let r ← (pure (some (x.1, x.2.1, x.2.2.1)) : Except String (Option (UInt8 × BarTarget × Nat)))
-           k r
-         | .scratch _ =>
-           if scC1 x then throw (scE1 x)
-           if scC2 x then throw (scE2 x)
-           let r ← (pure (some (x.1, x.2.1, x.2.2.1)) : Except String (Option (UInt8 × BarTarget × Nat)))
-           k r
-         | _ =>
-           let r ← (throw (othE x) : Except String (Option (UInt8 × BarTarget × Nat)))
-           k r) = .ok fp)
-    (hBpOk : ∀ slot tgt off hi, mBp = .ok (slot, tgt, off, hi) →
-      ∃ wLo wHi,
-        ws.find? (fun w => w.byteAddr == regResBaseLo) = some wLo ∧
-        ws.find? (fun w => w.byteAddr == regResBaseHi) = some wHi ∧
-        wLo.barSlot = some slot ∧ wHi.barSlot = some slot ∧
-        resolveBarTarget info slot = .ok tgt ∧
-        off = ((wHi.value.toNat <<< 32) ||| wLo.value.toNat)) :
-    ∃ rTgt,
-      (resIsL2 = true → rTgt = none) ∧
-      (resIsL2 = false → ∃ slot tgt off, rTgt = some (slot, tgt, off) ∧
-        resolveBarTarget info slot = .ok tgt ∧
-        dst.base = off ∧
-        match tgt with
-        | .surface s => dst.target = .outputSurf s.sect.addr s.span.toNat
-        | .scratch sc => dst.target = .scratch sc.size.toNat
-        | _ => False) ∧
-      k rTgt = .ok fp := by
-  cases hRL2 : resIsL2 with
-  | true =>
-    simp -zeta only [hRL2, ↓reduceIte] at hVer
-    have ⟨_, hVer⟩ := ex_throw_ite hVer
-    obtain ⟨⟨⟩, _, hVer⟩ := ex_bind_mf hVer
-    obtain ⟨_, hP, hVer⟩ := ex_bind_mf hVer; cases hP
-    exact ⟨none, fun _ => rfl, (fun hc => by cases hc), hVer⟩
-  | false =>
-    simp -zeta only [hRL2, Bool.false_eq_true, ↓reduceIte] at hVer
-    obtain ⟨⟨slot, tgt, off, hi⟩, hBp, hVer⟩ := ex_bind_mf hVer
-    obtain ⟨wLo, wHi, hfLo, hfHi, hSLo, hSHi, hResT, hOff⟩ := hBpOk slot tgt off hi hBp
-    have hNe : mResV ≠ portModeL2 := beq_eq_false_iff_ne.mp (hResIsL2.symm.trans hRL2)
-    obtain ⟨wLo', wHi', slot', tgt', hfLo', hfHi', hSLo', hSHi', hResT', hBR, hTgtMatch⟩ := hResDma hNe
-    rw [hfLo] at hfLo'; cases hfLo'; rw [hfHi] at hfHi'; cases hfHi'
-    rw [hSLo] at hSLo'; cases hSLo'; rw [hResT] at hResT'; cases hResT'
-    cases tgt with
-    | surface s =>
-      dsimp -zeta only at hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      dsimp -zeta only at hVer
-      extract_lets -underBinder +onlyGivenNames jpA1 at hVer
-      have hVerA : jpA1 () = Except.ok fp := by
-        split at hVer
-        · exact (ex_throw_ite hVer).2
-        · exact hVer
-      dsimp -zeta only [jpA1] at hVerA
-      obtain ⟨_, hP, hVerA⟩ := ex_bind_mf hVerA; cases hP
-      exact ⟨some (slot, .surface s, off), (fun hc => by cases hc),
-        fun _ => ⟨slot, .surface s, off, rfl, hResT, hBR.trans hOff.symm, hTgtMatch⟩, hVerA⟩
-    | scratch sc =>
-      dsimp -zeta only at hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨_, hP, hVer⟩ := ex_bind_mf hVer; cases hP
-      exact ⟨some (slot, .scratch sc, off), (fun hc => by cases hc),
-        fun _ => ⟨slot, .scratch sc, off, rfl, hResT, hBR.trans hOff.symm, hTgtMatch⟩, hVer⟩
-    | kernel _ => exact False.elim hTgtMatch
-    | configZero => exact False.elim hTgtMatch
-
 private theorem neView_dram1_step
-    {info : HwxInfo} {t batchN c h w : Nat} {m1V : UInt32}
+    {info : HwxInfo} {ws : Array DecodedWrite} {t batchN c h w taskId : Nat}
+    {isFirst : Bool} {prefixMsg : String} {m1V : UInt32}
     {src : NeViewSrcPort} {src1DmaTgt? : Option (UInt8 × BarTarget × Nat)}
     {dramAccs0 : Array VerifiedDramAccess} {sync0 : TaskSyncInfo}
     {fp : VerifiedTaskFootprint}
-    {resOf : BarTarget → BarResource} {capOf : BarTarget → Nat}
-    {mDep : Except String (Nat × Nat)} {mFmt : Except String DecodedWrite}
-    {mkSync : Nat × Nat → TaskSyncInfo}
-    {eFmt : DecodedWrite → String} {eOff : BarTarget → Nat → String}
+    {mkSync : (Nat × Nat × BarResource × Nat × Bool × String) → TaskSyncInfo}
+    {eOff : BarTarget → Nat → (Nat × Nat × BarResource × Nat × Bool × String) → String}
     {mInR mInP mInD mInN : Except String Nat}
-    {eCap : BarTarget → Nat → Nat → Nat → Nat → Nat → String}
+    {eCap : BarTarget → Nat → (Nat × Nat × BarResource × Nat × Bool × String) → Nat → Nat → Nat → Nat → String}
     {k : Unit → Array VerifiedDramAccess → TaskSyncInfo → Except String VerifiedTaskFootprint}
     (hS1L2 : m1V = portModeL2 → src.target = .l2)
     (hS1IsL2F : m1V ≠ portModeL2 → src.isL2 = false)
@@ -467,25 +273,23 @@ private theorem neView_dram1_step
       | _ => False)
     (hVer :
       (if let some (_, tgt, off) := src1DmaTgt? then do
-         let x ← mDep
+         let x ← vVerifySrcDmaHeader info ws tgt
+           regSrc1Dep regSrc1DmaCfg regSrc1Fmt "src1Dep" "src1DmaCfg" "src1Fmt" taskId isFirst prefixMsg
          let sync := mkSync x
-         let wFmt ← mFmt
-         if wFmt.value != srcFmtWordP1 then throw (eFmt wFmt)
-         if off % 64 != 0 then throw (eOff tgt off)
+         if off % 64 != 0 then throw (eOff tgt off x)
          let inR ← mInR
          let inP ← mInP
          let inD ← mInD
          let inN ← mInN
          let rawInExt := 2 * w + (h - 1) * inR + (c - 1) * inP + (1 - 1) * inD + (batchN - 1) * inN
          let alignedInEnd := alignUp (off + rawInExt) 64
-         if alignedInEnd > capOf tgt then throw (eCap tgt off inR inP inD inN)
-         k () (dramAccs0.push { resource := resOf tgt, lo := off, hi := alignedInEnd, isWrite := false, port := .src1Dma }) sync
+         if alignedInEnd > x.2.2.2.1 then throw (eCap tgt off x inR inP inD inN)
+         let dramAccs := dramAccs0.push { resource := x.2.2.1, lo := off, hi := alignedInEnd, isWrite := false, port := .src1Dma }
+         k () dramAccs sync
        else k () dramAccs0 sync0) = .ok fp)
     (hInREq : m1V ≠ portModeL2 → ∀ v, mInR = .ok v → v = src.hStride)
     (hInPEq : m1V ≠ portModeL2 → ∀ v, mInP = .ok v → v = src.cStride)
-    (hInNEq : m1V ≠ portModeL2 → ∀ v, mInN = .ok v → v = src.nStride)
-    (hResSurf : ∀ s, resOf (.surface s) = mySurfRes info s := by intro _; rfl)
-    (hResSc : ∀ sc, resOf (.scratch sc) = .scratch := by intro _; rfl) :
+    (hInNEq : m1V ≠ portModeL2 → ∀ v, mInN = .ok v → v = src.nStride) :
     ∃ (d1 : Array VerifiedDramAccess) (sy1 : TaskSyncInfo),
       (src.target ≠ .l2 →
         ∃ a ∈ d1.toList, (.s1 t) = dramAccessOp t a ∧ MemTargetRes info (mySurfRes info) src.target a.resource ∧
@@ -502,16 +306,15 @@ private theorem neView_dram1_step
     | none => cases hSome
     | some v =>
       cases hSome; dsimp -zeta only at hVer
-      obtain ⟨⟨_, _⟩, _, hVer⟩ := ex_bind_mf hVer
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
+      obtain ⟨⟨dk, dd, resId, cap, isSurf, lbl⟩, hHdr, hVer⟩ := ex_bind_mf hVer
+      have hResId : resId = (vDmaTargetInfo info tgt).1 := congrArg Prod.fst (vVerifySrcDmaHeader_ok hHdr)
       have ⟨hOffMod, hVer⟩ := ex_throw_ite hVer
       have hOff64 : off % 64 = 0 := bne_eq_false_iff_eq.mp hOffMod
       obtain ⟨inR, hInR, hVer⟩ := ex_bind_mf hVer
       obtain ⟨inP, hInP, hVer⟩ := ex_bind_mf hVer
       obtain ⟨inD, _, hVer⟩ := ex_bind_mf hVer
       obtain ⟨inN, hInN, hVer⟩ := ex_bind_mf hVer
-      have ⟨_, hVer⟩ := ex_throw_ite_prop hVer
+      have ⟨_, hVerF⟩ := ex_throw_ite_prop hVer
       have hEqR := hInREq hMode inR hInR
       have hEqP := hInPEq hMode inP hInP
       have hEqN := hInNEq hMode inN hInN
@@ -521,37 +324,30 @@ private theorem neView_dram1_step
         rw [alignUp64_add_left hOff64, NeViewSrcPort.extent, hIsL2F]; simp
       cases tgt with
       | surface s =>
-        refine ⟨_, _, ?_, hVer⟩
+        refine ⟨_, _, ?_, hVerF⟩
         intro _
         refine ⟨_, mem_toList_push_right _ _, rfl, ?_, rfl, ?_, ?_⟩
-        · dsimp only; rw [hTgtMatch, hResSurf s]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩
+        · dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_surface_res]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩
         · dsimp only; rw [hB1]; exact Nat.le_refl _
         · dsimp only; rw [hB1, hEndEq]; exact Nat.le_refl _
       | scratch sc =>
-        refine ⟨_, _, ?_, hVer⟩
+        refine ⟨_, _, ?_, hVerF⟩
         intro _
-        refine ⟨_, mem_toList_push_right _ _, rfl, by dsimp only; rw [hTgtMatch, hResSc sc]; rfl, rfl, ?_, ?_⟩
+        refine ⟨_, mem_toList_push_right _ _, rfl, by dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_scratch_res]; rfl, rfl, ?_, ?_⟩
         · dsimp only; rw [hB1]; exact Nat.le_refl _
         · dsimp only; rw [hB1, hEndEq]; exact Nat.le_refl _
       | kernel _ => exact False.elim hTgtMatch
       | configZero => exact False.elim hTgtMatch
 
 private theorem neView_dram2_step
-    {info : HwxInfo} {t batchN c h w outC outW rw rch : Nat} {mResV : UInt32} {resIsL2 : Bool}
+    {info : HwxInfo} {ws : Array DecodedWrite} {t batchN c h w outC outW rw rch taskId : Nat}
+    {mResV : UInt32} {resIsL2 direct : Bool} {prefixMsg : String}
     {dst : NeViewDstPort} {resDmaTgt? : Option (UInt8 × BarTarget × Nat)}
     {d1 : Array VerifiedDramAccess} {fp : VerifiedTaskFootprint}
-    {resOf : BarTarget → BarResource} {capOf : BarTarget → Nat}
-    {mCz : Except String BarTarget} {eCz : String}
-    {mResDep : Except String DecodedWrite}
-    {cSlot : DecodedWrite → Bool} {eSlot : String}
-    {mCode : DecodedWrite → Except String UInt32} {cCode : BarTarget → UInt32 → Bool} {eCode : String}
-    {mTask : DecodedWrite → Except String UInt32} {cTask : UInt32 → Bool} {eTask : String}
-    {mDir : DecodedWrite → Except String UInt32} {cDir : UInt32 → Bool} {eDir : String}
-    {mResFmt : Except String DecodedWrite} {eFmt : DecodedWrite → String}
-    {eOff : BarTarget → Nat → String}
+    {eOff : BarTarget → Nat → (BarResource × Nat × Bool × String) → String}
     {mOutR mOutP mOutD mOutN : Except String Nat}
     {cNoOvl : Nat → Nat → Nat → Bool} {eNoOvl : Nat → Nat → Nat → String}
-    {eKCap eACap : BarTarget → Nat → Nat → Nat → Nat → Nat → String}
+    {eKCap eACap : BarTarget → Nat → (BarResource × Nat × Bool × String) → Nat → Nat → Nat → Nat → String}
     {mkCov : Nat → Nat → Nat → Nat → Nat → WriteCoverage}
     {k : Unit → Array VerifiedDramAccess → Except String VerifiedTaskFootprint}
     (hResIsL2 : resIsL2 = (mResV == portModeL2))
@@ -568,35 +364,25 @@ private theorem neView_dram2_step
     (hOutWEq : rw = outW) (hOutCEq : rch = outC)
     (hVer :
       (if let some (_, tgt, off) := resDmaTgt? then do
-         match ← mCz with
-         | .configZero => pure ()
-         | _ => throw eCz
-         let wResDep ← mResDep
-         if cSlot wResDep then throw eSlot
-         if cCode tgt (← mCode wResDep) then throw eCode
-         if cTask (← mTask wResDep) then throw eTask
-         if cDir (← mDir wResDep) then throw eDir
-         let wResFmt ← mResFmt
-         if wResFmt.value != resFmtWordP1 then throw (eFmt wResFmt)
-         if off % 64 != 0 then throw (eOff tgt off)
+         let x ← vVerifyResDmaHeader info ws tgt taskId direct prefixMsg
+         if off % 64 != 0 then throw (eOff tgt off x)
          let outR ← mOutR
          let outP ← mOutP
          let outD ← mOutD
          let outN ← mOutN
          let rawK := 2 * w + (h - 1) * outR + (c - 1) * outP + (1 - 1) * outD + (batchN - 1) * outN
          let alK := alignUp (off + rawK) 64
-         if alK > capOf tgt then throw (eKCap tgt off outR outP outD outN)
+         if alK > x.2.1 then throw (eKCap tgt off x outR outP outD outN)
          if cNoOvl outR outP outN then throw (eNoOvl outR outP outN)
          let rawA := 2 * rw + (h - 1) * outR + (rch - 1) * outP + (1 - 1) * outD + (batchN - 1) * outN
          let alA := alignUp (off + rawA) 64
-         if alA > capOf tgt then throw (eACap tgt off outR outP outD outN)
-         k () (d1.push { resource := resOf tgt, lo := off, hi := alA, isWrite := true, port := .resDma, coverage := mkCov off outN outD outP outR })
+         if alA > x.2.1 then throw (eACap tgt off x outR outP outD outN)
+         let dramAccs := d1.push { resource := x.1, lo := off, hi := alA, isWrite := true, port := .resDma, coverage := mkCov off outN outD outP outR }
+         k () dramAccs
        else k () d1) = .ok fp)
     (hOutREq : mResV ≠ portModeL2 → ∀ v, mOutR = .ok v → v = dst.hStride)
     (hOutPEq : mResV ≠ portModeL2 → ∀ v, mOutP = .ok v → v = dst.cStride)
-    (hOutNEq : mResV ≠ portModeL2 → ∀ v, mOutN = .ok v → v = dst.nStride)
-    (hResSurf : ∀ s, resOf (.surface s) = mySurfRes info s := by intro _; rfl)
-    (hResSc : ∀ sc, resOf (.scratch sc) = .scratch := by intro _; rfl) :
+    (hOutNEq : mResV ≠ portModeL2 → ∀ v, mOutN = .ok v → v = dst.nStride) :
     ∃ (d2 : Array VerifiedDramAccess),
       (∀ x ∈ d1.toList, x ∈ d2.toList) ∧
       (dst.target ≠ .l2 →
@@ -618,21 +404,8 @@ private theorem neView_dram2_step
     | none => cases hSome
     | some v =>
       cases hSome; dsimp -zeta only at hVer
-      obtain ⟨czTgt, _, hVer⟩ := ex_bind_mf hVer
-      extract_lets -underBinder +onlyGivenNames jpCz at hVer
-      have hVerCz : jpCz () = Except.ok fp := by
-        cases czTgt <;> first | exact hVer | simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVer
-      dsimp -zeta only [jpCz] at hVerCz; clear hVer; try clear jpCz
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVerCz
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
+      obtain ⟨⟨resId, cap, isSurf, lbl⟩, hHdr, hVer⟩ := ex_bind_mf hVer
+      have hResId : resId = (vDmaTargetInfo info tgt).1 := congrArg Prod.fst (vVerifyResDmaHeader_ok hHdr)
       have ⟨hOffMod, hVer⟩ := ex_throw_ite hVer
       have hOff64 : off % 64 = 0 := bne_eq_false_iff_eq.mp hOffMod
       obtain ⟨outR, hOutR, hVer⟩ := ex_bind_mf hVer
@@ -641,7 +414,7 @@ private theorem neView_dram2_step
       obtain ⟨outN, hOutN, hVer⟩ := ex_bind_mf hVer
       have ⟨_, hVer⟩ := ex_throw_ite_prop hVer
       have ⟨_, hVer⟩ := ex_throw_ite hVer
-      have ⟨_, hVer⟩ := ex_throw_ite_prop hVer
+      have ⟨_, hVerF⟩ := ex_throw_ite_prop hVer
       have hEqR := hOutREq hModeNe outR hOutR
       have hEqP := hOutPEq hModeNe outP hOutP
       have hEqN := hOutNEq hModeNe outN hOutN
@@ -651,16 +424,16 @@ private theorem neView_dram2_step
         rw [alignUp64_add_left hOff64, NeViewDstPort.extent, hIsL2F]; simp
       cases tgt with
       | surface s =>
-        refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, hVer⟩
+        refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, hVerF⟩
         intro _
         refine ⟨_, mem_toList_push_right _ _, rfl, ?_, rfl, ?_, ?_⟩
-        · dsimp only; rw [hTgtMatch, hResSurf s]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩
+        · dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_surface_res]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩
         · dsimp only; rw [hBR]; exact Nat.le_refl _
         · dsimp only; rw [hBR, hEndEq]; exact Nat.le_refl _
       | scratch sc =>
-        refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, hVer⟩
+        refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, hVerF⟩
         intro _
-        refine ⟨_, mem_toList_push_right _ _, rfl, by dsimp only; rw [hTgtMatch, hResSc sc]; rfl, rfl, ?_, ?_⟩
+        refine ⟨_, mem_toList_push_right _ _, rfl, by dsimp only; rw [hTgtMatch, hResId, vDmaTargetInfo_scratch_res]; rfl, rfl, ?_, ?_⟩
         · dsimp only; rw [hBR]; exact Nat.le_refl _
         · dsimp only; rw [hBR, hEndEq]; exact Nat.le_refl _
       | kernel _ => exact False.elim hTgtMatch
@@ -675,7 +448,7 @@ theorem verifyNeViewTaskMulti_footprint
   obtain ⟨batchN, c, h, w, th, ctrl, src, dst, srcStage?, dstStage?,
     hDims, hTh, hCtrl, hSrc, hDst, hSS, hDS, rfl⟩ := decodeNeViewOp_extract hDec
   unfold verifyNeViewTaskMulti at hVer
-  obtain ⟨⟨taskId, _, h7⟩, ⟨⟩, ⟨⟩, _, _, _, hVer⟩ := ex_bind_3 hVer
+  obtain ⟨⟨taskId, _, h7, _⟩, ⟨⟩, ⟨⟩, _, _, _, hVer⟩ := ex_bind_3 hVer
   obtain ⟨wWin, wHin, wCin, wWout, wHout, hWinW, hHinW, hCinW, _, _, hVer⟩ := ex_bind_5 hVer
   obtain ⟨wCout, wDw, wTH, wNeCommon, wNeTile, wTargetCfg, _, _, hThW, hNCW, hNTW, _, hVer⟩ := ex_bind_6 hVer
   have hfWin := myRequireDecodedWrite_ok hWinW
@@ -793,18 +566,7 @@ theorem verifyNeViewTaskMulti_footprint
   obtain ⟨src1Cfg, hS1Cfg, hVer3t⟩ := ex_bind_mf hVer3t
   obtain ⟨m1V, _, _, _, _, hm1V, hS1CfgEq⟩ := myDecodeSrcPortCfgGen_eq hS1Cfg
   clear hS1Cfg
-  extract_lets -underBinder +onlyGivenNames jpS2Cfg at hVer3t
-  have hVer3s : jpS2Cfg () = Except.ok fp := by
-    cases hFirst : (task.taskIndex == 0) with
-    | true =>
-      simp -zeta only [hFirst, ↓reduceIte] at hVer3t
-      obtain ⟨_, _, hVer3t⟩ := ex_bind_mf hVer3t
-      exact (ex_throw_ite hVer3t).2
-    | false =>
-      simp -zeta only [hFirst, Bool.false_eq_true, ↓reduceIte] at hVer3t
-      obtain ⟨⟨⟩, _, hVer3t⟩ := ex_bind_mf hVer3t
-      exact hVer3t
-  dsimp -zeta only [jpS2Cfg] at hVer3s; clear hVer3t; try clear jpS2Cfg
+  obtain ⟨⟨⟩, _, hVer3s⟩ := ex_bind_mf hVer3t; clear hVer3t
   obtain ⟨wResCfg, hResCfgW, hVer3s⟩ := ex_bind_mf hVer3s
   have hfResCfg := myRequireDecodedWrite_ok hResCfgW; clear hResCfgW
   obtain ⟨⟨resIsL2, direct⟩, hResCfg, hVer3s⟩ := ex_bind_mf hVer3s
@@ -817,23 +579,22 @@ theorem verifyNeViewTaskMulti_footprint
   rw [hfResCfg] at hfCR'; cases hfCR'; rw [hmResV] at hmR'; cases hmR'
   clear hSrc hDst hfS1Cfg hm1V hmResV
   -- Step 5: resolve `src1DmaTarget?`, `resDmaTarget?`
-  extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 jpS1Tgt at hVer3s
-  obtain ⟨hS1IsL2, hVer3s⟩ := ex_ite_infer_cond hVer3s (b := (m1V == portModeL2)) (by subst hS1CfgEq; rfl)
-  obtain ⟨src1DmaTgt?, hS1TgtL2, hS1TgtDma, hVer4⟩ :=
-    neView_s1Tgt_step (k := jpS1Tgt)
-      (fun hne => by
-        obtain ⟨_, _, _, wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hB1, _, _, _, hTm⟩ := hS1DmaEx hne
-        exact ⟨wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hB1, hTm⟩)
-      hVer3s (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
-  dsimp -zeta only [jpS1Tgt] at hVer4; clear hVer3s; try clear jpS1Tgt
-  extract_lets -underBinder +onlyGivenNames jpResTgt at hVer4
-  obtain ⟨resDmaTgt?, hResTgtL2, hResTgtDma, hVer5⟩ :=
-    neView_resTgt_step (k := jpResTgt) hResIsL2
-      (fun hne => by
-        obtain ⟨_, _, _, wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hBR, _, _, _, hTm⟩ := hResDmaEx hne
-        exact ⟨wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hBR, hTm⟩)
-      hVer4 (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
-  dsimp -zeta only [jpResTgt] at hVer5; clear hVer4; try clear jpResTgt
+  have hS1IsL2 : src1Cfg.isL2 = (m1V == portModeL2) := by subst hS1CfgEq; rfl
+  extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 at hVer3s
+  have ⟨_, hVer3s⟩ := ex_throw_ite hVer3s
+  obtain ⟨src1DmaTgt?, hS1Tgt, hVer4⟩ := ex_bind_mf hVer3s; clear hVer3s
+  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveSrc1Port_match (portBase := src.base) (portTgt := src.target) hS1IsL2 hS1Tgt
+    (fun hne => by
+      obtain ⟨_, _, _, wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hB1, _, _, _, hTm⟩ := hS1DmaEx hne
+      exact ⟨wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hB1, hTm⟩)
+  clear hS1Tgt
+  have ⟨_, hVer4⟩ := ex_throw_ite hVer4
+  obtain ⟨resDmaTgt?, hResTgt, hVer5⟩ := ex_bind_mf hVer4; clear hVer4
+  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveResPort_match (portBase := dst.base) (portTgt := dst.target) hResIsL2 hResTgt
+    (fun hne => by
+      obtain ⟨_, _, _, wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hBR, _, _, _, hTm⟩ := hResDmaEx hne
+      exact ⟨wLo, wHi, slot, tgt, hfLo, hfHi, hSLo, hSHi, hResT, hBR, hTm⟩)
+  clear hResTgt
   -- Step 6: L2 accesses (`src1`, `res`)
   extract_lets -underBinder +onlyGivenNames l2Accs0 at hVer5
   obtain ⟨wSrc1Base, hS1BW, hVer5⟩ := ex_bind_mf hVer5
@@ -894,7 +655,9 @@ theorem verifyNeViewTaskMulti_footprint
         rw [← hchk, hNone hfind]
   obtain ⟨d1, _, hD1Cov, hVer8⟩ :=
     neView_dram1_step (t := t) (batchN := batchN) (c := wCin.value.toNat) (h := hU.toNat) (w := wU.toNat)
-      (k := jpD1) (fun h => (hS1L2Ex h).1) (fun h => (hS1DmaEx h).2.2.1) hS1TgtL2 hS1TgtDma hVer7
+      (k := jpD1) (fun h => (hS1L2Ex h).1) (fun h => (hS1DmaEx h).2.2.1)
+      (fun h => hS1TgtL2 (hS1IsL2.trans (beq_iff_eq.mpr h)))
+      (fun h => hS1TgtDma (hS1IsL2.trans (beq_eq_false_iff_ne.mpr h))) hVer7
       (by intro hm _ hInR; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hDecR, _, _, _⟩ := hS1DmaEx hm; exact hChkEq _ _ _ _ _ _ hInR hDecR)
       (by intro hm _ hInP; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hDecP, _, _⟩ := hS1DmaEx hm; exact hChkEq _ _ _ _ _ _ hInP hDecP)
       (by intro hm _ hInN; obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hDecN, _⟩ := hS1DmaEx hm; exact hChkEq _ _ _ _ _ _ hInN hDecN)
@@ -916,24 +679,8 @@ theorem verifyNeViewTaskMulti_footprint
   obtain ⟨⟨⟩, _, hVer9⟩ := ex_bind_mf hVer9 -- vVerifyKernelStageMulti
   obtain ⟨⟨⟩, _, hVer9⟩ := ex_bind_mf hVer9 -- vVerifyOutputStageMulti
   have hFpEq : fp.l2Accesses = l2_2 ∧ fp.dramAccesses = d2 := by
-    extract_lets -underBinder +onlyGivenNames allow0 jpAl1 at hVer9
-    have hAl1 : ∃ a, jpAl1 () a = Except.ok fp := by split at hVer9 <;> exact ⟨_, hVer9⟩
-    obtain ⟨_, hVer9⟩ := hAl1; dsimp -zeta only [jpAl1] at hVer9
-    extract_lets -underBinder +onlyGivenNames jpAl2 at hVer9
-    have hAl2 : ∃ a, jpAl2 () a = Except.ok fp := by split at hVer9 <;> exact ⟨_, hVer9⟩
-    obtain ⟨_, hVer9⟩ := hAl2; dsimp -zeta only [jpAl2] at hVer9
-    extract_lets -underBinder +onlyGivenNames jpAl3 at hVer9
-    have hAl3 : ∃ a, jpAl3 () a = Except.ok fp := by
-      split at hVer9
-      · exact ⟨_, hVer9⟩
-      · split at hVer9 <;> exact ⟨_, hVer9⟩
-    obtain ⟨_, hVer9⟩ := hAl3; dsimp -zeta only [jpAl3] at hVer9
-    extract_lets -underBinder +onlyGivenNames jpAl4 at hVer9
-    have hAl4 : ∃ a, jpAl4 () a = Except.ok fp := by split at hVer9 <;> exact ⟨_, hVer9⟩
-    obtain ⟨_, hVer9⟩ := hAl4; dsimp -zeta only [jpAl4] at hVer9
     obtain ⟨⟨⟩, _, hPureFp⟩ := ex_bind_mf hVer9
-    simp only [pure, Except.pure, Except.ok.injEq] at hPureFp
-    subst hPureFp; exact ⟨rfl, rfl⟩
+    cases hPureFp; exact ⟨rfl, rfl⟩
   rcases hFpEq with ⟨hFpL2, hFpD⟩
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hEq; obtain ⟨a, ha, ht, hlo, hhi⟩ := hL2_1_res hEq

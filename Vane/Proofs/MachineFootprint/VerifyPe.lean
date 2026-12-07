@@ -258,167 +258,6 @@ private theorem pe_l2_res_step
       refine ⟨_, mem_toList_push_right _ _, trivial, rfl, by simp [hResL2B, hLo], ?_⟩
       rw [hHi]; simp [hResL2B]
 
-private theorem pe_dram_src2_step
-    {info : HwxInfo} {t c h w : Nat}
-    {mV : UInt32} {src : MemRegion} {d1 : Array VerifiedDramAccess} {sy1 : TaskSyncInfo}
-    {src2DmaTgt? : Option (UInt8 × BarTarget × Nat)}
-    {mDep : Except String (Nat × Nat)}
-    {mFmt : Except String DecodedWrite}
-    {fmtCond : DecodedWrite → Bool} {fmtErr : DecodedWrite → String}
-    {resOf : BarTarget → BarResource}
-    {mExt : Nat → Nat → Nat → BarTarget → Nat → Except String (Nat × WriteCoverage)}
-    {mkSy : Nat × Nat → TaskSyncInfo}
-    {k : Unit → Array VerifiedDramAccess → TaskSyncInfo → Except String VerifiedTaskFootprint}
-    {fp : VerifiedTaskFootprint}
-    (hL2Ex : mV = portModeL2 → src.target = .l2)
-    (hTgtL2 : mV = portModeL2 → src2DmaTgt? = none)
-    (hTgtDma : mV ≠ portModeL2 → ∃ slot tgt off, src2DmaTgt? = some (slot, tgt, off) ∧
-      resolveBarTarget info slot = .ok tgt ∧ src.port.base = off ∧
-      match tgt with
-      | .surface s => src.target = .inputSurf s.sect.addr s.span.toNat
-      | .scratch sc => src.target = .scratch sc.size.toNat
-      | _ => False)
-    (hVer :
-      (if let (some (s2C, s2H, s2W), some (_, tgt, off)) := ((some (c, h, w) : Option (Nat × Nat × Nat)), src2DmaTgt?) then do
-         let dep ← mDep
-         let sy2 := mkSy dep
-         let wFmt ← mFmt
-         if fmtCond wFmt then throw (fmtErr wFmt)
-         let extPair ← mExt s2C s2H s2W tgt off
-         k () (d1.push { resource := resOf tgt, lo := off, hi := off + extPair.1, isWrite := false, port := .src2Dma })
-           sy2
-       else k () d1 sy1) = .ok fp)
-    (hExtOk : mV ≠ portModeL2 → ∀ tgt off ext cov,
-      mExt c h w tgt off = .ok (ext, cov) → src.port.extent c h w ≤ ext)
-    (hResSurf : ∀ s, resOf (.surface s) = mySurfRes info s := by intro _; rfl)
-    (hResSc : ∀ sc, resOf (.scratch sc) = .scratch := by intro _; rfl) :
-    ∃ (d2 : Array VerifiedDramAccess) (sy2 : TaskSyncInfo),
-      (∀ x ∈ d1.toList, x ∈ d2.toList) ∧
-      (src.target ≠ .l2 →
-        ∃ a ∈ d2.toList, (.s2 t) = dramAccessOp t a ∧ MemTargetRes info (mySurfRes info) src.target a.resource ∧
-          a.isWrite = false ∧ a.lo ≤ src.port.base ∧ src.port.base + src.port.extent c h w ≤ a.hi) ∧
-      k () d2 sy2 = .ok fp := by
-  by_cases hMode : mV = portModeL2
-  · cases src2DmaTgt? with
-    | none => exact ⟨d1, sy1, fun _ hx => hx, fun hne => absurd (hL2Ex hMode) hne, hVer⟩
-    | some _ => cases hTgtL2 hMode
-  · obtain ⟨slot, tgt, off, hSome, hResT, hB2, hTgtMatch⟩ := hTgtDma hMode
-    cases src2DmaTgt? with
-    | none => cases hSome
-    | some v =>
-      cases hSome; dsimp -zeta only at hVer
-      obtain ⟨_, _, _, _, hVer⟩ := except_bind_2 hVer
-      have ⟨_, hVer⟩ := except_ite_throw_ok hVer
-      obtain ⟨⟨ext, cov⟩, hExt, hVer⟩ := except_bind_ok hVer
-      have hExtGe := hExtOk hMode tgt off ext cov hExt
-      cases tgt with
-      | surface s =>
-        refine ⟨_, _, fun _ hx => mem_toList_push_left hx, fun _ => ?_, hVer⟩
-        refine ⟨_, mem_toList_push_right _ _, rfl,
-          by dsimp only; rw [hTgtMatch, hResSurf s]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩,
-          rfl, by dsimp only; rw [hB2]; exact Nat.le_refl _, by dsimp only; rw [hB2]; omega⟩
-      | scratch sc =>
-        refine ⟨_, _, fun _ hx => mem_toList_push_left hx, fun _ => ?_, hVer⟩
-        refine ⟨_, mem_toList_push_right _ _, rfl, by dsimp only; rw [hTgtMatch, hResSc sc]; rfl,
-          rfl, by dsimp only; rw [hB2]; exact Nat.le_refl _, by dsimp only; rw [hB2]; omega⟩
-      | kernel _ => exact False.elim hTgtMatch
-      | configZero => exact False.elim hTgtMatch
-
-/-- Unified `resDmaTarget?` resolution step shared by both 2-source and 1-source PE tasks,
-parameterized over the surface-branch alias-check tail `mAlias`. -/
-private theorem pe_resTgt_step
-    {info : HwxInfo} {ws : Array DecodedWrite} {mResV : UInt32} {resIsL2 : Bool}
-    {dst : MemRegion} {fp : VerifiedTaskFootprint}
-    {mOmit : Except String Unit}
-    {mBp : Except String (UInt8 × BarTarget × Nat × Nat)}
-    {sC1 sC2 : ValidatedSurface → Bool}
-    {sE1 sE2 : (UInt8 × BarTarget × Nat × Nat) → ValidatedSurface → String}
-    {mAlias : (UInt8 × BarTarget × Nat × Nat) → Except String VerifiedTaskFootprint}
-    {scC1 scC2 : (UInt8 × BarTarget × Nat × Nat) → Bool}
-    {scE1 scE2 othE : (UInt8 × BarTarget × Nat × Nat) → String}
-    {k : Option (UInt8 × BarTarget × Nat) → Except String VerifiedTaskFootprint}
-    (hResIsL2 : resIsL2 = (mResV == portModeL2))
-    (hResDma : mResV ≠ portModeL2 →
-      ∃ wLo wHi slot tgt,
-        ws.find? (fun w => w.byteAddr == regResBaseLo) = some wLo ∧
-        ws.find? (fun w => w.byteAddr == regResBaseHi) = some wHi ∧
-        wLo.barSlot = some slot ∧ wHi.barSlot = some slot ∧
-        resolveBarTarget info slot = .ok tgt ∧
-        dst.port.base = ((wHi.value.toNat <<< 32) ||| wLo.value.toNat) ∧
-        match tgt with
-        | .surface s => dst.target = .outputSurf s.sect.addr s.span.toNat
-        | .scratch sc => dst.target = .scratch sc.size.toNat
-        | _ => False)
-    (hVer :
-      (if resIsL2 then do
-         mOmit
-         let r ← (pure none : Except String (Option (UInt8 × BarTarget × Nat)))
-         k r
-       else do
-         let x ← mBp
-         match x.2.1 with
-         | .surface s =>
-           if sC1 s then throw (sE1 x s)
-           if sC2 s then throw (sE2 x s)
-           mAlias x
-         | .scratch _ =>
-           if scC1 x then throw (scE1 x)
-           if scC2 x then throw (scE2 x)
-           let r ← (pure (some (x.1, x.2.1, x.2.2.1)) : Except String (Option (UInt8 × BarTarget × Nat)))
-           k r
-         | _ =>
-           let r ← (throw (othE x) : Except String (Option (UInt8 × BarTarget × Nat)))
-           k r) = .ok fp)
-    (hAlias : ∀ x, mAlias x = .ok fp → k (some (x.1, x.2.1, x.2.2.1)) = .ok fp)
-    (hBpOk : ∀ slot tgt off hi, mBp = .ok (slot, tgt, off, hi) →
-      ∃ wLo wHi,
-        ws.find? (fun w => w.byteAddr == regResBaseLo) = some wLo ∧
-        ws.find? (fun w => w.byteAddr == regResBaseHi) = some wHi ∧
-        wLo.barSlot = some slot ∧ wHi.barSlot = some slot ∧
-        resolveBarTarget info slot = .ok tgt ∧
-        off = ((wHi.value.toNat <<< 32) ||| wLo.value.toNat)) :
-    ∃ rTgt,
-      (resIsL2 = true → rTgt = none) ∧
-      (resIsL2 = false → ∃ slot tgt off, rTgt = some (slot, tgt, off) ∧
-        resolveBarTarget info slot = .ok tgt ∧
-        dst.port.base = off ∧
-        match tgt with
-        | .surface s => dst.target = .outputSurf s.sect.addr s.span.toNat
-        | .scratch sc => dst.target = .scratch sc.size.toNat
-        | _ => False) ∧
-      k rTgt = .ok fp := by
-  cases hRL2 : resIsL2 with
-  | true =>
-    simp -zeta only [hRL2, ↓reduceIte] at hVer
-    obtain ⟨⟨⟩, _, hVer⟩ := except_bind_ok hVer
-    exact ⟨none, fun _ => rfl, (fun hc => by cases hc), except_bind_pure_ok hVer⟩
-  | false =>
-    simp -zeta only [hRL2, Bool.false_eq_true, ↓reduceIte] at hVer
-    obtain ⟨⟨slot, tgt, off, hi⟩, hBp, hVer⟩ := except_bind_ok hVer
-    obtain ⟨wLo, wHi, hfLo, hfHi, hSLo, hSHi, hResT, hOff⟩ := hBpOk slot tgt off hi hBp
-    obtain ⟨wLo', wHi', slot', tgt', hfLo', hfHi', hSLo', hSHi', hResT', hBR, hTgtMatch⟩ :=
-      hResDma (beq_eq_false_iff_ne.mp (hResIsL2.symm.trans hRL2))
-    cases some_eq_of_eq_some hfLo hfLo'
-    cases some_eq_of_eq_some hfHi hfHi'
-    cases some_eq_of_eq_some hSLo hSLo'
-    cases ok_eq_of_eq_ok hResT hResT'
-    cases tgt with
-    | surface s =>
-      dsimp -zeta only at hVer
-      have ⟨_, hVer⟩ := except_ite_throw_ok hVer
-      have ⟨_, hVer⟩ := except_ite_throw_ok hVer
-      exact ⟨some (slot, .surface s, off), (fun hc => by cases hc),
-        fun _ => ⟨slot, .surface s, off, rfl, hResT, hBR.trans hOff.symm, hTgtMatch⟩,
-        hAlias (slot, .surface s, off, hi) hVer⟩
-    | scratch sc =>
-      dsimp -zeta only at hVer
-      have ⟨_, _, hVer⟩ := except_ite_throw_2 hVer
-      exact ⟨some (slot, .scratch sc, off), (fun hc => by cases hc),
-        fun _ => ⟨slot, .scratch sc, off, rfl, hResT, hBR.trans hOff.symm, hTgtMatch⟩,
-        except_bind_pure_ok hVer⟩
-    | kernel _ => exact False.elim hTgtMatch
-    | configZero => exact False.elim hTgtMatch
-
 private theorem srcDims_eq_of_bcast {bcastWord : UInt32} {pfx : String}
     {c h w c' h' w' : Nat} {bC bH bW : UInt32}
     (hD : srcDims bcastWord pfx c h w = .ok (c', h', w'))
@@ -447,7 +286,7 @@ private theorem verifyPeTaskMulti_footprint_twoSrc
       decodeFieldChecked peCommonLayout wPc.value "mode" = .ok peCommonTwoSrcValue) :
     TaskOpWithinFootprint info (mySurfRes info) t op fp := by
   unfold verifyPeTaskMulti at hVer
-  obtain ⟨⟨taskId, _, h7⟩, ⟨⟩, ⟨⟩, _, _, _, hVer⟩ := ex_bind_3 hVer
+  obtain ⟨⟨taskId, _, h7, _⟩, ⟨⟩, ⟨⟩, _, _, _, hVer⟩ := ex_bind_3 hVer
   obtain ⟨wWin, wHin, wCin, wWout, wHout, hWinW, hHinW, hCinW, _, _, hVer⟩ := except_bind_5 hVer
   obtain ⟨wCout, wTH, wPeCommon, wPeTile, wTargetCfg, _, hThW, hPcW, hPtW, _, hVer⟩ := except_bind_5 hVer
   have hfWin := myRequireDecodedWrite_ok hWinW
@@ -457,12 +296,7 @@ private theorem verifyPeTaskMulti_footprint_twoSrc
   have hfPc := myRequireDecodedWrite_ok hPcW
   have hfPt := myRequireDecodedWrite_ok hPtW
   clear hWinW hHinW hCinW hThW hPcW hPtW
-  extract_lets -underBinder +onlyGivenNames jpBatch at hVer
-  have hVer1 : jpBatch () = Except.ok fp := by
-    split at hVer
-    · exact (except_ite_throw_ok hVer).2
-    · exact hVer
-  clear hVer; dsimp -zeta only [jpBatch] at hVer1; clear jpBatch
+  obtain ⟨⟨⟩, _, hVer1⟩ := except_bind_ok hVer; clear hVer
   obtain ⟨outWU, outHU, woutU, houtU, thU, hOutW, hOutH, _, _, hThU, hVer1⟩ := except_bind_5 hVer1
   have ⟨_, _, _, hVer1⟩ := except_ite_throw_3 hVer1
   obtain ⟨peMode, hPeMode, hVer1⟩ := except_bind_ok hVer1
@@ -545,34 +379,18 @@ private theorem verifyPeTaskMulti_footprint_twoSrc
   cases some_eq_of_eq_some hfResCfg hfCR'; cases ok_eq_of_eq_ok hmResV hmR'
   clear hSrc1 hSrc2 hDst hfS1Cfg hm1V hfS2Cfg hm2V hmResV
   -- Step 6: resolve `src1DmaTarget?`, `src2DmaTarget?`, `resDmaTarget?`
-  extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 jpS1Tgt at hVerBc2
-  obtain ⟨hS1IsL2, hVerBc2⟩ := ex_ite_infer_cond hVerBc2 (b := (m1V == portModeL2)) (by subst hS1CfgEq; rfl)
-  obtain ⟨src1DmaTgt?, hS1TgtL2, hS1TgtDma, hVer2⟩ :=
-    vResolveDmaTarget22_step (isOut := false) (loAddr := regSrc1BaseLo) (hiAddr := regSrc1BaseHi) (k := jpS1Tgt)
-      rfl (fun hne => (hS1DmaEx hne).2.2.2) hVerBc2 (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
-  dsimp -zeta only [jpS1Tgt] at hVer2; clear hVerBc2; try clear jpS1Tgt
-  extract_lets -underBinder +onlyGivenNames jpS2Tgt at hVer2
-  obtain ⟨hS2IsL2, hVer2⟩ := ex_ite_infer_cond hVer2 (b := (m2V == portModeL2)) (by subst hS2CfgEq; rfl)
-  obtain ⟨src2DmaTgt?, hS2TgtL2, hS2TgtDma, hVer3⟩ :=
-    vResolveDmaTarget22_step (isOut := false) (loAddr := regSrc2BaseLo) (hiAddr := regSrc2BaseHi) (k := jpS2Tgt)
-      rfl (fun hne => (hS2DmaEx hne).2.2.2) hVer2 (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
-  dsimp -zeta only [jpS2Tgt] at hVer3; clear hVer2; try clear jpS2Tgt
-  extract_lets -underBinder +onlyGivenNames jpResTgt at hVer3
-  obtain ⟨resDmaTgt?, hResTgtL2, hResTgtDma, hVer4⟩ :=
-    pe_resTgt_step (k := jpResTgt) hResIsL2 (fun hne => (hResDmaEx hne).2.2.2) hVer3
-      (fun _ hS => by
-        split at hS
-        · have ⟨_, hS⟩ := except_ite_throw_ok hS
-          dsimp -zeta only at hS
-          split at hS
-          · exact except_bind_pure_ok (except_ite_throw_ok hS).2
-          · exact except_bind_pure_ok hS
-        · dsimp -zeta only at hS
-          split at hS
-          · exact except_bind_pure_ok (except_ite_throw_ok hS).2
-          · exact except_bind_pure_ok hS)
-      (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
-  dsimp -zeta only [jpResTgt] at hVer4; clear hVer3; try clear jpResTgt
+  have hS1IsL2 : src1Cfg.isL2 = (m1V == portModeL2) := by subst hS1CfgEq; rfl
+  have hS2IsL2 : s2Cfg.isL2 = (m2V == portModeL2) := by subst hS2CfgEq; rfl
+  extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 at hVerBc2
+  obtain ⟨src1DmaTgt?, hS1Tgt, hVer2⟩ := except_bind_ok hVerBc2; clear hVerBc2
+  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveSrc1Port_match hS1IsL2 hS1Tgt (fun hne => (hS1DmaEx hne).2.2.2)
+  clear hS1Tgt
+  obtain ⟨src2DmaTgt?, hS2Tgt, hVer3⟩ := except_bind_ok hVer2; clear hVer2
+  have ⟨hS2TgtL2, hS2TgtDma⟩ := vResolveSrc2Port_match hS2IsL2 hS2Tgt (fun hne => (hS2DmaEx hne).2.2.2)
+  clear hS2Tgt
+  obtain ⟨resDmaTgt?, hResTgt, hVer4⟩ := except_bind_ok hVer3; clear hVer3
+  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveResPort_match hResIsL2 hResTgt (fun hne => (hResDmaEx hne).2.2.2)
+  clear hResTgt
   -- Step 7: skip PE arithmetic block
   extract_lets -underBinder +onlyGivenNames peOpW peBiasW peScaleW peInScaleW jpS7 at hVer4
   simp -zeta only [hTwo, ↓reduceIte] at hVer4
@@ -631,43 +449,48 @@ private theorem verifyPeTaskMulti_footprint_twoSrc
   -- Step 9: DRAM accesses (`src1Dma`, `src2Dma`, `resDma`)
   extract_lets -underBinder +onlyGivenNames jpD1 at hVer8
   obtain ⟨d1, sy1, _, hD1Cov, hVer9⟩ :=
-    vDramSrc1MemPort_step (t := t)
+    vDramSrc3D_step (t := t)
       (c := if b1C == 1 then 1 else wCin.value.toNat)
       (h := if b1H == 1 then 1 else outHU.toNat)
-      (w := if b1W == 1 then 1 else outWU.toNat) (k := jpD1)
+      (w := if b1W == 1 then 1 else outWU.toNat) (op := .s1 t) (k := jpD1)
       (fun h => (hS1L2Ex h).1)
-      (fun h => hS1TgtL2 (beq_iff_eq.mpr h))
-      (fun h => hS1TgtDma (beq_eq_false_iff_ne.mpr h)) hVer8
-      (by intro h _ _ _ _ hExt; exact myVerifyDmaStridesAndBounds_extent_ge hExt (hS1DmaEx h).2.2.1 hsSrc1 hc1p hh1p (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _))
+      (fun h => hS1TgtL2 (hS1IsL2.trans (beq_iff_eq.mpr h)))
+      (fun h => hS1TgtDma (hS1IsL2.trans (beq_eq_false_iff_ne.mpr h)))
+      (fun h => (hS1DmaEx h).2.2.1) hsSrc1 hc1p hh1p (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _) hVer8
   dsimp -zeta only [jpD1] at hVer9; clear hVer8; try clear dramAccs0 sync0 src1DmaTgt? hS1TgtL2 hS1TgtDma hS1L2Ex hS1DmaEx jpD1
   extract_lets -underBinder +onlyGivenNames jpD2 at hVer9
+  have hVer9' :
+      (if let some (_, tgt, off) := src2DmaTgt? then do
+         let x ← vVerifySrcDma3D info task.writes tgt
+           (if b2C == 1 then 1 else wCin.value.toNat)
+           (if b2H == 1 then 1 else outHU.toNat)
+           (if b2W == 1 then 1 else outWU.toNat) off
+           regSrc2Dep regSrc2DmaCfg regSrc2Fmt regSrc2DmaRowStride regSrc2DmaPlaneStride
+           "src2Dep" "src2DmaCfg" "src2Fmt" "src2DmaRowStride" "src2DmaPlaneStride"
+           .src2Dma taskId (task.taskIndex == 0) s!"task {task.taskIndex} (PE)"
+         let sync := { sy1 with src2DepKind := x.1, src2DepDist := x.2.1 }
+         let dramAccs := d1.push x.2.2
+         jpD2 () dramAccs sync
+       else jpD2 () d1 sy1) = .ok fp := by
+    cases src2DmaTgt? <;> exact hVer9
   obtain ⟨d2, sy2, hD12, hD2Cov, hVer10⟩ :=
-    pe_dram_src2_step (t := t)
+    vDramSrc3D_step (t := t)
       (c := if b2C == 1 then 1 else wCin.value.toNat)
       (h := if b2H == 1 then 1 else outHU.toNat)
-      (w := if b2W == 1 then 1 else outWU.toNat) (k := jpD2)
+      (w := if b2W == 1 then 1 else outWU.toNat) (op := .s2 t) (k := jpD2)
       (fun h => (hS2L2Ex h).1)
-      (fun h => hS2TgtL2 (beq_iff_eq.mpr h))
-      (fun h => hS2TgtDma (beq_eq_false_iff_ne.mpr h)) hVer9
-      (by intro h _ _ _ _ hExt; exact myVerifyDmaStridesAndBounds_extent_ge hExt (hS2DmaEx h).2.2.1 hsSrc2 hc2p hh2p (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _))
-  dsimp -zeta only [jpD2] at hVer10; clear hVer9; try clear src2DmaTgt? hS2TgtL2 hS2TgtDma hS2L2Ex hS2DmaEx jpD2
+      (fun h => hS2TgtL2 (hS2IsL2.trans (beq_iff_eq.mpr h)))
+      (fun h => hS2TgtDma (hS2IsL2.trans (beq_eq_false_iff_ne.mpr h)))
+      (fun h => (hS2DmaEx h).2.2.1) hsSrc2 hc2p hh2p (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _) hVer9'
+  dsimp -zeta only [jpD2] at hVer10; clear hVer9 hVer9'; try clear src2DmaTgt? hS2TgtL2 hS2TgtDma hS2L2Ex hS2DmaEx jpD2
   extract_lets -underBinder +onlyGivenNames jpD3 at hVer10
   obtain ⟨d3, hD23, hD3Cov, hVer11⟩ :=
-    vDramResMemPort5_step (t := t) (c := wCin.value.toNat) (h := outHU.toNat) (w := outWU.toNat) (k := jpD3)
-      hResIsL2 (fun h => (hResL2Ex h).1) hResTgtL2 hResTgtDma hVer10
-      (by intro h _ _ _ _ hExt; exact myVerifyDmaStridesAndBounds_extent_ge hExt (hResDmaEx h).2.2.1 hsDst hc0 hh0 (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _))
+    vDramRes3D_step (t := t) (c := wCin.value.toNat) (h := outHU.toNat) (w := outWU.toNat) (k := jpD3)
+      hResIsL2 (fun h => (hResL2Ex h).1) hResTgtL2 hResTgtDma
+      (fun h => (hResDmaEx h).2.2.1) hsDst hc0 hh0 hVer10
   dsimp -zeta only [jpD3] at hVer11; clear hVer10; try clear resDmaTgt? hResTgtL2 hResTgtDma hResL2Ex hResDmaEx jpD3
   obtain ⟨⟨⟩, ⟨⟩, _, _, hVer11⟩ := except_bind_2 hVer11
   have hFpEq : fp.l2Accesses = l2_3 ∧ fp.dramAccesses = d3 := by
-    extract_lets -underBinder +onlyGivenNames allow0 jpAl1 at hVer11
-    obtain ⟨_, hVer11⟩ := except_ite_state_ok (k := jpAl1) hVer11; dsimp -zeta only [jpAl1] at hVer11
-    extract_lets -underBinder +onlyGivenNames jpAl2 at hVer11
-    obtain ⟨_, hVer11⟩ := except_ite2_state_ok (k := jpAl2) hVer11; dsimp -zeta only [jpAl2] at hVer11
-    extract_lets -underBinder +onlyGivenNames jpAl3 at hVer11
-    obtain ⟨_, hVer11⟩ := except_ite_state_ok (k := jpAl3) hVer11; dsimp -zeta only [jpAl3] at hVer11
-    extract_lets -underBinder +onlyGivenNames jpAl4 at hVer11
-    simp -zeta only [hTwo, ↓reduceIte] at hVer11
-    obtain ⟨_, hVer11⟩ := except_ite_state_ok (k := jpAl4) hVer11; dsimp -zeta only [jpAl4] at hVer11
     obtain ⟨⟨⟩, _, hPureFp⟩ := except_bind_ok hVer11
     cases except_pure_ok hPureFp; exact ⟨rfl, rfl⟩
   rcases hFpEq with ⟨hFpL2, hFpD⟩
@@ -702,7 +525,7 @@ private theorem verifyPeTaskMulti_footprint_oneSrc
       (peMode == peCommonTwoSrcValue) = false) :
     TaskOpWithinFootprint info (mySurfRes info) t op fp := by
   unfold verifyPeTaskMulti at hVer
-  obtain ⟨⟨taskId, _, h7⟩, ⟨⟩, ⟨⟩, _, _, _, hVer⟩ := ex_bind_3 hVer
+  obtain ⟨⟨taskId, _, h7, _⟩, ⟨⟩, ⟨⟩, _, _, _, hVer⟩ := ex_bind_3 hVer
   obtain ⟨wWin, wHin, wCin, wWout, wHout, hWinW, hHinW, hCinW, _, _, hVer⟩ := except_bind_5 hVer
   obtain ⟨wCout, wTH, wPeCommon, wPeTile, wTargetCfg, _, hThW, hPcW, hPtW, _, hVer⟩ := except_bind_5 hVer
   have hfWin := myRequireDecodedWrite_ok hWinW
@@ -712,12 +535,7 @@ private theorem verifyPeTaskMulti_footprint_oneSrc
   have hfPc := myRequireDecodedWrite_ok hPcW
   have hfPt := myRequireDecodedWrite_ok hPtW
   clear hWinW hHinW hCinW hThW hPcW hPtW
-  extract_lets -underBinder +onlyGivenNames jpBatch at hVer
-  have hVer1 : jpBatch () = Except.ok fp := by
-    split at hVer
-    · exact (except_ite_throw_ok hVer).2
-    · exact hVer
-  clear hVer; dsimp -zeta only [jpBatch] at hVer1; clear jpBatch
+  obtain ⟨⟨⟩, _, hVer1⟩ := except_bind_ok hVer; clear hVer
   obtain ⟨outWU, outHU, woutU, houtU, thU, hOutW, hOutH, _, _, hThU, hVer1⟩ := except_bind_5 hVer1
   have ⟨_, _, _, hVer1⟩ := except_ite_throw_3 hVer1
   obtain ⟨peMode, hPeMode, hVer1⟩ := except_bind_ok hVer1
@@ -735,16 +553,8 @@ private theorem verifyPeTaskMulti_footprint_oneSrc
   -- Peel `src2Cfg?` (twoSource = false → none)
   extract_lets -underBinder +onlyGivenNames jpS2Cfg at hVer1
   simp -zeta only [hTwo, Bool.false_eq_true, ↓reduceIte] at hVer1
-  have hVer1' : jpS2Cfg none = Except.ok fp := by
-    cases hFirst : (task.taskIndex == 0) with
-    | true =>
-      simp -zeta only [hFirst, ↓reduceIte] at hVer1
-      obtain ⟨_, _, hVer1⟩ := except_bind_ok hVer1
-      exact except_bind_pure_ok (except_ite_throw_ok hVer1).2
-    | false =>
-      simp -zeta only [hFirst, Bool.false_eq_true, ↓reduceIte] at hVer1
-      obtain ⟨⟨⟩, _, hVer1⟩ := except_bind_ok hVer1
-      exact except_bind_pure_ok hVer1
+  obtain ⟨⟨⟩, _, hVer1⟩ := except_bind_ok hVer1
+  have hVer1' := except_bind_pure_ok hVer1
   dsimp -zeta only [jpS2Cfg] at hVer1'; clear hVer1; try clear jpS2Cfg
   obtain ⟨wResCfg, ⟨resIsL2, direct⟩, hResCfgW, hResCfg, hVer1'⟩ := except_bind_2 hVer1'
   have hfResCfg := myRequireDecodedWrite_ok hResCfgW; clear hResCfgW
@@ -779,24 +589,15 @@ private theorem verifyPeTaskMulti_footprint_oneSrc
   have hVerBc := except_bind_pure_ok hVerBc
   dsimp -zeta only [jpBcast] at hVerBc; try clear jpBcast
   -- Step 6: resolve `src1DmaTarget?`, `src2DmaTarget?` (none), `resDmaTarget?`
-  extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 jpS1Tgt at hVerBc
-  obtain ⟨hS1IsL2, hVerBc⟩ := ex_ite_infer_cond hVerBc (b := (m1V == portModeL2)) (by subst hS1CfgEq; rfl)
-  obtain ⟨src1DmaTgt?, hS1TgtL2, hS1TgtDma, hVer2⟩ :=
-    vResolveDmaTarget22_step (isOut := false) (loAddr := regSrc1BaseLo) (hiAddr := regSrc1BaseHi) (k := jpS1Tgt)
-      rfl (fun hne => (hS1DmaEx hne).2.2.2) hVerBc (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
-  dsimp -zeta only [jpS1Tgt] at hVer2; clear hVerBc; try clear jpS1Tgt
-  extract_lets -underBinder +onlyGivenNames jpS2Tgt at hVer2
+  have hS1IsL2 : src1Cfg.isL2 = (m1V == portModeL2) := by subst hS1CfgEq; rfl
+  extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 at hVerBc
+  obtain ⟨src1DmaTgt?, hS1Tgt, hVer2⟩ := except_bind_ok hVerBc; clear hVerBc
+  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveSrc1Port_match hS1IsL2 hS1Tgt (fun hne => (hS1DmaEx hne).2.2.2)
+  clear hS1Tgt
   obtain ⟨_, hP, hVer2⟩ := except_bind_ok hVer2; cases hP
-  dsimp -zeta only [jpS2Tgt] at hVer2; try clear jpS2Tgt
-  extract_lets -underBinder +onlyGivenNames jpResTgt at hVer2
-  obtain ⟨resDmaTgt?, hResTgtL2, hResTgtDma, hVer3⟩ :=
-    pe_resTgt_step (k := jpResTgt) hResIsL2 (fun hne => (hResDmaEx hne).2.2.2) hVer2
-      (fun _ hS => by
-        split at hS
-        · exact except_bind_pure_ok (except_ite_throw_ok hS).2
-        · exact except_bind_pure_ok hS)
-      (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
-  dsimp -zeta only [jpResTgt] at hVer3; clear hVer2; try clear jpResTgt
+  obtain ⟨resDmaTgt?, hResTgt, hVer3⟩ := except_bind_ok hVer2; clear hVer2
+  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveResPort_match hResIsL2 hResTgt (fun hne => (hResDmaEx hne).2.2.2)
+  clear hResTgt
   -- Step 7: skip PE arithmetic block
   extract_lets -underBinder +onlyGivenNames peOpW peBiasW peScaleW peInScaleW jpS7 at hVer3
   simp -zeta only [hTwo, Bool.false_eq_true, ↓reduceIte] at hVer3
@@ -837,37 +638,22 @@ private theorem verifyPeTaskMulti_footprint_oneSrc
   -- Step 9: DRAM accesses (`src1Dma`, `resDma`)
   extract_lets -underBinder +onlyGivenNames jpD1 at hVer6
   obtain ⟨d1, sy1, _, hD1Cov, hVer7⟩ :=
-    vDramSrc1MemPort_step (t := t) (c := wCin.value.toNat) (h := outHU.toNat) (w := outWU.toNat) (k := jpD1)
+    vDramSrc3D_step (t := t) (c := wCin.value.toNat) (h := outHU.toNat) (w := outWU.toNat) (op := .s1 t) (k := jpD1)
       (fun h => (hS1L2Ex h).1)
-      (fun h => hS1TgtL2 (beq_iff_eq.mpr h))
-      (fun h => hS1TgtDma (beq_eq_false_iff_ne.mpr h)) hVer6
-      (by intro h _ _ _ _ hExt; exact myVerifyDmaStridesAndBounds_extent_ge hExt (hS1DmaEx h).2.2.1 hsSrc hc0 hh0 (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _))
+      (fun h => hS1TgtL2 (hS1IsL2.trans (beq_iff_eq.mpr h)))
+      (fun h => hS1TgtDma (hS1IsL2.trans (beq_eq_false_iff_ne.mpr h)))
+      (fun h => (hS1DmaEx h).2.2.1) hsSrc hc0 hh0 (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _) hVer6
   dsimp -zeta only [jpD1] at hVer7; clear hVer6; try clear dramAccs0 sync0 src1DmaTgt? hS1TgtL2 hS1TgtDma hS1L2Ex hS1DmaEx jpD1
   extract_lets -underBinder +onlyGivenNames jpD2 at hVer7
   dsimp -zeta only [jpD2] at hVer7; clear jpD2
   extract_lets -underBinder +onlyGivenNames jpD3 at hVer7
   obtain ⟨d2, hD12, hD2Cov, hVer8⟩ :=
-    vDramResMemPort5_step (t := t) (c := wCin.value.toNat) (h := outHU.toNat) (w := outWU.toNat) (k := jpD3)
-      hResIsL2 (fun h => (hResL2Ex h).1) hResTgtL2 hResTgtDma hVer7
-      (by intro h _ _ _ _ hExt; exact myVerifyDmaStridesAndBounds_extent_ge hExt (hResDmaEx h).2.2.1 hsDst hc0 hh0 (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _))
+    vDramRes3D_step (t := t) (c := wCin.value.toNat) (h := outHU.toNat) (w := outWU.toNat) (k := jpD3)
+      hResIsL2 (fun h => (hResL2Ex h).1) hResTgtL2 hResTgtDma
+      (fun h => (hResDmaEx h).2.2.1) hsDst hc0 hh0 hVer7
   dsimp -zeta only [jpD3] at hVer8; clear hVer7; try clear resDmaTgt? hResTgtL2 hResTgtDma hResL2Ex hResDmaEx jpD3
   obtain ⟨⟨⟩, ⟨⟩, _, _, hVer8⟩ := except_bind_2 hVer8
   have hFpEq : fp.l2Accesses = l2_2 ∧ fp.dramAccesses = d2 := by
-    extract_lets -underBinder +onlyGivenNames allow0 jpAl1 at hVer8
-    obtain ⟨_, hVer8⟩ := except_ite_state_ok (k := jpAl1) hVer8; dsimp -zeta only [jpAl1] at hVer8
-    extract_lets -underBinder +onlyGivenNames jpAl2 at hVer8
-    obtain ⟨_, hVer8⟩ := except_ite2_state_ok (k := jpAl2) hVer8; dsimp -zeta only [jpAl2] at hVer8
-    extract_lets -underBinder +onlyGivenNames jpAl3 at hVer8
-    obtain ⟨_, hVer8⟩ := except_ite_state_ok (k := jpAl3) hVer8; dsimp -zeta only [jpAl3] at hVer8
-    extract_lets -underBinder +onlyGivenNames jpAl4 at hVer8
-    have hAl4 : ∃ a, jpAl4 () a = Except.ok fp := by
-      simp -zeta only [hTwo, Bool.false_eq_true, ↓reduceIte] at hVer8
-      extract_lets -underBinder +onlyGivenNames jpAl4a at hVer8
-      obtain ⟨_, hVer8⟩ := except_ite_state_ok (k := jpAl4a) hVer8; dsimp -zeta only [jpAl4a] at hVer8
-      cases hOp : peOpW with
-      | some _ => simp -zeta only [hOp] at hVer8; exact ⟨_, hVer8⟩
-      | none => simp -zeta only [hOp] at hVer8; exact ⟨_, hVer8⟩
-    obtain ⟨_, hVer8⟩ := hAl4; dsimp -zeta only [jpAl4] at hVer8
     obtain ⟨⟨⟩, _, hPureFp⟩ := except_bind_ok hVer8
     cases except_pure_ok hPureFp; exact ⟨rfl, rfl⟩
   rcases hFpEq with ⟨hFpL2, hFpD⟩

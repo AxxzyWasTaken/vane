@@ -27,6 +27,12 @@ open Vane.Spec.ConcurrentMachine
 open Vane.Spec.MachineMicroOp
 open Vane.Proofs
 
+private def vConvFullHW (src1DmaTgt? : Option (UInt8 × BarTarget × Nat)) (kw sx hin win : Nat) : Nat × Nat :=
+  match src1DmaTgt? with
+  | some (_, .surface s, _) =>
+    (if kw == 1 || (kw == 3 && sx == 1) then hin else s.height.toNat, s.width.toNat)
+  | _ => (hin, win)
+
 theorem verifyConvTaskMulti_footprint
     {n t totalTasks taskId : Nat} {hpNe hpPe : Bool} {hwx : ByteArray} {info : HwxInfo}
     {task : DecodedTask} {kBytes? : Option ByteArray} {fp : VerifiedTaskFootprint} {op : DecodedTaskOp}
@@ -40,7 +46,7 @@ theorem verifyConvTaskMulti_footprint
   have ⟨hsSrc, _⟩ := decodeSrcMemPort_props hSrc
   have ⟨hsDst, _⟩ := decodeResMemPort_props hDst
   unfold verifyConvTaskMulti at hVer
-  obtain ⟨⟨vTaskId, _, h7⟩, ⟨⟩, _, _, hVer⟩ := ex_bind_2 hVer
+  obtain ⟨⟨vTaskId, _, h7, _⟩, ⟨⟩, _, _, hVer⟩ := ex_bind_2 hVer
   -- Immediately clear the superseded `hVer` hypothesis on each bind/guard peel (via `hVer_`),
   -- keeping Lean's local context small so this proof elaborates within the default 200k heartbeats.
   obtain ⟨wWin, wHin, wCin, wWout, wHout, hWinW, hHinW, hCinW, hWoutW, hHoutW, hVer_⟩ := ex_bind_5 hVer; clear hVer; revert hVer_; intro hVer
@@ -77,18 +83,7 @@ theorem verifyConvTaskMulti_footprint
   obtain ⟨src1Cfg, hS1Cfg, hVer_⟩ := ex_bind_mf hVer; clear hVer; revert hVer_; intro hVer
   obtain ⟨m1V, _, _, _, _, hm1V, hS1CfgEq⟩ := myDecodeSrcPortCfgGen_eq hS1Cfg
   clear hS1Cfg
-  extract_lets -underBinder +onlyGivenNames jpS2Cfg at hVer
-  have hVer1 : jpS2Cfg () = Except.ok fp := by
-    cases hFirst : (task.taskIndex == 0) with
-    | true =>
-      simp -zeta only [hFirst, ↓reduceIte] at hVer
-      obtain ⟨_, _, hVer_⟩ := ex_bind_mf hVer; clear hVer; revert hVer_; intro hVer
-      exact (ex_throw_ite hVer).2
-    | false =>
-      simp -zeta only [hFirst, Bool.false_eq_true, ↓reduceIte] at hVer
-      obtain ⟨_, _, hVer_⟩ := ex_bind_mf hVer; clear hVer; revert hVer_; intro hVer
-      exact hVer
-  dsimp -zeta only [jpS2Cfg] at hVer1; clear hVer; try clear jpS2Cfg
+  obtain ⟨⟨⟩, _, hVer1⟩ := ex_bind_mf hVer; clear hVer
   obtain ⟨wResCfg, hResCfgW, hVer1_⟩ := ex_bind_mf hVer1; clear hVer1; revert hVer1_; intro hVer1
   have hfResCfg := myRequireDecodedWrite_ok hResCfgW; clear hResCfgW
   obtain ⟨⟨resIsL2, direct⟩, hResCfg, hVer1⟩ := ex_bind_mf hVer1
@@ -125,70 +120,17 @@ theorem verifyConvTaskMulti_footprint
   rw [hfResCfg] at hfCR'; cases hfCR'; rw [hmResV] at hmR'; cases hmR'
   clear hDims hCfg hTh hNeCom hNeTile hSrc hDst hfWin hWinU hfHin hHinU hfCin hfWout hWoutU hfHout hHoutU
     hfCout hfCC hKwU hKhU hSxU hSyU hPlU hPtU hHxU hVyU hfTh hThU hfNC hFU hOcgU hFatU hfS1Cfg hm1V hmResV
-  -- Step 5: resolve `(fullH, fullW, src1DmaTarget?)` and `resDmaTarget?`
-  extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 jpS1Tgt at hVer1
-  obtain ⟨hS1IsL2, hVer1⟩ := ex_ite_infer_cond hVer1 (b := (m1V == portModeL2)) (by subst hS1CfgEq; rfl)
-  have hStepS1Tgt :
-      ∃ fullH fullW s1Tgt,
-        (m1V = portModeL2 → s1Tgt = none) ∧
-        (m1V ≠ portModeL2 → ∃ slot tgt off, s1Tgt = some (slot, tgt, off) ∧
-          resolveBarTarget info slot = .ok tgt ∧ src.port.base = off ∧
-          match tgt with
-          | .surface s => src.target = .inputSurf s.sect.addr s.span.toNat
-          | .scratch sc => src.target = .scratch sc.size.toNat
-          | _ => False) ∧
-        jpS1Tgt (fullH, fullW, s1Tgt) = .ok fp := by
-    cases hL2 : (m1V == portModeL2) with
-    | true =>
-      simp -zeta only [hL2, ↓reduceIte] at hVer1
-      obtain ⟨_, _, hVer1_⟩ := ex_bind_mf hVer1; clear hVer1; revert hVer1_; intro hVer1
-      obtain ⟨_, hP, hVer1_⟩ := ex_bind_mf hVer1; clear hVer1; revert hVer1_; intro hVer1; cases hP
-      have hEq := beq_iff_eq.mp hL2
-      exact ⟨hinU.toNat, winU.toNat, none, fun _ => rfl, fun hne => absurd hEq hne, hVer1⟩
-    | false =>
-      simp -zeta only [hL2, Bool.false_eq_true, ↓reduceIte] at hVer1
-      obtain ⟨⟨slot, tgt, off, hi⟩, hBp, hVer1⟩ := ex_bind_mf hVer1
-      obtain ⟨wLo, wHi, hfLo, hfHi, hSLo, _, hResT, hOff⟩ := myResolveBasePair_ok hBp
-      have hNe := beq_eq_false_iff_ne.mp hL2
-      obtain ⟨wLo', wHi', slot', tgt', hfLo', hfHi', hSLo', _, hResT', hB1, hTgtMatch⟩ := (hS1DmaEx hNe).2.2.2
-      rw [hfLo] at hfLo'; cases hfLo'; rw [hfHi] at hfHi'; cases hfHi'
-      rw [hSLo] at hSLo'; cases hSLo'; rw [hResT] at hResT'; cases hResT'
-      cases tgt with
-      | surface s =>
-        dsimp -zeta only at hVer1
-        have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
-        have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
-        have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
-        dsimp -zeta only at hVer1
-        extract_lets -underBinder +onlyGivenNames jpFh at hVer1
-        have hFhEx : ∃ fh, jpFh fh = Except.ok fp := by
-          split at hVer1
-          · have hVer1_ := (ex_throw_ite_prop hVer1).2; clear hVer1; revert hVer1_; intro hVer1; dsimp -zeta only at hVer1
-            obtain ⟨_, hP, hVer1_⟩ := ex_bind_mf hVer1; clear hVer1; revert hVer1_; intro hVer1; cases hP
-            exact ⟨_, hVer1⟩
-          · obtain ⟨_, hP, hVer1_⟩ := ex_bind_mf hVer1; clear hVer1; revert hVer1_; intro hVer1; cases hP
-            exact ⟨_, hVer1⟩
-        obtain ⟨fh, hVer1⟩ := hFhEx
-        dsimp -zeta only [jpFh] at hVer1
-        obtain ⟨_, hP, hVer1_⟩ := ex_bind_mf hVer1; clear hVer1; revert hVer1_; intro hVer1; cases hP
-        exact ⟨fh, s.width.toNat, some (slot, .surface s, off), fun heq => absurd heq hNe,
-          fun _ => ⟨slot, .surface s, off, rfl, hResT, hB1.trans hOff.symm, hTgtMatch⟩, hVer1⟩
-      | scratch sc =>
-        dsimp -zeta only at hVer1
-        have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
-        have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
-        obtain ⟨_, hP, hVer1_⟩ := ex_bind_mf hVer1; clear hVer1; revert hVer1_; intro hVer1; cases hP
-        exact ⟨hinU.toNat, winU.toNat, some (slot, .scratch sc, off), fun heq => absurd heq hNe,
-          fun _ => ⟨slot, .scratch sc, off, rfl, hResT, hB1.trans hOff.symm, hTgtMatch⟩, hVer1⟩
-      | kernel _ => exact False.elim hTgtMatch
-      | configZero => exact False.elim hTgtMatch
-  obtain ⟨fullH, fullW, src1DmaTgt?, hS1TgtL2, hS1TgtDma, hVer2⟩ := hStepS1Tgt
-  dsimp -zeta only [jpS1Tgt] at hVer2; clear hVer1; try clear jpS1Tgt
-  extract_lets -underBinder +onlyGivenNames jpResTgt at hVer2
-  obtain ⟨resDmaTgt?, hResTgtL2, hResTgtDma, hVer3⟩ :=
-    vResolveDmaTarget22_step (isOut := true) (loAddr := regResBaseLo) (hiAddr := regResBaseHi) (k := jpResTgt)
-      hResIsL2 (fun hne => (hResDmaEx hne).2.2.2) hVer2 (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
-  dsimp -zeta only [jpResTgt] at hVer3; clear hVer2; try clear jpResTgt
+  -- Step 5: resolve `src1DmaTarget?`, `(fullH, fullW)`, and `resDmaTarget?`
+  have hS1IsL2 : src1Cfg.isL2 = (m1V == portModeL2) := by subst hS1CfgEq; rfl
+  extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 at hVer1
+  obtain ⟨src1DmaTgt?, hS1Tgt, hVer2⟩ := ex_bind_mf hVer1; clear hVer1
+  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveSrc1Port_match hS1IsL2 hS1Tgt (fun hne => (hS1DmaEx hne).2.2.2)
+  clear hS1Tgt
+  dsimp -zeta only at hVer2
+  obtain ⟨resDmaTgt?, hResTgt, hVer3⟩ := ex_bind_mf hVer2; clear hVer2
+  let fullHW : Nat × Nat := vConvFullHW src1DmaTgt? kwU.toNat sxU.toNat hinU.toNat winU.toNat
+  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveResPort_match hResIsL2 hResTgt (fun hne => (hResDmaEx hne).2.2.2)
+  clear hResTgt
   -- Step 5b: skip `neCfg` checks
   obtain ⟨_, wKind, wWidth, neCfgSparse, _, hasZPBit, _, _, _, _, _, _, hVer3_⟩ := ex_bind_6 hVer3; clear hVer3; revert hVer3_; intro hVer3
   obtain ⟨_, _, hVer3_⟩ := ex_bind_mf hVer3; clear hVer3; revert hVer3_; intro hVer3 -- h17Flag
@@ -217,7 +159,7 @@ theorem verifyConvTaskMulti_footprint
   have hVer3t_ := (ex_throw_ite hVer3t).2; clear hVer3t; revert hVer3t_; intro hVer3t
   dsimp -zeta only at hVer3t
   extract_lets -underBinder +onlyGivenNames is1x1 jpDw at hVer3t
-  have hStepDw : winU.toNat ≤ fullW ∧ hinU.toNat ≤ fullH ∧ jpDw isDw = .ok fp := by
+  have hStepDw : winU.toNat ≤ fullHW.2 ∧ hinU.toNat ≤ fullHW.1 ∧ jpDw isDw = .ok fp := by
     cases h11 : is1x1 with
     | true =>
       simp -zeta only [h11, ↓reduceIte] at hVer3t
@@ -229,10 +171,10 @@ theorem verifyConvTaskMulti_footprint
       have hVer3t_ := (ex_throw_ite_prop hVer3t).2; clear hVer3t; revert hVer3t_; intro hVer3t; dsimp -zeta only at hVer3t
       have hVer3t_ := (ex_throw_ite_prop hVer3t).2; clear hVer3t; revert hVer3t_; intro hVer3t
       obtain ⟨_, hP, hVer3t_⟩ := ex_bind_mf hVer3t; clear hVer3t; revert hVer3t_; intro hVer3t; cases hP
-      have hW : winU.toNat = fullW := by
+      have hW : winU.toNat = fullHW.2 := by
         simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hDimEq
         exact hDimEq.1.2
-      have hH : hinU.toNat = fullH := by
+      have hH : hinU.toNat = fullHW.1 := by
         simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hDimEq
         exact hDimEq.2
       have hIsDwF : isDw = false := by
@@ -284,7 +226,7 @@ theorem verifyConvTaskMulti_footprint
           exact (ex_throw_ite hDwIn).2
       dsimp -zeta only [jpDwChk] at hDwOut
       obtain ⟨_, hP, hDwOut_⟩ := ex_bind_mf hDwOut; clear hDwOut; revert hDwOut_; intro hDwOut; cases hP
-      exact ⟨by omega, by omega, hDwOut⟩
+      exact ⟨by rw [hWEq]; exact hWLe, by rw [hHEq]; exact hHLe, hDwOut⟩
   obtain ⟨hWinLe, hHinLe, hVer4⟩ := hStepDw
   dsimp -zeta only [jpDw] at hVer4; clear hVer3t; try clear is1x1 hDwIff jpDw
   have hVer4_ := (ex_throw_ite hVer4).2; clear hVer4; revert hVer4_; intro hVer4 -- isSparse && sx==1 && sy==1
@@ -531,100 +473,22 @@ theorem verifyConvTaskMulti_footprint
   dsimp -zeta only at hVer6c
   extract_lets -underBinder +onlyGivenNames jpD1 at hVer6c
   obtain ⟨d1, _, _, hD1Cov, hVer7⟩ :=
-    vDramSrc1MemPort_step (t := t) (c := wCin.value.toNat) (h := hinU.toNat) (w := winU.toNat) (k := jpD1)
-      (fun h => (hS1L2Ex h).1) hS1TgtL2 hS1TgtDma hVer6c
-      (by intro h _ _ _ _ hExt; exact myVerifyDmaStridesAndBounds_extent_ge hExt (hS1DmaEx h).2.2.1 hsSrc hcin0 hhin0 (Nat.le_refl _) hHinLe hWinLe)
+    vDramSrc3D_step (t := t) (c := wCin.value.toNat) (h := hinU.toNat) (w := winU.toNat) (op := .s1 t) (k := jpD1)
+      (fun h => (hS1L2Ex h).1)
+      (fun h => hS1TgtL2 (hS1IsL2.trans (beq_iff_eq.mpr h)))
+      (fun h => hS1TgtDma (hS1IsL2.trans (beq_eq_false_iff_ne.mpr h)))
+      (fun h => (hS1DmaEx h).2.2.1) hsSrc hcin0 hhin0 (Nat.le_refl _) hHinLe hWinLe hVer6c
   dsimp -zeta only [jpD1] at hVer7; clear hVer6c; try clear dramAccs0 sync0 src1DmaTgt? hS1TgtL2 hS1TgtDma hS1L2Ex hS1DmaEx hHinLe hWinLe jpD1
   extract_lets -underBinder +onlyGivenNames jpD2 at hVer7
-  have hStepD2 :
-      ∃ (d2 : Array VerifiedDramAccess),
-        (∀ x ∈ d1.toList, x ∈ d2.toList) ∧
-        (dst.target ≠ .l2 →
-          ∃ a ∈ d2.toList, (.r t) = dramAccessOp t a ∧ MemTargetRes info (mySurfRes info) dst.target a.resource ∧
-            a.isWrite = true ∧ a.lo ≤ dst.port.base ∧
-            dst.port.base + dst.port.extent wCout.value.toNat (houtU.toNat * vyU.toNat) (woutU.toNat * hxU.toNat) ≤ a.hi) ∧
-        jpD2 () d2 = .ok fp := by
-    cases hRL2 : resIsL2 with
-    | true =>
-      have hNone := hResTgtL2 hRL2
-      have hModeL2 : mResV = portModeL2 := beq_iff_eq.mp (hResIsL2.symm.trans hRL2)
-      cases resDmaTgt? with
-      | none => exact ⟨d1, fun _ hx => hx, fun hne => absurd (hResL2Ex hModeL2).1 hne, hVer7⟩
-      | some _ => cases hNone
-    | false =>
-      obtain ⟨slot, tgt, off, hSome, hResT, hBR, hTgtMatch⟩ := hResTgtDma hRL2
-      cases resDmaTgt? with
-      | none => cases hSome
-      | some v =>
-        cases hSome; dsimp -zeta only at hVer7
-        obtain ⟨czTgt, _, hVer7_⟩ := ex_bind_mf hVer7; clear hVer7; revert hVer7_; intro hVer7
-        extract_lets -underBinder +onlyGivenNames jpCz at hVer7
-        have hVerCz : jpCz () = .ok fp := by
-          cases czTgt <;> first | exact hVer7 | cases hVer7
-        dsimp -zeta only [jpCz] at hVerCz; clear hVer7; try clear jpCz
-        obtain ⟨_, _, hVer7⟩ := ex_bind_mf hVerCz
-        have hVer7_ := (ex_throw_ite hVer7).2; clear hVer7; revert hVer7_; intro hVer7
-        obtain ⟨_, _, _, _, _, _, hVer7_⟩ := ex_bind_3 hVer7; clear hVer7; revert hVer7_; intro hVer7
-        have hVer7_ := (ex_throw_ite hVer7).2; clear hVer7; revert hVer7_; intro hVer7
-        have hVer7_ := (ex_throw_ite hVer7).2; clear hVer7; revert hVer7_; intro hVer7
-        have hVer7_ := (ex_throw_ite hVer7).2; clear hVer7; revert hVer7_; intro hVer7
-        obtain ⟨_, _, hVer7_⟩ := ex_bind_mf hVer7; clear hVer7; revert hVer7_; intro hVer7
-        have hVer7_ := (ex_throw_ite hVer7).2; clear hVer7; revert hVer7_; intro hVer7
-        obtain ⟨⟨ext, cov⟩, hExt, hVer7⟩ := ex_bind_mf hVer7
-        have hModeNe : mResV ≠ portModeL2 := beq_eq_false_iff_ne.mp (hResIsL2.symm.trans hRL2)
-        have hExtGe := myVerifyDmaStridesAndBounds_extent_ge hExt (hResDmaEx hModeNe).2.2.1 hsDst hcout0 (Nat.mul_pos hhout0 hVyPos) (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _)
-        cases tgt with
-        | surface s =>
-          refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, hVer7⟩
-          intro _
-          refine ⟨_, mem_toList_push_right _ _, rfl,
-            by dsimp only; rw [hTgtMatch]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩, rfl, ?_, ?_⟩
-          · dsimp only; rw [hBR]; exact Nat.le_refl _
-          · dsimp only; rw [hBR]; omega
-        | scratch sc =>
-          refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, hVer7⟩
-          intro _
-          refine ⟨_, mem_toList_push_right _ _, rfl, by dsimp only; rw [hTgtMatch]; rfl, rfl, ?_, ?_⟩
-          · dsimp only; rw [hBR]; exact Nat.le_refl _
-          · dsimp only; rw [hBR]; omega
-        | kernel _ => exact False.elim hTgtMatch
-        | configZero => exact False.elim hTgtMatch
-  obtain ⟨d2, hD12, hD2Cov, hVer8⟩ := hStepD2
+  obtain ⟨d2, hD12, hD2Cov, hVer8⟩ :=
+    vDramRes3D_step (t := t) (c := wCout.value.toNat) (h := houtU.toNat * vyU.toNat) (w := woutU.toNat * hxU.toNat) (k := jpD2)
+      hResIsL2 (fun h => (hResL2Ex h).1) hResTgtL2 hResTgtDma
+      (fun h => (hResDmaEx h).2.2.1) hsDst hcout0 (Nat.mul_pos hhout0 hVyPos) hVer7
   dsimp -zeta only [jpD2] at hVer8; clear hVer7; try clear resDmaTgt? hResTgtL2 hResTgtDma hResL2Ex hResDmaEx jpD2
   obtain ⟨_, _, hVer8_⟩ := ex_bind_mf hVer8; clear hVer8; revert hVer8_; intro hVer8 -- vVerifyOutputStageMulti
   have hFpEq : fp.l2Accesses = l2_2 ∧ fp.dramAccesses = d2 := by
-    extract_lets -underBinder +onlyGivenNames jpBatch at hVer8
-    have hVerB : jpBatch () = Except.ok fp := by
-      split at hVer8
-      · exact (ex_throw_ite hVer8).2
-      · exact hVer8
-    dsimp -zeta only [jpBatch] at hVerB
-    extract_lets -underBinder +onlyGivenNames allow0 jpAl1 at hVerB
-    have hAl1 : ∃ a, jpAl1 () a = Except.ok fp := by split at hVerB <;> exact ⟨_, hVerB⟩
-    obtain ⟨_, hVerB⟩ := hAl1; dsimp -zeta only [jpAl1] at hVerB
-    extract_lets -underBinder +onlyGivenNames jpAl2 at hVerB
-    have hAl2 : ∃ a, jpAl2 () a = Except.ok fp := by split at hVerB <;> exact ⟨_, hVerB⟩
-    obtain ⟨_, hVerB⟩ := hAl2; dsimp -zeta only [jpAl2] at hVerB
-    extract_lets -underBinder +onlyGivenNames jpAl3 at hVerB
-    have hAl3 : ∃ a, jpAl3 () a = Except.ok fp := by
-      split at hVerB
-      · exact ⟨_, hVerB⟩
-      · split at hVerB <;> exact ⟨_, hVerB⟩
-    obtain ⟨_, hVerB⟩ := hAl3; dsimp -zeta only [jpAl3] at hVerB
-    extract_lets -underBinder +onlyGivenNames jpAl4 at hVerB
-    have hAl4 : ∃ a, jpAl4 () a = Except.ok fp := by split at hVerB <;> exact ⟨_, hVerB⟩
-    obtain ⟨_, hVerB⟩ := hAl4; dsimp -zeta only [jpAl4] at hVerB
-    extract_lets -underBinder +onlyGivenNames jpAl5 at hVerB
-    have hAl5 : ∃ a, jpAl5 () a = Except.ok fp := by split at hVerB <;> exact ⟨_, hVerB⟩
-    obtain ⟨_, hVerB⟩ := hAl5; dsimp -zeta only [jpAl5] at hVerB
-    extract_lets -underBinder +onlyGivenNames jpAl6 at hVerB
-    have hAl6 : ∃ a, jpAl6 () a = Except.ok fp := by split at hVerB <;> exact ⟨_, hVerB⟩
-    obtain ⟨_, hVerB⟩ := hAl6; dsimp -zeta only [jpAl6] at hVerB
-    extract_lets -underBinder +onlyGivenNames jpAl7 at hVerB
-    have hAl7 : ∃ a, jpAl7 () a = Except.ok fp := by split at hVerB <;> exact ⟨_, hVerB⟩
-    obtain ⟨_, hVerB⟩ := hAl7; dsimp -zeta only [jpAl7] at hVerB
-    obtain ⟨_, _, hVerB_⟩ := ex_bind_mf hVerB; clear hVerB; revert hVerB_; intro hVerB
-    obtain ⟨⟨⟩, _, hPureFp⟩ := ex_bind_mf hVerB
+    obtain ⟨⟨⟩, _, hVer8⟩ := ex_bind_mf hVer8 -- vCheckSingleBatchN
+    obtain ⟨⟨⟩, _, hPureFp⟩ := ex_bind_mf hVer8 -- vCheckAllowedRegsAndBars
     cases hPureFp; exact ⟨rfl, rfl⟩
   rcases hFpEq with ⟨hFpL2, hFpD⟩
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩

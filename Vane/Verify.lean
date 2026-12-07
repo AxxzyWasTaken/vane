@@ -776,29 +776,38 @@ private def vCheckNoDuplicateWrites (writes : Array DecodedWrite) (prefixMsg : S
     seen := seen.push w.byteAddr
   pure ()
 
-/-- Verify 9-word single-task or multi-task header and return `(taskId, ene, h7)`. -/
-private def vVerifyTaskHeader9
+/-- Verify a 9-word (or, when `allowExtended` is `true`, 9- or 10-word extended) task header
+    and return `(taskId, ene, h7, extProducerTask?)`. -/
+private def vVerifyTaskHeader
     (target : Target)
     (task : DecodedTask)
     (taskCount : Nat)
-    (expectPe : Bool)
-    (allowCopyH4 : Bool)
-    (prefixMsg : String) : Except String (Nat × Nat × UInt32) := do
+    (expectPe allowCopyH4 allowExtended : Bool)
+    (prefixMsg : String) : Except String (Nat × Nat × UInt32 × Option Nat) := do
   if taskCount == 0 || taskCount > vMaxTasks then
     throw s!"{prefixMsg}: taskCount={taskCount} out of range 1..{vMaxTasks}"
   let isFirst := task.taskIndex == 0
   let isLast := task.taskIndex + 1 == taskCount
+  let isExtended := allowExtended && task.header.size == 10
+  let (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9?) ←
+    if isExtended then
+      match task.header.toList with
+      | [w0, w1, w2, w3, w4, w5, w6, w7, w8, w9] => pure (w0, w1, w2, w3, w4, w5, w6, w7, w8, some w9)
+      | _ => throw s!"{prefixMsg}: expected 10-word extended header, got {task.header.size}"
+    else
+      match task.header.toList with
+      | [w0, w1, w2, w3, w4, w5, w6, w7, w8] => pure (w0, w1, w2, w3, w4, w5, w6, w7, w8, none)
+      | _ =>
+        let expLbl := if allowExtended then "9-word or 10-word" else "9-word"
+        throw s!"{prefixMsg}: expected {expLbl} header, got {task.header.size}"
 
-  let (h0, h1, h2, h3, h4, h5, h6, h7, h8) ← match task.header.toList with
-    | [w0, w1, w2, w3, w4, w5, w6, w7, w8] => pure (w0, w1, w2, w3, w4, w5, w6, w7, w8)
-    | _ => throw s!"{prefixMsg}: expected 9-word header, got {task.header.size}"
-
+  let minWords := if isExtended then 10 else 9
   let taskId := (← decodeFieldChecked taskHeader0Layout h0 "taskId").toNat
   let taskWords := (← decodeFieldChecked taskHeader0Layout h0 "taskWords").toNat
   if taskId != task.taskIndex then
     throw s!"{prefixMsg}: header[0] taskId={taskId} != task index {task.taskIndex}"
-  if taskWords < 9 || taskWords > 0x7ff then
-    throw s!"{prefixMsg}: header[0] taskWords={taskWords} out of range 9..{0x7ff}"
+  if taskWords < minWords || taskWords > 0x7ff then
+    throw s!"{prefixMsg}: header[0] taskWords={taskWords} out of range {minWords}..{0x7ff}"
   if h1 != 0 then
     throw s!"{prefixMsg}: header[1] must be 0, got {toHex h1.toNat}"
 
@@ -813,7 +822,7 @@ private def vVerifyTaskHeader9
     throw s!"{prefixMsg}: header[3] must be 0, got {toHex h3.toNat}"
 
   let expH4 := taskHeaderWord4Multi target isFirst isLast
-  let h4Ok := h4 == expH4 || (allowCopyH4 && isFirst && isLast && h4 == taskHeaderWord4CopyConst)
+  let h4Ok := h4 == expH4 || (!isExtended && allowCopyH4 && isFirst && isLast && h4 == taskHeaderWord4CopyConst)
   if !h4Ok then
     throw s!"{prefixMsg}: header[4] {toHex h4.toNat} != expected {toHex expH4.toNat}"
 
@@ -822,11 +831,22 @@ private def vVerifyTaskHeader9
   if isLast && h7 != 0 then
     throw s!"{prefixMsg}: header[7] liveL2Mask must be 0 on final task, got {toHex h7.toNat}"
 
-  let h8Active ← decodeFieldChecked taskHeader8MultiLayout h8 "active"
-  let h8Last ← decodeFieldChecked taskHeader8MultiLayout h8 "isLast"
-  let ene ← decodeFieldChecked taskHeader8MultiLayout h8 "ene"
-  if h8Active != 1 then
-    throw s!"{prefixMsg}: header[8] active bit must be 1, got {h8Active}"
+  let (h8Last, ene) ←
+    if isExtended then
+      let a ← decodeFieldChecked taskHeader8ExtLayout h8 "active"
+      let ext ← decodeFieldChecked taskHeader8ExtLayout h8 "hasExtHdr"
+      let l ← decodeFieldChecked taskHeader8ExtLayout h8 "isLast"
+      let e ← decodeFieldChecked taskHeader8ExtLayout h8 "ene"
+      if a != 1 || ext != 1 then
+        throw s!"{prefixMsg}: 10-word header[8] must set active=1 and hasExtHdr=1 (got {toHex h8.toNat})"
+      pure (l, e)
+    else
+      let a ← decodeFieldChecked taskHeader8MultiLayout h8 "active"
+      let l ← decodeFieldChecked taskHeader8MultiLayout h8 "isLast"
+      let e ← decodeFieldChecked taskHeader8MultiLayout h8 "ene"
+      if a != 1 then
+        throw s!"{prefixMsg}: header[8] active bit must be 1, got {a}"
+      pure (l, e)
   if h8Last != expLastFlag then
     throw s!"{prefixMsg}: header[8] isLast bit {h8Last} mismatches isLast={isLast}"
   if expectPe then
@@ -835,65 +855,15 @@ private def vVerifyTaskHeader9
   else
     if ene < 1 || ene > 5 then
       throw s!"{prefixMsg}: header[8] ene={ene} out of range 1..5"
-  pure (taskId, ene.toNat, h7)
 
-/-- Verify 9-word or 10-word extended task header for dynamic runtime-kernel NE matmul tasks.
-    Returns `(taskId, ene, h7, extProducerTask?)`. -/
-private def vVerifyTaskHeaderMatmul
-    (target : Target)
-    (task : DecodedTask)
-    (taskCount : Nat)
-    (prefixMsg : String) : Except String (Nat × Nat × UInt32 × Option Nat) := do
-  if task.header.size == 9 then
-    let (taskId, ene, h7) ← vVerifyTaskHeader9 target task taskCount false false prefixMsg
-    pure (taskId, ene, h7, none)
-  else if task.header.size == 10 then
-    if taskCount == 0 || taskCount > vMaxTasks then
-      throw s!"{prefixMsg}: taskCount={taskCount} out of range 1..{vMaxTasks}"
-    let isFirst := task.taskIndex == 0
-    let isLast := task.taskIndex + 1 == taskCount
-    let (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9) ← match task.header.toList with
-      | [w0, w1, w2, w3, w4, w5, w6, w7, w8, w9] => pure (w0, w1, w2, w3, w4, w5, w6, w7, w8, w9)
-      | _ => throw s!"{prefixMsg}: expected 10-word extended header, got {task.header.size}"
-    let taskId := (← decodeFieldChecked taskHeader0Layout h0 "taskId").toNat
-    let taskWords := (← decodeFieldChecked taskHeader0Layout h0 "taskWords").toNat
-    if taskId != task.taskIndex then
-      throw s!"{prefixMsg}: header[0] taskId={taskId} != task index {task.taskIndex}"
-    if taskWords < 10 || taskWords > 0x7ff then
-      throw s!"{prefixMsg}: header[0] taskWords={taskWords} out of range 10..{0x7ff}"
-    if h1 != 0 then
-      throw s!"{prefixMsg}: header[1] must be 0, got {toHex h1.toNat}"
-    let h2First ← decodeFieldChecked taskHeader2Layout h2 "firstFlags"
-    let h2Last ← decodeFieldChecked taskHeader2Layout h2 "lastFlag"
-    let expFirstFlags : UInt32 := if isFirst then taskHeader2FirstFlags else 0
-    let expLastFlag : UInt32 := if isLast then 1 else 0
-    if h2First != expFirstFlags || h2Last != expLastFlag then
-      throw s!"{prefixMsg}: header[2] {toHex h2.toNat} mismatches isFirst={isFirst}, isLast={isLast}"
-    if h3 != 0 then
-      throw s!"{prefixMsg}: header[3] must be 0, got {toHex h3.toNat}"
-    let expH4 := taskHeaderWord4Multi target isFirst isLast
-    if h4 != expH4 then
-      throw s!"{prefixMsg}: header[4] {toHex h4.toNat} != expected {toHex expH4.toNat}"
-    if h5 != 0 || h6 != 0 then
-      throw s!"{prefixMsg}: header[5..6] reserved words must be 0 (got {toHex h5.toNat}, {toHex h6.toNat})"
-    if isLast && h7 != 0 then
-      throw s!"{prefixMsg}: header[7] liveL2Mask must be 0 on final task, got {toHex h7.toNat}"
-    let h8Active ← decodeFieldChecked taskHeader8ExtLayout h8 "active"
-    let h8Ext ← decodeFieldChecked taskHeader8ExtLayout h8 "hasExtHdr"
-    let h8Last ← decodeFieldChecked taskHeader8ExtLayout h8 "isLast"
-    let ene ← decodeFieldChecked taskHeader8ExtLayout h8 "ene"
-    if h8Active != 1 || h8Ext != 1 then
-      throw s!"{prefixMsg}: 10-word header[8] must set active=1 and hasExtHdr=1 (got {toHex h8.toNat})"
-    if h8Last != expLastFlag then
-      throw s!"{prefixMsg}: header[8] isLast bit {h8Last} mismatches isLast={isLast}"
-    if ene < 1 || ene > 5 then
-      throw s!"{prefixMsg}: header[8] ene={ene} out of range 1..5"
-    let prodTaskId := h9.toNat
-    if prodTaskId >= taskId then
-      throw s!"{prefixMsg}: extended header[9] producerTaskId={prodTaskId} must be < taskId={taskId}"
-    pure (taskId, ene.toNat, h7, some prodTaskId)
-  else
-    throw s!"{prefixMsg}: expected 9-word or 10-word header, got {task.header.size}"
+  let extProd? ← match h9? with
+    | some h9 =>
+      let prodTaskId := h9.toNat
+      if prodTaskId >= taskId then
+        throw s!"{prefixMsg}: extended header[9] producerTaskId={prodTaskId} must be < taskId={taskId}"
+      pure (some prodTaskId)
+    | none => pure none
+  pure (taskId, ene.toNat, h7, extProd?)
 
 private structure DecodedSrcPortCfg where
   isL2 : Bool
@@ -1157,6 +1127,247 @@ private def vCheckTaskL2Accesses (accs : Array VerifiedL2Access) (prefixMsg : St
         throw s!"{prefixMsg}: overlapping L2 ranges '{a.role.name}' [{toHex a.lo}, {toHex a.hi}) and '{b.role.name}' [{toHex b.lo}, {toHex b.hi})"
   pure ()
 
+/-- Enforce that optional `0x0024` (`regBatchN`), if present, equals `1`. -/
+private def vCheckSingleBatchN (writes : Array DecodedWrite) (prefixMsg : String) : Except String Unit := do
+  if let some wN := findDecodedWrite writes regBatchN then
+    if wN.value != 1 then
+      throw s!"{prefixMsg}: batch N (0x0024) must be 1, got {wN.value}"
+
+/-- Verify unused `0x4108` (`src2Cfg`) on 1-source tasks: required with `src2CfgValue`
+    on the first task, and omitted on `taskId > 0`. -/
+private def vCheckUnusedSrc2Cfg
+    (writes : Array DecodedWrite) (isFirst : Bool) (taskLabel prefixMsg : String) :
+    Except String Unit := do
+  if isFirst then
+    let wSrc2Cfg ← requireDecodedWrite writes regSrc2Cfg "src2Cfg"
+    if wSrc2Cfg.value != src2CfgValue then
+      throw s!"{prefixMsg}: src2Cfg {toHex wSrc2Cfg.value.toNat} != expected {toHex src2CfgValue.toNat}"
+  else
+    vCheckOmitted writes #[(regSrc2Cfg, "src2Cfg")] s!"{taskLabel} taskId > 0" prefixMsg
+
+/-- Initialize `TaskSyncInfo` from a decoded `src1Cfg` (for 1-source tasks). -/
+private def vInitSrc1Sync (src1Cfg : DecodedSrcPortCfg) : TaskSyncInfo := {
+  src1WaitNe5 := src1Cfg.waitNe5
+  src1WaitPe22 := src1Cfg.waitPe22
+  src1HandoffNe := src1Cfg.handoffNe
+  src1HandoffPe := src1Cfg.handoffPe
+  hasSrc1Dma := !src1Cfg.isL2
+}
+
+private def vSrc1DmaOmittedRegs (hasDStride hasNStride : Bool := false) : Array (Nat × String) :=
+  #[
+    (regSrc1Dep, "src1Dep"), (regSrc1DmaCfg, "src1DmaCfg"),
+    (regSrc1BaseLo, "src1BaseLo"), (regSrc1BaseHi, "src1BaseHi"),
+    (regSrc1DmaRowStride, "src1DmaRowStride"), (regSrc1DmaPlaneStride, "src1DmaPlaneStride")
+  ] ++
+  (if hasDStride then #[(regSrc1DmaDStride, "src1DmaDStride")] else #[]) ++
+  (if hasNStride then #[(regSrc1DmaNStride, "src1DmaNStride")] else #[]) ++
+  #[(regSrc1Fmt, "src1Fmt")]
+
+private def vResDmaOmittedRegs (hasDStride hasNStride : Bool := false) : Array (Nat × String) :=
+  #[
+    (regResDep, "resDep"), (regResBaseLo, "resBaseLo"), (regResBaseHi, "resBaseHi"),
+    (regResDmaRowStride, "resDmaRowStride"), (regResDmaPlaneStride, "resDmaPlaneStride")
+  ] ++
+  (if hasDStride then #[(regResDmaDStride, "resDmaDStride")] else #[]) ++
+  (if hasNStride then #[(regResDmaNStride, "resDmaNStride")] else #[]) ++
+  #[(regResFmt, "resFmt")]
+
+/-- Resolve a DMA port endpoint (`src1`, `src2`, or `res`): when `isL2`, enforces omission of all
+    DMA registers in `omittedRegs` and returns `none`; otherwise resolves `(loAddr, hiAddr)` via
+    `resolveBasePair`, validates surface direction / single-batch / `checkSurface` or scratch
+    `barSlotScratch` / first-or-last prohibition, and returns `some (slot, target, baseOff)`. -/
+def vResolveDmaPort
+    (info : HwxInfo) (writes : Array DecodedWrite)
+    (isL2 isOutput forbidScratch requireSingleBatch : Bool)
+    (loAddr hiAddr : Nat) (loName hiName baseName l2Reason prefixMsg : String)
+    (omittedRegs : Array (Nat × String))
+    (checkSurface : UInt8 → ValidatedSurface → Except String Unit) :
+    Except String (Option (UInt8 × BarTarget × Nat)) := do
+  if isL2 then
+    vCheckOmitted writes omittedRegs l2Reason prefixMsg
+    pure none
+  else
+    let (slot, tgt, off, _) ← resolveBasePair info writes loAddr hiAddr loName hiName prefixMsg
+    match tgt with
+    | .surface s =>
+      let expDir : SurfaceDirection := if isOutput then .output else .input
+      let dirLbl := if isOutput then "output" else "input"
+      if s.direction != expDir then
+        throw s!"{prefixMsg}: {baseName} BAR slot {slot} bound to non-{dirLbl} surface '{s.shortName}'"
+      if requireSingleBatch && s.n != 1 then
+        throw s!"{prefixMsg}: single-batch {dirLbl} surface required (got n={s.n})"
+      checkSurface slot s
+      pure (some (slot, tgt, off))
+    | .scratch _ =>
+      if slot != barSlotScratch then
+        throw s!"{prefixMsg}: scratch {baseName} must use BAR slot {barSlotScratch}, got {slot}"
+      if forbidScratch then
+        if isOutput then
+          throw s!"{prefixMsg}: final task cannot write to DRAM scratch"
+        else
+          throw s!"{prefixMsg}: first task cannot read uninitialized DRAM scratch"
+      pure (some (slot, tgt, off))
+    | _ =>
+      let dirLbl := if isOutput then "output" else "input"
+      throw s!"{prefixMsg}: {baseName} BAR slot {slot} does not reference an {dirLbl} surface or scratch"
+
+/-- Resolve a `src1` DMA port endpoint (input surface or BAR 3 scratch), or enforce L2 omission. -/
+def vResolveSrc1Port
+    (info : HwxInfo) (writes : Array DecodedWrite)
+    (isL2 isFirst requireSingleBatch hasDStride hasNStride : Bool)
+    (l2Reason prefixMsg : String)
+    (checkSurface : UInt8 → ValidatedSurface → Except String Unit) :
+    Except String (Option (UInt8 × BarTarget × Nat)) :=
+  vResolveDmaPort info writes isL2 false isFirst requireSingleBatch
+    regSrc1BaseLo regSrc1BaseHi "src1BaseLo" "src1BaseHi" "src1Base" l2Reason prefixMsg
+    (vSrc1DmaOmittedRegs hasDStride hasNStride) checkSurface
+
+/-- Resolve a `src2` DMA port endpoint (input surface or BAR 3 scratch), or enforce L2 omission. -/
+def vResolveSrc2Port
+    (info : HwxInfo) (writes : Array DecodedWrite)
+    (isL2 isFirst requireSingleBatch : Bool)
+    (l2Reason prefixMsg : String)
+    (checkSurface : UInt8 → ValidatedSurface → Except String Unit) :
+    Except String (Option (UInt8 × BarTarget × Nat)) :=
+  vResolveDmaPort info writes isL2 false isFirst requireSingleBatch
+    regSrc2BaseLo regSrc2BaseHi "src2BaseLo" "src2BaseHi" "src2Base" l2Reason prefixMsg
+    #[
+      (regSrc2Dep, "src2Dep"), (regSrc2DmaCfg, "src2DmaCfg"),
+      (regSrc2BaseLo, "src2BaseLo"), (regSrc2BaseHi, "src2BaseHi"),
+      (regSrc2DmaRowStride, "src2DmaRowStride"), (regSrc2DmaPlaneStride, "src2DmaPlaneStride"),
+      (regSrc2Fmt, "src2Fmt")
+    ] checkSurface
+
+/-- Resolve a `res` DMA port endpoint (output surface or BAR 3 scratch), or enforce L2 omission. -/
+def vResolveResPort
+    (info : HwxInfo) (writes : Array DecodedWrite)
+    (isL2 isLast requireSingleBatch hasDStride hasNStride : Bool)
+    (l2Reason prefixMsg : String)
+    (checkSurface : UInt8 → ValidatedSurface → Except String Unit) :
+    Except String (Option (UInt8 × BarTarget × Nat)) :=
+  vResolveDmaPort info writes isL2 true isLast requireSingleBatch
+    regResBaseLo regResBaseHi "resBaseLo" "resBaseHi" "resBase" l2Reason prefixMsg
+    (vResDmaOmittedRegs hasDStride hasNStride) checkSurface
+
+/-- Extract `(resource, capacityBytes, isSurface, label)` from a resolved surface/scratch `BarTarget`. -/
+def vDmaTargetInfo (info : HwxInfo) (tgt : BarTarget) : BarResource × Nat × Bool × String :=
+  match tgt with
+  | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
+  | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
+  | _ => (BarResource.scratch, 0, false, "invalid")
+
+/-- Verify `src1Dep`/`src1DmaCfg`/`src1Fmt` (or `src2` equivalents) and resolve target resource & capacity.
+    Returns `(depKind, depDist, resId, cap, isSurface, label)`. -/
+def vVerifySrcDmaHeader
+    (info : HwxInfo) (writes : Array DecodedWrite) (tgt : BarTarget)
+    (depAddr cfgAddr fmtAddr : Nat) (depName cfgName fmtName : String)
+    (taskId : Nat) (isFirst : Bool) (prefixMsg : String) :
+    Except String (Nat × Nat × BarResource × Nat × Bool × String) := do
+  let (dk, dd) ← vDecodeSrcDep info writes depAddr cfgAddr depName cfgName taskId isFirst prefixMsg
+  let wFmt ← requireDecodedWrite writes fmtAddr fmtName
+  if wFmt.value != srcFmtWordP1 then
+    throw s!"{prefixMsg}: {fmtName} {toHex wFmt.value.toNat} != expected {toHex srcFmtWordP1.toNat}"
+  let (resId, cap, isSurf, lbl) := vDmaTargetInfo info tgt
+  pure (dk, dd, resId, cap, isSurf, lbl)
+
+/-- Verify a standard 3D strided source DMA port (`src1` or `src2`), returning
+    `(depKind, depDist, VerifiedDramAccess)`. -/
+def vVerifySrcDma3D
+    (info : HwxInfo) (writes : Array DecodedWrite) (tgt : BarTarget)
+    (c h w off : Nat)
+    (depAddr cfgAddr fmtAddr rowAddr planeAddr : Nat)
+    (depName cfgName fmtName rowName planeName : String)
+    (port : DramAccessPort) (taskId : Nat) (isFirst : Bool) (prefixMsg : String) :
+    Except String (Nat × Nat × VerifiedDramAccess) := do
+  let (dk, dd, resId, cap, isSurf, lbl) ←
+    vVerifySrcDmaHeader info writes tgt depAddr cfgAddr fmtAddr depName cfgName fmtName taskId isFirst prefixMsg
+  let (ext, _) ← vVerifyDmaStridesAndBounds writes c h w off cap isSurf
+    rowAddr planeAddr rowName planeName "input DMA" lbl prefixMsg
+  pure (dk, dd, { resource := resId, lo := off, hi := off + ext, isWrite := false, port := port })
+
+/-- Verify `resDep` (BAR slot 4, code, taskId, direct bit), `resFmt`, and resolve
+    output target `(resId, cap, isSurface, label)`. -/
+def vVerifyResDmaHeader
+    (info : HwxInfo) (writes : Array DecodedWrite) (tgt : BarTarget)
+    (taskId : Nat) (direct : Bool) (prefixMsg : String) :
+    Except String (BarResource × Nat × Bool × String) := do
+  match ← resolveBarTarget info barSlotConfigZero with
+  | .configZero => pure ()
+  | _ => throw s!"{prefixMsg}: BAR slot {barSlotConfigZero} must have VM base 0"
+  let wResDep ← requireDecodedWrite writes regResDep "resDep"
+  if wResDep.barSlot != some barSlotConfigZero then
+    throw s!"{prefixMsg}: resDep (0x5100) must use BAR slot {barSlotConfigZero}"
+  let resDepC ← decodeFieldChecked resDepLayout wResDep.value "code"
+  let resDepTask ← decodeFieldChecked resDepLayout wResDep.value "task"
+  let resDepDirect ← decodeFieldChecked resDepLayout wResDep.value "direct"
+  let expCode := match tgt with
+    | .scratch _ => resDepCode info.target ||| resDepScratchFlags
+    | _ => resDepCode info.target
+  if resDepC != expCode then
+    throw s!"{prefixMsg}: resDep code {toHex resDepC.toNat} != expected {toHex expCode.toNat}"
+  if resDepTask.toNat != taskId then
+    throw s!"{prefixMsg}: resDep task={resDepTask} != header taskId={taskId}"
+  if (resDepDirect == 1) != direct then
+    throw s!"{prefixMsg}: resDep direct bit {resDepDirect} != resCfg direct={direct}"
+  let wResFmt ← requireDecodedWrite writes regResFmt "resFmt"
+  if wResFmt.value != resFmtWordP1 then
+    throw s!"{prefixMsg}: resFmt {toHex wResFmt.value.toNat} != expected {toHex resFmtWordP1.toNat}"
+  pure (vDmaTargetInfo info tgt)
+
+/-- Verify a standard 3D strided result DMA port (`resDma`), returning its `VerifiedDramAccess`. -/
+def vVerifyResDma3D
+    (info : HwxInfo) (writes : Array DecodedWrite) (tgt : BarTarget)
+    (c h w off taskId : Nat) (direct : Bool) (prefixMsg : String) :
+    Except String VerifiedDramAccess := do
+  let (resId, cap, isSurf, lbl) ← vVerifyResDmaHeader info writes tgt taskId direct prefixMsg
+  let (ext, outCov) ← vVerifyDmaStridesAndBounds writes c h w off cap isSurf
+    regResDmaRowStride regResDmaPlaneStride "resDmaRowStride" "resDmaPlaneStride" "output DMA" lbl prefixMsg
+  pure { resource := resId, lo := off, hi := off + ext, isWrite := true, port := .resDma, coverage := outCov }
+
+private def vOutStageRegs : Array Nat :=
+  #[regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
+
+private def vResStagedL2Regs : Array Nat :=
+  #[regResChanStride, regResRowStride, regResRowBytesA, regResRowBytesB]
+
+private def vSrc1DmaAllowedRegs (hasDStride hasNStride : Bool := false) : Array Nat :=
+  #[
+    regSrc1RowBytesA, regSrc1RowBytesB,
+    regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi,
+    regSrc1DmaRowStride, regSrc1DmaPlaneStride
+  ] ++
+  (if hasDStride then #[regSrc1DmaDStride] else #[]) ++
+  (if hasNStride then #[regSrc1DmaNStride] else #[]) ++
+  #[regSrc1Fmt]
+
+private def vResDmaAllowedRegs (hasDStride hasNStride : Bool := false) : Array Nat :=
+  #[
+    regResDep, regResBaseLo, regResBaseHi,
+    regResDmaRowStride, regResDmaPlaneStride
+  ] ++
+  (if hasDStride then #[regResDmaDStride] else #[]) ++
+  (if hasNStride then #[regResDmaNStride] else #[]) ++
+  #[regResFmt]
+
+/-- Standard port/output-stage register allowlist shared by `neConv`, `neAct`, `pePool`, `nePool`, `neView`. -/
+private def vStdPortAllowedRegs
+    (isFirst isLast src1IsL2 resIsL2 direct : Bool)
+    (hasDmaDStride hasDmaNStride : Bool := false) : Array Nat :=
+  (if isFirst then #[regSrc2Cfg] else #[]) ++
+  (if !src1IsL2 then vSrc1DmaAllowedRegs hasDmaDStride hasDmaNStride else #[]) ++
+  (if resIsL2 then #[regResChanStride, regResRowStride]
+   else vResDmaAllowedRegs hasDmaDStride hasDmaNStride ++ (if !direct then vResStagedL2Regs else #[])) ++
+  (if isLast then vOutStageRegs else #[])
+
+/-- Standard BAR-relocated port registers (`src1`, optional `src2`, `res`). -/
+private def vPortBarAllowed (src1IsL2 resIsL2 : Bool) (src2IsL2? : Option Bool := none) : Array Nat :=
+  (if !src1IsL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
+  (match src2IsL2? with
+   | some false => #[regSrc2BaseLo, regSrc2BaseHi, regSrc2Dep]
+   | _ => #[]) ++
+  (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+
 -- ============================================================================
 -- Multi-Task NE Conv static safety verifier (S1-S4)
 -- ============================================================================
@@ -1173,7 +1384,7 @@ def verifyConvTaskMulti
   let isLast := task.taskIndex + 1 == taskCount
 
   -- 1. Verify 9-word multi-task header
-  let (taskId, ene, h7) ← vVerifyTaskHeader9 target task taskCount false false prefixMsg
+  let (taskId, ene, h7, _) ← vVerifyTaskHeader target task taskCount false false false prefixMsg
   let logNE := ene - 1
 
   -- 2. Reject duplicate register writes
@@ -1253,91 +1464,30 @@ def verifyConvTaskMulti
   -- 4. Decode L2/DMA port modes (`src1Cfg`, `src2Cfg`, `resCfg`)
   let wSrc1Cfg ← requireDecodedWrite task.writes regSrc1Cfg "src1Cfg"
   let src1Cfg ← vDecodeSrcPortCfg "src1Cfg" wSrc1Cfg.value isFirst hasPriorNe hasPriorPe prefixMsg
-  if isFirst then
-    let wSrc2Cfg ← requireDecodedWrite task.writes regSrc2Cfg "src2Cfg"
-    if wSrc2Cfg.value != src2CfgValue then
-      throw s!"{prefixMsg}: src2Cfg {toHex wSrc2Cfg.value.toNat} != {toHex src2CfgValue.toNat}"
-  else
-    vCheckOmitted task.writes #[(regSrc2Cfg, "src2Cfg")] "NE conv taskId > 0" prefixMsg
+  vCheckUnusedSrc2Cfg task.writes isFirst "NE conv" prefixMsg
 
   let wResCfg ← requireDecodedWrite task.writes regResCfg "resCfg"
   let (resIsL2, direct) ← vDecodeResPortCfg wResCfg.value isFirst isLast prefixMsg
 
   -- 5. Resolve DMA endpoints (when DMA-backed) and determine full input dims `(fullH, fullW)`
   let mut dramAccs : Array VerifiedDramAccess := #[]
-  let mut sync : TaskSyncInfo := {
-    src1WaitNe5 := src1Cfg.waitNe5
-    src1WaitPe22 := src1Cfg.waitPe22
-    src1HandoffNe := src1Cfg.handoffNe
-    src1HandoffPe := src1Cfg.handoffPe
-    hasSrc1Dma := !src1Cfg.isL2
-  }
+  let mut sync : TaskSyncInfo := vInitSrc1Sync src1Cfg
 
-  let (fullH, fullW, src1DmaTarget?) ←
-    if src1Cfg.isL2 then
-      vCheckOmitted task.writes #[
-        (regSrc1Dep, "src1Dep"), (regSrc1DmaCfg, "src1DmaCfg"),
-        (regSrc1BaseLo, "src1BaseLo"), (regSrc1BaseHi, "src1BaseHi"),
-        (regSrc1DmaRowStride, "src1DmaRowStride"), (regSrc1DmaPlaneStride, "src1DmaPlaneStride"),
-        (regSrc1Fmt, "src1Fmt")
-      ] "L2-resident src1" prefixMsg
-      pure (hinReg, winReg, none)
-    else
-      let (inBarSlot, inTarget, srcBaseOff, _) ←
-        resolveBasePair info task.writes regSrc1BaseLo regSrc1BaseHi "src1BaseLo" "src1BaseHi" prefixMsg
-      match inTarget with
-      | .surface s =>
-        if s.direction != .input then
-          throw s!"{prefixMsg}: src1Base BAR slot {inBarSlot} bound to non-input surface '{s.shortName}'"
-        if s.n != 1 then
-          throw s!"{prefixMsg}: single-batch input surface required (got n={s.n})"
-        let sfh := s.height.toNat
-        let sfw := s.width.toNat
-        if sfh == 0 || sfh > 65535 || sfw == 0 || sfw > 65535 then
-          throw s!"{prefixMsg}: bound input surface dims ({sfh}x{sfw}) outside 1..65535"
-        let fh ←
-          if kw == 1 || (kw == 3 && sx == 1) then
-            if hinReg > sfh then
-              throw s!"{prefixMsg}: Hin={hinReg} exceeds bound input surface height {sfh}"
-            pure hinReg
-          else
-            pure sfh
-        pure (fh, sfw, some (inBarSlot, inTarget, srcBaseOff))
-      | .scratch _ =>
-        if inBarSlot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch src1Base must use BAR slot {barSlotScratch}, got {inBarSlot}"
-        if isFirst then
-          throw s!"{prefixMsg}: first task cannot read uninitialized DRAM scratch"
-        pure (hinReg, winReg, some (inBarSlot, inTarget, srcBaseOff))
-      | _ =>
-        throw s!"{prefixMsg}: src1Base BAR slot {inBarSlot} does not reference an input surface or scratch"
+  let src1DmaTarget? ← vResolveSrc1Port info task.writes src1Cfg.isL2 isFirst true false false
+    "L2-resident src1" prefixMsg fun _ s => do
+      let sfh := s.height.toNat
+      let sfw := s.width.toNat
+      if sfh == 0 || sfh > 65535 || sfw == 0 || sfw > 65535 then
+        throw s!"{prefixMsg}: bound input surface dims ({sfh}x{sfw}) outside 1..65535"
+      if (kw == 1 || (kw == 3 && sx == 1)) && hinReg > sfh then
+        throw s!"{prefixMsg}: Hin={hinReg} exceeds bound input surface height {sfh}"
+  let (fullH, fullW) := match src1DmaTarget? with
+    | some (_, .surface s, _) =>
+      (if kw == 1 || (kw == 3 && sx == 1) then hinReg else s.height.toNat, s.width.toNat)
+    | _ => (hinReg, winReg)
 
-  let resDmaTarget? ←
-    if resIsL2 then
-      vCheckOmitted task.writes #[
-        (regResDep, "resDep"), (regResBaseLo, "resBaseLo"), (regResBaseHi, "resBaseHi"),
-        (regResDmaRowStride, "resDmaRowStride"), (regResDmaPlaneStride, "resDmaPlaneStride"),
-        (regResFmt, "resFmt")
-      ] "L2-resident res" prefixMsg
-      pure none
-    else
-      let (outBarSlot, outTarget, resBaseOff, _) ←
-        resolveBasePair info task.writes regResBaseLo regResBaseHi "resBaseLo" "resBaseHi" prefixMsg
-      match outTarget with
-      | .surface s =>
-        if s.direction != .output then
-          throw s!"{prefixMsg}: resBase BAR slot {outBarSlot} bound to non-output surface '{s.shortName}'"
-        if s.n != 1 then
-          throw s!"{prefixMsg}: single-batch output surface required (got n={s.n})"
-        pure (some (outBarSlot, outTarget, resBaseOff))
-      | .scratch _ =>
-        if outBarSlot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch resBase must use BAR slot {barSlotScratch}, got {outBarSlot}"
-        if isLast then
-          throw s!"{prefixMsg}: final task cannot write to DRAM scratch"
-        pure (some (outBarSlot, outTarget, resBaseOff))
-      | _ =>
-        throw s!"{prefixMsg}: resBase BAR slot {outBarSlot} does not reference an output surface or scratch"
+  let resDmaTarget? ← vResolveResPort info task.writes resIsL2 isLast true false false
+    "L2-resident res" prefixMsg fun _ _ => pure ()
 
   -- 5b. Decode `0x4900` (`neCfg`) early so weight format rules govern geometry, bit 27, and chunk checks
   let wNeCfg ← requireDecodedWrite task.writes regNeCfg "neCfg"
@@ -1826,101 +1976,47 @@ def verifyConvTaskMulti
 
   -- 10. Verify DMA deps, formats, and bounds for DMA-backed src1 / res
   if let some (_, inTarget, srcBaseOff) := src1DmaTarget? then
-    let (dk, dd) ← vDecodeSrcDep info task.writes regSrc1Dep regSrc1DmaCfg "src1Dep" "src1DmaCfg" taskId isFirst prefixMsg
+    let (dk, dd, acc) ← vVerifySrcDma3D info task.writes inTarget cin fullH fullW srcBaseOff
+      regSrc1Dep regSrc1DmaCfg regSrc1Fmt regSrc1DmaRowStride regSrc1DmaPlaneStride
+      "src1Dep" "src1DmaCfg" "src1Fmt" "src1DmaRowStride" "src1DmaPlaneStride"
+      .src1Dma taskId isFirst prefixMsg
     sync := { sync with src1DepKind := dk, src1DepDist := dd }
-    let wSrc1Fmt ← requireDecodedWrite task.writes regSrc1Fmt "src1Fmt"
-    if wSrc1Fmt.value != srcFmtWordP1 then
-      throw s!"{prefixMsg}: src1Fmt {toHex wSrc1Fmt.value.toNat} != expected {toHex srcFmtWordP1.toNat}"
-    let (resId, cap, isSurf, lbl) := match inTarget with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, false, "invalid")
-    let (inExtent, _) ← vVerifyDmaStridesAndBounds task.writes cin fullH fullW srcBaseOff cap isSurf
-      regSrc1DmaRowStride regSrc1DmaPlaneStride "src1DmaRowStride" "src1DmaPlaneStride" "input DMA" lbl prefixMsg
-    dramAccs := dramAccs.push { resource := resId, lo := srcBaseOff, hi := srcBaseOff + inExtent, isWrite := false, port := .src1Dma }
+    dramAccs := dramAccs.push acc
 
   if let some (_, outTarget, resBaseOff) := resDmaTarget? then
-    match ← resolveBarTarget info barSlotConfigZero with
-    | .configZero => pure ()
-    | _ => throw s!"{prefixMsg}: BAR slot {barSlotConfigZero} must have VM base 0"
-    let wResDep ← requireDecodedWrite task.writes regResDep "resDep"
-    if wResDep.barSlot != some barSlotConfigZero then
-      throw s!"{prefixMsg}: resDep (0x5100) must use BAR slot {barSlotConfigZero}"
-    let resDepC ← decodeFieldChecked resDepLayout wResDep.value "code"
-    let resDepTask ← decodeFieldChecked resDepLayout wResDep.value "task"
-    let resDepDirect ← decodeFieldChecked resDepLayout wResDep.value "direct"
-    let expCode := match outTarget with
-      | .scratch _ => resDepCode target ||| resDepScratchFlags
-      | _ => resDepCode target
-    if resDepC != expCode then
-      throw s!"{prefixMsg}: resDep code {toHex resDepC.toNat} != expected {toHex expCode.toNat}"
-    if resDepTask.toNat != taskId then
-      throw s!"{prefixMsg}: resDep task={resDepTask} != header taskId={taskId}"
-    if (resDepDirect == 1) != direct then
-      throw s!"{prefixMsg}: resDep direct bit {resDepDirect} != resCfg direct={direct}"
-    let wResFmt ← requireDecodedWrite task.writes regResFmt "resFmt"
-    if wResFmt.value != resFmtWordP1 then
-      throw s!"{prefixMsg}: resFmt {toHex wResFmt.value.toNat} != expected {toHex resFmtWordP1.toNat}"
-    let (resId, cap, isSurf, lbl) := match outTarget with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, false, "invalid")
-    let (outExtent, outCov) ← vVerifyDmaStridesAndBounds task.writes cout outH outW resBaseOff cap isSurf
-      regResDmaRowStride regResDmaPlaneStride "resDmaRowStride" "resDmaPlaneStride" "output DMA" lbl prefixMsg
-    dramAccs := dramAccs.push { resource := resId, lo := resBaseOff, hi := resBaseOff + outExtent, isWrite := true, port := .resDma, coverage := outCov }
+    let acc ← vVerifyResDma3D info task.writes outTarget cout outH outW resBaseOff taskId direct prefixMsg
+    dramAccs := dramAccs.push acc
 
   -- 11. Output stage block (only on final task)
   vVerifyOutputStageMulti task.writes taskId isLast prefixMsg
 
   -- 12. Strict mode-conditional register allowlist
-  if let some wN := findDecodedWrite task.writes regBatchN then
-    if wN.value != 1 then
-      throw s!"{prefixMsg}: batch N (0x0024) must be 1, got {wN.value}"
-  let mut allowedConvRegs : Array Nat := #[
-    regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
-    regConvCfg, regTH, regNeCommon, regNeTile, regTargetCfg,
-    regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
-    regResCfg, regResBase,
-    regNeCfg, regNeOp, regNeScale,
-    regKernelStage, regKernelBaseLo, regKernelBaseHi
-  ]
-  if isFirst then
-    allowedConvRegs := allowedConvRegs.push regSrc2Cfg
-  if !src1Cfg.isL2 then
-    allowedConvRegs := allowedConvRegs ++ #[
-      regSrc1RowBytesA, regSrc1RowBytesB,
-      regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi,
-      regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1Fmt
-    ]
-  if resIsL2 then
-    allowedConvRegs := allowedConvRegs ++ #[regResChanStride, regResRowStride]
-  else
-    allowedConvRegs := allowedConvRegs ++ #[
-      regResDep, regResBaseLo, regResBaseHi,
-      regResDmaRowStride, regResDmaPlaneStride, regResFmt
-    ]
-    if !direct then
-      allowedConvRegs := allowedConvRegs ++ #[
-        regResChanStride, regResRowStride, regResRowBytesA, regResRowBytesB
-      ]
-  if isLast then
-    allowedConvRegs := allowedConvRegs ++ #[regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-  if isDepthwise then
-    allowedConvRegs := allowedConvRegs.push regDwGroups
-  if scalarBiasMode || !isFp16 then
-    allowedConvRegs := allowedConvRegs.push regScalarBias
-  if edgePad then
-    allowedConvRegs := allowedConvRegs.push regCmpFlags
-  for s in [:16] do
-    if h : s < expectedSlotMap.size then
-      if expectedSlotMap[s].isSome then
-        allowedConvRegs := allowedConvRegs ++ #[regChunkSlot s, regChunkOffset s, regChunkSize s]
-      else if !isFirst || (findDecodedWrite task.writes (regChunkSlot s)).isSome then
-        allowedConvRegs := allowedConvRegs.push (regChunkSlot s)
+  vCheckSingleBatchN task.writes prefixMsg
+  let chunkRegs : Array Nat := Id.run do
+    let mut r : Array Nat := #[]
+    for s in [:16] do
+      if h : s < expectedSlotMap.size then
+        if expectedSlotMap[s].isSome then
+          r := r ++ #[regChunkSlot s, regChunkOffset s, regChunkSize s]
+        else if !isFirst || (findDecodedWrite task.writes (regChunkSlot s)).isSome then
+          r := r.push (regChunkSlot s)
+    pure r
+  let allowedConvRegs : Array Nat :=
+    #[
+      regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
+      regConvCfg, regTH, regNeCommon, regNeTile, regTargetCfg,
+      regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+      regResCfg, regResBase,
+      regNeCfg, regNeOp, regNeScale,
+      regKernelStage, regKernelBaseLo, regKernelBaseHi
+    ] ++
+    vStdPortAllowedRegs isFirst isLast src1Cfg.isL2 resIsL2 direct ++
+    (if isDepthwise then #[regDwGroups] else #[]) ++
+    (if scalarBiasMode || !isFp16 then #[regScalarBias] else #[]) ++
+    (if edgePad then #[regCmpFlags] else #[]) ++
+    chunkRegs
   let barAllowed : Array Nat :=
-    #[regKernelBaseLo, regKernelBaseHi] ++
-    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
-    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+    #[regKernelBaseLo, regKernelBaseHi] ++ vPortBarAllowed src1Cfg.isL2 resIsL2
   let allowedRelocs : Array UInt32 := #[kLoPayloadOff.toUInt32]
   vCheckAllowedRegsAndBars info task.writes allowedConvRegs barAllowed allowedRelocs prefixMsg
 
@@ -1952,7 +2048,7 @@ def verifyPeTaskMulti
   let isLast := task.taskIndex + 1 == taskCount
 
   -- 1. Verify 9-word header with ene == 0
-  let (taskId, _, h7) ← vVerifyTaskHeader9 target task taskCount true false prefixMsg
+  let (taskId, _, h7, _) ← vVerifyTaskHeader target task taskCount true false false prefixMsg
 
   -- 2. Reject duplicate register writes
   vCheckNoDuplicateWrites task.writes prefixMsg
@@ -1973,9 +2069,7 @@ def verifyPeTaskMulti
   let wPeTile ← requireDecodedWrite task.writes regPeTile "peTile"
   let wTargetCfg ← requireDecodedWrite task.writes regTargetCfg "targetCfg"
 
-  if let some wN := findDecodedWrite task.writes regBatchN then
-    if wN.value != 1 then
-      throw s!"{prefixMsg}: batch N (0x0024) must be 1, got {wN.value}"
+  vCheckSingleBatchN task.writes prefixMsg
 
   let outW := (← decodeFieldChecked (dim16Layout "Win") wWin.value "val").toNat
   let outH := (← decodeFieldChecked (dim16Layout "Hin") wHin.value "val").toNat
@@ -2017,12 +2111,7 @@ def verifyPeTaskMulti
       let wSrc2Cfg ← requireDecodedWrite task.writes regSrc2Cfg "src2Cfg"
       some <$> vDecodeSrcPortCfg "src2Cfg" wSrc2Cfg.value isFirst hasPriorNe hasPriorPe prefixMsg
     else
-      if isFirst then
-        let wSrc2Cfg ← requireDecodedWrite task.writes regSrc2Cfg "src2Cfg"
-        if wSrc2Cfg.value != src2CfgValue then
-          throw s!"{prefixMsg}: src2Cfg {toHex wSrc2Cfg.value.toNat} != expected {toHex src2CfgValue.toNat}"
-      else
-        vCheckOmitted task.writes #[(regSrc2Cfg, "src2Cfg")] "1-source PE taskId > 0" prefixMsg
+      vCheckUnusedSrc2Cfg task.writes isFirst "1-source PE" prefixMsg
       pure none
 
   let wResCfg ← requireDecodedWrite task.writes regResCfg "resCfg"
@@ -2091,89 +2180,22 @@ def verifyPeTaskMulti
     hasSrc2Dma := match src2Cfg? with | some c => !c.isL2 | none => false
   }
 
-  let src1DmaTarget? ←
-    if src1Cfg.isL2 then
-      vCheckOmitted task.writes #[
-        (regSrc1Dep, "src1Dep"), (regSrc1DmaCfg, "src1DmaCfg"),
-        (regSrc1BaseLo, "src1BaseLo"), (regSrc1BaseHi, "src1BaseHi"),
-        (regSrc1DmaRowStride, "src1DmaRowStride"), (regSrc1DmaPlaneStride, "src1DmaPlaneStride"),
-        (regSrc1Fmt, "src1Fmt")
-      ] "L2-resident PE src1" prefixMsg
-      pure none
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regSrc1BaseLo regSrc1BaseHi "src1BaseLo" "src1BaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .input then
-          throw s!"{prefixMsg}: src1Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
-        if s.n != 1 then
-          throw s!"{prefixMsg}: src1 surface must be single-batch (n=1), got {s.n}"
-        pure (some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch src1Base must use BAR slot {barSlotScratch}, got {slot}"
-        if isFirst then
-          throw s!"{prefixMsg}: first task cannot read uninitialized DRAM scratch"
-        pure (some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: src1Base BAR slot {slot} does not reference an input surface or scratch"
+  let src1DmaTarget? ← vResolveSrc1Port info task.writes src1Cfg.isL2 isFirst true false false
+    "L2-resident PE src1" prefixMsg fun _ _ => pure ()
 
   let src2DmaTarget? ←
     match s2Dims?, src2Cfg? with
     | some (_, _, _), some s2Cfg =>
-      if s2Cfg.isL2 then
-        vCheckOmitted task.writes #[
-          (regSrc2Dep, "src2Dep"), (regSrc2DmaCfg, "src2DmaCfg"),
-          (regSrc2BaseLo, "src2BaseLo"), (regSrc2BaseHi, "src2BaseHi"),
-          (regSrc2DmaRowStride, "src2DmaRowStride"), (regSrc2DmaPlaneStride, "src2DmaPlaneStride"),
-          (regSrc2Fmt, "src2Fmt")
-        ] "L2-resident PE src2" prefixMsg
-        pure none
-      else
-        let (slot, tgt, off, _) ← resolveBasePair info task.writes regSrc2BaseLo regSrc2BaseHi "src2BaseLo" "src2BaseHi" prefixMsg
-        match tgt with
-        | .surface s =>
-          if s.direction != .input then
-            throw s!"{prefixMsg}: src2Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
-          if s.n != 1 then
-            throw s!"{prefixMsg}: src2 surface must be single-batch (n=1), got {s.n}"
-          pure (some (slot, tgt, off))
-        | .scratch _ =>
-          if slot != barSlotScratch then
-            throw s!"{prefixMsg}: scratch src2Base must use BAR slot {barSlotScratch}, got {slot}"
-          if isFirst then
-            throw s!"{prefixMsg}: first task cannot read uninitialized DRAM scratch"
-          pure (some (slot, tgt, off))
-        | _ => throw s!"{prefixMsg}: src2Base BAR slot {slot} does not reference an input surface or scratch"
+      vResolveSrc2Port info task.writes s2Cfg.isL2 isFirst true
+        "L2-resident PE src2" prefixMsg fun _ _ => pure ()
     | _, _ => pure none
 
-  let resDmaTarget? ←
-    if resIsL2 then
-      vCheckOmitted task.writes #[
-        (regResDep, "resDep"), (regResBaseLo, "resBaseLo"), (regResBaseHi, "resBaseHi"),
-        (regResDmaRowStride, "resDmaRowStride"), (regResDmaPlaneStride, "resDmaPlaneStride"),
-        (regResFmt, "resFmt")
-      ] "L2-resident PE res" prefixMsg
-      pure none
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regResBaseLo regResBaseHi "resBaseLo" "resBaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .output then
-          throw s!"{prefixMsg}: resBase BAR slot {slot} bound to non-output surface '{s.shortName}'"
-        if s.n != 1 then
-          throw s!"{prefixMsg}: output surface must be single-batch (n=1), got {s.n}"
-        if let some (s1Slot, .surface _, _) := src1DmaTarget? then
-          if slot == s1Slot then throw s!"{prefixMsg}: output BAR slot {slot} aliases src1 BAR slot"
-        if let some (s2Slot, .surface _, _) := src2DmaTarget? then
-          if slot == s2Slot then throw s!"{prefixMsg}: output BAR slot {slot} aliases src2 BAR slot"
-        pure (some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch resBase must use BAR slot {barSlotScratch}, got {slot}"
-        if isLast then
-          throw s!"{prefixMsg}: final task cannot write to DRAM scratch"
-        pure (some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: resBase BAR slot {slot} does not reference an output surface or scratch"
+  let resDmaTarget? ← vResolveResPort info task.writes resIsL2 isLast true false false
+    "L2-resident PE res" prefixMsg fun slot _ => do
+      if let some (s1Slot, .surface _, _) := src1DmaTarget? then
+        if slot == s1Slot then throw s!"{prefixMsg}: output BAR slot {slot} aliases src1 BAR slot"
+      if let some (s2Slot, .surface _, _) := src2DmaTarget? then
+        if slot == s2Slot then throw s!"{prefixMsg}: output BAR slot {slot} aliases src2 BAR slot"
 
   -- 7. Verify PE arithmetic block (0x4500..0x4510)
   let peOpW? := findDecodedWrite task.writes regPeOp
@@ -2331,112 +2353,57 @@ def verifyPeTaskMulti
 
   -- 9. Verify DMA deps, configs, formats, and bounds
   if let some (_, tgt, off) := src1DmaTarget? then
-    let (dk, dd) ← vDecodeSrcDep info task.writes regSrc1Dep regSrc1DmaCfg "src1Dep" "src1DmaCfg" taskId isFirst prefixMsg
+    let (dk, dd, acc) ← vVerifySrcDma3D info task.writes tgt s1C s1H s1W off
+      regSrc1Dep regSrc1DmaCfg regSrc1Fmt regSrc1DmaRowStride regSrc1DmaPlaneStride
+      "src1Dep" "src1DmaCfg" "src1Fmt" "src1DmaRowStride" "src1DmaPlaneStride"
+      .src1Dma taskId isFirst prefixMsg
     sync := { sync with src1DepKind := dk, src1DepDist := dd }
-    let wFmt ← requireDecodedWrite task.writes regSrc1Fmt "src1Fmt"
-    if wFmt.value != srcFmtWordP1 then
-      throw s!"{prefixMsg}: src1Fmt {toHex wFmt.value.toNat} != {toHex srcFmtWordP1.toNat}"
-    let (resId, cap, isSurf, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, false, "invalid")
-    let (ext, _) ← vVerifyDmaStridesAndBounds task.writes s1C s1H s1W off cap isSurf
-      regSrc1DmaRowStride regSrc1DmaPlaneStride "src1DmaRowStride" "src1DmaPlaneStride" "input DMA" lbl prefixMsg
-    dramAccs := dramAccs.push { resource := resId, lo := off, hi := off + ext, isWrite := false, port := .src1Dma }
+    dramAccs := dramAccs.push acc
 
   if let (some (s2C, s2H, s2W), some (_, tgt, off)) := (s2Dims?, src2DmaTarget?) then
-    let (dk, dd) ← vDecodeSrcDep info task.writes regSrc2Dep regSrc2DmaCfg "src2Dep" "src2DmaCfg" taskId isFirst prefixMsg
+    let (dk, dd, acc) ← vVerifySrcDma3D info task.writes tgt s2C s2H s2W off
+      regSrc2Dep regSrc2DmaCfg regSrc2Fmt regSrc2DmaRowStride regSrc2DmaPlaneStride
+      "src2Dep" "src2DmaCfg" "src2Fmt" "src2DmaRowStride" "src2DmaPlaneStride"
+      .src2Dma taskId isFirst prefixMsg
     sync := { sync with src2DepKind := dk, src2DepDist := dd }
-    let wFmt ← requireDecodedWrite task.writes regSrc2Fmt "src2Fmt"
-    if wFmt.value != srcFmtWordP1 then
-      throw s!"{prefixMsg}: src2Fmt {toHex wFmt.value.toNat} != {toHex srcFmtWordP1.toNat}"
-    let (resId, cap, isSurf, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, false, "invalid")
-    let (ext, _) ← vVerifyDmaStridesAndBounds task.writes s2C s2H s2W off cap isSurf
-      regSrc2DmaRowStride regSrc2DmaPlaneStride "src2DmaRowStride" "src2DmaPlaneStride" "input DMA" lbl prefixMsg
-    dramAccs := dramAccs.push { resource := resId, lo := off, hi := off + ext, isWrite := false, port := .src2Dma }
+    dramAccs := dramAccs.push acc
 
   if let some (_, tgt, off) := resDmaTarget? then
-    match ← resolveBarTarget info barSlotConfigZero with
-    | .configZero => pure ()
-    | _ => throw s!"{prefixMsg}: BAR slot {barSlotConfigZero} must have VM base 0"
-    let wResDep ← requireDecodedWrite task.writes regResDep "resDep"
-    if wResDep.barSlot != some barSlotConfigZero then
-      throw s!"{prefixMsg}: resDep (0x5100) must use BAR slot {barSlotConfigZero}"
-    let expCode := match tgt with
-      | .scratch _ => resDepCode target ||| resDepScratchFlags
-      | _ => resDepCode target
-    if (← decodeFieldChecked resDepLayout wResDep.value "code") != expCode then
-      throw s!"{prefixMsg}: resDep code mismatch"
-    if (← decodeFieldChecked resDepLayout wResDep.value "task").toNat != taskId then
-      throw s!"{prefixMsg}: resDep task != header taskId={taskId}"
-    if ((← decodeFieldChecked resDepLayout wResDep.value "direct") == 1) != direct then
-      throw s!"{prefixMsg}: resDep direct bit != resCfg direct={direct}"
-    let wResFmt ← requireDecodedWrite task.writes regResFmt "resFmt"
-    if wResFmt.value != resFmtWordP1 then
-      throw s!"{prefixMsg}: resFmt {toHex wResFmt.value.toNat} != {toHex resFmtWordP1.toNat}"
-    let (resId, cap, isSurf, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, false, "invalid")
-    let (ext, outCov) ← vVerifyDmaStridesAndBounds task.writes outC outH outW off cap isSurf
-      regResDmaRowStride regResDmaPlaneStride "resDmaRowStride" "resDmaPlaneStride" "output DMA" lbl prefixMsg
-    dramAccs := dramAccs.push { resource := resId, lo := off, hi := off + ext, isWrite := true, port := .resDma, coverage := outCov }
+    let acc ← vVerifyResDma3D info task.writes tgt outC outH outW off taskId direct prefixMsg
+    dramAccs := dramAccs.push acc
 
   -- 10. Kernel stage, output stage, and strict mode-conditional register allowlist
   vVerifyKernelStageMulti task.writes taskId isLast false false prefixMsg
   vVerifyOutputStageMulti task.writes taskId isLast prefixMsg
 
-  let mut allowedPeRegs : Array Nat := #[
-    regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
-    regTH, regPeCommon, regPeTile, regTargetCfg,
-    regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
-    regResCfg, regResBase
-  ]
-  if !src1Cfg.isL2 then
-    allowedPeRegs := allowedPeRegs ++ #[
-      regSrc1RowBytesA, regSrc1RowBytesB,
-      regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi,
-      regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1Fmt
-    ]
-  if resIsL2 then
-    allowedPeRegs := allowedPeRegs ++ #[regResChanStride, regResRowStride]
-  else
-    allowedPeRegs := allowedPeRegs ++ #[
-      regResDep, regResBaseLo, regResBaseHi,
-      regResDmaRowStride, regResDmaPlaneStride, regResFmt
-    ]
-    if !direct then
-      allowedPeRegs := allowedPeRegs ++ #[
-        regResChanStride, regResRowStride, regResRowBytesA, regResRowBytesB
-      ]
-  if isLast then
-    allowedPeRegs := allowedPeRegs ++ #[regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-  if twoSource then
-    allowedPeRegs := allowedPeRegs ++ #[
-      regPeBcast, regPeOp, regSrc2Cfg,
-      regSrc2Base, regSrc2ChanStride, regSrc2RowStride
-    ]
-    if !src2Cfg?.get!.isL2 then
-      allowedPeRegs := allowedPeRegs ++ #[
-        regSrc2RowBytesA, regSrc2RowBytesB,
-        regSrc2Dep, regSrc2DmaCfg, regSrc2BaseLo, regSrc2BaseHi,
-        regSrc2DmaRowStride, regSrc2DmaPlaneStride, regSrc2Fmt
-      ]
-  else
-    if isFirst then
-      allowedPeRegs := allowedPeRegs.push regSrc2Cfg
-    match peOpW? with
-    | some _ => allowedPeRegs := allowedPeRegs.push regPeOp
-    | none => allowedPeRegs := allowedPeRegs ++ #[regPeBias, regPeScale, regPeInScale]
+  let allowedPeRegs : Array Nat :=
+    #[
+      regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
+      regTH, regPeCommon, regPeTile, regTargetCfg,
+      regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+      regResCfg, regResBase
+    ] ++
+    (if !src1Cfg.isL2 then vSrc1DmaAllowedRegs else #[]) ++
+    (if resIsL2 then #[regResChanStride, regResRowStride]
+     else vResDmaAllowedRegs ++ (if !direct then vResStagedL2Regs else #[])) ++
+    (if isLast then #[regKernelStage] ++ vOutStageRegs else #[]) ++
+    (if twoSource then
+       #[
+         regPeBcast, regPeOp, regSrc2Cfg,
+         regSrc2Base, regSrc2ChanStride, regSrc2RowStride
+       ] ++
+       (if !src2Cfg?.get!.isL2 then #[
+         regSrc2RowBytesA, regSrc2RowBytesB,
+         regSrc2Dep, regSrc2DmaCfg, regSrc2BaseLo, regSrc2BaseHi,
+         regSrc2DmaRowStride, regSrc2DmaPlaneStride, regSrc2Fmt
+       ] else #[])
+     else
+       (if isFirst then #[regSrc2Cfg] else #[]) ++
+       (match peOpW? with
+        | some _ => #[regPeOp]
+        | none => #[regPeBias, regPeScale, regPeInScale]))
   let barAllowed : Array Nat :=
-    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
-    (match src2Cfg? with
-     | some c => if !c.isL2 then #[regSrc2BaseLo, regSrc2BaseHi, regSrc2Dep] else #[]
-     | none => #[]) ++
-    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+    vPortBarAllowed src1Cfg.isL2 resIsL2 (src2Cfg?.map (·.isL2))
   vCheckAllowedRegsAndBars info task.writes allowedPeRegs barAllowed #[] prefixMsg
 
   pure {
@@ -2466,7 +2433,7 @@ def verifyNeActTaskMulti
   let isLast := task.taskIndex + 1 == taskCount
 
   -- 1. Verify 9-word header
-  let (taskId, ene, h7) ← vVerifyTaskHeader9 target task taskCount false true prefixMsg
+  let (taskId, ene, h7, _) ← vVerifyTaskHeader target task taskCount false true false prefixMsg
   let logNE := ene - 1
 
   -- 2. Reject duplicate writes
@@ -2491,9 +2458,7 @@ def verifyNeActTaskMulti
   let wNeTile ← requireDecodedWrite task.writes regNeTile "neTile"
   let wTargetCfg ← requireDecodedWrite task.writes regTargetCfg "targetCfg"
 
-  if let some wN := findDecodedWrite task.writes regBatchN then
-    if wN.value != 1 then
-      throw s!"{prefixMsg}: batch N (0x0024) must be 1, got {wN.value}"
+  vCheckSingleBatchN task.writes prefixMsg
 
   let w := (← decodeFieldChecked (dim16Layout "Win") wWin.value "val").toNat
   let h := (← decodeFieldChecked (dim16Layout "Hin") wHin.value "val").toNat
@@ -2537,72 +2502,20 @@ def verifyNeActTaskMulti
   -- 4. Decode port configs (`src1Cfg`, `src2Cfg`, `resCfg`)
   let wSrc1Cfg ← requireDecodedWrite task.writes regSrc1Cfg "src1Cfg"
   let src1Cfg ← vDecodeSrcPortCfg "src1Cfg" wSrc1Cfg.value isFirst hasPriorNe hasPriorPe prefixMsg
-  if isFirst then
-    let wSrc2Cfg ← requireDecodedWrite task.writes regSrc2Cfg "src2Cfg"
-    if wSrc2Cfg.value != src2CfgValue then
-      throw s!"{prefixMsg}: src2Cfg {toHex wSrc2Cfg.value.toNat} != {toHex src2CfgValue.toNat}"
-  else
-    vCheckOmitted task.writes #[(regSrc2Cfg, "src2Cfg")] "NE act taskId > 0" prefixMsg
+  vCheckUnusedSrc2Cfg task.writes isFirst "NE act" prefixMsg
 
   let wResCfg ← requireDecodedWrite task.writes regResCfg "resCfg"
   let (resIsL2, direct) ← vDecodeResPortCfg wResCfg.value isFirst isLast prefixMsg
 
   -- 5. Resolve DMA endpoints (when DMA-backed)
   let mut dramAccs : Array VerifiedDramAccess := #[]
-  let mut sync : TaskSyncInfo := {
-    src1WaitNe5 := src1Cfg.waitNe5
-    src1WaitPe22 := src1Cfg.waitPe22
-    src1HandoffNe := src1Cfg.handoffNe
-    src1HandoffPe := src1Cfg.handoffPe
-    hasSrc1Dma := !src1Cfg.isL2
-  }
+  let mut sync : TaskSyncInfo := vInitSrc1Sync src1Cfg
 
-  let src1DmaTarget? ←
-    if src1Cfg.isL2 then
-      vCheckOmitted task.writes #[
-        (regSrc1Dep, "src1Dep"), (regSrc1DmaCfg, "src1DmaCfg"),
-        (regSrc1BaseLo, "src1BaseLo"), (regSrc1BaseHi, "src1BaseHi"),
-        (regSrc1DmaRowStride, "src1DmaRowStride"), (regSrc1DmaPlaneStride, "src1DmaPlaneStride"),
-        (regSrc1Fmt, "src1Fmt")
-      ] "L2-resident NE act src1" prefixMsg
-      pure none
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regSrc1BaseLo regSrc1BaseHi "src1BaseLo" "src1BaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .input then
-          throw s!"{prefixMsg}: src1Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
-        if s.n != 1 then throw s!"{prefixMsg}: single-batch input surface required"
-        pure (some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch src1Base must use BAR slot {barSlotScratch}, got {slot}"
-        if isFirst then throw s!"{prefixMsg}: first task cannot read uninitialized DRAM scratch"
-        pure (some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: src1Base BAR slot {slot} does not reference an input surface or scratch"
+  let src1DmaTarget? ← vResolveSrc1Port info task.writes src1Cfg.isL2 isFirst true false false
+    "L2-resident NE act src1" prefixMsg fun _ _ => pure ()
 
-  let resDmaTarget? ←
-    if resIsL2 then
-      vCheckOmitted task.writes #[
-        (regResDep, "resDep"), (regResBaseLo, "resBaseLo"), (regResBaseHi, "resBaseHi"),
-        (regResDmaRowStride, "resDmaRowStride"), (regResDmaPlaneStride, "resDmaPlaneStride"),
-        (regResFmt, "resFmt")
-      ] "L2-resident NE act res" prefixMsg
-      pure none
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regResBaseLo regResBaseHi "resBaseLo" "resBaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .output then
-          throw s!"{prefixMsg}: resBase BAR slot {slot} bound to non-output surface '{s.shortName}'"
-        if s.n != 1 then throw s!"{prefixMsg}: single-batch output surface required"
-        pure (some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch resBase must use BAR slot {barSlotScratch}, got {slot}"
-        if isLast then throw s!"{prefixMsg}: final task cannot write to DRAM scratch"
-        pure (some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: resBase BAR slot {slot} does not reference an output surface or scratch"
+  let resDmaTarget? ← vResolveResPort info task.writes resIsL2 isLast true false false
+    "L2-resident NE act res" prefixMsg fun _ _ => pure ()
 
   -- 6. NE activation mode, input shift, kernelStage, and standalone LUT descriptor
   let wNeOp ← requireDecodedWrite task.writes regNeOp "neOp"
@@ -2762,88 +2675,34 @@ def verifyNeActTaskMulti
 
   -- 8. DMA deps, formats, bounds, output stage, and allowlist
   if let some (_, tgt, off) := src1DmaTarget? then
-    let (dk, dd) ← vDecodeSrcDep info task.writes regSrc1Dep regSrc1DmaCfg "src1Dep" "src1DmaCfg" taskId isFirst prefixMsg
+    let (dk, dd, acc) ← vVerifySrcDma3D info task.writes tgt c h w off
+      regSrc1Dep regSrc1DmaCfg regSrc1Fmt regSrc1DmaRowStride regSrc1DmaPlaneStride
+      "src1Dep" "src1DmaCfg" "src1Fmt" "src1DmaRowStride" "src1DmaPlaneStride"
+      .src1Dma taskId isFirst prefixMsg
     sync := { sync with src1DepKind := dk, src1DepDist := dd }
-    let wFmt ← requireDecodedWrite task.writes regSrc1Fmt "src1Fmt"
-    if wFmt.value != srcFmtWordP1 then
-      throw s!"{prefixMsg}: src1Fmt mismatch"
-    let (resId, cap, isSurf, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, false, "invalid")
-    let (ext, _) ← vVerifyDmaStridesAndBounds task.writes c h w off cap isSurf
-      regSrc1DmaRowStride regSrc1DmaPlaneStride "src1DmaRowStride" "src1DmaPlaneStride" "input DMA" lbl prefixMsg
-    dramAccs := dramAccs.push { resource := resId, lo := off, hi := off + ext, isWrite := false, port := .src1Dma }
+    dramAccs := dramAccs.push acc
 
   if let some (_, tgt, off) := resDmaTarget? then
-    match ← resolveBarTarget info barSlotConfigZero with
-    | .configZero => pure ()
-    | _ => throw s!"{prefixMsg}: BAR slot {barSlotConfigZero} must have VM base 0"
-    let wResDep ← requireDecodedWrite task.writes regResDep "resDep"
-    if wResDep.barSlot != some barSlotConfigZero then
-      throw s!"{prefixMsg}: resDep must use BAR slot {barSlotConfigZero}"
-    let expCode := match tgt with
-      | .scratch _ => resDepCode target ||| resDepScratchFlags
-      | _ => resDepCode target
-    if (← decodeFieldChecked resDepLayout wResDep.value "code") != expCode then
-      throw s!"{prefixMsg}: resDep code mismatch"
-    if (← decodeFieldChecked resDepLayout wResDep.value "task").toNat != taskId then
-      throw s!"{prefixMsg}: resDep task != header taskId={taskId}"
-    if ((← decodeFieldChecked resDepLayout wResDep.value "direct") == 1) != direct then
-      throw s!"{prefixMsg}: resDep direct bit != resCfg direct={direct}"
-    let wResFmt ← requireDecodedWrite task.writes regResFmt "resFmt"
-    if wResFmt.value != resFmtWordP1 then
-      throw s!"{prefixMsg}: resFmt mismatch"
-    let (resId, cap, isSurf, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, false, "invalid")
-    let (ext, outCov) ← vVerifyDmaStridesAndBounds task.writes c h w off cap isSurf
-      regResDmaRowStride regResDmaPlaneStride "resDmaRowStride" "resDmaPlaneStride" "output DMA" lbl prefixMsg
-    dramAccs := dramAccs.push { resource := resId, lo := off, hi := off + ext, isWrite := true, port := .resDma, coverage := outCov }
+    let acc ← vVerifyResDma3D info task.writes tgt c h w off taskId direct prefixMsg
+    dramAccs := dramAccs.push acc
 
   vVerifyOutputStageMulti task.writes taskId isLast prefixMsg
 
-  let mut allowedActRegs : Array Nat := #[
-    regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
-    regDwGroups, regTH, regNeCommon, regNeTile, regTargetCfg,
-    regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
-    regResCfg, regResBase,
-    regNeOp, regNeScale
-  ]
-  if isFirst then
-    allowedActRegs := allowedActRegs.push regSrc2Cfg
-  if !src1Cfg.isL2 then
-    allowedActRegs := allowedActRegs ++ #[
-      regSrc1RowBytesA, regSrc1RowBytesB,
-      regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi,
-      regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1Fmt
-    ]
-  if resIsL2 then
-    allowedActRegs := allowedActRegs ++ #[regResChanStride, regResRowStride]
-  else
-    allowedActRegs := allowedActRegs ++ #[
-      regResDep, regResBaseLo, regResBaseHi,
-      regResDmaRowStride, regResDmaPlaneStride, regResFmt
-    ]
-    if !direct then
-      allowedActRegs := allowedActRegs ++ #[
-        regResChanStride, regResRowStride, regResRowBytesA, regResRowBytesB
-      ]
-  if hasLut then
-    allowedActRegs := allowedActRegs ++ #[
-      regNeCfg, regKernelStage, regLutCfg, regLutSize, regLutBaseLo, regLutBaseHi
-    ]
-  else if isLast then
-    allowedActRegs := allowedActRegs.push regKernelStage
-  if isLast then
-    allowedActRegs := allowedActRegs ++ #[regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-  if noShiftBit == 0 then
-    allowedActRegs := allowedActRegs ++ #[regNeActShiftEn, regScalarBias]
+  let allowedActRegs : Array Nat :=
+    #[
+      regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
+      regDwGroups, regTH, regNeCommon, regNeTile, regTargetCfg,
+      regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+      regResCfg, regResBase,
+      regNeOp, regNeScale
+    ] ++
+    vStdPortAllowedRegs isFirst isLast src1Cfg.isL2 resIsL2 direct ++
+    (if hasLut then #[regNeCfg, regKernelStage, regLutCfg, regLutSize, regLutBaseLo, regLutBaseHi]
+     else if isLast then #[regKernelStage] else #[]) ++
+    (if noShiftBit == 0 then #[regNeActShiftEn, regScalarBias] else #[])
   let barAllowed : Array Nat :=
     (if hasLut then #[regLutBaseLo, regLutBaseHi] else #[]) ++
-    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
-    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+    vPortBarAllowed src1Cfg.isL2 resIsL2
   let lutRelocs : Array UInt32 :=
     if hasLut then
       match findDecodedWrite task.writes regLutBaseLo with
@@ -2877,7 +2736,7 @@ def verifyPePoolTaskMulti
   let isFirst := task.taskIndex == 0
   let isLast := task.taskIndex + 1 == taskCount
 
-  let (taskId, _, h7) ← vVerifyTaskHeader9 target task taskCount true false prefixMsg
+  let (taskId, _, h7, _) ← vVerifyTaskHeader target task taskCount true false false prefixMsg
   vCheckNoDuplicateWrites task.writes prefixMsg
 
   vCheckOmitted task.writes #[
@@ -2896,9 +2755,7 @@ def verifyPePoolTaskMulti
   let wPeTile ← requireDecodedWrite task.writes regPeTile "peTile"
   let wTargetCfg ← requireDecodedWrite task.writes regTargetCfg "targetCfg"
 
-  if let some wN := findDecodedWrite task.writes regBatchN then
-    if wN.value != 1 then
-      throw s!"{prefixMsg}: batch N (0x0024) must be 1, got {wN.value}"
+  vCheckSingleBatchN task.writes prefixMsg
 
   let winReg := (← decodeFieldChecked (dim16Layout "Win") wWin.value "val").toNat
   let hinReg := (← decodeFieldChecked (dim16Layout "Hin") wHin.value "val").toNat
@@ -2963,74 +2820,25 @@ def verifyPePoolTaskMulti
   -- Port configs
   let wSrc1Cfg ← requireDecodedWrite task.writes regSrc1Cfg "src1Cfg"
   let src1Cfg ← vDecodeSrcPortCfg "src1Cfg" wSrc1Cfg.value isFirst hasPriorNe hasPriorPe prefixMsg
-  if isFirst then
-    let wSrc2Cfg ← requireDecodedWrite task.writes regSrc2Cfg "src2Cfg"
-    if wSrc2Cfg.value != src2CfgValue then
-      throw s!"{prefixMsg}: src2Cfg {toHex wSrc2Cfg.value.toNat} != {toHex src2CfgValue.toNat}"
-  else
-    vCheckOmitted task.writes #[(regSrc2Cfg, "src2Cfg")] "PE pool taskId > 0" prefixMsg
+  vCheckUnusedSrc2Cfg task.writes isFirst "PE pool" prefixMsg
 
   let wResCfg ← requireDecodedWrite task.writes regResCfg "resCfg"
   let (resIsL2, direct) ← vDecodeResPortCfg wResCfg.value isFirst isLast prefixMsg
 
   let mut dramAccs : Array VerifiedDramAccess := #[]
-  let mut sync : TaskSyncInfo := {
-    src1WaitNe5 := src1Cfg.waitNe5
-    src1WaitPe22 := src1Cfg.waitPe22
-    src1HandoffNe := src1Cfg.handoffNe
-    src1HandoffPe := src1Cfg.handoffPe
-    hasSrc1Dma := !src1Cfg.isL2
-  }
+  let mut sync : TaskSyncInfo := vInitSrc1Sync src1Cfg
 
-  let (fullH, fullW, hasExactFull, src1DmaTarget?) ←
-    if src1Cfg.isL2 then
-      vCheckOmitted task.writes #[
-        (regSrc1Dep, "src1Dep"), (regSrc1DmaCfg, "src1DmaCfg"),
-        (regSrc1BaseLo, "src1BaseLo"), (regSrc1BaseHi, "src1BaseHi"),
-        (regSrc1DmaRowStride, "src1DmaRowStride"), (regSrc1DmaPlaneStride, "src1DmaPlaneStride"),
-        (regSrc1Fmt, "src1Fmt")
-      ] "L2-resident PE pool src1" prefixMsg
-      pure (hinReg, winReg, false, none)
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regSrc1BaseLo regSrc1BaseHi "src1BaseLo" "src1BaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .input then
-          throw s!"{prefixMsg}: src1Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
-        if s.n != 1 then throw s!"{prefixMsg}: single-batch input surface required"
-        pure (s.height.toNat, s.width.toNat, true, some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch src1Base must use BAR slot {barSlotScratch}, got {slot}"
-        if isFirst then throw s!"{prefixMsg}: first task cannot read uninitialized DRAM scratch"
-        pure (hinReg, winReg, false, some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: src1Base BAR slot {slot} does not reference an input surface or scratch"
+  let src1DmaTarget? ← vResolveSrc1Port info task.writes src1Cfg.isL2 isFirst true false false
+    "L2-resident PE pool src1" prefixMsg fun _ _ => pure ()
+  let (fullH, fullW, hasExactFull) := match src1DmaTarget? with
+    | some (_, .surface s, _) => (s.height.toNat, s.width.toNat, true)
+    | _ => (hinReg, winReg, false)
 
   vVerifyPoolAxisGeom fullH kh sy pt hinReg hout hasExactFull "H" prefixMsg
   vVerifyPoolAxisGeom fullW kw sx pl winReg wout hasExactFull "W" prefixMsg
 
-  let resDmaTarget? ←
-    if resIsL2 then
-      vCheckOmitted task.writes #[
-        (regResDep, "resDep"), (regResBaseLo, "resBaseLo"), (regResBaseHi, "resBaseHi"),
-        (regResDmaRowStride, "resDmaRowStride"), (regResDmaPlaneStride, "resDmaPlaneStride"),
-        (regResFmt, "resFmt")
-      ] "L2-resident PE pool res" prefixMsg
-      pure none
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regResBaseLo regResBaseHi "resBaseLo" "resBaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .output then
-          throw s!"{prefixMsg}: resBase BAR slot {slot} bound to non-output surface '{s.shortName}'"
-        if s.n != 1 then throw s!"{prefixMsg}: single-batch output surface required"
-        pure (some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch resBase must use BAR slot {barSlotScratch}, got {slot}"
-        if isLast then throw s!"{prefixMsg}: final task cannot write to DRAM scratch"
-        pure (some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: resBase BAR slot {slot} does not reference an output surface or scratch"
+  let resDmaTarget? ← vResolveResPort info task.writes resIsL2 isLast true false false
+    "L2-resident PE pool res" prefixMsg fun _ _ => pure ()
 
   -- L2 bounds
   let mut l2Accs : Array VerifiedL2Access := #[]
@@ -3118,79 +2926,31 @@ def verifyPePoolTaskMulti
 
   -- DMA deps, formats, and bounds
   if let some (_, tgt, off) := src1DmaTarget? then
-    let (dk, dd) ← vDecodeSrcDep info task.writes regSrc1Dep regSrc1DmaCfg "src1Dep" "src1DmaCfg" taskId isFirst prefixMsg
+    let (dk, dd, acc) ← vVerifySrcDma3D info task.writes tgt cin fullH fullW off
+      regSrc1Dep regSrc1DmaCfg regSrc1Fmt regSrc1DmaRowStride regSrc1DmaPlaneStride
+      "src1Dep" "src1DmaCfg" "src1Fmt" "src1DmaRowStride" "src1DmaPlaneStride"
+      .src1Dma taskId isFirst prefixMsg
     sync := { sync with src1DepKind := dk, src1DepDist := dd }
-    let wFmt ← requireDecodedWrite task.writes regSrc1Fmt "src1Fmt"
-    if wFmt.value != srcFmtWordP1 then
-      throw s!"{prefixMsg}: src1Fmt {toHex wFmt.value.toNat} != {toHex srcFmtWordP1.toNat}"
-    let (resId, cap, isSurf, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, false, "invalid")
-    let (ext, _) ← vVerifyDmaStridesAndBounds task.writes cin fullH fullW off cap isSurf
-      regSrc1DmaRowStride regSrc1DmaPlaneStride "src1DmaRowStride" "src1DmaPlaneStride" "input DMA" lbl prefixMsg
-    dramAccs := dramAccs.push { resource := resId, lo := off, hi := off + ext, isWrite := false, port := .src1Dma }
+    dramAccs := dramAccs.push acc
 
   if let some (_, tgt, off) := resDmaTarget? then
-    match ← resolveBarTarget info barSlotConfigZero with
-    | .configZero => pure ()
-    | _ => throw s!"{prefixMsg}: BAR slot {barSlotConfigZero} must have VM base 0"
-    let wResDep ← requireDecodedWrite task.writes regResDep "resDep"
-    if wResDep.barSlot != some barSlotConfigZero then
-      throw s!"{prefixMsg}: resDep must use BAR slot {barSlotConfigZero}"
-    let expCode := match tgt with
-      | .scratch _ => resDepCode target ||| resDepScratchFlags
-      | _ => resDepCode target
-    if (← decodeFieldChecked resDepLayout wResDep.value "code") != expCode then
-      throw s!"{prefixMsg}: resDep code mismatch"
-    if (← decodeFieldChecked resDepLayout wResDep.value "task").toNat != taskId then
-      throw s!"{prefixMsg}: resDep task != header taskId={taskId}"
-    if ((← decodeFieldChecked resDepLayout wResDep.value "direct") == 1) != direct then
-      throw s!"{prefixMsg}: resDep direct bit != resCfg direct={direct}"
-    let wResFmt ← requireDecodedWrite task.writes regResFmt "resFmt"
-    if wResFmt.value != resFmtWordP1 then
-      throw s!"{prefixMsg}: resFmt {toHex wResFmt.value.toNat} != {toHex resFmtWordP1.toNat}"
-    let (resId, cap, isSurf, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, false, "invalid")
-    let (ext, outCov) ← vVerifyDmaStridesAndBounds task.writes cout hout wout off cap isSurf
-      regResDmaRowStride regResDmaPlaneStride "resDmaRowStride" "resDmaPlaneStride" "output DMA" lbl prefixMsg
-    dramAccs := dramAccs.push { resource := resId, lo := off, hi := off + ext, isWrite := true, port := .resDma, coverage := outCov }
+    let acc ← vVerifyResDma3D info task.writes tgt cout hout wout off taskId direct prefixMsg
+    dramAccs := dramAccs.push acc
 
   vVerifyKernelStageMulti task.writes taskId isLast false false prefixMsg
   vVerifyOutputStageMulti task.writes taskId isLast prefixMsg
 
-  let mut allowed : Array Nat := #[
-    regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
-    regConvCfg, regTH, regPeCommon, regPeTile, regTargetCfg,
-    regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
-    regResCfg, regResBase, regPeOp
-  ]
-  if peOpVal == 0x2 then allowed := allowed.push regCmpFlags
-  if isFirst then allowed := allowed.push regSrc2Cfg
-  if !src1Cfg.isL2 then
-    allowed := allowed ++ #[
-      regSrc1RowBytesA, regSrc1RowBytesB,
-      regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi,
-      regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1Fmt
-    ]
-  if resIsL2 then
-    allowed := allowed ++ #[regResChanStride, regResRowStride]
-  else
-    allowed := allowed ++ #[
-      regResDep, regResBaseLo, regResBaseHi,
-      regResDmaRowStride, regResDmaPlaneStride, regResFmt
-    ]
-    if !direct then
-      allowed := allowed ++ #[
-        regResChanStride, regResRowStride, regResRowBytesA, regResRowBytesB
-      ]
-  if isLast then
-    allowed := allowed ++ #[regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-  let barAllowed : Array Nat :=
-    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
-    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+  let allowed : Array Nat :=
+    #[
+      regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
+      regConvCfg, regTH, regPeCommon, regPeTile, regTargetCfg,
+      regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+      regResCfg, regResBase, regPeOp
+    ] ++
+    (if peOpVal == 0x2 then #[regCmpFlags] else #[]) ++
+    vStdPortAllowedRegs isFirst isLast src1Cfg.isL2 resIsL2 direct ++
+    (if isLast then #[regKernelStage] else #[])
+  let barAllowed : Array Nat := vPortBarAllowed src1Cfg.isL2 resIsL2
   vCheckAllowedRegsAndBars info task.writes allowed barAllowed #[] prefixMsg
 
   pure {
@@ -3208,12 +2968,11 @@ def verifyPePoolTaskMulti
 def verifyPeReduceTaskMulti
     (taskCount : Nat) (hasPriorNe hasPriorPe : Bool)
     (info : HwxInfo) (task : DecodedTask) : Except String VerifiedTaskFootprint := do
-  let target := info.target
   let prefixMsg := s!"task {task.taskIndex} (PE reduce)"
   let isFirst := task.taskIndex == 0
   let isLast := task.taskIndex + 1 == taskCount
 
-  let (taskId, _, h7) ← vVerifyTaskHeader9 target task taskCount true false prefixMsg
+  let (taskId, _, h7, _) ← vVerifyTaskHeader info.target task taskCount true false false prefixMsg
   vCheckNoDuplicateWrites task.writes prefixMsg
 
   vCheckOmitted task.writes #[
@@ -3306,74 +3065,21 @@ def verifyPeReduceTaskMulti
   -- Port configs
   let wSrc1Cfg ← requireDecodedWrite task.writes regSrc1Cfg "src1Cfg"
   let src1Cfg ← vDecodeSrcPortCfg "src1Cfg" wSrc1Cfg.value isFirst hasPriorNe hasPriorPe prefixMsg
-  if isFirst then
-    let wSrc2Cfg ← requireDecodedWrite task.writes regSrc2Cfg "src2Cfg"
-    if wSrc2Cfg.value != src2CfgValue then
-      throw s!"{prefixMsg}: src2Cfg {toHex wSrc2Cfg.value.toNat} != {toHex src2CfgValue.toNat}"
-  else
-    vCheckOmitted task.writes #[(regSrc2Cfg, "src2Cfg")] "PE reduce taskId > 0" prefixMsg
+  vCheckUnusedSrc2Cfg task.writes isFirst "PE reduce" prefixMsg
 
   let wResCfg ← requireDecodedWrite task.writes regResCfg "resCfg"
   let (resIsL2, direct) ← vDecodeResPortCfg wResCfg.value isFirst isLast prefixMsg
 
   let mut dramAccs : Array VerifiedDramAccess := #[]
-  let mut sync : TaskSyncInfo := {
-    src1WaitNe5 := src1Cfg.waitNe5
-    src1WaitPe22 := src1Cfg.waitPe22
-    src1HandoffNe := src1Cfg.handoffNe
-    src1HandoffPe := src1Cfg.handoffPe
-    hasSrc1Dma := !src1Cfg.isL2
-  }
+  let mut sync : TaskSyncInfo := vInitSrc1Sync src1Cfg
 
-  let src1DmaTarget? ←
-    if src1Cfg.isL2 then
-      vCheckOmitted task.writes #[
-        (regSrc1Dep, "src1Dep"), (regSrc1DmaCfg, "src1DmaCfg"),
-        (regSrc1BaseLo, "src1BaseLo"), (regSrc1BaseHi, "src1BaseHi"),
-        (regSrc1DmaRowStride, "src1DmaRowStride"), (regSrc1DmaPlaneStride, "src1DmaPlaneStride"),
-        (regSrc1DmaDStride, "src1DmaDStride"), (regSrc1DmaNStride, "src1DmaNStride"),
-        (regSrc1Fmt, "src1Fmt")
-      ] "L2-resident PE reduce src1" prefixMsg
-      pure none
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regSrc1BaseLo regSrc1BaseHi "src1BaseLo" "src1BaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .input then
-          throw s!"{prefixMsg}: src1Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
-        if s.n != 1 then throw s!"{prefixMsg}: single-batch input surface required"
-        pure (some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch src1Base must use BAR slot {barSlotScratch}, got {slot}"
-        if isFirst then throw s!"{prefixMsg}: first task cannot read uninitialized DRAM scratch"
-        pure (some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: src1Base BAR slot {slot} does not reference an input surface or scratch"
+  let src1DmaTarget? ← vResolveSrc1Port info task.writes src1Cfg.isL2 isFirst true true true
+    "L2-resident PE reduce src1" prefixMsg fun _ _ => pure ()
 
-  let resDmaTarget? ←
-    if resIsL2 then
-      vCheckOmitted task.writes #[
-        (regResDep, "resDep"), (regResBaseLo, "resBaseLo"), (regResBaseHi, "resBaseHi"),
-        (regResDmaRowStride, "resDmaRowStride"), (regResDmaPlaneStride, "resDmaPlaneStride"),
-        (regResDmaNStride, "resDmaNStride"), (regResFmt, "resFmt")
-      ] "L2-resident PE reduce res" prefixMsg
-      pure none
-    else
-      if !direct then
-        throw s!"{prefixMsg}: DRAM-backed PE reduce requires direct=1 in resCfg"
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regResBaseLo regResBaseHi "resBaseLo" "resBaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .output then
-          throw s!"{prefixMsg}: resBase BAR slot {slot} bound to non-output surface '{s.shortName}'"
-        if s.n != 1 then throw s!"{prefixMsg}: single-batch output surface required"
-        pure (some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch resBase must use BAR slot {barSlotScratch}, got {slot}"
-        if isLast then throw s!"{prefixMsg}: final task cannot write to DRAM scratch"
-        pure (some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: resBase BAR slot {slot} does not reference an output surface or scratch"
+  if !resIsL2 && !direct then
+    throw s!"{prefixMsg}: DRAM-backed PE reduce requires direct=1 in resCfg"
+  let resDmaTarget? ← vResolveResPort info task.writes resIsL2 isLast true false true
+    "L2-resident PE reduce res" prefixMsg fun _ _ => pure ()
 
   -- L2 bounds
   let mut l2Accs : Array VerifiedL2Access := #[]
@@ -3451,15 +3157,9 @@ def verifyPeReduceTaskMulti
 
   -- 4D strided DMA verification
   if let some (_, tgt, off) := src1DmaTarget? then
-    let (dk, dd) ← vDecodeSrcDep info task.writes regSrc1Dep regSrc1DmaCfg "src1Dep" "src1DmaCfg" taskId isFirst prefixMsg
+    let (dk, dd, resId, cap, _, lbl) ← vVerifySrcDmaHeader info task.writes tgt
+      regSrc1Dep regSrc1DmaCfg regSrc1Fmt "src1Dep" "src1DmaCfg" "src1Fmt" taskId isFirst prefixMsg
     sync := { sync with src1DepKind := dk, src1DepDist := dd }
-    let wFmt ← requireDecodedWrite task.writes regSrc1Fmt "src1Fmt"
-    if wFmt.value != srcFmtWordP1 then
-      throw s!"{prefixMsg}: src1Fmt {toHex wFmt.value.toNat} != {toHex srcFmtWordP1.toNat}"
-    let (resId, cap, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, "invalid")
     if off % vDmaLineBytes != 0 then
       throw s!"{prefixMsg}: input DMA {lbl} base offset {toHex off} is not {vDmaLineBytes}-byte aligned"
     let rs := alignUp (2 * w) vDmaLineBytes
@@ -3484,28 +3184,7 @@ def verifyPeReduceTaskMulti
     dramAccs := dramAccs.push { resource := resId, lo := off, hi := off + ext, isWrite := false, port := .src1Dma }
 
   if let some (_, tgt, off) := resDmaTarget? then
-    match ← resolveBarTarget info barSlotConfigZero with
-    | .configZero => pure ()
-    | _ => throw s!"{prefixMsg}: BAR slot {barSlotConfigZero} must have VM base 0"
-    let wResDep ← requireDecodedWrite task.writes regResDep "resDep"
-    if wResDep.barSlot != some barSlotConfigZero then
-      throw s!"{prefixMsg}: resDep must use BAR slot {barSlotConfigZero}"
-    let expCode := match tgt with
-      | .scratch _ => resDepCode target ||| resDepScratchFlags
-      | _ => resDepCode target
-    if (← decodeFieldChecked resDepLayout wResDep.value "code") != expCode then
-      throw s!"{prefixMsg}: resDep code mismatch"
-    if (← decodeFieldChecked resDepLayout wResDep.value "task").toNat != taskId then
-      throw s!"{prefixMsg}: resDep task != header taskId={taskId}"
-    if (← decodeFieldChecked resDepLayout wResDep.value "direct") != 1 then
-      throw s!"{prefixMsg}: resDep direct bit must be 1 for PE reduce"
-    let wResFmt ← requireDecodedWrite task.writes regResFmt "resFmt"
-    if wResFmt.value != resFmtWordP1 then
-      throw s!"{prefixMsg}: resFmt {toHex wResFmt.value.toNat} != {toHex resFmtWordP1.toNat}"
-    let (resId, cap, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, "invalid")
+    let (resId, cap, _, lbl) ← vVerifyResDmaHeader info task.writes tgt taskId true prefixMsg
     if off % vDmaLineBytes != 0 then
       throw s!"{prefixMsg}: output DMA {lbl} base offset {toHex off} is not {vDmaLineBytes}-byte aligned"
     vCheckOmitted task.writes #[(regResDmaRowStride, "resDmaRowStride")] "PE reduce output DMA" prefixMsg
@@ -3544,41 +3223,39 @@ def verifyPeReduceTaskMulti
   vVerifyKernelStageMulti task.writes taskId isLast false false prefixMsg
   vVerifyOutputStageMulti task.writes taskId isLast prefixMsg
 
-  let mut allowed : Array Nat := #[
-    regWin, regHin, regCin, regDin, regWout, regHout, regCout, regDout, regBatchN,
-    regTH, regPeCommon, regPeTile, regTargetCfg,
-    regSrc1Cfg, regSrc1Base, regResCfg, regResBase, regPeOp
-  ]
-  if opVal == 0x0002 || opVal == 0x0003 then allowed := allowed.push regCmpFlags
-  if opVal == 0x2010 then allowed := allowed.push regPeEps
-  if opVal == 0x0000 || opVal == 0x2010 then allowed := allowed.push regPeRedScale
-  if isFirst then allowed := allowed.push regSrc2Cfg
-  if src1Cfg.isL2 then
-    if sC > 1 then allowed := allowed.push regSrc1ChanStride
-    if sH > 1 then allowed := allowed.push regSrc1RowStride
-    if sD > 1 then allowed := allowed.push regSrc1RowBytesA
-    if sN > 1 then allowed := allowed.push regSrc1RowBytesB
-  else
-    allowed := allowed ++ #[
-      regSrc1ChanStride, regSrc1RowStride, regSrc1RowBytesA, regSrc1RowBytesB,
-      regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi, regSrc1Fmt
-    ]
-    if sH > 1 then allowed := allowed.push regSrc1DmaRowStride
-    if sC > 1 then allowed := allowed.push regSrc1DmaPlaneStride
-    if sD > 1 then allowed := allowed.push regSrc1DmaDStride
-    if sN > 1 then allowed := allowed.push regSrc1DmaNStride
-  if resIsL2 then
-    if sC > 1 then allowed := allowed.push regResChanStride
-    if sN > 1 then allowed := allowed.push regResRowBytesB
-  else
-    allowed := allowed ++ #[regResDep, regResBaseLo, regResBaseHi, regResFmt]
-    if sC > 1 then allowed := allowed.push regResDmaPlaneStride
-    if sN > 1 then allowed := allowed.push regResDmaNStride
-  if isLast then
-    allowed := allowed ++ #[regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-  let barAllowed : Array Nat :=
-    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
-    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+  let allowed : Array Nat :=
+    #[
+      regWin, regHin, regCin, regDin, regWout, regHout, regCout, regDout, regBatchN,
+      regTH, regPeCommon, regPeTile, regTargetCfg,
+      regSrc1Cfg, regSrc1Base, regResCfg, regResBase, regPeOp
+    ] ++
+    (if opVal == 0x0002 || opVal == 0x0003 then #[regCmpFlags] else #[]) ++
+    (if opVal == 0x2010 then #[regPeEps] else #[]) ++
+    (if opVal == 0x0000 || opVal == 0x2010 then #[regPeRedScale] else #[]) ++
+    (if isFirst then #[regSrc2Cfg] else #[]) ++
+    (if src1Cfg.isL2 then
+       (if sC > 1 then #[regSrc1ChanStride] else #[]) ++
+       (if sH > 1 then #[regSrc1RowStride] else #[]) ++
+       (if sD > 1 then #[regSrc1RowBytesA] else #[]) ++
+       (if sN > 1 then #[regSrc1RowBytesB] else #[])
+     else
+       #[
+         regSrc1ChanStride, regSrc1RowStride, regSrc1RowBytesA, regSrc1RowBytesB,
+         regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi, regSrc1Fmt
+       ] ++
+       (if sH > 1 then #[regSrc1DmaRowStride] else #[]) ++
+       (if sC > 1 then #[regSrc1DmaPlaneStride] else #[]) ++
+       (if sD > 1 then #[regSrc1DmaDStride] else #[]) ++
+       (if sN > 1 then #[regSrc1DmaNStride] else #[])) ++
+    (if resIsL2 then
+       (if sC > 1 then #[regResChanStride] else #[]) ++
+       (if sN > 1 then #[regResRowBytesB] else #[])
+     else
+       #[regResDep, regResBaseLo, regResBaseHi, regResFmt] ++
+       (if sC > 1 then #[regResDmaPlaneStride] else #[]) ++
+       (if sN > 1 then #[regResDmaNStride] else #[])) ++
+    (if isLast then #[regKernelStage] ++ vOutStageRegs else #[])
+  let barAllowed : Array Nat := vPortBarAllowed src1Cfg.isL2 resIsL2
   vCheckAllowedRegsAndBars info task.writes allowed barAllowed #[] prefixMsg
 
   pure {
@@ -3602,7 +3279,7 @@ def verifyNePoolTaskMulti
   let isFirst := task.taskIndex == 0
   let isLast := task.taskIndex + 1 == taskCount
 
-  let (taskId, ene, h7) ← vVerifyTaskHeader9 target task taskCount false false prefixMsg
+  let (taskId, ene, h7, _) ← vVerifyTaskHeader target task taskCount false false false prefixMsg
   let logNE := ene - 1
   vCheckNoDuplicateWrites task.writes prefixMsg
 
@@ -3628,9 +3305,7 @@ def verifyNePoolTaskMulti
   let wNeTile ← requireDecodedWrite task.writes regNeTile "neTile"
   let wTargetCfg ← requireDecodedWrite task.writes regTargetCfg "targetCfg"
 
-  if let some wN := findDecodedWrite task.writes regBatchN then
-    if wN.value != 1 then
-      throw s!"{prefixMsg}: batch N (0x0024) must be 1, got {wN.value}"
+  vCheckSingleBatchN task.writes prefixMsg
 
   let winReg := (← decodeFieldChecked (dim16Layout "Win") wWin.value "val").toNat
   let hinReg := (← decodeFieldChecked (dim16Layout "Hin") wHin.value "val").toNat
@@ -3715,74 +3390,25 @@ def verifyNePoolTaskMulti
   -- Port configs
   let wSrc1Cfg ← requireDecodedWrite task.writes regSrc1Cfg "src1Cfg"
   let src1Cfg ← vDecodeSrcPortCfg "src1Cfg" wSrc1Cfg.value isFirst hasPriorNe hasPriorPe prefixMsg
-  if isFirst then
-    let wSrc2Cfg ← requireDecodedWrite task.writes regSrc2Cfg "src2Cfg"
-    if wSrc2Cfg.value != src2CfgValue then
-      throw s!"{prefixMsg}: src2Cfg {toHex wSrc2Cfg.value.toNat} != {toHex src2CfgValue.toNat}"
-  else
-    vCheckOmitted task.writes #[(regSrc2Cfg, "src2Cfg")] "NE pool taskId > 0" prefixMsg
+  vCheckUnusedSrc2Cfg task.writes isFirst "NE pool" prefixMsg
 
   let wResCfg ← requireDecodedWrite task.writes regResCfg "resCfg"
   let (resIsL2, direct) ← vDecodeResPortCfg wResCfg.value isFirst isLast prefixMsg
 
   let mut dramAccs : Array VerifiedDramAccess := #[]
-  let mut sync : TaskSyncInfo := {
-    src1WaitNe5 := src1Cfg.waitNe5
-    src1WaitPe22 := src1Cfg.waitPe22
-    src1HandoffNe := src1Cfg.handoffNe
-    src1HandoffPe := src1Cfg.handoffPe
-    hasSrc1Dma := !src1Cfg.isL2
-  }
+  let mut sync : TaskSyncInfo := vInitSrc1Sync src1Cfg
 
-  let (fullH, fullW, hasExactFull, src1DmaTarget?) ←
-    if src1Cfg.isL2 then
-      vCheckOmitted task.writes #[
-        (regSrc1Dep, "src1Dep"), (regSrc1DmaCfg, "src1DmaCfg"),
-        (regSrc1BaseLo, "src1BaseLo"), (regSrc1BaseHi, "src1BaseHi"),
-        (regSrc1DmaRowStride, "src1DmaRowStride"), (regSrc1DmaPlaneStride, "src1DmaPlaneStride"),
-        (regSrc1Fmt, "src1Fmt")
-      ] "L2-resident NE pool src1" prefixMsg
-      pure (hinReg, winReg, false, none)
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regSrc1BaseLo regSrc1BaseHi "src1BaseLo" "src1BaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .input then
-          throw s!"{prefixMsg}: src1Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
-        if s.n != 1 then throw s!"{prefixMsg}: single-batch input surface required"
-        pure (s.height.toNat, s.width.toNat, true, some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch src1Base must use BAR slot {barSlotScratch}, got {slot}"
-        if isFirst then throw s!"{prefixMsg}: first task cannot read uninitialized DRAM scratch"
-        pure (hinReg, winReg, false, some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: src1Base BAR slot {slot} does not reference an input surface or scratch"
+  let src1DmaTarget? ← vResolveSrc1Port info task.writes src1Cfg.isL2 isFirst true false false
+    "L2-resident NE pool src1" prefixMsg fun _ _ => pure ()
+  let (fullH, fullW, hasExactFull) := match src1DmaTarget? with
+    | some (_, .surface s, _) => (s.height.toNat, s.width.toNat, true)
+    | _ => (hinReg, winReg, false)
 
   vVerifyPoolAxisGeom fullH kh sy pt hinReg hout hasExactFull "H" prefixMsg
   vVerifyPoolAxisGeom fullW kw sx pl winReg wout hasExactFull "W" prefixMsg
 
-  let resDmaTarget? ←
-    if resIsL2 then
-      vCheckOmitted task.writes #[
-        (regResDep, "resDep"), (regResBaseLo, "resBaseLo"), (regResBaseHi, "resBaseHi"),
-        (regResDmaRowStride, "resDmaRowStride"), (regResDmaPlaneStride, "resDmaPlaneStride"),
-        (regResFmt, "resFmt")
-      ] "L2-resident NE pool res" prefixMsg
-      pure none
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regResBaseLo regResBaseHi "resBaseLo" "resBaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .output then
-          throw s!"{prefixMsg}: resBase BAR slot {slot} bound to non-output surface '{s.shortName}'"
-        if s.n != 1 then throw s!"{prefixMsg}: single-batch output surface required"
-        pure (some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch resBase must use BAR slot {barSlotScratch}, got {slot}"
-        if isLast then throw s!"{prefixMsg}: final task cannot write to DRAM scratch"
-        pure (some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: resBase BAR slot {slot} does not reference an output surface or scratch"
+  let resDmaTarget? ← vResolveResPort info task.writes resIsL2 isLast true false false
+    "L2-resident NE pool res" prefixMsg fun _ _ => pure ()
 
   -- L2 bounds
   let mut l2Accs : Array VerifiedL2Access := #[]
@@ -3870,80 +3496,31 @@ def verifyNePoolTaskMulti
 
   -- DMA bounds
   if let some (_, tgt, off) := src1DmaTarget? then
-    let (dk, dd) ← vDecodeSrcDep info task.writes regSrc1Dep regSrc1DmaCfg "src1Dep" "src1DmaCfg" taskId isFirst prefixMsg
+    let (dk, dd, acc) ← vVerifySrcDma3D info task.writes tgt cin fullH fullW off
+      regSrc1Dep regSrc1DmaCfg regSrc1Fmt regSrc1DmaRowStride regSrc1DmaPlaneStride
+      "src1Dep" "src1DmaCfg" "src1Fmt" "src1DmaRowStride" "src1DmaPlaneStride"
+      .src1Dma taskId isFirst prefixMsg
     sync := { sync with src1DepKind := dk, src1DepDist := dd }
-    let wFmt ← requireDecodedWrite task.writes regSrc1Fmt "src1Fmt"
-    if wFmt.value != srcFmtWordP1 then
-      throw s!"{prefixMsg}: src1Fmt mismatch"
-    let (resId, cap, isSurf, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, false, "invalid")
-    let (ext, _) ← vVerifyDmaStridesAndBounds task.writes cin fullH fullW off cap isSurf
-      regSrc1DmaRowStride regSrc1DmaPlaneStride "src1DmaRowStride" "src1DmaPlaneStride" "input DMA" lbl prefixMsg
-    dramAccs := dramAccs.push { resource := resId, lo := off, hi := off + ext, isWrite := false, port := .src1Dma }
+    dramAccs := dramAccs.push acc
 
   if let some (_, tgt, off) := resDmaTarget? then
-    match ← resolveBarTarget info barSlotConfigZero with
-    | .configZero => pure ()
-    | _ => throw s!"{prefixMsg}: BAR slot {barSlotConfigZero} must have VM base 0"
-    let wResDep ← requireDecodedWrite task.writes regResDep "resDep"
-    if wResDep.barSlot != some barSlotConfigZero then
-      throw s!"{prefixMsg}: resDep must use BAR slot {barSlotConfigZero}"
-    let expCode := match tgt with
-      | .scratch _ => resDepCode target ||| resDepScratchFlags
-      | _ => resDepCode target
-    if (← decodeFieldChecked resDepLayout wResDep.value "code") != expCode then
-      throw s!"{prefixMsg}: resDep code mismatch"
-    if (← decodeFieldChecked resDepLayout wResDep.value "task").toNat != taskId then
-      throw s!"{prefixMsg}: resDep task != header taskId={taskId}"
-    if ((← decodeFieldChecked resDepLayout wResDep.value "direct") == 1) != direct then
-      throw s!"{prefixMsg}: resDep direct bit != resCfg direct={direct}"
-    let wResFmt ← requireDecodedWrite task.writes regResFmt "resFmt"
-    if wResFmt.value != resFmtWordP1 then
-      throw s!"{prefixMsg}: resFmt mismatch"
-    let (resId, cap, isSurf, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, false, "invalid")
-    let (ext, outCov) ← vVerifyDmaStridesAndBounds task.writes cout hout wout off cap isSurf
-      regResDmaRowStride regResDmaPlaneStride "resDmaRowStride" "resDmaPlaneStride" "output DMA" lbl prefixMsg
-    dramAccs := dramAccs.push { resource := resId, lo := off, hi := off + ext, isWrite := true, port := .resDma, coverage := outCov }
+    let acc ← vVerifyResDma3D info task.writes tgt cout hout wout off taskId direct prefixMsg
+    dramAccs := dramAccs.push acc
 
   vVerifyKernelStageMulti task.writes taskId isLast false false prefixMsg
   vVerifyOutputStageMulti task.writes taskId isLast prefixMsg
 
-  let mut allowed : Array Nat := #[
-    regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
-    regConvCfg, regDwGroups, regTH, regNeCommon, regNeTile, regTargetCfg,
-    regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
-    regResCfg, regResBase, regNeOp, regNeScale
-  ]
-  if isMaxPool then allowed := allowed.push regCmpFlags
-  else allowed := allowed.push regNeActShiftEn
-  if isFirst then allowed := allowed.push regSrc2Cfg
-  if !src1Cfg.isL2 then
-    allowed := allowed ++ #[
-      regSrc1RowBytesA, regSrc1RowBytesB,
-      regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi,
-      regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1Fmt
-    ]
-  if resIsL2 then
-    allowed := allowed ++ #[regResChanStride, regResRowStride]
-  else
-    allowed := allowed ++ #[
-      regResDep, regResBaseLo, regResBaseHi,
-      regResDmaRowStride, regResDmaPlaneStride, regResFmt
-    ]
-    if !direct then
-      allowed := allowed ++ #[
-        regResChanStride, regResRowStride, regResRowBytesA, regResRowBytesB
-      ]
-  if isLast then
-    allowed := allowed ++ #[regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-  let barAllowed : Array Nat :=
-    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
-    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+  let allowed : Array Nat :=
+    #[
+      regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
+      regConvCfg, regDwGroups, regTH, regNeCommon, regNeTile, regTargetCfg,
+      regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+      regResCfg, regResBase, regNeOp, regNeScale
+    ] ++
+    (if isMaxPool then #[regCmpFlags] else #[regNeActShiftEn]) ++
+    vStdPortAllowedRegs isFirst isLast src1Cfg.isL2 resIsL2 direct ++
+    (if isLast then #[regKernelStage] else #[])
+  let barAllowed : Array Nat := vPortBarAllowed src1Cfg.isL2 resIsL2
   vCheckAllowedRegsAndBars info task.writes allowed barAllowed #[] prefixMsg
 
   pure {
@@ -3966,7 +3543,7 @@ def verifyNeChannelReduceTaskMulti
   let isFirst := task.taskIndex == 0
   let isLast := task.taskIndex + 1 == taskCount
 
-  let (taskId, ene, h7) ← vVerifyTaskHeader9 target task taskCount false false prefixMsg
+  let (taskId, ene, h7, _) ← vVerifyTaskHeader target task taskCount false false false prefixMsg
   let logNE := ene - 1
   vCheckNoDuplicateWrites task.writes prefixMsg
 
@@ -3988,9 +3565,7 @@ def verifyNeChannelReduceTaskMulti
   let wNeTile ← requireDecodedWrite task.writes regNeTile "neTile"
   let wTargetCfg ← requireDecodedWrite task.writes regTargetCfg "targetCfg"
 
-  if let some wN := findDecodedWrite task.writes regBatchN then
-    if wN.value != 1 then
-      throw s!"{prefixMsg}: batch N (0x0024) must be 1, got {wN.value}"
+  vCheckSingleBatchN task.writes prefixMsg
 
   let w := (← decodeFieldChecked (dim16Layout "Win") wWin.value "val").toNat
   let h := (← decodeFieldChecked (dim16Layout "Hin") wHin.value "val").toNat
@@ -4071,71 +3646,19 @@ def verifyNeChannelReduceTaskMulti
   -- Port configs
   let wSrc1Cfg ← requireDecodedWrite task.writes regSrc1Cfg "src1Cfg"
   let src1Cfg ← vDecodeSrcPortCfg "src1Cfg" wSrc1Cfg.value isFirst hasPriorNe hasPriorPe prefixMsg
-  if isFirst then
-    let wSrc2Cfg ← requireDecodedWrite task.writes regSrc2Cfg "src2Cfg"
-    if wSrc2Cfg.value != src2CfgValue then
-      throw s!"{prefixMsg}: src2Cfg {toHex wSrc2Cfg.value.toNat} != {toHex src2CfgValue.toNat}"
-  else
-    vCheckOmitted task.writes #[(regSrc2Cfg, "src2Cfg")] "NE channel reduce taskId > 0" prefixMsg
+  vCheckUnusedSrc2Cfg task.writes isFirst "NE channel reduce" prefixMsg
 
   let wResCfg ← requireDecodedWrite task.writes regResCfg "resCfg"
   let (resIsL2, direct) ← vDecodeResPortCfg wResCfg.value isFirst isLast prefixMsg
 
   let mut dramAccs : Array VerifiedDramAccess := #[]
-  let mut sync : TaskSyncInfo := {
-    src1WaitNe5 := src1Cfg.waitNe5
-    src1WaitPe22 := src1Cfg.waitPe22
-    src1HandoffNe := src1Cfg.handoffNe
-    src1HandoffPe := src1Cfg.handoffPe
-    hasSrc1Dma := !src1Cfg.isL2
-  }
+  let mut sync : TaskSyncInfo := vInitSrc1Sync src1Cfg
 
-  let src1DmaTarget? ←
-    if src1Cfg.isL2 then
-      vCheckOmitted task.writes #[
-        (regSrc1Dep, "src1Dep"), (regSrc1DmaCfg, "src1DmaCfg"),
-        (regSrc1BaseLo, "src1BaseLo"), (regSrc1BaseHi, "src1BaseHi"),
-        (regSrc1DmaRowStride, "src1DmaRowStride"), (regSrc1DmaPlaneStride, "src1DmaPlaneStride"),
-        (regSrc1Fmt, "src1Fmt")
-      ] "L2-resident NE channel reduce src1" prefixMsg
-      pure none
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regSrc1BaseLo regSrc1BaseHi "src1BaseLo" "src1BaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .input then
-          throw s!"{prefixMsg}: src1Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
-        if s.n != 1 then throw s!"{prefixMsg}: single-batch input surface required"
-        pure (some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch src1Base must use BAR slot {barSlotScratch}, got {slot}"
-        if isFirst then throw s!"{prefixMsg}: first task cannot read uninitialized DRAM scratch"
-        pure (some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: src1Base BAR slot {slot} does not reference an input surface or scratch"
+  let src1DmaTarget? ← vResolveSrc1Port info task.writes src1Cfg.isL2 isFirst true false false
+    "L2-resident NE channel reduce src1" prefixMsg fun _ _ => pure ()
 
-  let resDmaTarget? ←
-    if resIsL2 then
-      vCheckOmitted task.writes #[
-        (regResDep, "resDep"), (regResBaseLo, "resBaseLo"), (regResBaseHi, "resBaseHi"),
-        (regResDmaRowStride, "resDmaRowStride"), (regResDmaPlaneStride, "resDmaPlaneStride"),
-        (regResFmt, "resFmt")
-      ] "L2-resident NE channel reduce res" prefixMsg
-      pure none
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regResBaseLo regResBaseHi "resBaseLo" "resBaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .output then
-          throw s!"{prefixMsg}: resBase BAR slot {slot} bound to non-output surface '{s.shortName}'"
-        if s.n != 1 then throw s!"{prefixMsg}: single-batch output surface required"
-        pure (some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch resBase must use BAR slot {barSlotScratch}, got {slot}"
-        if isLast then throw s!"{prefixMsg}: final task cannot write to DRAM scratch"
-        pure (some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: resBase BAR slot {slot} does not reference an output surface or scratch"
+  let resDmaTarget? ← vResolveResPort info task.writes resIsL2 isLast true false false
+    "L2-resident NE channel reduce res" prefixMsg fun _ _ => pure ()
 
   -- L2 bounds
   let mut l2Accs : Array VerifiedL2Access := #[]
@@ -4220,79 +3743,44 @@ def verifyNeChannelReduceTaskMulti
 
   -- DMA bounds
   if let some (_, tgt, off) := src1DmaTarget? then
-    let (dk, dd) ← vDecodeSrcDep info task.writes regSrc1Dep regSrc1DmaCfg "src1Dep" "src1DmaCfg" taskId isFirst prefixMsg
+    let (dk, dd, acc) ← vVerifySrcDma3D info task.writes tgt cin h w off
+      regSrc1Dep regSrc1DmaCfg regSrc1Fmt regSrc1DmaRowStride regSrc1DmaPlaneStride
+      "src1Dep" "src1DmaCfg" "src1Fmt" "src1DmaRowStride" "src1DmaPlaneStride"
+      .src1Dma taskId isFirst prefixMsg
     sync := { sync with src1DepKind := dk, src1DepDist := dd }
-    let wFmt ← requireDecodedWrite task.writes regSrc1Fmt "src1Fmt"
-    if wFmt.value != srcFmtWordP1 then
-      throw s!"{prefixMsg}: src1Fmt mismatch"
-    let (resId, cap, isSurf, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, false, "invalid")
-    let (ext, _) ← vVerifyDmaStridesAndBounds task.writes cin h w off cap isSurf
-      regSrc1DmaRowStride regSrc1DmaPlaneStride "src1DmaRowStride" "src1DmaPlaneStride" "input DMA" lbl prefixMsg
-    dramAccs := dramAccs.push { resource := resId, lo := off, hi := off + ext, isWrite := false, port := .src1Dma }
+    dramAccs := dramAccs.push acc
 
   if let some (_, tgt, off) := resDmaTarget? then
-    match ← resolveBarTarget info barSlotConfigZero with
-    | .configZero => pure ()
-    | _ => throw s!"{prefixMsg}: BAR slot {barSlotConfigZero} must have VM base 0"
-    let wResDep ← requireDecodedWrite task.writes regResDep "resDep"
-    if wResDep.barSlot != some barSlotConfigZero then
-      throw s!"{prefixMsg}: resDep must use BAR slot {barSlotConfigZero}"
-    let expCode := match tgt with
-      | .scratch _ => resDepCode target ||| resDepScratchFlags
-      | _ => resDepCode target
-    if (← decodeFieldChecked resDepLayout wResDep.value "code") != expCode then
-      throw s!"{prefixMsg}: resDep code mismatch"
-    if (← decodeFieldChecked resDepLayout wResDep.value "task").toNat != taskId then
-      throw s!"{prefixMsg}: resDep task != header taskId={taskId}"
-    if ((← decodeFieldChecked resDepLayout wResDep.value "direct") == 1) != direct then
-      throw s!"{prefixMsg}: resDep direct bit != resCfg direct={direct}"
-    let wResFmt ← requireDecodedWrite task.writes regResFmt "resFmt"
-    if wResFmt.value != resFmtWordP1 then
-      throw s!"{prefixMsg}: resFmt mismatch"
-    let (resId, cap, isSurf, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, true, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, false, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, false, "invalid")
-    let (ext, outCov) ← vVerifyDmaStridesAndBounds task.writes 1 h w off cap isSurf
-      regResDmaRowStride regResDmaPlaneStride "resDmaRowStride" "resDmaPlaneStride" "output DMA" lbl prefixMsg
-    dramAccs := dramAccs.push { resource := resId, lo := off, hi := off + ext, isWrite := true, port := .resDma, coverage := outCov }
+    let acc ← vVerifyResDma3D info task.writes tgt 1 h w off taskId direct prefixMsg
+    dramAccs := dramAccs.push acc
 
   vVerifyKernelStageMulti task.writes taskId isLast false false prefixMsg
   vVerifyOutputStageMulti task.writes taskId isLast prefixMsg
 
-  let mut allowed : Array Nat := #[
-    regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
-    regDwGroups, regTH, regNeCommon, regNeTile, regTargetCfg,
-    regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
-    regResCfg, regResBase, regNeOp, regNeScale
-  ]
-  if usesCmp then allowed := allowed.push regCmpFlags
-  else allowed := allowed.push regNeActShiftEn
-  if isFirst then allowed := allowed.push regSrc2Cfg
-  if !src1Cfg.isL2 then
-    allowed := allowed ++ #[
-      regSrc1RowBytesA, regSrc1RowBytesB,
-      regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi, regSrc1Fmt
-    ]
-    if h > 1 then allowed := allowed.push regSrc1DmaRowStride
-    if cin > 1 then allowed := allowed.push regSrc1DmaPlaneStride
-  if resIsL2 then
-    allowed := allowed ++ #[regResChanStride, regResRowStride]
-  else
-    allowed := allowed ++ #[regResDep, regResBaseLo, regResBaseHi, regResFmt]
-    if h > 1 then allowed := allowed.push regResDmaRowStride
-    if !direct then
-      allowed := allowed ++ #[
-        regResChanStride, regResRowStride, regResRowBytesA, regResRowBytesB
-      ]
-  if isLast then
-    allowed := allowed ++ #[regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-  let barAllowed : Array Nat :=
-    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
-    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+  let allowed : Array Nat :=
+    #[
+      regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
+      regDwGroups, regTH, regNeCommon, regNeTile, regTargetCfg,
+      regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+      regResCfg, regResBase, regNeOp, regNeScale
+    ] ++
+    (if usesCmp then #[regCmpFlags] else #[regNeActShiftEn]) ++
+    (if isFirst then #[regSrc2Cfg] else #[]) ++
+    (if !src1Cfg.isL2 then
+       #[
+         regSrc1RowBytesA, regSrc1RowBytesB,
+         regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi, regSrc1Fmt
+       ] ++
+       (if h > 1 then #[regSrc1DmaRowStride] else #[]) ++
+       (if cin > 1 then #[regSrc1DmaPlaneStride] else #[])
+     else #[]) ++
+    (if resIsL2 then #[regResChanStride, regResRowStride]
+     else
+       #[regResDep, regResBaseLo, regResBaseHi, regResFmt] ++
+       (if h > 1 then #[regResDmaRowStride] else #[]) ++
+       (if !direct then vResStagedL2Regs else #[])) ++
+    (if isLast then #[regKernelStage] ++ vOutStageRegs else #[])
+  let barAllowed : Array Nat := vPortBarAllowed src1Cfg.isL2 resIsL2
   vCheckAllowedRegsAndBars info task.writes allowed barAllowed #[] prefixMsg
 
   pure {
@@ -4336,7 +3824,7 @@ def verifyNeViewTaskMulti
   let isLast := task.taskIndex + 1 == taskCount
 
   -- 1. Verify 9-word header and reject duplicate writes
-  let (taskId, ene, h7) ← vVerifyTaskHeader9 target task taskCount false false prefixMsg
+  let (taskId, ene, h7, _) ← vVerifyTaskHeader target task taskCount false false false prefixMsg
   let logNE := ene - 1
   vCheckNoDuplicateWrites task.writes prefixMsg
 
@@ -4444,81 +3932,27 @@ def verifyNeViewTaskMulti
   -- 4. Port configs
   let wSrc1Cfg ← requireDecodedWrite task.writes regSrc1Cfg "src1Cfg"
   let src1Cfg ← vDecodeSrcPortCfg "src1Cfg" wSrc1Cfg.value isFirst hasPriorNe hasPriorPe prefixMsg
-  if isFirst then
-    let wSrc2Cfg ← requireDecodedWrite task.writes regSrc2Cfg "src2Cfg"
-    if wSrc2Cfg.value != src2CfgValue then
-      throw s!"{prefixMsg}: src2Cfg {toHex wSrc2Cfg.value.toNat} != {toHex src2CfgValue.toNat}"
-  else
-    vCheckOmitted task.writes #[(regSrc2Cfg, "src2Cfg")] "NE view taskId > 0" prefixMsg
+  vCheckUnusedSrc2Cfg task.writes isFirst "NE view" prefixMsg
 
   let wResCfg ← requireDecodedWrite task.writes regResCfg "resCfg"
   let (resIsL2, direct) ← vDecodeResPortCfg wResCfg.value isFirst isLast prefixMsg
 
   -- 5. Resolve DMA endpoints
   let mut dramAccs : Array VerifiedDramAccess := #[]
-  let mut sync : TaskSyncInfo := {
-    src1WaitNe5 := src1Cfg.waitNe5
-    src1WaitPe22 := src1Cfg.waitPe22
-    src1HandoffNe := src1Cfg.handoffNe
-    src1HandoffPe := src1Cfg.handoffPe
-    hasSrc1Dma := !src1Cfg.isL2
-  }
+  let mut sync : TaskSyncInfo := vInitSrc1Sync src1Cfg
 
-  let src1DmaTarget? ←
-    if src1Cfg.isL2 then
-      if batchN != 1 || dIn != 1 then
-        throw s!"{prefixMsg}: L2-resident view src1 requires BatchN=1 and Din=1"
-      vCheckOmitted task.writes #[
-        (regSrc1Dep, "src1Dep"), (regSrc1DmaCfg, "src1DmaCfg"),
-        (regSrc1BaseLo, "src1BaseLo"), (regSrc1BaseHi, "src1BaseHi"),
-        (regSrc1DmaRowStride, "src1DmaRowStride"), (regSrc1DmaPlaneStride, "src1DmaPlaneStride"),
-        (regSrc1DmaDStride, "src1DmaDStride"), (regSrc1DmaNStride, "src1DmaNStride"),
-        (regSrc1Fmt, "src1Fmt")
-      ] "L2-resident NE view src1" prefixMsg
-      pure none
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regSrc1BaseLo regSrc1BaseHi "src1BaseLo" "src1BaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .input then
-          throw s!"{prefixMsg}: src1Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
-        pure (some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch src1Base must use BAR slot {barSlotScratch}, got {slot}"
-        if isFirst then
-          throw s!"{prefixMsg}: first task cannot read uninitialized DRAM scratch"
-        pure (some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: src1Base BAR slot {slot} does not reference an input surface or scratch"
+  if src1Cfg.isL2 && (batchN != 1 || dIn != 1) then
+    throw s!"{prefixMsg}: L2-resident view src1 requires BatchN=1 and Din=1"
+  let src1DmaTarget? ← vResolveSrc1Port info task.writes src1Cfg.isL2 isFirst false true true
+    "L2-resident NE view src1" prefixMsg fun _ _ => pure ()
 
-  let resDmaTarget? ←
-    if resIsL2 then
-      if transposeCW || batchN != 1 || dIn != 1 then
-        throw s!"{prefixMsg}: L2-resident view res requires !transposeCW, BatchN=1, and Din=1"
-      vCheckOmitted task.writes #[
-        (regResDep, "resDep"), (regResBaseLo, "resBaseLo"), (regResBaseHi, "resBaseHi"),
-        (regResDmaRowStride, "resDmaRowStride"), (regResDmaPlaneStride, "resDmaPlaneStride"),
-        (regResDmaDStride, "resDmaDStride"), (regResDmaNStride, "resDmaNStride"),
-        (regResFmt, "resFmt")
-      ] "L2-resident NE view res" prefixMsg
-      pure none
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regResBaseLo regResBaseHi "resBaseLo" "resBaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .output then
-          throw s!"{prefixMsg}: resBase BAR slot {slot} bound to non-output surface '{s.shortName}'"
-        if let some (s1Slot, .surface _, _) := src1DmaTarget? then
-          if slot == s1Slot then
-            throw s!"{prefixMsg}: output BAR slot {slot} aliases src1 BAR slot"
-        pure (some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: scratch resBase must use BAR slot {barSlotScratch}, got {slot}"
-        if isLast then
-          throw s!"{prefixMsg}: final task cannot write to DRAM scratch"
-        pure (some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: resBase BAR slot {slot} does not reference an output surface or scratch"
+  if resIsL2 && (transposeCW || batchN != 1 || dIn != 1) then
+    throw s!"{prefixMsg}: L2-resident view res requires !transposeCW, BatchN=1, and Din=1"
+  let resDmaTarget? ← vResolveResPort info task.writes resIsL2 isLast false true true
+    "L2-resident NE view res" prefixMsg fun slot _ => do
+      if let some (s1Slot, .surface _, _) := src1DmaTarget? then
+        if slot == s1Slot then
+          throw s!"{prefixMsg}: output BAR slot {slot} aliases src1 BAR slot"
 
   -- 6. L2 staging geometry & <= 2 MiB capacity check
   let mut l2Accs : Array VerifiedL2Access := #[]
@@ -4619,15 +4053,9 @@ def verifyNeViewTaskMulti
       pure 0
 
   if let some (_, tgt, off) := src1DmaTarget? then
-    let (dk, dd) ← vDecodeSrcDep info task.writes regSrc1Dep regSrc1DmaCfg "src1Dep" "src1DmaCfg" taskId isFirst prefixMsg
+    let (dk, dd, resId, cap, _, lbl) ← vVerifySrcDmaHeader info task.writes tgt
+      regSrc1Dep regSrc1DmaCfg regSrc1Fmt "src1Dep" "src1DmaCfg" "src1Fmt" taskId isFirst prefixMsg
     sync := { sync with src1DepKind := dk, src1DepDist := dd }
-    let wFmt ← requireDecodedWrite task.writes regSrc1Fmt "src1Fmt"
-    if wFmt.value != srcFmtWordP1 then
-      throw s!"{prefixMsg}: src1Fmt {toHex wFmt.value.toNat} != {toHex srcFmtWordP1.toNat}"
-    let (resId, cap, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, "invalid")
     if off % vDmaLineBytes != 0 then
       throw s!"{prefixMsg}: input DMA {lbl} base offset {toHex off} is not {vDmaLineBytes}-byte aligned"
     let inRowSt ← checkViewStride h regSrc1DmaRowStride "src1DmaRowStride" "input DMA"
@@ -4641,28 +4069,7 @@ def verifyNeViewTaskMulti
     dramAccs := dramAccs.push { resource := resId, lo := off, hi := alignedInEnd, isWrite := false, port := .src1Dma }
 
   if let some (_, tgt, off) := resDmaTarget? then
-    match ← resolveBarTarget info barSlotConfigZero with
-    | .configZero => pure ()
-    | _ => throw s!"{prefixMsg}: BAR slot {barSlotConfigZero} must have VM base 0"
-    let wResDep ← requireDecodedWrite task.writes regResDep "resDep"
-    if wResDep.barSlot != some barSlotConfigZero then
-      throw s!"{prefixMsg}: resDep must use BAR slot {barSlotConfigZero}"
-    let expCode := match tgt with
-      | .scratch _ => resDepCode target ||| resDepScratchFlags
-      | _ => resDepCode target
-    if (← decodeFieldChecked resDepLayout wResDep.value "code") != expCode then
-      throw s!"{prefixMsg}: resDep code mismatch"
-    if (← decodeFieldChecked resDepLayout wResDep.value "task").toNat != taskId then
-      throw s!"{prefixMsg}: resDep task != header taskId={taskId}"
-    if ((← decodeFieldChecked resDepLayout wResDep.value "direct") == 1) != direct then
-      throw s!"{prefixMsg}: resDep direct bit != resCfg direct={direct}"
-    let wResFmt ← requireDecodedWrite task.writes regResFmt "resFmt"
-    if wResFmt.value != resFmtWordP1 then
-      throw s!"{prefixMsg}: resFmt {toHex wResFmt.value.toNat} != {toHex resFmtWordP1.toNat}"
-    let (resId, cap, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, "invalid")
+    let (resId, cap, _, lbl) ← vVerifyResDmaHeader info task.writes tgt taskId direct prefixMsg
     if off % vDmaLineBytes != 0 then
       throw s!"{prefixMsg}: output DMA {lbl} base offset {toHex off} is not {vDmaLineBytes}-byte aligned"
     let resPlaneDim := if transposeCW then w else c
@@ -4691,37 +4098,16 @@ def verifyNeViewTaskMulti
   vVerifyKernelStageMulti task.writes taskId isLast false false prefixMsg
   vVerifyOutputStageMulti task.writes taskId isLast prefixMsg
 
-  let mut allowed : Array Nat := #[
-    regWin, regHin, regCin, regDin, regWout, regHout, regCout, regDout, regBatchN,
-    regDwGroups, regTH, regNeCommon, regNeTile, regTargetCfg,
-    regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
-    regResCfg, regResBase, regNeOp, regNeScale
-  ]
-  if isFirst then allowed := allowed.push regSrc2Cfg
-  if !src1Cfg.isL2 then
-    allowed := allowed ++ #[
-      regSrc1RowBytesA, regSrc1RowBytesB,
-      regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi,
-      regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1DmaDStride, regSrc1DmaNStride,
-      regSrc1Fmt
-    ]
-  if resIsL2 then
-    allowed := allowed ++ #[regResChanStride, regResRowStride]
-  else
-    allowed := allowed ++ #[
-      regResDep, regResBaseLo, regResBaseHi,
-      regResDmaRowStride, regResDmaPlaneStride, regResDmaDStride, regResDmaNStride,
-      regResFmt
-    ]
-    if !direct then
-      allowed := allowed ++ #[
-        regResChanStride, regResRowStride, regResRowBytesA, regResRowBytesB
-      ]
-  if isLast then
-    allowed := allowed ++ #[regKernelStage, regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-  let barAllowed : Array Nat :=
-    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
-    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[])
+  let allowed : Array Nat :=
+    #[
+      regWin, regHin, regCin, regDin, regWout, regHout, regCout, regDout, regBatchN,
+      regDwGroups, regTH, regNeCommon, regNeTile, regTargetCfg,
+      regSrc1Cfg, regSrc1Base, regSrc1ChanStride, regSrc1RowStride,
+      regResCfg, regResBase, regNeOp, regNeScale
+    ] ++
+    vStdPortAllowedRegs isFirst isLast src1Cfg.isL2 resIsL2 direct true true ++
+    (if isLast then #[regKernelStage] else #[])
+  let barAllowed : Array Nat := vPortBarAllowed src1Cfg.isL2 resIsL2
   vCheckAllowedRegsAndBars info task.writes allowed barAllowed #[] prefixMsg
 
   pure {
@@ -4752,7 +4138,7 @@ def verifyNeMatmulTaskMulti
   let isLast := task.taskIndex + 1 == taskCount
 
   -- 1. Verify 9-word or 10-word extended task header
-  let (taskId, ene, h7, extProd?) ← vVerifyTaskHeaderMatmul target task taskCount prefixMsg
+  let (taskId, ene, h7, extProd?) ← vVerifyTaskHeader target task taskCount false false true prefixMsg
   let logNE := ene - 1
 
   -- 2. Reject duplicate writes
@@ -5024,77 +4410,25 @@ def verifyNeMatmulTaskMulti
   -- 8. Decode L2/DMA port configs for src1 (B) and res (Y)
   let wSrc1Cfg ← requireDecodedWrite task.writes regSrc1Cfg "src1Cfg"
   let src1Cfg ← vDecodeSrcPortCfg "src1Cfg" wSrc1Cfg.value isFirst hasPriorNe hasPriorPe prefixMsg
-  if isFirst then
-    let wSrc2Cfg ← requireDecodedWrite task.writes regSrc2Cfg "src2Cfg"
-    if wSrc2Cfg.value != src2CfgValue then
-      throw s!"{prefixMsg}: src2Cfg {toHex wSrc2Cfg.value.toNat} != {toHex src2CfgValue.toNat}"
-  else
-    vCheckOmitted task.writes #[(regSrc2Cfg, "src2Cfg")] "neMatmul taskId > 0" prefixMsg
+  vCheckUnusedSrc2Cfg task.writes isFirst "neMatmul" prefixMsg
 
   let wResCfg ← requireDecodedWrite task.writes regResCfg "resCfg"
   let (resIsL2, direct) ← vDecodeResPortCfg wResCfg.value isFirst isLast prefixMsg
   if (src1Cfg.isL2 || resIsL2) && b != 1 then
     throw s!"{prefixMsg}: L2-resident neMatmul requires B=1 (got B={b})"
 
-  let mut sync : TaskSyncInfo := {
-    src1WaitNe5 := src1Cfg.waitNe5
-    src1WaitPe22 := src1Cfg.waitPe22
-    src1HandoffNe := src1Cfg.handoffNe
-    src1HandoffPe := src1Cfg.handoffPe
-    hasSrc1Dma := !src1Cfg.isL2
-  }
+  let mut sync : TaskSyncInfo := vInitSrc1Sync src1Cfg
 
   -- 9. Resolve DMA targets for src1 (B) and res (Y)
-  let src1DmaTarget? ←
-    if src1Cfg.isL2 then
-      vCheckOmitted task.writes #[
-        (regSrc1Dep, "src1Dep"), (regSrc1DmaCfg, "src1DmaCfg"),
-        (regSrc1BaseLo, "src1BaseLo"), (regSrc1BaseHi, "src1BaseHi"),
-        (regSrc1DmaRowStride, "src1DmaRowStride"), (regSrc1DmaPlaneStride, "src1DmaPlaneStride"),
-        (regSrc1DmaNStride, "src1DmaNStride"), (regSrc1Fmt, "src1Fmt")
-      ] "L2-resident neMatmul src1" prefixMsg
-      pure none
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regSrc1BaseLo regSrc1BaseHi "src1BaseLo" "src1BaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .input then
-          throw s!"{prefixMsg}: neMatmul src1Base BAR slot {slot} bound to non-input surface '{s.shortName}'"
-        if s.height.toNat != 1 || s.width.toNat != n then
-          throw s!"{prefixMsg}: neMatmul src1 surface '{s.shortName}' dims (H={s.height}, W={s.width}) incompatible with (H=1, W={n})"
-        pure (some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: neMatmul scratch src1Base must use BAR slot {barSlotScratch}, got {slot}"
-        if isFirst then
-          throw s!"{prefixMsg}: first task cannot read uninitialized DRAM scratch"
-        pure (some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: neMatmul src1Base BAR slot {slot} does not reference an input surface or scratch"
+  let src1DmaTarget? ← vResolveSrc1Port info task.writes src1Cfg.isL2 isFirst false false true
+    "L2-resident neMatmul src1" prefixMsg fun _ s => do
+      if s.height.toNat != 1 || s.width.toNat != n then
+        throw s!"{prefixMsg}: neMatmul src1 surface '{s.shortName}' dims (H={s.height}, W={s.width}) incompatible with (H=1, W={n})"
 
-  let resDmaTarget? ←
-    if resIsL2 then
-      vCheckOmitted task.writes #[
-        (regResDep, "resDep"), (regResBaseLo, "resBaseLo"), (regResBaseHi, "resBaseHi"),
-        (regResDmaRowStride, "resDmaRowStride"), (regResDmaPlaneStride, "resDmaPlaneStride"),
-        (regResDmaNStride, "resDmaNStride"), (regResFmt, "resFmt")
-      ] "L2-resident neMatmul res" prefixMsg
-      pure none
-    else
-      let (slot, tgt, off, _) ← resolveBasePair info task.writes regResBaseLo regResBaseHi "resBaseLo" "resBaseHi" prefixMsg
-      match tgt with
-      | .surface s =>
-        if s.direction != .output then
-          throw s!"{prefixMsg}: neMatmul resBase BAR slot {slot} bound to non-output surface '{s.shortName}'"
-        if s.height.toNat != 1 || s.width.toNat != n then
-          throw s!"{prefixMsg}: neMatmul res surface '{s.shortName}' dims (H={s.height}, W={s.width}) incompatible with (H=1, W={n})"
-        pure (some (slot, tgt, off))
-      | .scratch _ =>
-        if slot != barSlotScratch then
-          throw s!"{prefixMsg}: neMatmul scratch resBase must use BAR slot {barSlotScratch}, got {slot}"
-        if isLast then
-          throw s!"{prefixMsg}: final task cannot write to DRAM scratch"
-        pure (some (slot, tgt, off))
-      | _ => throw s!"{prefixMsg}: neMatmul resBase BAR slot {slot} does not reference an output surface or scratch"
+  let resDmaTarget? ← vResolveResPort info task.writes resIsL2 isLast false false true
+    "L2-resident neMatmul res" prefixMsg fun _ s => do
+      if s.height.toNat != 1 || s.width.toNat != n then
+        throw s!"{prefixMsg}: neMatmul res surface '{s.shortName}' dims (H={s.height}, W={s.width}) incompatible with (H=1, W={n})"
 
   -- 10. L2 staging geometry & <= 2 MiB capacity check
   let mut l2Accs : Array VerifiedL2Access := #[]
@@ -5168,15 +4502,9 @@ def verifyNeMatmulTaskMulti
   -- 11. Verify DMA deps, formats, strides, and exact bounds for src1 (B) and res (Y)
   let rowBN := alignUp (2 * n) vDmaLineBytes
   if let some (_, tgt, off) := src1DmaTarget? then
-    let (dk, dd) ← vDecodeSrcDep info task.writes regSrc1Dep regSrc1DmaCfg "src1Dep" "src1DmaCfg" taskId isFirst prefixMsg
+    let (dk, dd, resId, cap, _, lbl) ← vVerifySrcDmaHeader info task.writes tgt
+      regSrc1Dep regSrc1DmaCfg regSrc1Fmt "src1Dep" "src1DmaCfg" "src1Fmt" taskId isFirst prefixMsg
     sync := { sync with src1DepKind := dk, src1DepDist := dd }
-    let wFmt ← requireDecodedWrite task.writes regSrc1Fmt "src1Fmt"
-    if wFmt.value != srcFmtWordP1 then
-      throw s!"{prefixMsg}: src1Fmt {toHex wFmt.value.toNat} != {toHex srcFmtWordP1.toNat}"
-    let (resId, cap, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, "invalid")
     if off % vDmaLineBytes != 0 then
       throw s!"{prefixMsg}: neMatmul input DMA {lbl} base offset {toHex off} is not {vDmaLineBytes}-byte aligned"
     if let some wr := findDecodedWrite task.writes regSrc1DmaRowStride then
@@ -5208,28 +4536,7 @@ def verifyNeMatmulTaskMulti
     dramAccs := dramAccs.push { resource := resId, lo := off, hi := off + inExt, isWrite := false, port := .src1Dma }
 
   if let some (_, tgt, off) := resDmaTarget? then
-    match ← resolveBarTarget info barSlotConfigZero with
-    | .configZero => pure ()
-    | _ => throw s!"{prefixMsg}: BAR slot {barSlotConfigZero} must have VM base 0"
-    let wResDep ← requireDecodedWrite task.writes regResDep "resDep"
-    if wResDep.barSlot != some barSlotConfigZero then
-      throw s!"{prefixMsg}: resDep must use BAR slot {barSlotConfigZero}"
-    let expCode := match tgt with
-      | .scratch _ => resDepCode target ||| resDepScratchFlags
-      | _ => resDepCode target
-    if (← decodeFieldChecked resDepLayout wResDep.value "code") != expCode then
-      throw s!"{prefixMsg}: resDep code mismatch"
-    if (← decodeFieldChecked resDepLayout wResDep.value "task").toNat != taskId then
-      throw s!"{prefixMsg}: resDep task != header taskId={taskId}"
-    if ((← decodeFieldChecked resDepLayout wResDep.value "direct") == 1) != direct then
-      throw s!"{prefixMsg}: resDep direct bit != resCfg direct={direct}"
-    let wResFmt ← requireDecodedWrite task.writes regResFmt "resFmt"
-    if wResFmt.value != resFmtWordP1 then
-      throw s!"{prefixMsg}: resFmt {toHex wResFmt.value.toNat} != {toHex resFmtWordP1.toNat}"
-    let (resId, cap, lbl) := match tgt with
-      | .surface s => (BarResource.surface (findSurfaceIndex info s) s.shortName, min s.span.toNat s.sect.size.toNat, s!"surface '{s.shortName}'")
-      | .scratch sc => (BarResource.scratch, sc.size.toNat, "scratch (__DATA,__bss)")
-      | _ => (BarResource.scratch, 0, "invalid")
+    let (resId, cap, _, lbl) ← vVerifyResDmaHeader info task.writes tgt taskId direct prefixMsg
     if off % vDmaLineBytes != 0 then
       throw s!"{prefixMsg}: neMatmul output DMA {lbl} base offset {toHex off} is not {vDmaLineBytes}-byte aligned"
     if let some wr := findDecodedWrite task.writes regResDmaRowStride then
@@ -5286,46 +4593,35 @@ def verifyNeMatmulTaskMulti
   -- 12. Output stage and strict mode-conditional register allowlist
   vVerifyOutputStageMulti task.writes taskId isLast prefixMsg
 
-  let mut allowed : Array Nat := #[
-    regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
-    regConvCfg, regTH, regNeCommon, regNeTile, regTargetCfg,
-    regSrc1Cfg, regSrc1Base,
-    regResCfg, regResBase,
-    regNeCfg, regNeOp, regNeScale,
-    regKernelStage, regKernelBaseLo, regKernelBaseHi
-  ]
-  if b > 1 then
-    allowed := allowed.push regKernelBatchStride
-  if isDyn then
-    allowed := allowed.push regKernelRoundStride
-  if isFirst then
-    allowed := allowed.push regSrc2Cfg
-  if src1Cfg.isL2 then
-    allowed := allowed ++ #[regSrc1ChanStride, regSrc1RowStride]
-  else
-    allowed := allowed ++ #[
-      regSrc1ChanStride, regSrc1RowStride, regSrc1RowBytesA, regSrc1RowBytesB,
-      regSrc1Dep, regSrc1DmaCfg, regSrc1BaseLo, regSrc1BaseHi,
-      regSrc1DmaRowStride, regSrc1DmaPlaneStride, regSrc1DmaNStride, regSrc1Fmt
-    ]
-  if resIsL2 then
-    allowed := allowed ++ #[regResChanStride, regResRowStride]
-  else
-    allowed := allowed ++ #[
-      regResDep, regResBaseLo, regResBaseHi,
-      regResDmaRowStride, regResDmaPlaneStride, regResDmaNStride, regResFmt
-    ]
-  if isLast then
-    allowed := allowed ++ #[regOut0, regOut1, regOut2, regOut3, regOut4, regOut5]
-  for s in [:16] do
-    if s < numSlots then
-      allowed := allowed ++ #[regChunkSlot s, regChunkOffset s, regChunkSize s]
-    else if !isFirst || (findDecodedWrite task.writes (regChunkSlot s)).isSome then
-      allowed := allowed.push (regChunkSlot s)
+  let chunkRegs : Array Nat := Id.run do
+    let mut r : Array Nat := #[]
+    for s in [:16] do
+      if s < numSlots then
+        r := r ++ #[regChunkSlot s, regChunkOffset s, regChunkSize s]
+      else if !isFirst || (findDecodedWrite task.writes (regChunkSlot s)).isSome then
+        r := r.push (regChunkSlot s)
+    pure r
+  let allowed : Array Nat :=
+    #[
+      regWin, regHin, regCin, regWout, regHout, regCout, regBatchN,
+      regConvCfg, regTH, regNeCommon, regNeTile, regTargetCfg,
+      regSrc1Cfg, regSrc1Base,
+      regResCfg, regResBase,
+      regNeCfg, regNeOp, regNeScale,
+      regKernelStage, regKernelBaseLo, regKernelBaseHi
+    ] ++
+    (if b > 1 then #[regKernelBatchStride] else #[]) ++
+    (if isDyn then #[regKernelRoundStride] else #[]) ++
+    (if isFirst then #[regSrc2Cfg] else #[]) ++
+    (if src1Cfg.isL2 then #[regSrc1ChanStride, regSrc1RowStride]
+     else #[regSrc1ChanStride, regSrc1RowStride] ++ vSrc1DmaAllowedRegs false true) ++
+    (if resIsL2 then #[regResChanStride, regResRowStride]
+     else vResDmaAllowedRegs false true) ++
+    (if isLast then vOutStageRegs else #[]) ++
+    chunkRegs
   let barAllowed : Array Nat :=
     #[regKernelBaseLo, regKernelBaseHi] ++
-    (if !src1Cfg.isL2 then #[regSrc1BaseLo, regSrc1BaseHi, regSrc1Dep] else #[]) ++
-    (if !resIsL2 then #[regResBaseLo, regResBaseHi, regResDep] else #[]) ++
+    vPortBarAllowed src1Cfg.isL2 resIsL2 ++
     (if !produced then Array.ofFn (n := numSlots) fun s => regChunkSlot s.val else #[])
   vCheckAllowedRegsAndBars info task.writes allowed barAllowed #[] prefixMsg
 
