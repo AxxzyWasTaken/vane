@@ -281,10 +281,12 @@ theorem c3_memoryPlan_scratch_complete_soundness
     (∀ p ∈ ps, p.base % 64 = 0 ∧ p.hi % 64 = 0 ∧ p.hi ≤ scratchBytes) ∧
     (∀ t, bytesOf (liveAt ps t) ≤ scratchBytes) := by
   have hSc := MemoryPlan.allocateScratchBuffers_aligned_and_bounded bs hSizes
-  have hDisj : Disjoint (Vane.Backend.MemoryPlan.allocateScratchBuffers bs).1 := allocate_disjoint true bs
+  have hDisj := MemoryPlan.allocateScratchBuffers_disjoint bs
+  rcases hEq : Vane.Backend.MemoryPlan.allocateScratchBuffers bs with ⟨ps, scratchBytes⟩
+  rw [hEq] at hSc hDisj
   refine ⟨hDisj, hSc.1, hSc.2, ?_⟩
   intro t
-  exact liveAt_sum (Vane.Backend.MemoryPlan.allocateScratchBuffers bs).1 t _ hDisj (fun p hp => (hSc.2 p hp).2.2)
+  exact liveAt_sum ps t scratchBytes hDisj (fun p hp => (hSc.2 p hp).2.2)
 
 /-- Pillar 3 end-to-end S1/S2 soundness directly from `syncStateConverged` (called inside `computeSynchronization`):
     EVERY overlapping DRAM/BAR 3 WAR or WAW access pair `(k < i)` satisfies `HappensBefore fps k i`

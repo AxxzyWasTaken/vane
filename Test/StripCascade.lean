@@ -372,5 +372,172 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
     tamperM5aTaskReg baseC1StripConv.hwx baseC1StripConv.info 0 regSrc1BaseLo (13 * 64)
   ) "exceeds")
 
+  -- 13. Positive: Multi-scale U-Net (ConvNeXt + FasterNet partial_conv + stride-2 + P=2 convTranspose2x2 + zero-copy skip concat)
+  tasks := tasks.push (fun () => checkOk "subgraph-strip: multi-scale H16 U-Net (ConvNeXt + FasterNet + s=2 + P=2 + skip concat) fuses per-block L2 strips, zero-copy skip concat, & slashes DRAM scratch" (do
+    let mkUnetSpec (sm : Vane.Graph.StripMode) : Vane.Graph.GraphSpec := {
+      target := .h16, defaultPlacement := .auto, stripMode := sm
+      inputs := #[{ name := "x", shape := { c := 16, h := 128, w := 256 } }]
+      nodes := #[
+        { id := "stem", inputs := #["x"], op := .conv1x1 16 16 (mkM5aW1x1 16 16 1) (some (mkM5aBias 16)) .relu },
+        -- Scale 1 ConvNeXt block (16 -> 64 -> 16 @ 128x256: 64ch = 4.19 MiB > 2 MiB L2)
+        { id := "e1_dw", inputs := #["stem"], op := .conv3x3 .depthwise 16 16 1 .same (mkM5aW3x3 16 16 true) (some (mkM5aBias 16)) .none },
+        { id := "e1_pw1", inputs := #["e1_dw"], op := .conv1x1 16 64 (mkM5aW1x1 16 64 2) (some (mkM5aBias 64)) .relu },
+        { id := "e1_pw2", inputs := #["e1_pw1"], op := .conv1x1 64 16 (mkM5aW1x1 64 16 3) (some (mkM5aBias 16)) .none },
+        { id := "e1_add", inputs := #["stem", "e1_pw2"], op := .pe2 .add false },
+        -- Stride-2 downsample (128x256 -> 64x128)
+        { id := "down12", inputs := #["e1_add"], op := .conv3x3 .dense 16 32 2 .same (mkM5aW3x3 16 32 false) (some (mkM5aBias 32)) .none },
+        -- Scale 2 FasterNet block (32 -> 128 -> 32 @ 64x128: 128ch = 2.10 MiB > 2 MiB L2)
+        { id := "b2_pc", inputs := #["down12"], op := .partialConv 32 8 (mkM5aW3x3 8 8 false) (some (mkM5aBias 8)) .none },
+        { id := "b2_pw1", inputs := #["b2_pc"], op := .conv1x1 32 128 (mkM5aW1x1 32 128 4) (some (mkM5aBias 128)) .relu },
+        { id := "b2_pw2", inputs := #["b2_pw1"], op := .conv1x1 128 32 (mkM5aW1x1 128 32 5) (some (mkM5aBias 32)) .none },
+        { id := "b2_add", inputs := #["down12", "b2_pw2"], op := .pe2 .add false },
+        -- P=2 ConvTranspose2x2 upsample (64x128 -> 128x256) + skip concat + 1x1 fuse
+        { id := "up21", inputs := #["b2_add"], op := .convTranspose2x2 32 16 (mkM5aW1x1 (32 * 4) 16 10) (some (mkM5aBias 16)) .none },
+        { id := "dec1_cat", inputs := #["up21", "e1_add"], op := .concat 1 },
+        { id := "dec1_fuse", inputs := #["dec1_cat"], op := .conv1x1 32 16 (mkM5aW1x1 32 16 6) (some (mkM5aBias 16)) .relu },
+        -- Scale 1 decoder ConvNeXt block + head
+        { id := "d1_dw", inputs := #["dec1_fuse"], op := .conv3x3 .depthwise 16 16 1 .same (mkM5aW3x3 16 16 true) (some (mkM5aBias 16)) .none },
+        { id := "d1_pw1", inputs := #["d1_dw"], op := .conv1x1 16 64 (mkM5aW1x1 16 64 7) (some (mkM5aBias 64)) .relu },
+        { id := "d1_pw2", inputs := #["d1_pw1"], op := .conv1x1 64 16 (mkM5aW1x1 64 16 8) (some (mkM5aBias 16)) .none },
+        { id := "d1_add", inputs := #["dec1_fuse", "d1_pw2"], op := .pe2 .add false },
+        { id := "head", inputs := #["d1_add"], op := .conv1x1 16 16 (mkM5aW1x1 16 16 9) (some (mkM5aBias 16)) .none }
+      ]
+    }
+    let off ← Vane.Graph.compileGraph (mkUnetSpec .off)
+    let auto ← Vane.Graph.compileGraph (mkUnetSpec .auto)
+    let sOff ← verifyM5aGraph off off.taskCount
+    let sAuto ← verifyM5aGraph auto auto.taskCount
+    if sOff.neView != 1 then
+      throw s!"expected only 1 neView task (partialConv rest copy; zero-copy skip concat elided), got {sOff.neView}"
+    if sAuto.neView != 1 then
+      throw s!"expected 1 neView task in auto-stripped U-Net, got {sAuto.neView}"
+    if auto.stripCount <= 1 || auto.taskCount <= off.taskCount || auto.taskCount > 255 then
+      throw s!"expected per-block strip fusion (off={off.taskCount}, auto={auto.taskCount}, strips={auto.stripCount})"
+    if auto.scratchBytes >= off.scratchBytes then
+      throw s!"expected auto-strip U-Net scratch ({auto.scratchBytes}B) < unstripped ({off.scratchBytes}B)"
+    if auto.kernelBytes != off.kernelBytes then
+      throw s!"expected shared __KERN_0 size {off.kernelBytes}B, got {auto.kernelBytes}B"
+    pure ()
+  ))
+
+  -- 14. Positive: Multi-scale P=1 graph (stride-2 + ConvNeXt blocks) on H16 & H17
+  for tgt in #[Target.h16, Target.h17] do
+    tasks := tasks.push (fun () => checkOk s!"subgraph-strip: multi-scale P=1 {tgt.name} graph (ConvNeXt + stride-2 + ConvNeXt) fuses per-block L2 strips & shares __KERN_0" (do
+      let mkP1Multi (sm : Vane.Graph.StripMode) : Vane.Graph.GraphSpec := {
+        target := tgt, defaultPlacement := .auto, stripMode := sm
+        inputs := #[{ name := "x", shape := { c := 16, h := 128, w := 256 } }]
+        nodes := #[
+          { id := "stem", inputs := #["x"], op := .conv1x1 16 16 (mkM5aW1x1 16 16 11) (some (mkM5aBias 16)) .relu },
+          { id := "e1_dw", inputs := #["stem"], op := .conv3x3 .depthwise 16 16 1 .same (mkM5aW3x3 16 16 true) (some (mkM5aBias 16)) .none },
+          { id := "e1_pw1", inputs := #["e1_dw"], op := .conv1x1 16 64 (mkM5aW1x1 16 64 12) (some (mkM5aBias 64)) .relu },
+          { id := "e1_pw2", inputs := #["e1_pw1"], op := .conv1x1 64 16 (mkM5aW1x1 64 16 13) (some (mkM5aBias 16)) .none },
+          { id := "e1_add", inputs := #["stem", "e1_pw2"], op := .pe2 .add false },
+          { id := "down12", inputs := #["e1_add"], op := .conv3x3 .dense 16 32 2 .same (mkM5aW3x3 16 32 false) (some (mkM5aBias 32)) .none },
+          { id := "e2_dw", inputs := #["down12"], op := .conv3x3 .depthwise 32 32 1 .same (mkM5aW3x3 32 32 true) (some (mkM5aBias 32)) .none },
+          { id := "e2_pw1", inputs := #["e2_dw"], op := .conv1x1 32 128 (mkM5aW1x1 32 128 14) (some (mkM5aBias 128)) .relu },
+          { id := "e2_pw2", inputs := #["e2_pw1"], op := .conv1x1 128 32 (mkM5aW1x1 128 32 15) (some (mkM5aBias 32)) .none },
+          { id := "e2_add", inputs := #["down12", "e2_pw2"], op := .pe2 .add false }
+        ]
+      }
+      let off ← Vane.Graph.compileGraph (mkP1Multi .off)
+      let auto ← Vane.Graph.compileGraph (mkP1Multi .auto)
+      let _ ← verifyM5aGraph off off.taskCount
+      let _ ← verifyM5aGraph auto auto.taskCount
+      if auto.stripCount <= 1 || auto.taskCount <= off.taskCount || auto.taskCount > 255 then
+        throw s!"expected P=1 multi-scale strip fusion (off={off.taskCount}, auto={auto.taskCount}, strips={auto.stripCount})"
+      if auto.scratchBytes >= off.scratchBytes then
+        throw s!"expected P=1 auto-strip scratch ({auto.scratchBytes}B) < unstripped ({off.scratchBytes}B)"
+      if auto.kernelBytes != off.kernelBytes then
+        throw s!"expected shared __KERN_0 size {off.kernelBytes}B, got {auto.kernelBytes}B"
+      pure ()
+    ))
+
+  -- 15. Positive: Deep multi-scale graph respects 255-task hardware cap automatically under stripMode = .auto
+  tasks := tasks.push (fun () => checkOk "subgraph-strip: deep wide multi-scale graph gracefully caps at <= 255 tasks and verifies cleanly" (do
+    let mkDeep (sm : Vane.Graph.StripMode) : Vane.Graph.GraphSpec := Id.run do
+      let mut nds : Array Vane.Graph.GraphNode := #[
+        { id := "stem", inputs := #["x"], op := .conv1x1 16 16 (mkM5aW1x1 16 16 20) (some (mkM5aBias 16)) .relu }
+      ]
+      let mut cur := "stem"
+      -- 6 wide ConvNeXt blocks at 540x960 (each full L2 strip takes ~32-48 tasks, naive total > 255!)
+      for i in [:6] do
+        let p := s!"b{i}"
+        nds := nds.push { id := s!"{p}_dw", inputs := #[cur], op := .conv3x3 .depthwise 16 16 1 .same (mkM5aW3x3 16 16 true) (some (mkM5aBias 16)) .none }
+        nds := nds.push { id := s!"{p}_pw1", inputs := #[s!"{p}_dw"], op := .conv1x1 16 32 (mkM5aW1x1 16 32 (21 + i)) (some (mkM5aBias 32)) .relu }
+        nds := nds.push { id := s!"{p}_pw2", inputs := #[s!"{p}_pw1"], op := .conv1x1 32 16 (mkM5aW1x1 32 16 (31 + i)) (some (mkM5aBias 16)) .none }
+        nds := nds.push { id := s!"{p}_add", inputs := #[cur, s!"{p}_pw2"], op := .pe2 .add false }
+        cur := s!"{p}_add"
+      -- Stride-2 tail makes the graph multi-scale so per-block subgraph fusion runs
+      nds := nds.push { id := "tail", inputs := #[cur], op := .conv3x3 .dense 16 16 2 .same (mkM5aW3x3 16 16 false) (some (mkM5aBias 16)) .none }
+      return {
+        target := .h16, defaultPlacement := .auto, stripMode := sm
+        inputs := #[{ name := "x", shape := { c := 16, h := 540, w := 960 } }]
+        nodes := nds
+      }
+    let off ← Vane.Graph.compileGraph (mkDeep .off)
+    let auto ← Vane.Graph.compileGraph (mkDeep .auto)
+    let _ ← verifyM5aGraph auto auto.taskCount
+    if auto.taskCount > 255 || auto.taskCount <= off.taskCount then
+      throw s!"expected bounded multi-scale strip fusion (off={off.taskCount}, auto={auto.taskCount})"
+    if auto.scratchBytes >= off.scratchBytes then
+      throw s!"expected bounded auto-strip scratch ({auto.scratchBytes}B) < unstripped ({off.scratchBytes}B)"
+    pure ()
+  ))
+
+  -- 16. Positive: DRAM scratch allocator eliminates 5-clique ConvNeXt fragmentation & split-liveness reuses concat half
+  tasks := tasks.push (fun () => checkOk "scratch-alloc: allocateScratchBuffers hits exact 4-slot peak & allocateScratchBuffersWithSplits reuses unused U-Net concat half" (do
+    let slot : Nat := 16588800 -- 16 ch @ 540x960 FP16 (64B-aligned)
+    -- Two sequential ConvNeXt blocks whose unstripped 2x expanded pw1 buffers create a 5-clique obstacle
+    -- under naive largest-first allocation (5 * slot), while theoretical live peak is 4 * slot!
+    let bufs : List Vane.Alloc.LiveBuf := [
+      { id := 0, bytes := slot, first := 0, last := 4 },       -- stem
+      { id := 1, bytes := slot, first := 1, last := 2 },       -- b0_dw
+      { id := 2, bytes := 2 * slot, first := 2, last := 3 },   -- b0_pw1 (2x)
+      { id := 3, bytes := slot, first := 3, last := 4 },       -- b0_pw2
+      { id := 4, bytes := slot, first := 4, last := 8 },       -- b0_add
+      { id := 5, bytes := slot, first := 5, last := 6 },       -- b1_dw
+      { id := 6, bytes := 2 * slot, first := 6, last := 7 },   -- b1_pw1 (2x)
+      { id := 7, bytes := slot, first := 7, last := 8 },       -- b1_pw2
+      { id := 8, bytes := slot, first := 8, last := 9 }        -- b1_add
+    ]
+    let (placed, top) := Vane.Backend.MemoryPlan.allocateScratchBuffers bufs
+    if top != 4 * slot then
+      throw s!"expected exact 4-slot scratch peak {4 * slot}B, got {top}B"
+    for i in [:placed.length] do
+      let pi := placed[i]!
+      if pi.base % 64 != 0 || pi.hi % 64 != 0 || pi.hi > top then
+        throw s!"misaligned or out-of-bounds placement {repr pi} (top={top})"
+      for j in [i + 1 : placed.length] do
+        let pj := placed[j]!
+        if pi.first <= pj.last && pj.first <= pi.last then
+          if !(pi.hi <= pj.base || pj.hi <= pi.base) then
+            throw s!"overlapping scratch placements {repr pi} and {repr pj}"
+    -- Split-liveness U-Net skip concat: [0..slot) live [10..12], [slot..2*slot) live [2..12],
+    -- plus intermediate scale buffers of size slot live [3..9] and fuse output live [12..13] -> exact 3*slot!
+    let splits : List Vane.Backend.MemoryPlan.SplitScratchBuf := [
+      { id := 100, sz0 := slot, first0 := 10, last0 := 12, sz1 := slot, first1 := 2, last1 := 12 }
+    ]
+    let normals : List Vane.Alloc.LiveBuf := [
+      { id := 10, bytes := slot, first := 0, last := 2 },
+      { id := 11, bytes := slot, first := 1, last := 2 },
+      { id := 12, bytes := slot, first := 3, last := 6 },
+      { id := 13, bytes := slot, first := 4, last := 9 },
+      { id := 14, bytes := slot, first := 12, last := 13 }
+    ]
+    let (_, slices, splitTop) := Vane.Backend.MemoryPlan.allocateScratchBuffersWithSplits normals splits
+    if splitTop != 3 * slot then
+      throw s!"expected exact 3-slot split-liveness scratch peak {3 * slot}B, got {splitTop}B"
+    for i in [:slices.length] do
+      let pi := slices[i]!
+      if pi.base % 64 != 0 || pi.hi % 64 != 0 || pi.hi > splitTop then
+        throw s!"misaligned split slice {repr pi} (top={splitTop})"
+      for j in [i + 1 : slices.length] do
+        let pj := slices[j]!
+        if pi.first <= pj.last && pj.first <= pi.last then
+          if !(pi.hi <= pj.base || pj.hi <= pi.base) then
+            throw s!"overlapping split slices {repr pi} and {repr pj}"
+    pure ()
+  ))
+
   runTasks parallel tasks
 

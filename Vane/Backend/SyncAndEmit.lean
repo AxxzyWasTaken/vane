@@ -1153,9 +1153,126 @@ private def resolvedToPoolPortLoc (ctx : String) : ResolvedStorage → Except St
   | .dramScratch off _ => .ok (.dram off)
   | .l2 base _ => .ok (.l2 base)
 
+private def resolveBufferWindowAux (buffers : Array BufferStorage) : Nat → BufferId → SurfaceWindow
+  | 0, _ => {}
+  | fuel' + 1, bid =>
+    match buffers[bid]? with
+    | some (.surface _ _ _ _ win) => win
+    | some (.subview parent _ _ subWin) =>
+      if subWin.fullH > 0 then subWin else resolveBufferWindowAux buffers fuel' parent
+    | _ => {}
+
+private def resolveBufferWindow (buffers : Array BufferStorage) (bid : BufferId) : SurfaceWindow :=
+  resolveBufferWindowAux buffers (buffers.size + 1) bid
+
+/-- Refine BAR 3 `.dramScratch` access footprints for tasks reading/writing a sub-height
+    `SurfaceWindow` (`fullH > 0`, produced by per-block/subgraph H-strip fusion) so
+    `computeSynchronization` uses exact strided row-band ranges and coverage. -/
+private def patchScratchWindowFootprints
+    (mp : MachineProgram)
+    (p2Tasks : Array (Nat × Vane.Backend.MemoryPlan.ResP2Spec))
+    (pre : Array PreparedEmitTask) : Array PreparedEmitTask :=
+  pre.mapIdx fun i pt =>
+    let mt := pt.task
+    let hasWin :=
+      (resolveBufferWindow mp.buffers mt.output).fullH > 0 ||
+      mt.inputs.any fun bid => (resolveBufferWindow mp.buffers bid).fullH > 0
+    if !hasWin then pt
+    else
+      let isP2 := (lookupTaskP2 p2Tasks i).isSome
+      let patchAcc (a : VerifiedDramAccess) : VerifiedDramAccess :=
+        if a.resource != .scratch then a
+        else match mt.op, mt.tilePlan with
+        | .neConv .., .neConv cp _ _ =>
+          let sh := cp.shape
+          match a.port, pt.src1Storage, pt.resStorage with
+          | .src1Dma, .dramScratch off _, _ =>
+            let win := resolveBufferWindow mp.buffers mt.inputs[0]!
+            if win.fullH > 0 then
+              let (wOff, _, _, ext) := surfaceDmaWindow win sh.cin sh.h sh.w
+              { a with lo := off + wOff, hi := off + wOff + ext }
+            else a
+          | .resDma, _, .dramScratch off _ =>
+            if isP2 then a
+            else
+              let win := resolveBufferWindow mp.buffers mt.output
+              if win.fullH > 0 then
+                let (wOff, rSt, pSt, ext) := surfaceDmaWindow win sh.cout sh.outH sh.outW
+                let actOff := off + wOff
+                let cov := classifyStridedWriteCoverage 1 1 sh.cout sh.outH sh.outW actOff 0 0 pSt rSt
+                { a with lo := actOff, hi := actOff + ext, coverage := cov }
+              else a
+          | _, _, _ => a
+        | .pe (.unary _) _, .pe pp =>
+          let dims := pp.outDims
+          match a.port, pt.src1Storage, pt.resStorage with
+          | .src1Dma, .dramScratch off _, _ =>
+            let win := resolveBufferWindow mp.buffers mt.inputs[0]!
+            if win.fullH > 0 then
+              let (wOff, _, _, ext) := surfaceDmaWindow win dims.c dims.h dims.w
+              { a with lo := off + wOff, hi := off + wOff + ext }
+            else a
+          | .resDma, _, .dramScratch off _ =>
+            let win := resolveBufferWindow mp.buffers mt.output
+            if win.fullH > 0 then
+              let (wOff, rSt, pSt, ext) := surfaceDmaWindow win dims.c dims.h dims.w
+              let actOff := off + wOff
+              let cov := classifyStridedWriteCoverage 1 1 dims.c dims.h dims.w actOff 0 0 pSt rSt
+              { a with lo := actOff, hi := actOff + ext, coverage := cov }
+            else a
+          | _, _, _ => a
+        | .pe (.binary _ rev) _, .pe pp =>
+          let b1 := if rev then mt.inputs[1]! else mt.inputs[0]!
+          let b2 := if rev then mt.inputs[0]! else mt.inputs[1]!
+          let outDims := pp.outDims
+          let hw1 := pp.hwSrc1
+          let hw2 := pp.hwSrc2?.getD outDims
+          match a.port, pt.src1Storage, pt.src2Storage?, pt.resStorage with
+          | .src1Dma, .dramScratch off _, _, _ =>
+            let win := resolveBufferWindow mp.buffers b1
+            if win.fullH > 0 then
+              let (wOff, _, _, ext) := surfaceDmaWindow win hw1.c hw1.h hw1.w
+              { a with lo := off + wOff, hi := off + wOff + ext }
+            else a
+          | .src2Dma, _, some (.dramScratch off _), _ =>
+            let win := resolveBufferWindow mp.buffers b2
+            if win.fullH > 0 then
+              let (wOff, _, _, ext) := surfaceDmaWindow win hw2.c hw2.h hw2.w
+              { a with lo := off + wOff, hi := off + wOff + ext }
+            else a
+          | .resDma, _, _, .dramScratch off _ =>
+            let win := resolveBufferWindow mp.buffers mt.output
+            if win.fullH > 0 then
+              let (wOff, rSt, pSt, ext) := surfaceDmaWindow win outDims.c outDims.h outDims.w
+              let actOff := off + wOff
+              let cov := classifyStridedWriteCoverage 1 1 outDims.c outDims.h outDims.w actOff 0 0 pSt rSt
+              { a with lo := actOff, hi := actOff + ext, coverage := cov }
+            else a
+          | _, _, _, _ => a
+        | .neAct (.act _) _ _, .neAct _ _ =>
+          let dims := shape4DToDims mt.outShape
+          match a.port, pt.src1Storage, pt.resStorage with
+          | .src1Dma, .dramScratch off _, _ =>
+            let win := resolveBufferWindow mp.buffers mt.inputs[0]!
+            if win.fullH > 0 then
+              let (wOff, _, _, ext) := surfaceDmaWindow win dims.c dims.h dims.w
+              { a with lo := off + wOff, hi := off + wOff + ext }
+            else a
+          | .resDma, _, .dramScratch off _ =>
+            let win := resolveBufferWindow mp.buffers mt.output
+            if win.fullH > 0 then
+              let (wOff, rSt, pSt, ext) := surfaceDmaWindow win dims.c dims.h dims.w
+              let actOff := off + wOff
+              let cov := classifyStridedWriteCoverage 1 1 dims.c dims.h dims.w actOff 0 0 pSt rSt
+              { a with lo := actOff, hi := actOff + ext, coverage := cov }
+            else a
+          | _, _, _ => a
+        | _, _ => a
+      { pt with dramAccesses := pt.dramAccesses.map patchAcc }
+
 /-- Emitter 1: `AneOp.neConv` (fp16 1x1, 3x3 dense/depthwise, stride-1/2, quantized M8A, fused ReLU/LUT). -/
 private def emitNeConvTask
-    (target : Target) (totalTasks : Nat) (kernelBarSlot : UInt8)
+    (target : Target) (totalTasks : Nat) (kernelBarSlot : UInt8) (buffers : Array BufferStorage)
     (pt : PreparedEmitTask) (sync : TaskSyncInfo) (act : ConvActivation) (cp : ConvTaskPlan)
     (p2? : Option Vane.Backend.MemoryPlan.ResP2Spec := none) :
     Except String TaskDesc := do
@@ -1266,8 +1383,9 @@ private def emitNeConvTask
         let (wOff, rSt, pSt, _) := surfaceDmaWindow win sh.cin sh.h sh.w
         (s, bOff + wOff, rSt, pSt)
       | .dramScratch o _ =>
-        let rSt := alignUp (2 * sh.w) dmaLineBytes
-        (barSlotScratch, o, rSt, sh.h * rSt)
+        let win := resolveBufferWindow buffers pt.task.inputs[0]!
+        let (wOff, rSt, pSt, _) := surfaceDmaWindow win sh.cin sh.h sh.w
+        (barSlotScratch, o + wOff, rSt, pSt)
       | .l2 _ _ => (0, 0, 0, 0)
     plain := plain ++ #[
       { byteAddr := regSrc1Base, value := ← natToU32Checked cp.srcStageBase "src1Base" },
@@ -1310,8 +1428,9 @@ private def emitNeConvTask
           let (wOff, rSt, pSt, _) := surfaceDmaWindow win sh.cout ho wo
           (s, bOff + wOff, resDepCode target, rSt, pSt, resFmtWordP1)
         | .dramScratch o _ =>
-          let rSt := alignUp (2 * wo) dmaLineBytes
-          (barSlotScratch, o, resDepCode target ||| resDepScratchFlags, rSt, ho * rSt, resFmtWordP1)
+          let win := resolveBufferWindow buffers pt.task.output
+          let (wOff, rSt, pSt, _) := surfaceDmaWindow win sh.cout ho wo
+          (barSlotScratch, o + wOff, resDepCode target ||| resDepScratchFlags, rSt, pSt, resFmtWordP1)
         | .l2 _ _ => (0, 0, resDepCode target, 0, 0, resFmtWordP1)
     plain := plain ++ #[
       { byteAddr := regResBase, value := ← natToU32Checked cp.resStageBase "resBase" },
@@ -1436,8 +1555,9 @@ private def emitNeActTask
           let (wOff, rSt, pSt, _) := surfaceDmaWindow win dims.c dims.h dims.w
           (s, bOff + wOff, rSt, pSt)
         | .dramScratch o _ =>
-          let rSt := alignUp (2 * dims.w) dmaLineBytes
-          (barSlotScratch, o, rSt, dims.h * rSt)
+          let win := resolveBufferWindow buffers pt.task.inputs[0]!
+          let (wOff, rSt, pSt, _) := surfaceDmaWindow win dims.c dims.h dims.w
+          (barSlotScratch, o + wOff, rSt, pSt)
         | .l2 _ _ => (0, 0, 0, 0)
       plain := plain ++ #[
         { byteAddr := regSrc1Base, value := ← natToU32Checked lp.srcStageBase "src1Base" },
@@ -1470,8 +1590,9 @@ private def emitNeActTask
           let (wOff, rSt, pSt, _) := surfaceDmaWindow win dims.c dims.h dims.w
           (s, bOff + wOff, resDepCode target, rSt, pSt)
         | .dramScratch o _ =>
-          let rSt := alignUp (2 * dims.w) dmaLineBytes
-          (barSlotScratch, o, resDepCode target ||| resDepScratchFlags, rSt, dims.h * rSt)
+          let win := resolveBufferWindow buffers pt.task.output
+          let (wOff, rSt, pSt, _) := surfaceDmaWindow win dims.c dims.h dims.w
+          (barSlotScratch, o + wOff, resDepCode target ||| resDepScratchFlags, rSt, pSt)
         | .l2 _ _ => (0, 0, resDepCode target, 0, 0)
       plain := plain ++ #[
         { byteAddr := regResBase, value := ← natToU32Checked lp.resStageBase "resBase" },
@@ -1734,8 +1855,9 @@ private def emitPeTask
           let (wOff, rSt, pSt, _) := surfaceDmaWindow win dims.c dims.h dims.w
           (s, bOff + wOff, rSt, pSt)
         | .dramScratch o _ =>
-          let rSt := alignUp (2 * dims.w) dmaLineBytes
-          (barSlotScratch, o, rSt, dims.h * rSt)
+          let win := resolveBufferWindow buffers pt.task.inputs[0]!
+          let (wOff, rSt, pSt, _) := surfaceDmaWindow win dims.c dims.h dims.w
+          (barSlotScratch, o + wOff, rSt, pSt)
         | .l2 _ _ => (0, 0, 0, 0)
       plain := plain ++ #[
         { byteAddr := regSrc1Base, value := ← natToU32Checked pp.src1StageBase "src1Base" },
@@ -1768,8 +1890,9 @@ private def emitPeTask
           let (wOff, rSt, pSt, _) := surfaceDmaWindow win dims.c dims.h dims.w
           (s, bOff + wOff, resDepCode target, rSt, pSt)
         | .dramScratch o _ =>
-          let rSt := alignUp (2 * dims.w) dmaLineBytes
-          (barSlotScratch, o, resDepCode target ||| resDepScratchFlags, rSt, dims.h * rSt)
+          let win := resolveBufferWindow buffers pt.task.output
+          let (wOff, rSt, pSt, _) := surfaceDmaWindow win dims.c dims.h dims.w
+          (barSlotScratch, o + wOff, resDepCode target ||| resDepScratchFlags, rSt, pSt)
         | .l2 _ _ => (0, 0, resDepCode target, 0, 0)
       plain := plain ++ #[
         { byteAddr := regResBase, value := ← natToU32Checked pp.resStageBase "resBase" },
@@ -1801,7 +1924,9 @@ private def emitPeTask
       plainWrites := plain, barWrites := barRecs, kernelRelocs := #[]
     }
 
-  | .binary binOp _, .pe pp =>
+  | .binary binOp rev, .pe pp =>
+    let b1 := if rev then pt.task.inputs[1]! else pt.task.inputs[0]!
+    let b2 := if rev then pt.task.inputs[0]! else pt.task.inputs[1]!
     let outDims := pp.outDims
     let hw1 := pp.hwSrc1
     let hw2 := pp.hwSrc2?.getD outDims
@@ -1848,8 +1973,9 @@ private def emitPeTask
           let (wOff, rSt, pSt, _) := surfaceDmaWindow win hw1.c hw1.h hw1.w
           (s, bOff + wOff, rSt, pSt)
         | .dramScratch o _ =>
-          let rSt := alignUp (2 * hw1.w) dmaLineBytes
-          (barSlotScratch, o, rSt, hw1.h * rSt)
+          let win := resolveBufferWindow buffers b1
+          let (wOff, rSt, pSt, _) := surfaceDmaWindow win hw1.c hw1.h hw1.w
+          (barSlotScratch, o + wOff, rSt, pSt)
         | .l2 _ _ => (0, 0, 0, 0)
       plain := plain ++ #[
         { byteAddr := regSrc1Base, value := ← natToU32Checked pp.src1StageBase "src1Base" },
@@ -1885,8 +2011,9 @@ private def emitPeTask
           let (wOff, rSt, pSt, _) := surfaceDmaWindow win hw2.c hw2.h hw2.w
           (s, bOff + wOff, rSt, pSt)
         | .dramScratch o _ =>
-          let rSt := alignUp (2 * hw2.w) dmaLineBytes
-          (barSlotScratch, o, rSt, hw2.h * rSt)
+          let win := resolveBufferWindow buffers b2
+          let (wOff, rSt, pSt, _) := surfaceDmaWindow win hw2.c hw2.h hw2.w
+          (barSlotScratch, o + wOff, rSt, pSt)
         | .l2 _ _ => (0, 0, 0, 0)
       plain := plain ++ #[
         { byteAddr := regSrc2Base, value := ← natToU32Checked pp.src2StageBase "src2Base" },
@@ -1919,8 +2046,9 @@ private def emitPeTask
           let (wOff, rSt, pSt, _) := surfaceDmaWindow win outDims.c outDims.h outDims.w
           (s, bOff + wOff, resDepCode target, rSt, pSt)
         | .dramScratch o _ =>
-          let rSt := alignUp (2 * outDims.w) dmaLineBytes
-          (barSlotScratch, o, resDepCode target ||| resDepScratchFlags, rSt, outDims.h * rSt)
+          let win := resolveBufferWindow buffers pt.task.output
+          let (wOff, rSt, pSt, _) := surfaceDmaWindow win outDims.c outDims.h outDims.w
+          (barSlotScratch, o + wOff, resDepCode target ||| resDepScratchFlags, rSt, pSt)
         | .l2 _ _ => (0, 0, resDepCode target, 0, 0)
       plain := plain ++ #[
         { byteAddr := regResBase, value := ← natToU32Checked pp.resStageBase "resBase" },
@@ -1980,7 +2108,8 @@ def syncAndEmit (mp : MachineProgram) : Except String CompiledMachineProgram := 
   let allSurfs := mp.allSurfaces
   let kernelBarSlot : UInt8 := barSlotFirstSurface + allSurfs.size.toUInt8
 
-  let (preTasks, kernBuf) ← buildPreparedEmitTasks mp
+  let (preTasks0, kernBuf) ← buildPreparedEmitTasks mp
+  let preTasks := patchScratchWindowFootprints mp #[] preTasks0
   let syncs := computeSynchronization preTasks mp.donations
 
   let mut taskDescs : Array TaskDesc := Array.mkEmpty n
@@ -2000,7 +2129,7 @@ def syncAndEmit (mp : MachineProgram) : Except String CompiledMachineProgram := 
 
     let td ← match pt.task.op, pt.task.tilePlan with
       | .neConv _ _ _ _ _ _ _ _ _ _ act _ _ _, .neConv cp _ _ =>
-        emitNeConvTask mp.target n kernelBarSlot pt sync act cp
+        emitNeConvTask mp.target n kernelBarSlot mp.buffers pt sync act cp
       | .neAct kind _ _, _ =>
         emitNeActTask mp.target n kernelBarSlot mp.buffers pt sync kind
       | .neMatmul heads m k nCols _ _ scaleBits m0 totalM, .neMatmul mmPlan =>
@@ -2247,7 +2376,8 @@ def syncAndEmitWithP2
   let allSurfs := mp.allSurfaces
   let kernelBarSlot : UInt8 := barSlotFirstSurface + allSurfs.size.toUInt8
 
-  let (preTasks, kernBuf) ← buildPreparedEmitTasksWithP2 mp p2Tasks
+  let (preTasks0, kernBuf) ← buildPreparedEmitTasksWithP2 mp p2Tasks
+  let preTasks := patchScratchWindowFootprints mp p2Tasks preTasks0
   let syncs := computeSynchronization preTasks mp.donations
 
   let mut taskDescs : Array TaskDesc := Array.mkEmpty n
@@ -2267,7 +2397,7 @@ def syncAndEmitWithP2
 
     let td ← match pt.task.op, pt.task.tilePlan with
       | .neConv _ _ _ _ _ _ _ _ _ _ act _ _ _, .neConv cp _ _ =>
-        emitNeConvTask mp.target n kernelBarSlot pt sync act cp (lookupTaskP2 p2Tasks i)
+        emitNeConvTask mp.target n kernelBarSlot mp.buffers pt sync act cp (lookupTaskP2 p2Tasks i)
       | .neAct kind _ _, _ =>
         emitNeActTask mp.target n kernelBarSlot mp.buffers pt sync kind
       | .neMatmul heads m k nCols _ _ scaleBits m0 totalM, .neMatmul mmPlan =>
@@ -2323,16 +2453,73 @@ def syncAndEmitWithP2
     verifySummary := summary
   }
 
+/-- Try per-block / subgraph L2 strip fusion on a multi-scale `AneProgram`, automatically
+    respecting the 255/256 hardware task cap and 384 KiB `__TEXT` task-stream cap. -/
+private def tryCompileWithSubgraphStrips
+    (aneSplit : AneProgram)
+    (p2Nodes : Array (Vane.IR.ValueId × Vane.Backend.MemoryPlan.ResP2Spec))
+    (baseTaskCount : Nat) : Option (AneProgram × CompiledMachineProgram) := Id.run do
+  let anyKern := aneSplit.graph.nodes.any fun nd => nd.op.usesKernel
+  let maxTasks := if anyKern then 255 else 256
+  if baseTaskCount >= maxTasks then return none
+  let blockedOutVids := p2Nodes.map Prod.fst
+  let probeFitsL2 : AneProgram → Bool := fun probe =>
+    match Vane.Backend.MemoryPlan.planMemory probe with
+    | .ok mp => mp.scratchBytes == 0
+    | .error _ => false
+
+  let mut budget := maxTasks - baseTaskCount
+  for _ in [:8] do
+    if budget == 0 then break
+    let planRes := Vane.Backend.Cascade.planSubgraphStrips aneSplit blockedOutVids budget probeFitsL2
+    match planRes with
+    | .error _ => break
+    | .ok plan =>
+      if plan.isEmpty then break
+      let attempt : Except String (AneProgram × CompiledMachineProgram) := do
+        let aneSub ← Vane.Backend.Cascade.unrollSubgraphStripPlan aneSplit plan
+        let (mp, p2Tasks) ← Vane.Backend.MemoryPlan.planMemoryWithP2 aneSub p2Nodes
+        let cm ← syncAndEmitWithP2 mp p2Tasks
+        pure (aneSub, cm)
+      match attempt with
+      | .ok res => return some res
+      | .error msg =>
+        if isTextSizeExceededError msg then
+          let nextBudget := (budget * 8) / 10
+          if nextBudget >= budget then break
+          budget := nextBudget
+        else
+          break
+  return none
+
 /-- End-to-end backend driver supporting `P = 2` result DMA channel interleave nodes
-    (`ConvTranspose2x2` / `DepthToSpace(2x)` / `conv1x1P2`). When `p2Nodes` is empty,
-    delegates directly to `compileAneProgram` with full translation validation. -/
+    (`ConvTranspose2x2` / `DepthToSpace(2x)` / `conv1x1P2`) and per-block / subgraph L2
+    strip fusion on multi-scale graphs under `stripMode = .auto`. When `p2Nodes` is empty and
+    whole-graph compilation/stripping applies, delegates directly to `compileAneProgram` with
+    full translation validation. -/
 def compileAneProgramWithP2
     (aneIn : AneProgram)
     (p2Nodes : Array (Vane.IR.ValueId × Vane.Backend.MemoryPlan.ResP2Spec))
     (stripMode : StripMode := .off)
     (allowSequenceWStrip : Bool := true) : Except String (AneProgram × CompiledMachineProgram) := do
   if p2Nodes.isEmpty then
+    if stripMode != .auto then
+      return ← compileAneProgram aneIn stripMode allowSequenceWStrip
+    let aneSplit ← Vane.Backend.ChannelSplit.channelSplitPass aneIn
+    let wholeEligible :=
+      (Vane.Backend.Cascade.checkHStripEligible aneSplit).isOk ||
+      (allowSequenceWStrip && (Vane.Backend.Cascade.checkWStripEligible aneSplit).isOk)
+    if wholeEligible then
+      return ← compileAneProgram aneIn stripMode allowSequenceWStrip
+    if let .ok mpBase := Vane.Backend.MemoryPlan.planMemory aneSplit then
+      if mpBase.scratchBytes > 0 then
+        if let some (aneSub, cm) := tryCompileWithSubgraphStrips aneSplit #[] mpBase.tasks.size then
+          validateDonationsHwx aneIn cm
+          Vane.Backend.ValidateDag.validateScratchDepDistFresh cm.hwx cm.info
+          Vane.Backend.ValidateDag.validateNeMatmulKeepLive cm.hwx cm.info
+          return (aneSub, cm)
     return ← compileAneProgram aneIn stripMode allowSequenceWStrip
+
   let aneSplit ← Vane.Backend.ChannelSplit.channelSplitPass aneIn
   for (vid, _) in p2Nodes do
     let preserved := aneSplit.graph.nodes.any fun nd =>
@@ -2341,8 +2528,14 @@ def compileAneProgramWithP2
       | none => false
     if !preserved then
       throw s!"P = 2 conv1x1 node %{vid} exceeded 64 KiB kernel limit and was channel-split (unsupported for P = 2)"
-  let (mp, p2Tasks) ← Vane.Backend.MemoryPlan.planMemoryWithP2 aneSplit p2Nodes
-  let cm ← syncAndEmitWithP2 mp p2Tasks
+  let (mpBase, p2TasksBase) ← Vane.Backend.MemoryPlan.planMemoryWithP2 aneSplit p2Nodes
+  if stripMode == .auto && mpBase.scratchBytes > 0 then
+    if let some (aneSub, cm) := tryCompileWithSubgraphStrips aneSplit p2Nodes mpBase.tasks.size then
+      validateDonationsHwx aneIn cm
+      Vane.Backend.ValidateDag.validateScratchDepDistFresh cm.hwx cm.info
+      Vane.Backend.ValidateDag.validateNeMatmulKeepLive cm.hwx cm.info
+      return (aneSub, cm)
+  let cm ← syncAndEmitWithP2 mpBase p2TasksBase
   validateDonationsHwx aneIn cm
   Vane.Backend.ValidateDag.validateScratchDepDistFresh cm.hwx cm.info
   Vane.Backend.ValidateDag.validateNeMatmulKeepLive cm.hwx cm.info

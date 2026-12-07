@@ -143,10 +143,198 @@ def chooseConvTaskPlan
 def allocateL2Buffers (liveBufs : List LiveBuf) : List PlacedBuf :=
   allocate true liveBufs
 
-/-- Place all spilled BAR 3 DRAM scratch buffers via `Vane.Alloc.allocate` and return `(placed, totalBytes)`. -/
+/-- Compute the enclosing free-gap `(gapWidth, gapLo)` of a clear candidate offset `off`
+    within `[0, ceil]` against conflicting placed buffers `conf`. -/
+def scratchGapBounds (conf : List PlacedBuf) (bytes ceil off : Nat) : Nat × Nat :=
+  let (lo, hi) := conf.foldl (fun (acc : Nat × Nat) p =>
+    let lo' := if p.hi <= off then max acc.1 p.hi else acc.1
+    let hi' := if off + bytes <= p.base then min acc.2 p.base else acc.2
+    (lo', hi')) (0, ceil)
+  (hi - lo, lo)
+
+/-- Choose a clear, 64B-aligned byte offset for a buffer of size `bytes` against `conf` using
+    smallest-enclosing-gap placement under `ceil`. Candidate offsets are drawn strictly from
+    `{0} ∪ {p.hi} ∪ {ceil - bytes} ∪ {p.base - bytes}` filtered by `clearFor conf bytes`,
+    falling back to `pickFirstFit conf bytes` when no candidate fits under `ceil`. -/
+def pickBestGapOffset (conf : List PlacedBuf) (bytes ceil : Nat) (alignHigh : Bool) : Nat :=
+  let lowCands : List Nat := 0 :: conf.map PlacedBuf.hi
+  let highCands : List Nat :=
+    (if bytes <= ceil then [ceil - bytes] else []) ++
+    (conf.filter (fun p => bytes <= p.base)).map (fun p => p.base - bytes)
+  let valid := (lowCands ++ highCands).filter (fun off => clearFor conf bytes off)
+  let under := valid.filter (fun off => off + bytes <= ceil)
+  match under with
+  | [] => pickFirstFit conf bytes
+  | first :: rest =>
+    let better := fun (best cand : Nat) =>
+      let (bgw, bglo) := scratchGapBounds conf bytes ceil best
+      let (cgw, cglo) := scratchGapBounds conf bytes ceil cand
+      if cgw < bgw then cand
+      else if cgw == bgw then
+        if cglo < bglo then cand
+        else if cglo == bglo then
+          if alignHigh then (if cand > best then cand else best)
+          else (if cand < best then cand else best)
+        else best
+      else best
+    rest.foldl better first
+
+/-- Place one `LiveBuf` using `pickBestGapOffset` under ceiling `ceil`. -/
+def placeOneScratch (ceil : Nat) (highPred : LiveBuf → Bool) (ps : List PlacedBuf) (b : LiveBuf) : PlacedBuf :=
+  let conf := ps.filter (fun p => decide (meets b.first b.last p.first p.last))
+  let off := pickBestGapOffset conf b.bytes ceil (highPred b)
+  { id := b.id, base := off, bytes := b.bytes, first := b.first, last := b.last }
+
+/-- Place a list of `LiveBuf`s sequentially using `placeOneScratch`. -/
+def placeAllScratch (ceil : Nat) (highPred : LiveBuf → Bool) :
+    List LiveBuf → List PlacedBuf → List PlacedBuf
+  | [], acc => acc
+  | b :: rest, acc => placeAllScratch ceil highPred rest (placeOneScratch ceil highPred acc b :: acc)
+
+/-- Compute exact peak simultaneous live byte sum across all endpoints of `bs` (64B-aligned). -/
+def peakLiveBytes64 (bs : List LiveBuf) : Nat :=
+  let peak := bs.foldl (fun best b =>
+    let sumAtFirst := bs.foldl (fun acc x =>
+      if x.first <= b.first && b.first <= x.last then acc + x.bytes else acc) 0
+    max best sumAtFirst) 0
+  alignUp peak dmaLineBytes
+
+/-- Chronological sorting comparator: ascending by `first`, descending by `bytes`, ascending by `id`. -/
+def liveBufChronBefore (a b : LiveBuf) : Bool :=
+  if a.first != b.first then a.first < b.first
+  else if a.bytes != b.bytes then a.bytes > b.bytes
+  else a.id < b.id
+
+/-- Reverse-chronological sorting comparator: descending by `last`, descending by `bytes`, ascending by `id`. -/
+def liveBufRevChronBefore (a b : LiveBuf) : Bool :=
+  if a.last != b.last then a.last > b.last
+  else if a.bytes != b.bytes then a.bytes > b.bytes
+  else a.id < b.id
+
+/-- Allocate `bs` using a chosen ordering and `placeAllScratch` under ceiling `ceil`. -/
+def allocateScratchStrategy (ord : LiveBuf → LiveBuf → Bool) (ceil : Nat)
+    (highPred : LiveBuf → Bool) (bs : List LiveBuf) : List PlacedBuf :=
+  (placeAllScratch ceil highPred (bs.mergeSort ord) []).reverse
+
+/-- Pick the placed candidate with smaller `topOf` (preserving the first on ties). -/
+def pickSmallerTop (a b : List PlacedBuf) : List PlacedBuf :=
+  if topOf b < topOf a then b else a
+
+/-- Place all spilled BAR 3 DRAM scratch buffers via a multi-strategy interval allocator
+    (combining `Vane.Alloc.allocate true` with chronological & reverse-chronological best-gap
+    wall-hugging under the exact live peak ceiling to eliminate cross-block fragmentation)
+    and return `(placed, totalBytes)`. -/
 def allocateScratchBuffers (dramLiveBufs : List LiveBuf) : List PlacedBuf × Nat :=
-  let placed := allocate true dramLiveBufs
-  (placed, topOf placed)
+  let p0 := allocate true dramLiveBufs
+  let ceil := peakLiveBytes64 dramLiveBufs
+  let p1 := allocateScratchStrategy liveBufChronBefore ceil (fun _ => true) dramLiveBufs
+  let p2 := allocateScratchStrategy liveBufChronBefore ceil (fun _ => false) dramLiveBufs
+  let p3 := allocateScratchStrategy liveBufChronBefore ceil (fun b => b.last - b.first >= 4) dramLiveBufs
+  let p4 := allocateScratchStrategy liveBufBefore ceil (fun _ => true) dramLiveBufs
+  let p5 := allocateScratchStrategy liveBufRevChronBefore ceil (fun _ => true) dramLiveBufs
+  let best := pickSmallerTop (pickSmallerTop (pickSmallerTop (pickSmallerTop (pickSmallerTop p0 p1) p2) p3) p4) p5
+  (best, topOf best)
+
+/-- Two-slice contiguous BAR 3 scratch buffer (for zero-copy U-Net skip `concat(axis=1)`),
+    where slice 0 `[base, base + sz0)` is live `[first0, last0]` and slice 1
+    `[base + sz0, base + sz0 + sz1)` is live `[first1, last1]`. -/
+structure SplitScratchBuf where
+  id : Nat
+  sz0 : Nat
+  first0 : Nat
+  last0 : Nat
+  sz1 : Nat
+  first1 : Nat
+  last1 : Nat
+  deriving Repr, BEq, Inhabited
+
+/-- True iff placing `sp` at `base` keeps both contiguous slices disjoint from every
+    temporally overlapping placed buffer in `acc`. -/
+def splitBaseValid (acc : List PlacedBuf) (sp : SplitScratchBuf) (base : Nat) : Bool :=
+  let conf0 := acc.filter (fun p => decide (meets sp.first0 sp.last0 p.first p.last))
+  let conf1 := acc.filter (fun p => decide (meets sp.first1 sp.last1 p.first p.last))
+  clearFor conf0 sp.sz0 base && clearFor conf1 sp.sz1 (base + sp.sz0)
+
+/-- Choose the smallest valid 64B-aligned base offset for `sp` against `acc`. -/
+def pickSplitBase (acc : List PlacedBuf) (sp : SplitScratchBuf) : Nat :=
+  let cands : List Nat :=
+    (0 :: acc.map PlacedBuf.hi) ++
+    (acc.filter (fun p => decide (sp.sz0 <= p.hi))).map (fun p => p.hi - sp.sz0)
+  let valid := cands.filter (fun b => splitBaseValid acc sp b)
+  valid.foldl min (topOf acc)
+
+/-- Choose a top-anchored valid 64B-aligned base offset for `sp` under `ceil` (parking long-lived
+    skip slice 1 against `ceil` so `[0, ceil - sz1)` remains one contiguous unfragmented arena!). -/
+def pickSplitBaseHigh (acc : List PlacedBuf) (sp : SplitScratchBuf) (ceil : Nat) : Nat :=
+  let total := sp.sz0 + sp.sz1
+  if total <= ceil && splitBaseValid acc sp (ceil - total) then
+    ceil - total
+  else
+    pickSplitBase acc sp
+
+/-- Place a list of `SplitScratchBuf`s sequentially, returning `(placedSlices, fullPlaced)`. -/
+def placeAllSplits (anchorHigh : Bool) (ceil : Nat) :
+    List SplitScratchBuf → List PlacedBuf → List PlacedBuf → List PlacedBuf × List PlacedBuf
+  | [], slices, fulls => (slices, fulls)
+  | sp :: rest, slices, fulls =>
+    let base := if anchorHigh then pickSplitBaseHigh slices sp ceil else pickSplitBase slices sp
+    let p0 : PlacedBuf := { id := sp.id, base := base, bytes := sp.sz0, first := sp.first0, last := sp.last0 }
+    let p1 : PlacedBuf := { id := sp.id, base := base + sp.sz0, bytes := sp.sz1, first := sp.first1, last := sp.last1 }
+    let pFull : PlacedBuf := {
+      id := sp.id, base := base, bytes := sp.sz0 + sp.sz1,
+      first := min sp.first0 sp.first1, last := max sp.last0 sp.last1
+    }
+    placeAllSplits anchorHigh ceil rest (p0 :: p1 :: slices) (pFull :: fulls)
+
+/-- Run all normal-buffer packing strategies on top of a fixed split-slice placement. -/
+def runSplitStrategies (ceil : Nat) (normalBufs : List LiveBuf)
+    (placedSlices : List PlacedBuf) : List PlacedBuf :=
+  let runStrat (ord : LiveBuf → LiveBuf → Bool) (hp : LiveBuf → Bool) : List PlacedBuf :=
+    (placeAllScratch ceil hp (normalBufs.mergeSort ord) placedSlices).reverse
+  let c1 := runStrat liveBufChronBefore (fun _ => true)
+  let c2 := runStrat liveBufChronBefore (fun _ => false)
+  let c3 := runStrat liveBufChronBefore (fun b => b.last - b.first >= 4)
+  let c4 := runStrat liveBufBefore (fun _ => true)
+  let c5 := runStrat liveBufBefore (fun _ => false)
+  let c6 := runStrat liveBufRevChronBefore (fun _ => true)
+  let c7 := runStrat liveBufRevChronBefore (fun _ => false)
+  pickSmallerTop
+    (pickSmallerTop
+      (pickSmallerTop
+        (pickSmallerTop (pickSmallerTop (pickSmallerTop c1 c2) c3) c4) c5) c6) c7
+
+/-- Sort `SplitScratchBuf`s descending by total bytes (`sz0 + sz1`), breaking ties by `id`. -/
+def splitScratchBefore (a b : SplitScratchBuf) : Bool :=
+  let sa := a.sz0 + a.sz1
+  let sb := b.sz0 + b.sz1
+  if sa != sb then sa > sb else a.id < b.id
+
+/-- Allocate BAR 3 DRAM scratch buffers with optional two-slice split-liveness buffers
+    (so the unused half of a U-Net skip `concat` can be freely reused by intermediate scales!).
+    Tries both low-anchored and top-anchored split placement and picks the tighter total footprint.
+    Returns `(lookupList, disjointSlices, totalBytes)`. -/
+def allocateScratchBuffersWithSplits
+    (normalBufs : List LiveBuf) (splits : List SplitScratchBuf) :
+    List PlacedBuf × List PlacedBuf × Nat :=
+  if splits.isEmpty then
+    let (pl, top) := allocateScratchBuffers normalBufs
+    (pl, pl, top)
+  else
+    let sortedSplits := splits.mergeSort splitScratchBefore
+    let splitAsLive : List LiveBuf := sortedSplits.flatMap fun sp => [
+      { id := sp.id, bytes := sp.sz0, first := sp.first0, last := sp.last0 },
+      { id := sp.id, bytes := sp.sz1, first := sp.first1, last := sp.last1 }
+    ]
+    let ceil := peakLiveBytes64 (normalBufs ++ splitAsLive)
+    let (placedLo, fullLo) := placeAllSplits false ceil sortedSplits [] []
+    let bestLo := runSplitStrategies ceil normalBufs placedLo
+    let (placedHi, fullHi) := placeAllSplits true ceil sortedSplits [] []
+    let bestHi := runSplitStrategies ceil normalBufs placedHi
+    let (bestSlices, fullSplits) :=
+      if topOf bestHi < topOf bestLo then (bestHi, fullHi) else (bestLo, fullLo)
+    let splitIds := fullSplits.map PlacedBuf.id
+    let normalOnly := bestSlices.filter fun p => !splitIds.contains p.id
+    (fullSplits ++ normalOnly, bestSlices, topOf bestSlices)
 
 private def peStageBasesForTh
     (target : Target) (outDims hwSrc1 : TensorDims) (hwSrc2? : Option TensorDims)
@@ -502,7 +690,7 @@ private def isLogicalBufL2Eligible
     (sharedParents : Array ValueId)
     (repIdx : Nat) : Bool := Id.run do
   let pt := tasks[repIdx]!
-  if pt.parentVid?.isSome || pt.resP2?.isSome || sharedParents.contains pt.outVid then
+  if pt.parentVid?.isSome || pt.resP2?.isSome || pt.resWin.fullH > 0 || sharedParents.contains pt.outVid then
     return false
   if l2ResidentBytes4D pt.outShape >= l2CapacityBytes then
     return false
@@ -520,6 +708,10 @@ private def isLogicalBufL2Eligible
   for j in [repIdx + 1 : tasks.size] do
     let cons := tasks[j]!
     if cons.inputs.contains outVid then
+      -- Windowed strip readers require a DRAM/Surface backing buffer (L2 cannot row-window).
+      if (cons.inputs[0]? == some outVid && cons.src1Win.fullH > 0) ||
+         (cons.inputs[1]? == some outVid && cons.src2Win.fullH > 0) then
+        return false
       match cons.op with
       | .neConv kh kw sh sw pad mode cin cout _ _ _ _ _ _ =>
         if sh > 1 || sw > 1 then
@@ -697,6 +889,12 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
   let mut prodSubviewOf : Array (Option (ValueId × Nat)) := Array.replicate g.nodes.size none
   -- Slice output ValueId redirected to `(parentInVid, byteOffset, sliceShape)`
   let mut readSubviewOf : Array (ValueId × ValueId × Nat × Shape4D) := #[]
+  -- Partial/full zero-copy P=2 join redirection into concat(axis=1): `(p2JoinVid, concatOutVid, chanByteOff)`
+  let mut p2ConcatRedirect : Array (ValueId × ValueId × Nat) := #[]
+  -- For non-aliased concat nodes where a subset of inputs (e.g. P=2 upsample) were zero-copy redirected
+  let mut concatSkipInputs : Array (Nat × Array Bool) := #[]
+  -- Two-way zero-copy skip concats eligible for split-liveness scratch allocation: `(concatOutVid, sz0, sz1)`
+  let mut splitConcatSpecs : Array (ValueId × Nat × Nat) := #[]
   let mut sharedParents : Array ValueId := #[]
 
   for ni in [:g.nodes.size] do
@@ -710,6 +908,16 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
         skippedNodes := skippedNodes.set! ni true
         if !sharedParents.contains outVid then
           sharedParents := sharedParents.push outVid
+      else if lbl == "strip_join" then
+        -- Zero-copy subgraph H-strip join: elide this node and bind every strip writer producer
+        -- directly to the shared full-frame DRAM buffer `outVid` (each strip writes its own `resWin`).
+        let outVid := nd.outputs[0]!.1
+        skippedNodes := skippedNodes.set! ni true
+        if !sharedParents.contains outVid then
+          sharedParents := sharedParents.push outVid
+        for iv in nd.inputs do
+          if let some pIdx := lookupAssoc prodNodeOf iv then
+            prodSubviewOf := prodSubviewOf.set! pIdx (some (outVid, 0))
       else if desc.aliasable then
         match desc.concatAxis? with
         | some 1 =>
@@ -765,6 +973,98 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
             sharedParents := sharedParents.push outVid
             for k in [:prodIdxs.size] do
               prodSubviewOf := prodSubviewOf.set! prodIdxs[k]! (some (outVid, offsets[k]!))
+          else if !isOutSurf && !p2Nodes.isEmpty && nd.inputs.size >= 2 then
+            -- Zero-copy aliasing for U-Net skip `concat(axis=1)` with `P = 2` upsample inputs:
+            -- redirect single-use `p2_interleave` writers AND eligible skip producers (normal compute
+            -- ops or `"strip_join"` subgraphs, even when multi-use via `readSubviewOf`) directly into
+            -- `outVid[cCursor..)` so ZERO concat copy tasks are emitted!
+            let mut skipMask : Array Bool := Array.replicate nd.inputs.size false
+            let mut anyP2Redirect := false
+            let mut cCur2 : Nat := 0
+            let mut sliceSizes : Array Nat := Array.mkEmpty nd.inputs.size
+            -- Pass 1: redirect eligible P=2 interleave inputs
+            for si in [:nd.inputs.size] do
+              let iv := nd.inputs[si]!
+              let pSh ← getSh iv nd.name
+              sliceSizes := sliceSizes.push (pSh.c * outPlaneSt)
+              if getUses iv == 1 then
+                if let some pIdx := lookupAssoc prodNodeOf iv then
+                  let pNd := g.nodes[pIdx]!
+                  match pNd.op with
+                  | .dmaView _ "p2_interleave" =>
+                    let writersOk := !pNd.inputs.isEmpty && pNd.inputs.all fun wv =>
+                      getUses wv == 1 &&
+                      match lookupAssoc p2Nodes wv with
+                      | some p2 =>
+                        p2.parentOutVid? == some iv &&
+                        p2.fullOutH == outSh.h && p2.fullOutW == outSh.w && p2.fullOutC == pSh.c
+                      | none => false
+                    if writersOk then
+                      let chanOff := cCur2 * outPlaneSt
+                      if chanOff % dmaLineBytes == 0 then
+                        p2ConcatRedirect := p2ConcatRedirect.push (iv, outVid, chanOff)
+                        skipMask := skipMask.set! si true
+                        anyP2Redirect := true
+                  | _ => pure ()
+              cCur2 := cCur2 + pSh.c
+            -- Pass 2: if at least one P=2 input was redirected, also redirect eligible skip inputs
+            -- directly into `outVid[chanOff..)` and expose a zero-copy `readSubviewOf` for other readers!
+            if anyP2Redirect then
+              let mut cCur3 : Nat := 0
+              for si in [:nd.inputs.size] do
+                let iv := nd.inputs[si]!
+                let pSh ← getSh iv nd.name
+                let chanOff := cCur3 * outPlaneSt
+                if !skipMask[si]! && chanOff % dmaLineBytes == 0 &&
+                   !g.inputs.any (·.1 == iv) && !g.outputs.contains iv &&
+                   !readSubviewOf.any (fun e => e.1 == iv || e.2.1 == iv) &&
+                   !p2ConcatRedirect.any (·.1 == iv) &&
+                   (lookupAssoc p2Nodes iv).isNone &&
+                   -- Ensure this concat uses `iv` only once and no other consumer is a `dmaView`
+                   (nd.inputs.filter (· == iv)).size == 1 then
+                  let otherConsumersOk := (Array.range g.nodes.size).all fun cj =>
+                    if cj == ni || !g.nodes[cj]!.inputs.contains iv then true
+                    else match g.nodes[cj]!.op with
+                      | .dmaView .. => false
+                      | _ => true
+                  if otherConsumersOk then
+                    if let some pIdx := lookupAssoc prodNodeOf iv then
+                      let pNd := g.nodes[pIdx]!
+                      let pAllowsDram := (prog.getNodeMeta pIdx).outPlacement.getD prog.defaultPlacement != .l2
+                      if pAllowsDram && prodSubviewOf[pIdx]!.isNone then
+                        match pNd.op with
+                        | .dmaView _ "strip_join" =>
+                          let writersOk := !pNd.inputs.isEmpty && pNd.inputs.all fun wv =>
+                            match lookupAssoc prodNodeOf wv with
+                            | some wIdx => prodSubviewOf[wIdx]! == some (iv, 0)
+                            | none => false
+                          if writersOk then
+                            for wv in pNd.inputs do
+                              if let some wIdx := lookupAssoc prodNodeOf wv then
+                                prodSubviewOf := prodSubviewOf.set! wIdx (some (outVid, chanOff))
+                            if getUses iv > 1 then
+                              readSubviewOf := readSubviewOf.push (iv, outVid, chanOff, pSh)
+                            skipMask := skipMask.set! si true
+                        | .neConv .. | .pe .. | .neAct .. =>
+                          if !skippedNodes[pIdx]! && !sharedParents.contains iv then
+                            prodSubviewOf := prodSubviewOf.set! pIdx (some (outVid, chanOff))
+                            if getUses iv > 1 then
+                              readSubviewOf := readSubviewOf.push (iv, outVid, chanOff, pSh)
+                            skipMask := skipMask.set! si true
+                        | _ => pure ()
+                cCur3 := cCur3 + pSh.c
+              if !sharedParents.contains outVid then
+                sharedParents := sharedParents.push outVid
+              if skipMask.all id then
+                skippedNodes := skippedNodes.set! ni true
+                if nd.inputs.size == 2 then
+                  let sz0 := sliceSizes[0]!
+                  let sz1 := sliceSizes[1]!
+                  if sz0 > 0 && sz1 > 0 && sz0 % dmaLineBytes == 0 && sz1 % dmaLineBytes == 0 &&
+                     sz0 + sz1 == dramScratchBytes4D outSh then
+                    splitConcatSpecs := splitConcatSpecs.push (outVid, sz0, sz1)
+              else
+                concatSkipInputs := concatSkipInputs.push (ni, skipMask)
         | none =>
           -- Zero-copy contiguous C-axis slice if NOT a graph output, base offset is 64B-aligned,
           -- and ALL consumers can read a DRAM C-slice directly:
@@ -820,11 +1120,14 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
     | .dmaView desc lbl =>
       match desc.concatAxis? with
       | some ax =>
-        -- Non-aliased concat: expand into `nd.inputs.size` `dmaView` copy tasks writing into shared `outVid`
+        -- Non-aliased concat: expand into `dmaView` copy tasks for non-redirected inputs writing into shared `outVid`
         let inShapes := desc.concatInShapes
         let vp ← planConcat inShapes ax
+        let skipMask? := (concatSkipInputs.find? fun e => e.1 == ni).map Prod.snd
         sharedParents := sharedParents.push outVid
         for ci in [:vp.copies.size] do
+          if skipMask?.map (fun m => m.getD ci false) |>.getD false then
+            continue
           let cp := vp.copies[ci]!
           let cpZeroOut : ViewCopy := { cp with outOff := 0 }
           let slVid := nextVirtVid; nextVirtVid := nextVirtVid + 1
@@ -873,9 +1176,12 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
           let rs := alignUp (2 * p2.fullOutW) dmaLineBytes
           let baseOff := p2.rowPhase * rs
           if let some par := p2.parentOutVid? then
-            if !sharedParents.contains par then
-              sharedParents := sharedParents.push par
-            pure (some par, baseOff, some p2)
+            let (effPar, extraOff) := match p2ConcatRedirect.find? fun e => e.1 == par with
+              | some (_, concatOut, chanOff) => (concatOut, chanOff)
+              | none => (par, 0)
+            if !sharedParents.contains effPar then
+              sharedParents := sharedParents.push effPar
+            pure (some effPar, extraOff + baseOff, some p2)
           else
             pure (none, baseOff, some p2)
         | none =>
@@ -1376,15 +1682,59 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
   if !solved then
     throw s!"MemoryPlan: failed to fit within 2 MiB L2: {lastErr}"
 
-  -- Pack spilled DRAM intermediates into BAR 3 scratch via `Vane.Alloc.allocate` for interval reuse!
-  let dramLiveBufs : List LiveBuf := dramIds.toList.map fun rep => {
-    id := rep
-    bytes := max (dramScratchBytes4D bufShapeOf[rep]!) bufMinDramOf[rep]!
-    first := firstTaskOf[rep]!
-    last := lastTaskOf[rep]!
-    priority := lastTaskOf[rep]! - firstTaskOf[rep]!
-  }
-  let (placedScratch, scratchBytes) := allocateScratchBuffers dramLiveBufs
+  -- Pack spilled DRAM intermediates into BAR 3 scratch with optional two-slice split-liveness
+  -- for zero-copy U-Net skip concats (letting intermediate scales reuse the unused half!).
+  let mut splitReps : Array Nat := #[]
+  let mut splitScratchList : List SplitScratchBuf := []
+  for (cOutVid, sz0, sz1) in splitConcatSpecs do
+    if let some (.inr rep) := lookupAssoc vidToOwner cOutVid then
+      if dramIds.contains rep && !splitReps.contains rep &&
+         max (dramScratchBytes4D bufShapeOf[rep]!) bufMinDramOf[rep]! == sz0 + sz1 then
+        let mut f0 := n
+        let mut l0 := 0
+        let mut f1 := n
+        let mut l1 := 0
+        for ti in [:n] do
+          let pt := prepTasks[ti]!
+          if pt.parentVid? == some cOutVid then
+            let (wLo, wHi) := match pt.resP2? with
+              | some p2 =>
+                let rs := alignUp (2 * p2.fullOutW) dmaLineBytes
+                let chanOff := pt.subviewByteOff - p2.rowPhase * rs
+                let p2Span := dramScratchBytes4D { n := 1, c := p2.fullOutC, h := p2.fullOutH, w := p2.fullOutW }
+                (chanOff, chanOff + p2Span)
+              | none =>
+                let span :=
+                  if pt.resWin.fullH > 0 then dramScratchBytes4D { pt.outShape with h := pt.resWin.fullH }
+                  else dramScratchBytes4D pt.outShape
+                (pt.subviewByteOff, pt.subviewByteOff + span)
+            if wLo < sz0 then f0 := min f0 ti; l0 := max l0 ti
+            if wHi > sz0 then f1 := min f1 ti; l1 := max l1 ti
+          for iv in pt.inputs do
+            if iv == cOutVid then
+              f0 := min f0 ti; l0 := max l0 ti
+              f1 := min f1 ti; l1 := max l1 ti
+            else if let some (_, par, subOff, slSh) := readSubviewOf.find? (fun e => e.1 == iv) then
+              if par == cOutVid then
+                let slSpan := dramScratchBytes4D slSh
+                if subOff < sz0 then f0 := min f0 ti; l0 := max l0 ti
+                if subOff + slSpan > sz0 then f1 := min f1 ti; l1 := max l1 ti
+        if f0 <= l0 && f1 <= l1 && f0 < n && f1 < n then
+          splitReps := splitReps.push rep
+          splitScratchList := splitScratchList ++ [{
+            id := rep, sz0 := sz0, first0 := f0, last0 := l0,
+            sz1 := sz1, first1 := f1, last1 := l1
+          }]
+
+  let dramLiveBufs : List LiveBuf :=
+    (dramIds.filter fun rep => !splitReps.contains rep).toList.map fun rep => {
+      id := rep
+      bytes := max (dramScratchBytes4D bufShapeOf[rep]!) bufMinDramOf[rep]!
+      first := firstTaskOf[rep]!
+      last := lastTaskOf[rep]!
+      priority := lastTaskOf[rep]! - firstTaskOf[rep]!
+    }
+  let (placedScratch, _, scratchBytes) := allocateScratchBuffersWithSplits dramLiveBufs splitScratchList
 
   -- Build SurfaceSpecs: 1..3 input surfaces + SINGLE ABI v3 HWX output surface (`buf_id = 4`)
   let mut inputSurfs : Array SurfaceSpec := Array.mkEmpty g.inputs.size
@@ -1499,9 +1849,9 @@ def planMemoryWithP2 (prog : AneProgram) (p2Nodes : Array (ValueId × ResP2Spec)
         let rep := repOfTask[ti]!
         let some parBid := repBufIds[rep]!
           | throw s!"internal error: task '{pt.name}' missing intermediate BufferId for rep {rep}"
-        if pt.subviewByteOff > 0 then
+        if pt.subviewByteOff > 0 || pt.resWin.fullH > 0 then
           let subBid := buffers.size
-          buffers := buffers.push (.subview parBid pt.subviewByteOff pt.outShape {})
+          buffers := buffers.push (.subview parBid pt.subviewByteOff pt.outShape pt.resWin)
           pure subBid
         else
           pure parBid

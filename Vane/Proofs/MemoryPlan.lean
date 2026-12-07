@@ -864,6 +864,232 @@ theorem allocateL2Buffers_aligned_64 (liveBufs : List LiveBuf)
     ∀ p ∈ allocateL2Buffers liveBufs, p.base % 64 = 0 ∧ p.hi % 64 = 0 :=
   allocate_dvd_64 true liveBufs h64
 
+private theorem foldl_select_preserves {α : Type} {P : α → Prop}
+    (f : α → α → α) (hf : ∀ a b, P a → P b → P (f a b))
+    (xs : List α) (init : α) (hinit : P init) (hxs : ∀ x ∈ xs, P x) :
+    P (xs.foldl f init) := by
+  induction xs generalizing init with
+  | nil => exact hinit
+  | cons hd tl ih =>
+    simp only [List.foldl_cons]
+    exact ih (f init hd) (hf init hd hinit (hxs hd List.mem_cons_self))
+      (fun x hx => hxs x (List.mem_cons_of_mem _ hx))
+
+private theorem le_topOf_local {ps : List PlacedBuf} {p : PlacedBuf} (hp : p ∈ ps) :
+    p.hi ≤ topOf ps := by
+  induction ps with
+  | nil => cases hp
+  | cons hd tl ih =>
+    simp only [topOf]
+    rcases List.mem_cons.mp hp with rfl | htl
+    · exact Nat.le_max_left _ _
+    · exact Nat.le_trans (ih htl) (Nat.le_max_right _ _)
+
+private theorem pickFirstFit_clear_local (conf : List PlacedBuf) (bytes : Nat) :
+    clearFor conf bytes (pickFirstFit conf bytes) = true := by
+  unfold pickFirstFit
+  apply foldl_min_preserves_local (P := fun off => clearFor conf bytes off = true)
+  · unfold clearFor
+    rw [List.all_eq_true]
+    intro p hp
+    simp only [decide_eq_true_eq]
+    left
+    exact le_topOf_local hp
+  · intro x hx
+    exact (List.mem_filter.mp hx).2
+
+private theorem pickBestGapOffset_clear (conf : List PlacedBuf) (bytes ceil : Nat) (alignHigh : Bool) :
+    clearFor conf bytes (pickBestGapOffset conf bytes ceil alignHigh) = true := by
+  unfold pickBestGapOffset
+  dsimp only
+  generalize hU : (((0 :: conf.map PlacedBuf.hi) ++
+      ((if bytes ≤ ceil then [ceil - bytes] else []) ++
+       (conf.filter (fun p => decide (bytes ≤ p.base))).map (fun p => p.base - bytes))).filter
+      (fun off => clearFor conf bytes off)).filter (fun off => decide (off + bytes ≤ ceil)) = under
+  cases under with
+  | nil => exact pickFirstFit_clear_local conf bytes
+  | cons first rest =>
+    apply foldl_select_preserves (P := fun off => clearFor conf bytes off = true)
+    · intro a b ha hb
+      repeat (first | exact ha | exact hb | split)
+    · have hMem : first ∈ first :: rest := List.mem_cons_self
+      rw [← hU] at hMem
+      exact (List.mem_filter.mp (List.mem_filter.mp hMem).1).2
+    · intro x hx
+      have hMem : x ∈ first :: rest := List.mem_cons_of_mem _ hx
+      rw [← hU] at hMem
+      exact (List.mem_filter.mp (List.mem_filter.mp hMem).1).2
+
+private theorem pickBestGapOffset_dvd_64 (conf : List PlacedBuf) (bytes ceil : Nat) (alignHigh : Bool)
+    (hB : bytes % 64 = 0) (hC : ceil % 64 = 0)
+    (hConf : ∀ p ∈ conf, p.base % 64 = 0 ∧ p.hi % 64 = 0) :
+    pickBestGapOffset conf bytes ceil alignHigh % 64 = 0 := by
+  have hCand64 : ∀ x ∈ (0 :: conf.map PlacedBuf.hi) ++
+      ((if bytes ≤ ceil then [ceil - bytes] else []) ++
+       (conf.filter (fun p => decide (bytes ≤ p.base))).map (fun p => p.base - bytes)), x % 64 = 0 := by
+    intro x hx
+    rcases List.mem_append.mp hx with hLow | hHigh
+    · rcases List.mem_cons.mp hLow with rfl | hMap
+      · rfl
+      · rcases List.mem_map.mp hMap with ⟨p, hp, rfl⟩
+        exact (hConf p hp).2
+    · rcases List.mem_append.mp hHigh with hCeil | hBase
+      · split at hCeil
+        · rcases List.mem_singleton.mp hCeil with rfl
+          omega
+        · cases hCeil
+      · rcases List.mem_map.mp hBase with ⟨p, hp, rfl⟩
+        have ⟨hpM, hpLe⟩ := List.mem_filter.mp hp
+        have hPb := (hConf p hpM).1
+        have : bytes ≤ p.base := by simpa using hpLe
+        omega
+  unfold pickBestGapOffset
+  dsimp only
+  generalize hU : (((0 :: conf.map PlacedBuf.hi) ++
+      ((if bytes ≤ ceil then [ceil - bytes] else []) ++
+       (conf.filter (fun p => decide (bytes ≤ p.base))).map (fun p => p.base - bytes))).filter
+      (fun off => clearFor conf bytes off)).filter (fun off => decide (off + bytes ≤ ceil)) = under
+  cases under with
+  | nil => exact pickFirstFit_dvd_64 conf bytes (fun p hp => (hConf p hp).2)
+  | cons first rest =>
+    apply foldl_select_preserves (P := fun off => off % 64 = 0)
+    · intro a b ha hb
+      repeat (first | exact ha | exact hb | split)
+    · have hMem : first ∈ first :: rest := List.mem_cons_self
+      rw [← hU] at hMem
+      exact hCand64 first (List.mem_filter.mp (List.mem_filter.mp hMem).1).1
+    · intro x hx
+      have hMem : x ∈ first :: rest := List.mem_cons_of_mem _ hx
+      rw [← hU] at hMem
+      exact hCand64 x (List.mem_filter.mp (List.mem_filter.mp hMem).1).1
+
+private theorem placeOneScratch_apart (ceil : Nat) (highPred : LiveBuf → Bool)
+    (acc : List PlacedBuf) (b : LiveBuf) :
+    ∀ p ∈ acc, (placeOneScratch ceil highPred acc b).conflicts p →
+      Apart (placeOneScratch ceil highPred acc b).toRange p.toRange := by
+  intro p hp hconf
+  unfold placeOneScratch at hconf ⊢
+  dsimp only [PlacedBuf.conflicts] at hconf
+  have hpConf : p ∈ acc.filter (fun q => decide (meets b.first b.last q.first q.last)) := by
+    rw [List.mem_filter]
+    exact ⟨hp, by simpa using hconf⟩
+  have hcl := pickBestGapOffset_clear (acc.filter (fun q => decide (meets b.first b.last q.first q.last)))
+    b.bytes ceil (highPred b)
+  unfold clearFor at hcl
+  rw [List.all_eq_true] at hcl
+  have hpAp := hcl p hpConf
+  simp only [decide_eq_true_eq] at hpAp
+  unfold Apart at hpAp ⊢
+  exact hpAp.symm
+
+private theorem placeAllScratch_disjoint (ceil : Nat) (highPred : LiveBuf → Bool)
+    (bs : List LiveBuf) (acc : List PlacedBuf) (hacc : Disjoint acc) :
+    Disjoint (placeAllScratch ceil highPred bs acc) := by
+  induction bs generalizing acc with
+  | nil => exact hacc
+  | cons b rest ih =>
+    unfold placeAllScratch
+    exact ih (placeOneScratch ceil highPred acc b :: acc)
+      (List.Pairwise.cons (placeOneScratch_apart ceil highPred acc b) hacc)
+
+private theorem placeAllScratch_dvd_64 (ceil : Nat) (highPred : LiveBuf → Bool)
+    (bs : List LiveBuf) (acc : List PlacedBuf)
+    (hC : ceil % 64 = 0)
+    (hBs : ∀ b ∈ bs, b.bytes % 64 = 0)
+    (hAcc : ∀ p ∈ acc, p.base % 64 = 0 ∧ p.hi % 64 = 0) :
+    ∀ p ∈ placeAllScratch ceil highPred bs acc, p.base % 64 = 0 ∧ p.hi % 64 = 0 := by
+  induction bs generalizing acc with
+  | nil => exact hAcc
+  | cons b rest ih =>
+    unfold placeAllScratch
+    apply ih (placeOneScratch ceil highPred acc b :: acc) (fun x hx => hBs x (List.mem_cons_of_mem _ hx))
+    intro p hp
+    rcases List.mem_cons.mp hp with rfl | hOld
+    · unfold placeOneScratch
+      have hb64 : b.bytes % 64 = 0 := hBs b List.mem_cons_self
+      have hConf64 : ∀ q ∈ acc.filter (fun q => decide (meets b.first b.last q.first q.last)),
+          q.base % 64 = 0 ∧ q.hi % 64 = 0 :=
+        fun q hq => hAcc q (List.mem_filter.mp hq).1
+      have hOff64 := pickBestGapOffset_dvd_64 _ b.bytes ceil (highPred b) hb64 hC hConf64
+      exact ⟨hOff64, by unfold PlacedBuf.hi; dsimp only; omega⟩
+    · exact hAcc p hOld
+
+private theorem allocateScratchStrategy_disjoint (ord : LiveBuf → LiveBuf → Bool)
+    (ceil : Nat) (highPred : LiveBuf → Bool) (bs : List LiveBuf) :
+    Disjoint (allocateScratchStrategy ord ceil highPred bs) := by
+  unfold allocateScratchStrategy Disjoint
+  rw [List.pairwise_reverse]
+  exact (placeAllScratch_disjoint ceil highPred (bs.mergeSort ord) [] List.Pairwise.nil).imp
+    fun {a b} hab hba => by
+      have hAp := hab ⟨hba.2, hba.1⟩
+      unfold Apart at hAp ⊢
+      exact hAp.symm
+
+private theorem allocateScratchStrategy_dvd_64 (ord : LiveBuf → LiveBuf → Bool)
+    (ceil : Nat) (highPred : LiveBuf → Bool) (bs : List LiveBuf)
+    (hC : ceil % 64 = 0) (hBs : ∀ b ∈ bs, b.bytes % 64 = 0) :
+    ∀ p ∈ allocateScratchStrategy ord ceil highPred bs, p.base % 64 = 0 ∧ p.hi % 64 = 0 := by
+  unfold allocateScratchStrategy
+  have hPerm : (bs.mergeSort ord).Perm bs := List.mergeSort_perm bs ord
+  have hSorted : ∀ b ∈ bs.mergeSort ord, b.bytes % 64 = 0 :=
+    fun b hb => hBs b (hPerm.subset hb)
+  intro p hp
+  rw [List.mem_reverse] at hp
+  exact placeAllScratch_dvd_64 ceil highPred _ [] hC hSorted (fun _ h => by cases h) p hp
+
+private theorem pickSmallerTop_preserves {P : List PlacedBuf → Prop} {a b : List PlacedBuf}
+    (ha : P a) (hb : P b) : P (pickSmallerTop a b) := by
+  unfold pickSmallerTop
+  split
+  · exact hb
+  · exact ha
+
+/-- `allocateScratchBuffers` produces pairwise live-disjoint placements across all strategies. -/
+theorem allocateScratchBuffers_disjoint (dramLiveBufs : List LiveBuf) :
+    Disjoint (allocateScratchBuffers dramLiveBufs).1 := by
+  unfold allocateScratchBuffers
+  dsimp only
+  have h0 : Disjoint (allocate true dramLiveBufs) := by
+    unfold allocate Disjoint
+    rw [List.pairwise_reverse]
+    have hPlace : ∀ (l : List LiveBuf) (acc : List PlacedBuf), Disjoint acc → Disjoint (placeAll true l acc) := by
+      intro l
+      induction l with
+      | nil => intro acc h; exact h
+      | cons b rest ih =>
+        intro acc h
+        unfold placeAll
+        apply ih
+        apply List.Pairwise.cons _ h
+        intro p hp hconf
+        unfold placeOne at hconf ⊢
+        dsimp only [PlacedBuf.conflicts] at hconf
+        have hpConf : p ∈ acc.filter (fun q => decide (meets b.first b.last q.first q.last)) := by
+          rw [List.mem_filter]; exact ⟨hp, by simpa using hconf⟩
+        have hcl := pickFirstFit_clear_local (acc.filter (fun q => decide (meets b.first b.last q.first q.last))) b.bytes
+        unfold clearFor at hcl
+        have hpAp := (List.all_eq_true.mp hcl) p hpConf
+        simp only [decide_eq_true_eq] at hpAp
+        unfold Apart at hpAp ⊢
+        exact hpAp.symm
+    exact (hPlace (dramLiveBufs.mergeSort liveBufBefore) [] List.Pairwise.nil).imp
+      fun {a b} hab hba => by
+        have hAp := hab ⟨hba.2, hba.1⟩
+        unfold Apart at hAp ⊢; exact hAp.symm
+  exact pickSmallerTop_preserves
+    (pickSmallerTop_preserves
+      (pickSmallerTop_preserves
+        (pickSmallerTop_preserves
+          (pickSmallerTop_preserves h0
+            (allocateScratchStrategy_disjoint _ _ _ _))
+          (allocateScratchStrategy_disjoint _ _ _ _))
+        (allocateScratchStrategy_disjoint _ _ _ _))
+      (allocateScratchStrategy_disjoint _ _ _ _))
+    (allocateScratchStrategy_disjoint _ _ _ _)
+
+private def Aligned64 (ps : List PlacedBuf) : Prop :=
+  ∀ p ∈ ps, p.base % 64 = 0 ∧ p.hi % 64 = 0
+
 /-- `allocateScratchBuffers` (called directly by `planMemory`) returns 64B-aligned placements
     and a 64B-aligned total `scratchBytes` upper-bounding every placed scratch buffer. -/
 theorem allocateScratchBuffers_aligned_and_bounded (dramLiveBufs : List LiveBuf)
@@ -873,19 +1099,261 @@ theorem allocateScratchBuffers_aligned_and_bounded (dramLiveBufs : List LiveBuf)
     ∀ p ∈ placed, p.base % 64 = 0 ∧ p.hi % 64 = 0 ∧ p.hi ≤ scratchBytes := by
   unfold allocateScratchBuffers
   dsimp only
-  have hAlign := allocate_dvd_64 true dramLiveBufs h64
-  have hLeTop : ∀ ps : List PlacedBuf, ∀ p ∈ ps, p.hi ≤ topOf ps := by
-    intro ps
-    induction ps with
-    | nil => intro _ h; cases h
-    | cons hd tl ih =>
-      intro p hp
-      simp only [topOf]
-      rcases List.mem_cons.mp hp with rfl | htl
-      · exact Nat.le_max_left _ _
-      · exact Nat.le_trans (ih p htl) (Nat.le_max_right _ _)
+  have hC64 : peakLiveBytes64 dramLiveBufs % 64 = 0 := by
+    unfold peakLiveBytes64
+    exact alignUp_dvd_local _ 64 (by omega)
+  have hAlign : Aligned64 (pickSmallerTop
+      (pickSmallerTop
+        (pickSmallerTop
+          (pickSmallerTop
+            (pickSmallerTop (allocate true dramLiveBufs)
+              (allocateScratchStrategy liveBufChronBefore (peakLiveBytes64 dramLiveBufs) (fun _ => true) dramLiveBufs))
+            (allocateScratchStrategy liveBufChronBefore (peakLiveBytes64 dramLiveBufs) (fun _ => false) dramLiveBufs))
+          (allocateScratchStrategy liveBufChronBefore (peakLiveBytes64 dramLiveBufs) (fun b => b.last - b.first ≥ 4) dramLiveBufs))
+        (allocateScratchStrategy liveBufBefore (peakLiveBytes64 dramLiveBufs) (fun _ => true) dramLiveBufs))
+      (allocateScratchStrategy liveBufRevChronBefore (peakLiveBytes64 dramLiveBufs) (fun _ => true) dramLiveBufs)) :=
+    pickSmallerTop_preserves (P := Aligned64)
+      (pickSmallerTop_preserves (P := Aligned64)
+        (pickSmallerTop_preserves (P := Aligned64)
+          (pickSmallerTop_preserves (P := Aligned64)
+            (pickSmallerTop_preserves (P := Aligned64) (allocate_dvd_64 true dramLiveBufs h64)
+              (allocateScratchStrategy_dvd_64 _ _ _ dramLiveBufs hC64 h64))
+            (allocateScratchStrategy_dvd_64 _ _ _ dramLiveBufs hC64 h64))
+          (allocateScratchStrategy_dvd_64 _ _ _ dramLiveBufs hC64 h64))
+        (allocateScratchStrategy_dvd_64 _ _ _ dramLiveBufs hC64 h64))
+      (allocateScratchStrategy_dvd_64 _ _ _ dramLiveBufs hC64 h64)
   exact ⟨topOf_dvd_64 _ (fun p hp => (hAlign p hp).2),
-         fun p hp => ⟨(hAlign p hp).1, (hAlign p hp).2, hLeTop _ p hp⟩⟩
+         fun p hp => ⟨(hAlign p hp).1, (hAlign p hp).2, le_topOf_local hp⟩⟩
+
+private theorem pickSplitBase_valid (acc : List PlacedBuf) (sp : SplitScratchBuf) :
+    splitBaseValid acc sp (pickSplitBase acc sp) = true := by
+  unfold pickSplitBase
+  apply foldl_min_preserves_local (P := fun b => splitBaseValid acc sp b = true)
+  · unfold splitBaseValid clearFor
+    rw [Bool.and_eq_true, List.all_eq_true, List.all_eq_true]
+    constructor
+    · intro p hp
+      simp only [decide_eq_true_eq]
+      left
+      exact le_topOf_local (List.mem_filter.mp hp).1
+    · intro p hp
+      simp only [decide_eq_true_eq]
+      left
+      exact Nat.le_trans (le_topOf_local (List.mem_filter.mp hp).1) (Nat.le_add_right _ _)
+  · intro x hx
+    exact (List.mem_filter.mp hx).2
+
+private theorem pickSplitBase_dvd_64 (acc : List PlacedBuf) (sp : SplitScratchBuf)
+    (hSz0 : sp.sz0 % 64 = 0)
+    (hAcc : ∀ p ∈ acc, p.base % 64 = 0 ∧ p.hi % 64 = 0) :
+    pickSplitBase acc sp % 64 = 0 := by
+  unfold pickSplitBase
+  apply foldl_min_preserves_local (P := fun b => b % 64 = 0)
+  · exact topOf_dvd_64 acc (fun p hp => (hAcc p hp).2)
+  · intro x hx
+    have hMem := (List.mem_filter.mp hx).1
+    rcases List.mem_append.mp hMem with hLow | hSub
+    · rcases List.mem_cons.mp hLow with rfl | hMap
+      · rfl
+      · rcases List.mem_map.mp hMap with ⟨p, hp, rfl⟩
+        exact (hAcc p hp).2
+    · rcases List.mem_map.mp hSub with ⟨p, hp, rfl⟩
+      have ⟨hpM, hpLe⟩ := List.mem_filter.mp hp
+      have hPhi := (hAcc p hpM).2
+      have : sp.sz0 ≤ p.hi := by simpa using hpLe
+      omega
+
+private theorem pickSplitBaseHigh_valid (acc : List PlacedBuf) (sp : SplitScratchBuf) (ceil : Nat) :
+    splitBaseValid acc sp (pickSplitBaseHigh acc sp ceil) = true := by
+  unfold pickSplitBaseHigh
+  dsimp only
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    exact h.2
+  · exact pickSplitBase_valid acc sp
+
+private theorem pickSplitBaseHigh_dvd_64 (acc : List PlacedBuf) (sp : SplitScratchBuf) (ceil : Nat)
+    (hCeil : ceil % 64 = 0)
+    (hSz0 : sp.sz0 % 64 = 0) (hSz1 : sp.sz1 % 64 = 0)
+    (hAcc : ∀ p ∈ acc, p.base % 64 = 0 ∧ p.hi % 64 = 0) :
+    pickSplitBaseHigh acc sp ceil % 64 = 0 := by
+  unfold pickSplitBaseHigh
+  dsimp only
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    have hLe := h.1
+    omega
+  · exact pickSplitBase_dvd_64 acc sp hSz0 hAcc
+
+private theorem placeAllSplits_disjoint (anchorHigh : Bool) (ceil : Nat)
+    (sps : List SplitScratchBuf)
+    (slices fulls : List PlacedBuf) (hSlices : Disjoint slices) :
+    Disjoint (placeAllSplits anchorHigh ceil sps slices fulls).1 := by
+  induction sps generalizing slices fulls with
+  | nil => exact hSlices
+  | cons sp rest ih =>
+    unfold placeAllSplits
+    dsimp only
+    let base := if anchorHigh then pickSplitBaseHigh slices sp ceil else pickSplitBase slices sp
+    let p0 : PlacedBuf := { id := sp.id, base := base, bytes := sp.sz0, first := sp.first0, last := sp.last0 }
+    let p1 : PlacedBuf := { id := sp.id, base := base + sp.sz0, bytes := sp.sz1, first := sp.first1, last := sp.last1 }
+    have hVal : splitBaseValid slices sp base = true := by
+      dsimp only [base]
+      cases anchorHigh
+      · exact pickSplitBase_valid slices sp
+      · exact pickSplitBaseHigh_valid slices sp ceil
+    unfold splitBaseValid at hVal
+    rw [Bool.and_eq_true] at hVal
+    have hP1 : ∀ q ∈ slices, p1.conflicts q → Apart p1.toRange q.toRange := by
+      intro q hq hconf
+      have hqConf : q ∈ slices.filter (fun p => decide (meets sp.first1 sp.last1 p.first p.last)) := by
+        rw [List.mem_filter]; exact ⟨hq, by simpa [p1, PlacedBuf.conflicts] using hconf⟩
+      have hcl := List.all_eq_true.mp hVal.2 q hqConf
+      simp only [decide_eq_true_eq] at hcl
+      unfold Apart PlacedBuf.toRange Range.hi at hcl ⊢
+      dsimp only [p1, PlacedBuf.hi] at hcl ⊢
+      omega
+    have hP0 : ∀ q ∈ p1 :: slices, p0.conflicts q → Apart p0.toRange q.toRange := by
+      intro q hq hconf
+      rcases List.mem_cons.mp hq with rfl | hOld
+      · unfold Apart PlacedBuf.toRange Range.hi
+        dsimp only [p0, p1]
+        left; omega
+      · have hqConf : q ∈ slices.filter (fun p => decide (meets sp.first0 sp.last0 p.first p.last)) := by
+          rw [List.mem_filter]; exact ⟨hOld, by simpa [p0, PlacedBuf.conflicts] using hconf⟩
+        have hcl := List.all_eq_true.mp hVal.1 q hqConf
+        simp only [decide_eq_true_eq] at hcl
+        unfold Apart PlacedBuf.toRange Range.hi at hcl ⊢
+        dsimp only [p0, PlacedBuf.hi] at hcl ⊢
+        omega
+    exact ih (p0 :: p1 :: slices) _ (List.Pairwise.cons hP0 (List.Pairwise.cons hP1 hSlices))
+
+private theorem placeAllSplits_dvd_64 (anchorHigh : Bool) (ceil : Nat)
+    (sps : List SplitScratchBuf)
+    (slices fulls : List PlacedBuf)
+    (hCeil : ceil % 64 = 0)
+    (hSps : ∀ sp ∈ sps, sp.sz0 % 64 = 0 ∧ sp.sz1 % 64 = 0)
+    (hSlices : ∀ p ∈ slices, p.base % 64 = 0 ∧ p.hi % 64 = 0) :
+    ∀ p ∈ (placeAllSplits anchorHigh ceil sps slices fulls).1, p.base % 64 = 0 ∧ p.hi % 64 = 0 := by
+  induction sps generalizing slices fulls with
+  | nil => exact hSlices
+  | cons sp rest ih =>
+    unfold placeAllSplits
+    dsimp only
+    have hSp := hSps sp List.mem_cons_self
+    have hBase64 : (if anchorHigh then pickSplitBaseHigh slices sp ceil else pickSplitBase slices sp) % 64 = 0 := by
+      cases anchorHigh
+      · exact pickSplitBase_dvd_64 slices sp hSp.1 hSlices
+      · exact pickSplitBaseHigh_dvd_64 slices sp ceil hCeil hSp.1 hSp.2 hSlices
+    apply ih _ _ (fun x hx => hSps x (List.mem_cons_of_mem _ hx))
+    intro p hp
+    rcases List.mem_cons.mp hp with rfl | h1
+    · exact ⟨hBase64, by unfold PlacedBuf.hi; dsimp only; omega⟩
+    · rcases List.mem_cons.mp h1 with rfl | hOld
+      · exact ⟨by dsimp only; omega, by unfold PlacedBuf.hi; dsimp only; omega⟩
+      · exact hSlices p hOld
+
+private theorem runSplitStrategies_sound
+    (ceil : Nat) (normalBufs : List LiveBuf) (placedSlices : List PlacedBuf)
+    (hCeil : ceil % 64 = 0)
+    (hNorm : ∀ b ∈ normalBufs, b.bytes % 64 = 0)
+    (hSlDisj : Disjoint placedSlices)
+    (hSl64 : ∀ p ∈ placedSlices, p.base % 64 = 0 ∧ p.hi % 64 = 0) :
+    Disjoint (runSplitStrategies ceil normalBufs placedSlices) ∧
+    ∀ p ∈ runSplitStrategies ceil normalBufs placedSlices, p.base % 64 = 0 ∧ p.hi % 64 = 0 := by
+  unfold runSplitStrategies
+  have hRunDisj : ∀ (ord : LiveBuf → LiveBuf → Bool) (hp : LiveBuf → Bool),
+      Disjoint (placeAllScratch ceil hp (normalBufs.mergeSort ord) placedSlices).reverse := by
+    intro ord hp
+    unfold Disjoint
+    rw [List.pairwise_reverse]
+    exact (placeAllScratch_disjoint ceil hp (normalBufs.mergeSort ord) placedSlices hSlDisj).imp
+      fun {a b} hab hba => by
+        have hAp := hab ⟨hba.2, hba.1⟩
+        unfold Apart at hAp ⊢; exact hAp.symm
+  have hRun64 : ∀ (ord : LiveBuf → LiveBuf → Bool) (hp : LiveBuf → Bool),
+      ∀ p ∈ (placeAllScratch ceil hp (normalBufs.mergeSort ord) placedSlices).reverse,
+        p.base % 64 = 0 ∧ p.hi % 64 = 0 := by
+    intro ord hp p hmem
+    rw [List.mem_reverse] at hmem
+    have hPerm : (normalBufs.mergeSort ord).Perm normalBufs := List.mergeSort_perm normalBufs ord
+    exact placeAllScratch_dvd_64 ceil hp _ placedSlices hCeil (fun b hb => hNorm b (hPerm.subset hb)) hSl64 p hmem
+  constructor
+  · exact pickSmallerTop_preserves
+      (pickSmallerTop_preserves
+        (pickSmallerTop_preserves
+          (pickSmallerTop_preserves
+            (pickSmallerTop_preserves
+              (pickSmallerTop_preserves (hRunDisj _ _) (hRunDisj _ _))
+              (hRunDisj _ _))
+            (hRunDisj _ _))
+          (hRunDisj _ _))
+        (hRunDisj _ _))
+      (hRunDisj _ _)
+  · exact pickSmallerTop_preserves (P := Aligned64)
+      (pickSmallerTop_preserves (P := Aligned64)
+        (pickSmallerTop_preserves (P := Aligned64)
+          (pickSmallerTop_preserves (P := Aligned64)
+            (pickSmallerTop_preserves (P := Aligned64)
+              (pickSmallerTop_preserves (P := Aligned64) (hRun64 _ _) (hRun64 _ _))
+              (hRun64 _ _))
+            (hRun64 _ _))
+          (hRun64 _ _))
+        (hRun64 _ _))
+      (hRun64 _ _)
+
+/-- Complete soundness of `allocateScratchBuffersWithSplits`: every placed normal buffer and
+    split-concat half-slice is pairwise live-disjoint, 64B-aligned, and bounded by `scratchBytes`. -/
+theorem allocateScratchBuffersWithSplits_sound
+    (normalBufs : List LiveBuf) (splits : List SplitScratchBuf)
+    (hNorm : ∀ b ∈ normalBufs, b.bytes % 64 = 0)
+    (hSplits : ∀ sp ∈ splits, sp.sz0 % 64 = 0 ∧ sp.sz1 % 64 = 0) :
+    let (_, slices, scratchBytes) := allocateScratchBuffersWithSplits normalBufs splits
+    Disjoint slices ∧ scratchBytes % 64 = 0 ∧
+    ∀ p ∈ slices, p.base % 64 = 0 ∧ p.hi % 64 = 0 ∧ p.hi ≤ scratchBytes := by
+  unfold allocateScratchBuffersWithSplits
+  by_cases hEmpty : splits.isEmpty = true
+  · simp only [hEmpty, ↓reduceIte]
+    have hDisj := allocateScratchBuffers_disjoint normalBufs
+    have hAb := allocateScratchBuffers_aligned_and_bounded normalBufs hNorm
+    exact ⟨hDisj, hAb.1, hAb.2⟩
+  · have hEmptyF : splits.isEmpty = false := by cases hb : splits.isEmpty <;> simp_all
+    simp only [hEmptyF, Bool.false_eq_true, ↓reduceIte]
+    let sortedSplits := splits.mergeSort splitScratchBefore
+    let splitAsLive : List LiveBuf := sortedSplits.flatMap fun sp => [
+      { id := sp.id, bytes := sp.sz0, first := sp.first0, last := sp.last0 },
+      { id := sp.id, bytes := sp.sz1, first := sp.first1, last := sp.last1 }
+    ]
+    let ceil := peakLiveBytes64 (normalBufs ++ splitAsLive)
+    have hSpPerm : sortedSplits.Perm splits :=
+      List.mergeSort_perm splits splitScratchBefore
+    have hSpSorted : ∀ sp ∈ sortedSplits, sp.sz0 % 64 = 0 ∧ sp.sz1 % 64 = 0 :=
+      fun sp h => hSplits sp (hSpPerm.subset h)
+    have hCeil64 : ceil % 64 = 0 := by
+      dsimp only [ceil, peakLiveBytes64]
+      exact alignUp_dvd_local _ 64 (by omega)
+    have hLo := runSplitStrategies_sound ceil normalBufs (placeAllSplits false ceil sortedSplits [] []).1 hCeil64 hNorm
+      (placeAllSplits_disjoint false ceil sortedSplits [] [] List.Pairwise.nil)
+      (placeAllSplits_dvd_64 false ceil sortedSplits [] [] hCeil64 hSpSorted (fun _ h => by cases h))
+    have hHi := runSplitStrategies_sound ceil normalBufs (placeAllSplits true ceil sortedSplits [] []).1 hCeil64 hNorm
+      (placeAllSplits_disjoint true ceil sortedSplits [] [] List.Pairwise.nil)
+      (placeAllSplits_dvd_64 true ceil sortedSplits [] [] hCeil64 hSpSorted (fun _ h => by cases h))
+    have hFinish : ∀ (bestLo bestHi fullLo fullHi : List PlacedBuf),
+        (Disjoint bestLo ∧ Aligned64 bestLo) →
+        (Disjoint bestHi ∧ Aligned64 bestHi) →
+        let bestSlices := (if topOf bestHi < topOf bestLo then (bestHi, fullHi) else (bestLo, fullLo)).1
+        Disjoint bestSlices ∧ topOf bestSlices % 64 = 0 ∧
+        ∀ p ∈ bestSlices, p.base % 64 = 0 ∧ p.hi % 64 = 0 ∧ p.hi ≤ topOf bestSlices := by
+      intro bestLo bestHi fullLo fullHi hL hH
+      dsimp only
+      split
+      · exact ⟨hH.1, topOf_dvd_64 _ (fun p hp => (hH.2 p hp).2),
+               fun p hp => ⟨(hH.2 p hp).1, (hH.2 p hp).2, le_topOf_local hp⟩⟩
+      · exact ⟨hL.1, topOf_dvd_64 _ (fun p hp => (hL.2 p hp).2),
+               fun p hp => ⟨(hL.2 p hp).1, (hL.2 p hp).2, le_topOf_local hp⟩⟩
+    exact hFinish _ _ _ _ hLo hHi
 
 -- ============================================================================
 -- 2E. Real `validateDonations` Safety Invariants (Directly Connected to `planMemory`)

@@ -941,4 +941,666 @@ def cascadePass (prog : AneProgram) (cfg : CascadeConfig := {}) : Except String 
     -- Otherwise leave unstripped so L3 MemoryPlan applies selective L2<->DRAM BAR 3 spilling!
     pure prog
 
+-- ============================================================================
+-- Per-Block / Subgraph L2 Strip Fusion for Multi-Scale Graphs (U-Nets, etc.)
+-- ============================================================================
+
+/-- H-strip halo radius for one `AneOp` node (`some 0` pointwise, `some 1` for 3x3 s=1 same,
+    `none` for resolution-changing, view, pool, reduce, matmul, or broadcast ops). -/
+private def nodeHStripRadius? (shMap : Array (ValueId × Shape4D)) (nd : IRNode AneOp) : Option Nat :=
+  match nd.outputs[0]? with
+  | none => none
+  | some (ov, _) =>
+    match (shMap.find? fun p => p.1 == ov).map Prod.snd with
+    | none => none
+    | some outSh =>
+      if outSh.n != 1 || outSh.h <= 1 then none
+      else match nd.op with
+      | .neConv 1 1 1 1 .same _ _ _ _ _ _ _ _ _ => some 0
+      | .neConv 3 3 1 1 .same _ _ _ _ _ _ _ _ _ => some 1
+      | .pe (.unary _) _ => some 0
+      | .pe (.binary _ _) _ =>
+        match nd.inputs[0]?, nd.inputs[1]? with
+        | some v1, some v2 =>
+          match (shMap.find? fun p => p.1 == v1).map Prod.snd,
+                (shMap.find? fun p => p.1 == v2).map Prod.snd with
+          | some s1, some s2 =>
+            if s1.h == outSh.h && s1.w == outSh.w && s2.h == outSh.h && s2.w == outSh.w then some 0
+            else none
+          | _, _ => none
+        | _, _ => none
+      | .neAct (.act _) _ _ => some 0
+      | _ => none
+
+/-- Reverse halo interval propagation restricted to a contiguous subgraph slice `[start, stop)`.
+    Inputs produced outside `[start, stop)` are treated as external DRAM/Surface inputs and
+    receive independent per-consumer row windows (`src1Win`/`src2Win`). -/
+def propagateSubgraphIntervals
+    (g : SSAGraph AneOp) (radii : Array Nat) (start stop hFull y0 y1 : Nat) :
+    Except String (Array (Nat × Nat) × Array (Nat × Nat)) := do
+  let len := stop - start
+  if len == 0 || stop > g.nodes.size then
+    throw "subgraph strip fusion: invalid node range"
+  if y0 >= y1 || y1 > hFull then
+    throw s!"subgraph strip fusion: invalid row band [{y0}, {y1}) for H={hFull}"
+  let pm := buildProducerMap g
+  let mut reqOut : Array (Option (Nat × Nat)) := Array.replicate len none
+  let mut reqIn : Array (Nat × Nat) := Array.replicate len (0, 0)
+  reqOut := reqOut.set! (len - 1) (some (y0, y1))
+
+  for step in [:len] do
+    let u := len - 1 - step
+    let gi := start + u
+    let some (lo, hi) := reqOut[u]!
+      | throw s!"subgraph strip fusion: node '{g.nodes[gi]!.name}' is unreachable from subgraph output"
+    let rad := radii[gi]!
+    let (inLo, inHi) := haloInBand hFull rad lo hi
+    if inLo >= inHi then
+      throw s!"subgraph strip fusion: empty input interval on node '{g.nodes[gi]!.name}'"
+    reqIn := reqIn.set! u (inLo, inHi)
+    for iv in g.nodes[gi]!.inputs do
+      match lookupProd pm iv with
+      | some (.inr prodIdx) =>
+        if start <= prodIdx && prodIdx < stop then
+          let pu := prodIdx - start
+          match reqOut[pu]! with
+          | none =>
+            reqOut := reqOut.set! pu (some (inLo, inHi))
+          | some (prevLo, prevHi) =>
+            if prevLo != inLo || prevHi != inHi then
+              throw s!"subgraph strip fusion: skip-halo mismatch on internal node '{g.nodes[prodIdx]!.name}'"
+      | _ => pure ()
+
+  let mut outIntervals : Array (Nat × Nat) := Array.mkEmpty len
+  for u in [:len] do
+    match reqOut[u]! with
+    | some iv => outIntervals := outIntervals.push iv
+    | none => throw s!"subgraph strip fusion: missing interval at local node {u}"
+  pure (outIntervals, reqIn)
+
+/-- Validated candidate sub-range `[lo, hi)` inside a multi-scale graph and its chosen strip schedule. -/
+structure SubgraphStripOption where
+  lo : Nat
+  hi : Nat
+  hFull : Nat
+  stripH : Nat
+  stripCount : Nat
+  extraTasks : Nat
+  savedDramBw : Nat
+  isL2Resident : Bool
+  deriving Repr, BEq, Inhabited
+
+/-- Check whether contiguous slice `[lo, hi)` is a valid single-output uniform-resolution
+    H-strip-eligible subgraph, returning `(hFull, wFull, extInputVids, internalDramBytes)`. -/
+private def validateSubgraphSlice
+    (prog : AneProgram) (shMap : Array (ValueId × Shape4D))
+    (pm : Array (ValueId × Sum Nat Nat))
+    (nodeRad : Array (Option Nat)) (blocked : Array Bool)
+    (lo hi : Nat) : Option (Nat × Nat × Array ValueId × Nat) := Id.run do
+  let g := prog.graph
+  if hi <= lo + 1 || hi > g.nodes.size then return none
+  let out0Vid := g.nodes[lo]!.outputs[0]!.1
+  let some sh0 := (shMap.find? fun p => p.1 == out0Vid).map Prod.snd | return none
+  let hFull := sh0.h
+  let wFull := sh0.w
+  if hFull <= 1 then return none
+
+  -- 1. All nodes in `[lo, hi)` must be eligible, unblocked, and share `(hFull, wFull)`
+  let mut radii : Array Nat := Array.replicate g.nodes.size 0
+  for u in [lo : hi] do
+    if blocked[u]! then return none
+    match nodeRad[u]! with
+    | none => return none
+    | some r => radii := radii.set! u r
+    let nd := g.nodes[u]!
+    let ov := nd.outputs[0]!.1
+    let some sh := (shMap.find? fun p => p.1 == ov).map Prod.snd | return none
+    if sh.h != hFull || sh.w != wFull || sh.n != 1 then return none
+
+  -- 2. Enforce single external output at `hi - 1`: no earlier internal node may escape `[lo, hi)`
+  --    or be a graph output; if `hi - 1` is a graph output, require single-output tail (`hi == g.nodes.size`).
+  let mut internalBytes : Nat := 0
+  for u in [lo : hi - 1] do
+    let ov := g.nodes[u]!.outputs[0]!.1
+    if g.outputs.contains ov then return none
+    for v in [hi : g.nodes.size] do
+      if g.nodes[v]!.inputs.contains ov then return none
+    let some sh := (shMap.find? fun p => p.1 == ov).map Prod.snd | return none
+    internalBytes := internalBytes + dramScratchBytes4D sh
+
+  let tailOutVid := g.nodes[hi - 1]!.outputs[0]!.1
+  if g.outputs.contains tailOutVid then
+    if g.outputs.size != 1 || hi != g.nodes.size then return none
+    for v in [hi : g.nodes.size] do
+      if g.nodes[v]!.inputs.contains tailOutVid then return none
+
+  -- 3. Collect distinct external inputs (must be `1..3` and match `(hFull, wFull)`)
+  let mut extInps : Array ValueId := #[]
+  for u in [lo : hi] do
+    for iv in g.nodes[u]!.inputs do
+      let isInternal := match lookupProd pm iv with
+        | some (.inr pIdx) => lo <= pIdx && pIdx < hi
+        | _ => false
+      if !isInternal then
+        let some inSh := (shMap.find? fun p => p.1 == iv).map Prod.snd | return none
+        if inSh.h != hFull || inSh.w != wFull || inSh.n != 1 then return none
+        if !extInps.contains iv then
+          extInps := extInps.push iv
+  if extInps.isEmpty || extInps.size > 3 then return none
+
+  -- 4. Verify skip-halo consistency on top and interior 1-row bands
+  if !(propagateSubgraphIntervals g radii lo hi hFull 0 1).isOk then return none
+  let mid := hFull / 2
+  if !(propagateSubgraphIntervals g radii lo hi hFull mid (mid + 1)).isOk then return none
+
+  return some (hFull, wFull, extInps, internalBytes)
+
+/-- Build a minimal standalone single-strip `AneProgram` for subgraph `[lo, hi)` covering
+    output rows `[y0, y1)` so `MemoryPlan.planMemory` can probe exact 2 MiB L2 fit. -/
+def buildSubgraphProbeAne
+    (prog : AneProgram) (shMap : Array (ValueId × Shape4D))
+    (radii : Array Nat) (extInps : Array ValueId)
+    (lo hi hFull y0 y1 : Nat) : Except String AneProgram := do
+  let g := prog.graph
+  let len := hi - lo
+  let pm := buildProducerMap g
+  let isFull := y0 == 0 && y1 == hFull
+  let (outIntervals, inIntervals) ← propagateSubgraphIntervals g radii lo hi hFull y0 y1
+
+  let mut ssaInputs : Array (ValueId × String × TensorType) := Array.mkEmpty extInps.size
+  let mut extVidMap : Array (ValueId × ValueId) := Array.mkEmpty extInps.size
+  let mut nextVid : ValueId := 0
+  for ii in [:extInps.size] do
+    let origV := extInps[ii]!
+    let sh ← lookupShape shMap origV s!"sub_in{ii}"
+    let nv := nextVid; nextVid := nextVid + 1
+    ssaInputs := ssaInputs.push (nv, s!"sub_in{ii}", shape4DToTensorType sh)
+    extVidMap := extVidMap.push (origV, nv)
+
+  let mut newNodes : Array (IRNode AneOp) := Array.mkEmpty len
+  let mut newMeta : Array AneNodeMeta := Array.mkEmpty len
+  let mut localVidMap : Array ValueId := Array.replicate len 0
+
+  for u in [:len] do
+    let gi := lo + u
+    let nd := g.nodes[gi]!
+    let origMeta := prog.getNodeMeta gi
+    let (outLo, outHi) := outIntervals[u]!
+    let (inLo, _) := inIntervals[u]!
+    let outH := outHi - outLo
+    let origOutSh ← lookupShape shMap nd.outputs[0]!.1 nd.name
+    let stripOutSh : Shape4D := { origOutSh with h := outH }
+
+    let newOp : AneOp :=
+      if isFull then nd.op
+      else match nd.op with
+        | .neConv 3 3 sh sw _ mode cin cout w b act til wgId lbl =>
+          .neConv 3 3 sh sw (.strip (stripPadTop outLo) (stripPadBot outHi hFull)) mode cin cout w b act til wgId lbl
+        | other => other
+
+    let isExtSlot := fun (slot : Nat) =>
+      match nd.inputs[slot]? with
+      | some iv =>
+        match lookupProd pm iv with
+        | some (.inr pIdx) => !(lo <= pIdx && pIdx < hi)
+        | _ => true
+      | none => false
+
+    let newInps : Array ValueId := nd.inputs.map fun iv =>
+      match lookupProd pm iv with
+      | some (.inr pIdx) =>
+        if lo <= pIdx && pIdx < hi then localVidMap[pIdx - lo]!
+        else (extVidMap.find? fun p => p.1 == iv).map Prod.snd |>.getD 0
+      | _ =>
+        (extVidMap.find? fun p => p.1 == iv).map Prod.snd |>.getD 0
+
+    let src1Win : AneSurfaceWindow :=
+      if !isFull && isExtSlot 0 then { rowOffset := inLo, fullH := hFull } else {}
+    let src2Win : AneSurfaceWindow :=
+      if !isFull && isExtSlot 1 then { rowOffset := inLo, fullH := hFull } else {}
+    let resWin : AneSurfaceWindow :=
+      if !isFull && u + 1 == len then { rowOffset := outLo, fullH := hFull } else {}
+
+    let nv := nextVid; nextVid := nextVid + 1
+    localVidMap := localVidMap.set! u nv
+    newNodes := newNodes.push {
+      name := nd.name
+      op := newOp
+      inputs := newInps
+      outputs := #[(nv, shape4DToTensorType stripOutSh)]
+    }
+    newMeta := newMeta.push {
+      logicalId := if origMeta.logicalId.isEmpty then nd.name else origMeta.logicalId
+      outPlacement := origMeta.outPlacement
+      src1Win := src1Win
+      src2Win := src2Win
+      resWin := resWin
+      stripOutputIdx? := if !isFull && u + 1 == len then some 0 else none
+    }
+
+  pure {
+    graph := {
+      target := g.target
+      inputs := ssaInputs
+      nodes := newNodes
+      outputs := #[localVidMap[len - 1]!]
+    }
+    defaultPlacement := .auto
+    nodeMeta := newMeta
+    stripCount := 1
+    stripHeight := if isFull then 0 else y1 - y0
+    stripAxis := 2
+  }
+
+/-- Binary-search the largest strip height `h in [1, hFull)` whose interior strip fits 100% in L2
+    according to exact `probeFitsL2` (backed by `MemoryPlan.planMemory`). -/
+private def findMaxL2SubgraphStripH
+    (prog : AneProgram) (shMap : Array (ValueId × Shape4D))
+    (radii : Array Nat) (extInps : Array ValueId)
+    (lo hi hFull : Nat) (probeFitsL2 : AneProgram → Bool) : Option Nat := Id.run do
+  if hFull <= 1 then return none
+  let fits := fun (h : Nat) =>
+    if h == 0 || h >= hFull then false
+    else
+      let y0 := (hFull - h) / 2
+      let y1 := y0 + h
+      match buildSubgraphProbeAne prog shMap radii extInps lo hi hFull y0 y1 with
+      | .ok probe => probeFitsL2 probe
+      | .error _ => false
+  if !fits 1 then return none
+  let mut loH : Nat := 1
+  let mut hiH : Nat := hFull - 1
+  let mut bestH : Nat := 1
+  for _ in [:16] do
+    if loH > hiH then break
+    let mid := (loH + hiH) / 2
+    if fits mid then
+      bestH := mid
+      loH := mid + 1
+    else
+      if mid == 0 then break
+      hiH := mid - 1
+  return some bestH
+
+/-- Partition a multi-scale `AneProgram` into disjoint uniform-resolution strip-eligible regions
+    and choose the globally optimal per-region strip plan under `taskBudget` via exact
+    Multiple-Choice Knapsack DP (maximizing DRAM traffic eliminated into 2 MiB L2 SRAM),
+    followed by a coarse scratch-trim pass if leftover budget can shrink any remaining giant
+    un-fused tensor (`>= 8 MiB`). -/
+def planSubgraphStrips
+    (prog : AneProgram) (blockedOutVids : Array ValueId) (taskBudget : Nat)
+    (probeFitsL2 : AneProgram → Bool) : Except String (Array SubgraphStripOption) := do
+  let g := prog.graph
+  let m := g.nodes.size
+  if m < 2 || taskBudget == 0 then return #[]
+  let shMap ← buildShapeMap g
+  let pm := buildProducerMap g
+
+  -- Mark nodes that cannot participate in strip subgraphs:
+  -- - P=2 writers (`blockedOutVids`)
+  -- - inputs of `p2_interleave` or `strip_join`
+  -- - inputs of aliasable `concat` whose inputs do not include a `p2_interleave` (e.g. FasterNet `_pconv_cat`)
+  let mut p2InterleaveVids : Array ValueId := #[]
+  for nd in g.nodes do
+    if let .dmaView _ "p2_interleave" := nd.op then
+      p2InterleaveVids := p2InterleaveVids.push nd.outputs[0]!.1
+
+  let mut blocked : Array Bool := Array.replicate m false
+  for ni in [:m] do
+    let nd := g.nodes[ni]!
+    if blockedOutVids.contains nd.outputs[0]!.1 then
+      blocked := blocked.set! ni true
+    match nd.op with
+    | .dmaView desc lbl =>
+      let isNonP2Concat := desc.aliasable && desc.concatAxis?.isSome &&
+        !(nd.inputs.any fun iv => p2InterleaveVids.contains iv)
+      if isNonP2Concat || lbl == "p2_interleave" || lbl == "strip_join" then
+        for iv in nd.inputs do
+          if let some (.inr pIdx) := lookupProd pm iv then
+            blocked := blocked.set! pIdx true
+    | _ => pure ()
+
+  let nodeRad : Array (Option Nat) := Array.ofFn (n := m) fun i => nodeHStripRadius? shMap g.nodes[i.val]!
+  let radii : Array Nat := nodeRad.map (·.getD 0)
+
+  -- 1. Find maximal disjoint valid regions that actually spill unstripped
+  let mut regions : Array (Nat × Nat) := #[]
+  let mut cur : Nat := 0
+  for _ in [:m] do
+    if cur >= m then break
+    if blocked[cur]! || nodeRad[cur]!.isNone then
+      cur := cur + 1
+      continue
+    let mut bestStop? : Option Nat := none
+    let some shCur := (shMap.find? fun p => p.1 == g.nodes[cur]!.outputs[0]!.1).map Prod.snd
+      | do cur := cur + 1; continue
+    for stop in [cur + 2 : m + 1] do
+      let lastIdx := stop - 1
+      if blocked[lastIdx]! || nodeRad[lastIdx]!.isNone then break
+      let some shLast := (shMap.find? fun p => p.1 == g.nodes[lastIdx]!.outputs[0]!.1).map Prod.snd | break
+      if shLast.h != shCur.h || shLast.w != shCur.w then break
+      if (validateSubgraphSlice prog shMap pm nodeRad blocked cur stop).isSome then
+        bestStop? := some stop
+    match bestStop? with
+    | none => cur := cur + 1
+    | some stop =>
+      -- Only consider stripping this region if unstripped does NOT already fit 100% in L2
+      let alreadyFits := match validateSubgraphSlice prog shMap pm nodeRad blocked cur stop with
+        | some (hFull, _, extInps, _) =>
+          match buildSubgraphProbeAne prog shMap radii extInps cur stop hFull 0 hFull with
+          | .ok probe => probeFitsL2 probe
+          | .error _ => false
+        | none => true
+      if !alreadyFits then
+        regions := regions.push (cur, stop)
+      cur := stop
+
+  if regions.isEmpty then return #[]
+
+  -- 2. Compute dominant peak tensor tier across all candidate regions, then generate candidate
+  --    sub-ranges (full region, peak-hidden minimal core, peak-to-tail suffix, plus a coarse
+  --    4-strip scratch-trim option for dominant-tier giant regions) and probe exact max L2 stripH.
+  let mut maxRegionPeak : Nat := 0
+  for (rLo, rHi) in regions do
+    for u in [rLo : rHi - 1] do
+      let ov := g.nodes[u]!.outputs[0]!.1
+      let b := ((shMap.find? fun p => p.1 == ov).map fun (_, s) => dramScratchBytes4D s).getD 0
+      if b > maxRegionPeak then maxRegionPeak := b
+
+  let mut regionOpts : Array (Array SubgraphStripOption) := Array.mkEmpty regions.size
+  let mut regionCoarseCore : Array (Option (Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat)) := Array.mkEmpty regions.size
+  for (rLo, rHi) in regions do
+    let mut subRanges : Array (Nat × Nat) := #[(rLo, rHi)]
+    let mut peakNode : Nat := rLo
+    let mut peakBytes : Nat := 0
+    for u in [rLo : rHi - 1] do
+      let ov := g.nodes[u]!.outputs[0]!.1
+      let b := ((shMap.find? fun p => p.1 == ov).map fun (_, s) => dramScratchBytes4D s).getD 0
+      if b > peakBytes then
+        peakBytes := b
+        peakNode := u
+    let isDominantGiant := peakBytes >= 4 * l2CapacityBytes && peakBytes * 3 > maxRegionPeak * 2
+    let scratchBonus := if isDominantGiant then peakBytes else 0
+    let mut coreRange? : Option (Nat × Nat) := none
+    if rHi - rLo >= 3 then
+      -- Minimal valid sub-range starting at `peakNode` (typically 2-node `[pw1, pw2]`)
+      for candHi in [peakNode + 2 : rHi + 1] do
+        if coreRange?.isNone && (validateSubgraphSlice prog shMap pm nodeRad blocked peakNode candHi).isSome then
+          coreRange? := some (peakNode, candHi)
+      if let some cr := coreRange? then
+        if !subRanges.contains cr then subRanges := subRanges.push cr
+      if peakNode > rLo && rHi - peakNode >= 3 then
+        let suf := (peakNode, rHi)
+        if !subRanges.contains suf && (validateSubgraphSlice prog shMap pm nodeRad blocked suf.1 suf.2).isSome then
+          subRanges := subRanges.push suf
+
+    let mut opts : Array SubgraphStripOption := #[]
+    for (sLo, sHi) in subRanges do
+      if let some (hFull, _, extInps, internalBytes) := validateSubgraphSlice prog shMap pm nodeRad blocked sLo sHi then
+        if internalBytes > 0 then
+          if let some hOut := findMaxL2SubgraphStripH prog shMap radii extInps sLo sHi hFull probeFitsL2 then
+            let sCount := ceilDiv hFull hOut
+            if sCount > 1 then
+              let extra := (sCount - 1) * (sHi - sLo)
+              if extra <= taskBudget then
+                opts := opts.push {
+                  lo := sLo, hi := sHi, hFull := hFull, stripH := hOut,
+                  stripCount := sCount, extraTasks := extra,
+                  savedDramBw := 2 * internalBytes + scratchBonus, isL2Resident := true
+                }
+    -- For dominant-tier giant regions, also offer a coarse 4-strip full-region option inside the DP
+    -- so no giant expanded tensor is ever left unstripped when L2 tasks cannot cover every block!
+    if isDominantGiant then
+      if let some (hFull, _, _, _) := validateSubgraphSlice prog shMap pm nodeRad blocked rLo rHi then
+        let len := rHi - rLo
+        if hFull >= 4 && len > 0 then
+          let hOut := ceilDiv hFull 4
+          let sCount := ceilDiv hFull hOut
+          let extra := (sCount - 1) * len
+          if sCount >= 2 && extra <= taskBudget then
+            opts := opts.push {
+              lo := rLo, hi := rHi, hFull := hFull, stripH := hOut,
+              stripCount := sCount, extraTasks := extra,
+              savedDramBw := (3 * peakBytes) / 4, isL2Resident := false
+            }
+    regionOpts := regionOpts.push opts
+
+    -- Record coarse scratch-trim candidates (full region first to eliminate all internal full-frame
+    -- tensors like `dw + pw1 + pw2`, plus minimal core fallback when leftover task budget is tight)
+    let fullCoarse? := match validateSubgraphSlice prog shMap pm nodeRad blocked rLo rHi with
+      | some (hFull, _, _, _) =>
+        if peakBytes >= 4 * l2CapacityBytes && hFull >= 4 then
+          some (rLo, rHi, hFull, peakBytes)
+        else none
+      | none => none
+    let coreCoarse? := match coreRange? with
+      | some (cLo, cHi) =>
+        match validateSubgraphSlice prog shMap pm nodeRad blocked cLo cHi with
+        | some (hFull, _, _, _) =>
+          if peakBytes >= 4 * l2CapacityBytes && hFull >= 4 then
+            some (cLo, cHi, hFull, peakBytes)
+          else none
+        | none => none
+      | none => none
+    regionCoarseCore := regionCoarseCore.push (fullCoarse?, coreCoarse?)
+
+  -- 3. Phase A: Exact Multiple-Choice Knapsack DP maximizing DRAM bandwidth saved <= taskBudget
+  let k := regions.size
+  let mut dpVal : Array Nat := Array.replicate (taskBudget + 1) 0
+  let mut dpSel : Array (Array (Option SubgraphStripOption)) :=
+    Array.replicate (taskBudget + 1) (Array.replicate k none)
+
+  for ri in [:k] do
+    let opts := regionOpts[ri]!
+    if opts.isEmpty then continue
+    let mut nextVal := dpVal
+    let mut nextSel := dpSel
+    for opt in opts do
+      let cost := opt.extraTasks
+      if cost <= taskBudget then
+        for b in [cost : taskBudget + 1] do
+          let candVal := dpVal[b - cost]! + opt.savedDramBw
+          if candVal > nextVal[b]! then
+            nextVal := nextVal.set! b candVal
+            nextSel := nextSel.set! b (dpSel[b - cost]!.set! ri (some opt))
+    dpVal := nextVal
+    dpSel := nextSel
+
+  -- Pick highest-value budget, breaking ties by lowest task count
+  let mut bestB : Nat := 0
+  for b in [1 : taskBudget + 1] do
+    if dpVal[b]! > dpVal[bestB]! then
+      bestB := b
+
+  let mut chosen := dpSel[bestB]!
+  let mut remBudget := taskBudget - bestB
+
+  -- 4. Phase B: Coarse DRAM-scratch trim on unselected giant regions (when leftover tasks permit).
+  --    Prefer stripping the full region (4 strips eliminates full-frame `dw + pw1 + pw2`), falling
+  --    back to the minimal peak-hidden core if remaining task budget is tight.
+  let mut coarseOrder : Array (Nat × Nat × Option (Nat × Nat × Nat × Nat) × Option (Nat × Nat × Nat × Nat)) := #[]
+  for ri in [:k] do
+    if chosen[ri]!.isNone then
+      let (fullC?, coreC?) := regionCoarseCore[ri]!
+      let pBytes := (fullC?.map (·.2.2.2)).getD ((coreC?.map (·.2.2.2)).getD 0)
+      if pBytes > 0 then
+        coarseOrder := coarseOrder.push (pBytes, ri, fullC?, coreC?)
+  coarseOrder := coarseOrder.qsort fun a b => a.1 > b.1
+  for (_, ri, fullC?, coreC?) in coarseOrder do
+    let picked? := match fullC? with
+      | some (fLo, fHi, hFull, _) =>
+        if fHi > fLo && remBudget >= 3 * (fHi - fLo) then some (fLo, fHi, hFull)
+        else match coreC? with
+          | some (cLo, cHi, hC, _) => if cHi > cLo && remBudget >= cHi - cLo then some (cLo, cHi, hC) else none
+          | none => if fHi > fLo && remBudget >= fHi - fLo then some (fLo, fHi, hFull) else none
+      | none =>
+        match coreC? with
+        | some (cLo, cHi, hC, _) => if cHi > cLo && remBudget >= cHi - cLo then some (cLo, cHi, hC) else none
+        | none => none
+    if let some (cLo, cHi, hFull) := picked? then
+      let len := cHi - cLo
+      if len > 0 && remBudget >= len then
+        let maxS := min 4 (1 + remBudget / len)
+        if maxS >= 2 then
+          let hOut := ceilDiv hFull maxS
+          let sCount := ceilDiv hFull hOut
+          let extra := (sCount - 1) * len
+          if sCount >= 2 && extra <= remBudget then
+            chosen := chosen.set! ri (some {
+              lo := cLo, hi := cHi, hFull := hFull, stripH := hOut,
+              stripCount := sCount, extraTasks := extra,
+              savedDramBw := 0, isL2Resident := false
+            })
+            remBudget := remBudget - extra
+
+  let mut finalPlan : Array SubgraphStripOption := #[]
+  for opt? in chosen do
+    if let some opt := opt? then
+      finalPlan := finalPlan.push opt
+  pure finalPlan
+
+/-- Unroll a validated disjoint `plan : Array SubgraphStripOption` into a single topological
+    `AneProgram`. Every selected subgraph `[lo, hi)` is interleaved across its `sCount` strips
+    (preserving `weightGroupId` for zero kernel duplication) and terminated with a zero-copy
+    `"strip_join"` node outputting the original `ValueId` (or writing directly to the graph output
+    surface when the subgraph ends at the sole graph output). -/
+def unrollSubgraphStripPlan (prog : AneProgram) (plan : Array SubgraphStripOption) :
+    Except String AneProgram := do
+  if plan.isEmpty then return prog
+  let g := prog.graph
+  let m := g.nodes.size
+  let shMap ← buildShapeMap g
+  let pm := buildProducerMap g
+  let nodeRad : Array (Option Nat) := Array.ofFn (n := m) fun i => nodeHStripRadius? shMap g.nodes[i.val]!
+  let radii : Array Nat := nodeRad.map (·.getD 0)
+
+  let sortedPlan := plan.qsort fun a b => a.lo < b.lo
+  let mut nextVid : ValueId := g.inputs.foldl (fun acc e => max acc (e.1 + 1)) 0
+  for nd in g.nodes do
+    for (ov, _) in nd.outputs do
+      nextVid := max nextVid (ov + 1)
+
+  let mut newNodes : Array (IRNode AneOp) := Array.mkEmpty (m + sortedPlan.foldl (fun acc o => acc + o.extraTasks + 1) 0)
+  let mut newMeta : Array AneNodeMeta := Array.mkEmpty newNodes.size
+  let mut finalOutVids := g.outputs
+  let mut maxStrips : Nat := 1
+  let mut repStripH : Nat := 0
+
+  let mut ni : Nat := 0
+  let mut pi : Nat := 0
+  for _ in [:m + 1] do
+    if ni >= m then break
+    let activeOpt? : Option SubgraphStripOption :=
+      if pi < sortedPlan.size && sortedPlan[pi]!.lo == ni then some sortedPlan[pi]! else none
+    match activeOpt? with
+    | none =>
+      newNodes := newNodes.push g.nodes[ni]!
+      newMeta := newMeta.push (prog.getNodeMeta ni)
+      ni := ni + 1
+    | some opt =>
+      let lo := opt.lo
+      let hi := opt.hi
+      let len := hi - lo
+      let hFull := opt.hFull
+      let hOut := opt.stripH
+      let sCount := ceilDiv hFull hOut
+      let tailNd := g.nodes[hi - 1]!
+      let origOutVid := tailNd.outputs[0]!.1
+      let fullOutSh ← lookupShape shMap origOutVid tailNd.name
+      let outSurfIdx? : Option Nat := g.outputs.findIdx? (· == origOutVid)
+
+      let mut stripOutVids : Array ValueId := Array.mkEmpty sCount
+      let mut firstStripSh : Shape4D := fullOutSh
+      let mut lastStripOutVid : ValueId := origOutVid
+
+      for s in [:sCount] do
+        let (y0, y1) := stripOutBand hFull hOut s
+        let (outIntervals, inIntervals) ← propagateSubgraphIntervals g radii lo hi hFull y0 y1
+        let mut stripVidMap : Array ValueId := Array.replicate len 0
+
+        for u in [:len] do
+          let gi := lo + u
+          let nd := g.nodes[gi]!
+          let origMeta := prog.getNodeMeta gi
+          let (outLo, outHi) := outIntervals[u]!
+          let (inLo, _) := inIntervals[u]!
+          let outH := outHi - outLo
+          let origNodeOutSh ← lookupShape shMap nd.outputs[0]!.1 nd.name
+          let stripNodeOutSh : Shape4D := { origNodeOutSh with h := outH }
+
+          let newOp : AneOp := match nd.op with
+            | .neConv 3 3 sh sw _ mode cin cout w b act til wgId lbl =>
+              .neConv 3 3 sh sw (.strip (stripPadTop outLo) (stripPadBot outHi hFull)) mode cin cout w b act til wgId lbl
+            | other => other
+
+          let isExtSlot := fun (slot : Nat) =>
+            match nd.inputs[slot]? with
+            | some iv =>
+              match lookupProd pm iv with
+              | some (.inr pIdx) => !(lo <= pIdx && pIdx < hi)
+              | _ => true
+            | none => false
+
+          let newInps : Array ValueId := nd.inputs.map fun iv =>
+            match lookupProd pm iv with
+            | some (.inr pIdx) =>
+              if lo <= pIdx && pIdx < hi then stripVidMap[pIdx - lo]! else iv
+            | _ => iv
+
+          let isTail := u + 1 == len
+          let src1Win : AneSurfaceWindow := if isExtSlot 0 then { rowOffset := inLo, fullH := hFull } else {}
+          let src2Win : AneSurfaceWindow := if isExtSlot 1 then { rowOffset := inLo, fullH := hFull } else {}
+          let resWin : AneSurfaceWindow := if isTail then { rowOffset := outLo, fullH := hFull } else {}
+
+          let nv := nextVid; nextVid := nextVid + 1
+          stripVidMap := stripVidMap.set! u nv
+          newNodes := newNodes.push {
+            name := s!"{nd.name}_s{s}"
+            op := newOp
+            inputs := newInps
+            outputs := #[(nv, shape4DToTensorType stripNodeOutSh)]
+          }
+          newMeta := newMeta.push {
+            logicalId := if origMeta.logicalId.isEmpty then nd.name else origMeta.logicalId
+            outPlacement := origMeta.outPlacement
+            src1Win := src1Win
+            src2Win := src2Win
+            resWin := resWin
+            stripOutputIdx? := if isTail then outSurfIdx? else none
+          }
+          if isTail then
+            if s == 0 then firstStripSh := stripNodeOutSh
+            stripOutVids := stripOutVids.push nv
+            lastStripOutVid := nv
+
+      match outSurfIdx? with
+      | some oi =>
+        finalOutVids := finalOutVids.set! oi lastStripOutVid
+      | none =>
+        -- Emit zero-copy `"strip_join"` node preserving `origOutVid` and full shape for downstream consumers
+        newNodes := newNodes.push {
+          name := s!"{tailNd.name}_stripjoin"
+          op := .dmaView { inShape := firstStripSh, outShape := fullOutSh, aliasable := false } "strip_join"
+          inputs := stripOutVids
+          outputs := #[(origOutVid, shape4DToTensorType fullOutSh)]
+        }
+        newMeta := newMeta.push {
+          logicalId := tailNd.name
+          outPlacement := some .dram
+        }
+
+      maxStrips := max maxStrips sCount
+      if repStripH == 0 || hOut < repStripH then repStripH := hOut
+      ni := hi
+      pi := pi + 1
+
+  pure {
+    prog with
+    graph := { g with nodes := newNodes, outputs := finalOutVids }
+    nodeMeta := newMeta
+    stripCount := maxStrips
+    stripHeight := repStripH
+    stripAxis := 2
+  }
+
 end Vane.Backend.Cascade
