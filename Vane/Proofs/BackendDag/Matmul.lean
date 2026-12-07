@@ -2,6 +2,7 @@ module
 
 public import Vane.Proofs.BackendDag.Core
 import all Vane.Backend.ValidateDag
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -28,6 +29,7 @@ open Vane.Lut
 open Vane.Pe
 open Vane.Pool
 open Vane.IR
+open Vane.Proofs.ProofHelpers
 open Vane.Ane
 open Vane.Backend.ValidatePe
 open Vane.Backend.ValidateNeAct
@@ -61,26 +63,10 @@ private theorem evalNeMatmulCell_congr {k : Nat} {scaleBits : UInt16}
       rw [hA ki hlt, hB ki hlt]
   rw [hFold]
 
-private theorem mul_add_lt_mul {a b c d : Nat} (ha : a < b) (hc : c < d) :
-    a * d + c < b * d :=
-  Nat.lt_of_lt_of_le (Nat.add_lt_add_left hc _)
-    (by rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right d ha)
-
-private theorem mul_mod_zero_of_right {a b d : Nat} (h : b % d = 0) :
-    (a * b) % d = 0 := by
-  rw [Nat.mul_mod, h]; simp
-
 private theorem mod64_of_mod_alignUp64 {x w : Nat} (h : x % alignUp (2 * w) 64 = 0) :
     x % 64 = 0 := by
   have hdm := Nat.div_add_mod x (alignUp (2 * w) 64)
   rw [h, Nat.add_zero] at hdm; rw [← hdm, Nat.mul_comm]; exact mul_mod_zero_of_right (alignUp64_dvd _)
-
-private theorem mul_eq_of_eq_one_or_eq {x d a b : Nat} (hx : x < d) (h : d = 1 ∨ a = b) :
-    x * a = x * b := by
-  rcases h with rfl | rfl
-  · have : x = 0 := by omega
-    simp [this]
-  · rfl
 
 private theorem alignUp64_add_mul64_mm (a m : Nat) (hm : m % 64 = 0) :
     alignUp (a + m) 64 = alignUp a 64 + m := by

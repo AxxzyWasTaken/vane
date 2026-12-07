@@ -3,6 +3,7 @@ module
 public import Vane.Spec.FrozenBackendPe
 import all Vane.Pe
 import all Vane.Backend.SyncAndEmit
+import Vane.Proofs.ProofHelpers
 public import Vane.Backend.ValidatePe
 
 public section
@@ -28,6 +29,7 @@ open Vane.Hwx
 open Vane.Register
 open Vane.Verify
 open Vane.Pe
+open Vane.Proofs.ProofHelpers
 open Vane.Ane
 open Vane.Backend.ValidatePe
 open Vane.Backend.SyncAndEmit
@@ -149,12 +151,6 @@ private theorem allCoords_eq_true (c h w : Nat) (f : Nat → Nat → Nat → Boo
 -- ============================================================================
 -- 2. Bridges Between `ValidatePe`, `FrozenBackendPe`, and `Machine`
 -- ============================================================================
-
-private theorem except_bind_ok {ε α β : Type} {x : Except ε α} {f : α → Except ε β} {b : β}
-    (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b := by
-  cases x with
-  | error _ => cases h
-  | ok a => exact ⟨a, rfl, h⟩
 
 private theorem guardOk_ok {c : Bool} {msg : String} (h : guardOk c msg = .ok ()) : c = true := by
   unfold guardOk at h; cases c <;> first | rfl | cases h

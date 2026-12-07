@@ -2,6 +2,7 @@ module
 
 public import Vane.Proofs.MachineFootprint.VerifyCommon
 import Vane.Proofs.BackendDag
+import Vane.Proofs.ProofHelpers
 import Vane.Proofs.ConcurrentSync.Core
 import Vane.Proofs.MachineFootprint.Refinement
 public import Vane.Backend.ValidateDag
@@ -58,47 +59,23 @@ open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine
 open Vane.Spec.MachineMicroOp
 open Vane.Proofs
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- 1. Small `Except` / `forIn` / `List` / `Array` Helpers
 -- ============================================================================
 
-private theorem ex_bind_dc {α β : Type} {x : Except String α} {f : α → Except String β} {r : β}
-    (h : (x >>= f) = .ok r) : ∃ a, x = .ok a ∧ f a = .ok r := by
-  cases x with
-  | error _ => simp [bind, Except.bind] at h
-  | ok a => exact ⟨a, rfl, h⟩
-
-private theorem guardOk_dc {c : Bool} {msg : String} (h : guardOk c msg = .ok ()) : c = true := by
-  unfold guardOk at h
-  cases c with
-  | true => rfl
-  | false => cases h
-
 private theorem guardOk_bind_dc {β : Type} {c : Bool} {msg : String}
     {f : Unit → Except String β} {r : β}
     (h : (guardOk c msg >>= f) = .ok r) : c = true ∧ f () = .ok r := by
-  obtain ⟨⟨⟩, h1, h2⟩ := ex_bind_dc h
-  exact ⟨guardOk_dc h1, h2⟩
-
-private theorem requireSome_dc {α : Type} {o : Option α} {msg : String} {a : α}
-    (h : requireSome o msg = .ok a) : o = some a := by
-  unfold requireSome at h
-  cases o with
-  | none => cases h
-  | some _ => cases h; rfl
+  obtain ⟨⟨⟩, h1, h2⟩ := except_bind_ok h
+  exact ⟨guardOk_ok_dag h1, h2⟩
 
 private theorem requireSome_bind_dc {α β : Type} {o : Option α} {msg : String}
     {f : α → Except String β} {r : β}
     (h : (requireSome o msg >>= f) = .ok r) : ∃ a, o = some a ∧ f a = .ok r := by
-  obtain ⟨a, h1, h2⟩ := ex_bind_dc h
-  exact ⟨a, requireSome_dc h1, h2⟩
-
-private theorem array_getElem?_some_elim {α : Type} {a : Array α} {i : Nat} {x : α}
-    (h : a[i]? = some x) : ∃ (hi : i < a.size), a[i] = x := by
-  by_cases hi : i < a.size
-  · exact ⟨hi, Option.some.inj (by rwa [Array.getElem?_eq_getElem hi] at h)⟩
-  · rw [Array.getElem?_eq_none (by omega)] at h; cases h
+  obtain ⟨a, h1, h2⟩ := except_bind_ok h
+  exact ⟨a, requireSome_ok_dag h1, h2⟩
 
 private theorem array_any_of_mem_toList {α : Type} {xs : Array α} {p : α → Bool} {a : α}
     (hMem : a ∈ xs.toList) (hP : p a = true) : xs.any p = true := by
@@ -107,21 +84,6 @@ private theorem array_any_of_mem_toList {α : Type} {xs : Array α} {p : α → 
   have hidx' : idx < xs.size := by simpa using hidx
   have hGet : xs[idx]'hidx' = a := by simpa using haEq
   exact ⟨idx, hidx', hGet ▸ hP⟩
-
-private theorem forIn_list_except_yield {α : Type} {f : α → Except String (ForInStep Unit)}
-    (hYield : ∀ x s, f x = .ok s → s = .yield ()) :
-    ∀ (l : List α),
-      forIn (m := Except String) l () (fun x _ => f x) = .ok () →
-      ∀ x ∈ l, f x = .ok (.yield ())
-  | [], _, _, hm => nomatch hm
-  | a :: rest, h, x, hm => by
-    rw [List.forIn_cons] at h
-    obtain ⟨step, hFa, hRest⟩ := ex_bind_dc h
-    have hY := hYield a step hFa
-    subst hY
-    rcases List.mem_cons.mp hm with rfl | hm'
-    · exact hFa
-    · exact forIn_list_except_yield hYield rest hRest x hm'
 
 private theorem forIn_range_except_yield {n : Nat} {f : Nat → Except String (ForInStep Unit)}
     (hYield : ∀ k s, f k = .ok s → s = .yield ())
@@ -250,21 +212,21 @@ theorem validateDonationsHwxRaw_elim
     obtain ⟨_, hDon⟩ := guardOk_bind_dc hDon
     obtain ⟨hOutNd, hDon⟩ := guardOk_bind_dc hDon
     have hOutNd : (aneIn.donations.toList.map Prod.snd).Nodup := by simpa using hOutNd
-    obtain ⟨⟨⟩, hLoop1, hDon⟩ := ex_bind_dc hDon
+    obtain ⟨⟨⟩, hLoop1, hDon⟩ := except_bind_ok hDon
     rw [← Array.forIn_toList] at hLoop1
     have hLoop1All := forIn_list_except_yield (fun _ _ h => by
-      obtain ⟨_, _, h⟩ := ex_bind_dc h; obtain ⟨_, _, h⟩ := ex_bind_dc h
-      obtain ⟨_, _, h⟩ := ex_bind_dc h; obtain ⟨_, _, h⟩ := ex_bind_dc h
-      obtain ⟨_, _, h⟩ := ex_bind_dc h; cases h; rfl) aneIn.donations.toList hLoop1
-    obtain ⟨⟨summary', fps'⟩, hVer', hDon⟩ := ex_bind_dc hDon
+      obtain ⟨_, _, h⟩ := except_bind_ok h; obtain ⟨_, _, h⟩ := except_bind_ok h
+      obtain ⟨_, _, h⟩ := except_bind_ok h; obtain ⟨_, _, h⟩ := except_bind_ok h
+      obtain ⟨_, _, h⟩ := except_bind_ok h; cases h; rfl) aneIn.donations.toList hLoop1
+    obtain ⟨⟨summary', fps'⟩, hVer', hDon⟩ := except_bind_ok hDon
     rw [hVer] at hVer'
     simp only [Except.ok.injEq, Prod.mk.injEq] at hVer'
     rcases hVer' with ⟨rfl, rfl⟩
-    obtain ⟨⟨⟩, hDon, _⟩ := ex_bind_dc hDon
+    obtain ⟨⟨⟩, hDon, _⟩ := except_bind_ok hDon
     rw [← Array.forIn_toList] at hDon
     have hLoop2All := forIn_list_except_yield (fun _ _ h => by
-      obtain ⟨_, _, h⟩ := ex_bind_dc h; obtain ⟨_, _, h⟩ := ex_bind_dc h
-      obtain ⟨_, _, h⟩ := ex_bind_dc h; cases h; rfl) aneIn.donations.toList hDon
+      obtain ⟨_, _, h⟩ := except_bind_ok h; obtain ⟨_, _, h⟩ := except_bind_ok h
+      obtain ⟨_, _, h⟩ := except_bind_ok h; cases h; rfl) aneIn.donations.toList hDon
     have hAllOut0 : ∀ p ∈ aneIn.donations.toList, p.2 = 0 := fun p hp => by
       obtain ⟨hBnd, _⟩ := guardOk_bind_dc (hLoop1All p hp)
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hBnd; omega
@@ -298,19 +260,19 @@ theorem validateDonationsHwxRaw_elim
       change (_ == _ && (_ == _ && _ == _)) = true at hDimsB
       simp only [Bool.and_eq_true, beq_iff_eq] at hDimsB
       rcases hDimsB with ⟨rfl, rfl, rfl⟩; rfl
-    have hInSEq := (array_getElem?_some_elim hInS).2.symm
-    have hOut0Eq := (array_getElem?_some_elim hOut0).2.symm
-    have hInDescEq := (array_getElem?_some_elim hInDesc).2.symm
-    have hOut0DescEq := (array_getElem?_some_elim hOut0Desc).2.symm
+    have hInSEq := (Array.getElem?_eq_some_iff.mp hInS).2.symm
+    have hOut0Eq := (Array.getElem?_eq_some_iff.mp hOut0).2.symm
+    have hInDescEq := (Array.getElem?_eq_some_iff.mp hInDesc).2.symm
+    have hOut0DescEq := (Array.getElem?_eq_some_iff.mp hOut0Desc).2.symm
     -- Extract all-pairs HB from `hLoop2All`
     obtain ⟨inS2, hInS2, hP2⟩ := requireSome_bind_dc (hLoop2All (inIdx, 0) (by simp [hListEq]))
-    have hInS2Eq := (array_getElem?_some_elim hInS2).2.symm
+    have hInS2Eq := (Array.getElem?_eq_some_iff.mp hInS2).2.symm
     obtain ⟨outS2, hOutS2, hP2⟩ := requireSome_bind_dc hP2
-    have hOutS2Eq := (array_getElem?_some_elim hOutS2).2.symm
-    obtain ⟨⟨⟩, hKLoopRaw, _⟩ := ex_bind_dc hP2
+    have hOutS2Eq := (Array.getElem?_eq_some_iff.mp hOutS2).2.symm
+    obtain ⟨⟨⟩, hKLoopRaw, _⟩ := except_bind_ok hP2
     have hKLoop := forIn_range_except_yield (fun _ _ h => by
       split at h
-      · obtain ⟨_, _, h⟩ := ex_bind_dc h; cases h; rfl
+      · obtain ⟨_, _, h⟩ := except_bind_ok h; cases h; rfl
       · cases h; rfl) hKLoopRaw
     refine ⟨desc, inIdx, hDesc, hEqDon, hListEq, hOut1, hInSz, hOutSz,
       hInLt, hInDLt, hOutLt, hOutDLt,
@@ -325,10 +287,10 @@ theorem validateDonationsHwxRaw_elim
       rcases hRead with ⟨a, haMem, _, haRes, haW⟩
       exact array_any_of_mem_toList haMem (by simp [haRes, haW, hInS2Eq])
     split at hStepK
-    · obtain ⟨⟨⟩, hILoopRaw, _⟩ := ex_bind_dc hStepK
+    · obtain ⟨⟨⟩, hILoopRaw, _⟩ := except_bind_ok hStepK
       have hILoop := forIn_range_except_yield (fun _ _ h => by
         split at h
-        · obtain ⟨_, _, h⟩ := ex_bind_dc h; cases h; rfl
+        · obtain ⟨_, _, h⟩ := except_bind_ok h; cases h; rfl
         · cases h; rfl) hILoopRaw
       have hStepI := hILoop i hi
       have hWritesOut : (fps[i]!.dramAccesses.any fun b =>
@@ -436,7 +398,7 @@ private theorem taskOp_readInput_dramAccess
   | none => simp [hOp] at hRead
   | some op =>
     simp only [hOp] at hRead
-    obtain ⟨hLt, hOpEq⟩ := array_getElem?_some_elim hOp
+    obtain ⟨hLt, hOpEq⟩ := Array.getElem?_eq_some_iff.mp hOp
     have hFpK := hOpEq ▸ hFp m.task hLt
     have hWfK := hOpEq ▸ hWf m.task hLt
     refine ⟨hSz ▸ hLt, ?_⟩
@@ -479,7 +441,7 @@ private theorem taskOp_writeOutput_dramAccess
   | none => simp [hOp] at hWrite
   | some op =>
     simp only [hOp] at hWrite
-    obtain ⟨hLt, hOpEq⟩ := array_getElem?_some_elim hOp
+    obtain ⟨hLt, hOpEq⟩ := Array.getElem?_eq_some_iff.mp hOp
     have hFpI := hOpEq ▸ hFp m.task hLt
     have hWfI := hOpEq ▸ hWf m.task hLt
     cases m with
@@ -1141,7 +1103,7 @@ private theorem donSim_step
     | s1 _ | s2 _ | c _ => exact ⟨d, outWritten, W, rfl, hSim, fun h => .inl h⟩
     | r _ => exact ⟨_, outWritten, W, rfl, donSim_sync_noop hin hSim, fun h => .inl h⟩
   | some op =>
-    obtain ⟨hLt, hOpEq⟩ := array_getElem?_some_elim hOp
+    obtain ⟨hLt, hOpEq⟩ := Array.getElem?_eq_some_iff.mp hOp
     have hOpWf : DecodedTaskOpWf op := hOpEq ▸ hWf opM.task hLt
     cases op with
     | oneSrc c h w src dst srcStage? dstStage? f =>

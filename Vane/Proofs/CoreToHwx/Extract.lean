@@ -3,6 +3,7 @@ module
 public import Vane.Proofs.CoreToHwx.ConstBinary
 import all Vane.Pool
 import Vane.Proofs.BackendDag.Conv
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -26,6 +27,7 @@ open Vane.Backend.ValidateCoreToAne
 open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Proofs
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- 1. Guard, Option, Shape, and Index Helpers
@@ -34,29 +36,11 @@ open Vane.Proofs
 private theorem option_none_ne_some {α : Type} {x : α} (h : (none : Option α) = some x) : False := by
   cases h
 
-private theorem ite_none_eq_some {α : Type} {b : Bool} {x : Option α} {y : α}
-    (h : (if b = true then none else x) = some y) : b = false ∧ x = some y := by
-  cases b with
-  | true => cases h
-  | false => exact ⟨rfl, h⟩
-
-private theorem ite_some_none_eq_some {α : Type} {b : Bool} {x : Option α} {y : α}
-    (h : (if b = true then x else none) = some y) : b = true ∧ x = some y := by
-  cases b with
-  | true => exact ⟨rfl, h⟩
-  | false => cases h
-
 private theorem ite_prop_some_none {α : Type} {p : Prop} [Decidable p] {x : Option α} {y : α}
     (h : (if p then x else none) = some y) : p ∧ x = some y := by
   by_cases hp : p
   · simp only [hp, ↓reduceIte] at h; exact ⟨hp, h⟩
   · simp only [hp, ↓reduceIte] at h; cases h
-
-private theorem dite_some_none_eq_some {α : Type} {p : Prop} [Decidable p] {f : p → Option α} {y : α}
-    (h : (if hp : p then f hp else none) = some y) : ∃ hp : p, f hp = some y := by
-  by_cases hp : p
-  · simp only [hp, ↓reduceDIte] at h; exact ⟨hp, h⟩
-  · simp only [hp, ↓reduceDIte] at h; cases h
 
 private theorem eq_none_of_isSome_false {α : Type} {o : Option α} (h : o.isSome = false) :
     o = none := by
@@ -109,7 +93,7 @@ private theorem logicalToDims_3d_inv {h0 m0 k0 : Nat} {d : TensorDims}
     (h : logicalToDims? [h0, m0, k0] = some d) :
     d = { c := h0 * m0, h := 1, w := k0 } ∧ 0 < h0 ∧ 0 < m0 ∧ 0 < k0 := by
   simp only [logicalToDims?] at h
-  have ⟨hp, hEq⟩ := ite_some_none_eq_some h
+  have ⟨hp, hEq⟩ := option_ite_some_none h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hp
   exact ⟨(Option.some.inj hEq).symm, hp.1.1, hp.1.2, hp.2⟩
 
@@ -117,7 +101,7 @@ private theorem logicalToDims_4d_inv {c0 h0 w0 : Nat} {d : TensorDims}
     (h : logicalToDims? [1, c0, h0, w0] = some d) :
     d = { c := c0, h := h0, w := w0 } ∧ 0 < c0 ∧ 0 < h0 ∧ 0 < w0 := by
   simp only [logicalToDims?] at h
-  have ⟨hp, hEq⟩ := ite_some_none_eq_some h
+  have ⟨hp, hEq⟩ := option_ite_some_none h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hp
   exact ⟨(Option.some.inj hEq).symm, hp.1.1, hp.1.2, hp.2⟩
 
@@ -170,7 +154,7 @@ private theorem fresh_guard_some {α : Type}
     lookupCoreConst constEnv outId = none ∧
     lookupCoreQuant mat.qEnv outId = none ∧
     x = some res := by
-  have ⟨hf, hx⟩ := ite_none_eq_some h
+  have ⟨hf, hx⟩ := option_ite_none_some h
   simp only [Bool.or_eq_false_iff] at hf
   exact ⟨eq_none_of_isSome_false hf.1.1, eq_none_of_isSome_false hf.1.2, eq_none_of_isSome_false hf.2, hx⟩
 
@@ -193,7 +177,7 @@ private theorem fp16_guard_some {α : Type} {allowLogical : Bool}
       (0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w) ∧
       f outDims = some res := by
   have ⟨hfS, hfC, hfQ, h1⟩ := fresh_guard_some h
-  have ⟨hdt, h2⟩ := ite_none_eq_some h1
+  have ⟨hdt, h2⟩ := option_ite_none_some h1
   cases hdims : (if allowLogical then logicalToDims? outTy.shape.toList else parseDims4D? outTy.shape) with
   | none => simp [hdims] at h2
   | some outDims =>
@@ -279,12 +263,6 @@ private theorem ceilDiv_one_eq {n : Nat} : ceilDiv n 1 = n := by
   unfold ceilDiv
   simp only [show ((1 : Nat) == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte,
     Nat.add_sub_cancel, Nat.div_one]
-
-private theorem div_mod_add_mul {a b c : Nat} (hc : c < b) :
-    (a * b + c) / b = a ∧ (a * b + c) % b = c :=
-  ⟨by rw [Nat.add_comm, Nat.add_mul_div_right _ _ (Nat.lt_of_le_of_lt (Nat.zero_le _) hc),
-          Nat.div_eq_of_lt hc, Nat.zero_add],
-   by rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hc]⟩
 
 private theorem bias_ofFn_eq {n : Nat} {tbVal : TensorVal UInt16} {bWords : Array UInt16}
     (htbSh : tbVal.shape = [n]) (hbSz : bWords.size = n)
@@ -431,7 +409,7 @@ private theorem evalNode_coreFp16_single_out
     | none => simp [hopEval] at hev
     | some outVals =>
       simp only [hopEval] at hev
-      have ⟨hsm, hbind⟩ := ite_some_none_eq_some hev
+      have ⟨hsm, hbind⟩ := option_ite_some_none hev
       have houtValsLen := coreFp16Sem.evalOp_len op inVals [outTy] outVals hopEval
       rcases outVals with _ | ⟨tyVal, _ | _⟩
       · cases houtValsLen
@@ -569,7 +547,7 @@ private theorem extractCoreConst_nonQuant {payload : ConstPayload}
     | quant q => exact absurd rfl (hNotQ q)
     | fp16 _ | f32 _ => exact hext
   have ⟨hfS, hfC, hfQ, h1⟩ := fresh_guard_some hNonQ
-  have ⟨hCond, h2⟩ := ite_none_eq_some h1
+  have ⟨hCond, h2⟩ := option_ite_none_some h1
   simp only [Bool.or_eq_false_iff] at hCond
   exact ⟨hfS, hfC, hfQ, array_toList_nil_of_isEmpty (eq_true_of_not_eq_false hCond.1),
     eq_true_of_not_eq_false hCond.2, h2⟩
@@ -1079,7 +1057,7 @@ private theorem extractCoreElemUnary_step
   dsimp only [extractCoreDagNode] at hext
   have _hTmp := fp16_guard_some hext; clear hext; rcases _hTmp with ⟨hfreshS, hfreshC, _, hFp16, outDims, hOutLog, houtPos, hext⟩
   have _hTmp := match_single_in_some hext; clear hext; rcases _hTmp with ⟨inId, inLog, inDims, rfl, hinSh, hext⟩
-  have _hTmp := ite_none_eq_some hext; clear hext; rcases _hTmp with ⟨hdeq, hext⟩
+  have _hTmp := option_ite_none_some hext; clear hext; rcases _hTmp with ⟨hdeq, hext⟩
   simp only [Bool.or_eq_false_iff] at hdeq
   have hLogEq : inLog = outTy.shape.toList := eq_of_bne_false hdeq.1
   have hdeq' : inDims = outDims := tensorDims_eq_of_not_bne_c2a (by simp [hdeq.2])
@@ -1190,7 +1168,7 @@ private theorem extractCoreLut_step
       | none => simp [hinSh, hact] at hext
       | some actOp =>
         simp only [hinSh, hact] at hext
-        have _hTmp := ite_none_eq_some hext; clear hext; rcases _hTmp with ⟨hdeq, hext⟩
+        have _hTmp := option_ite_none_some hext; clear hext; rcases _hTmp with ⟨hdeq, hext⟩
         simp only [Bool.or_eq_false_iff] at hdeq
         have hLogEq : inLog = outTy.shape.toList := eq_of_bne_false hdeq.1
         have hdeq' : inDims = outDims := tensorDims_eq_of_not_bne_c2a (by simp [hdeq.2])
@@ -1238,8 +1216,8 @@ private theorem extractCoreConstBinary?_qEnv_eq
         constOnLeft mat nextSynthId = some (nds, mat', nextSynthId')) :
     mat'.qEnv = mat.qEnv := by
   dsimp only [extractCoreConstBinary?] at h
-  have _hTmp := ite_none_eq_some h; clear h; rcases _hTmp with ⟨_, h⟩
-  have _hTmp := ite_none_eq_some h; clear h; rcases _hTmp with ⟨_, h⟩
+  have _hTmp := option_ite_none_some h; clear h; rcases _hTmp with ⟨_, h⟩
+  have _hTmp := option_ite_none_some h; clear h; rcases _hTmp with ⟨_, h⟩
   cases hax : alignToLogical? xLog outLog with
   | none => rw [hax] at h; cases h
   | some xAlDims =>
@@ -1247,26 +1225,26 @@ private theorem extractCoreConstBinary?_qEnv_eq
     | none => rw [hax, hac] at h; cases h
     | some cDims =>
       simp only [hax, hac] at h
-      have _hTmp := ite_none_eq_some h; clear h; rcases _hTmp with ⟨_, h⟩
-      have _hTmp := ite_none_eq_some h; clear h; rcases _hTmp with ⟨_, h⟩
+      have _hTmp := option_ite_none_some h; clear h; rcases _hTmp with ⟨_, h⟩
+      have _hTmp := option_ite_none_some h; clear h; rcases _hTmp with ⟨_, h⟩
       cases hu : (if outDims == xDims && (bop == .add || bop == .sub || bop == .mul || bop == .div) then
           uniformFiniteF16? cWords else none) with
       | some scBits =>
         simp only [hu] at h
         cases bop with
-        | add | mul => have ⟨_, h⟩ := ite_some_none_eq_some h; cases h; rfl
-        | sub => cases constOnLeft <;> (have ⟨_, h⟩ := ite_some_none_eq_some h; cases h; rfl)
+        | add | mul => have ⟨_, h⟩ := option_ite_some_none h; cases h; rfl
+        | sub => cases constOnLeft <;> (have ⟨_, h⟩ := option_ite_some_none h; cases h; rfl)
         | div =>
           cases hInv : extractNeActOp? (.lut .inverse) with
           | none => simp [hInv] at h
           | some _ =>
             simp only [hInv] at h
             cases constOnLeft <;> simp only [Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h <;>
-              (have ⟨_, h⟩ := ite_some_none_eq_some h; cases h; rfl)
+              (have ⟨_, h⟩ := option_ite_some_none h; cases h; rfl)
         | max | min => cases h
       | none =>
         simp only [hu] at h
-        have _hTmp := ite_none_eq_some h; clear h; rcases _hTmp with ⟨_, h⟩
+        have _hTmp := option_ite_none_some h; clear h; rcases _hTmp with ⟨_, h⟩
         have hMatQ :
             (match lookupMatConst mat.matCache cId cDims with
               | some existingVid => ([], existingVid, mat, nextSynthId)
@@ -1383,7 +1361,7 @@ private theorem extractCoreElemBinary_step
         have hzp := logicalToDims_pos htzLog
         have hXProd : shapeProd txVal.shape = xDims.c * (xDims.h * xDims.w) := shapeProd_of_logicalToDims htxLog
         have hZProd : shapeProd tzVal.shape = zDims.c * (zDims.h * zDims.w) := shapeProd_of_logicalToDims htzLog
-        have _hTmp := ite_none_eq_some hext; clear hext; rcases _hTmp with ⟨hCondF, hext⟩
+        have _hTmp := option_ite_none_some hext; clear hext; rcases _hTmp with ⟨hCondF, hext⟩
         simp only [Bool.or_eq_false_iff] at hCondF
         have hMaxLen : max xLog.length zLog.length = outLog.length := eq_of_bne_false hCondF.1.1.1.1.1
         have hAlignX : alignToLogical? xLog outLog = some xDims := alignToLogical_of_bne_false hCondF.1.1.2
@@ -1645,14 +1623,14 @@ private theorem extractCoreConv_step
         | none => simp [hact] at hextB
         | some actDesc =>
           simp only [hact] at hextB
-          have _hTmp := ite_none_eq_some hextB; clear hextB; rcases _hTmp with ⟨hPairF, hextB⟩
+          have _hTmp := option_ite_none_some hextB; clear hextB; rcases _hTmp with ⟨hPairF, hextB⟩
           have hPairOk := eq_true_of_not_eq_false hPairF
           cases hGeom : checkCoreConvGeom? inDims outDims kh kw sh sw pads groups with
           | none => simp [hGeom] at hextB
           | some gTriple =>
             rcases gTriple with ⟨pt, pl, isDw⟩
             simp only [hGeom] at hextB
-            have _hTmp := ite_none_eq_some hextB; clear hextB; rcases _hTmp with ⟨hwShF, hextB⟩
+            have _hTmp := option_ite_none_some hextB; clear hextB; rcases _hTmp with ⟨hwShF, hextB⟩
             have hwShEq : wShape = [outDims.c, if isDw then 1 else inDims.c, kh, kw] := eq_of_bne_false hwShF
             obtain ⟨txVal, rxVal, rxLog, htxEnv, htxSh, htxLog, hrxLog, hRXSh, hrxEnv, hRXPix, _⟩ :=
               resolve_in_val hPre hxSh
@@ -1672,7 +1650,7 @@ private theorem extractCoreConv_step
               | some bPair =>
                 rcases bPair with ⟨bShape, bWords⟩
                 simp only [hbLu] at hextB
-                have _hTmp := ite_none_eq_some hextB; clear hextB; rcases _hTmp with ⟨hbShF, hextB⟩
+                have _hTmp := option_ite_none_some hextB; clear hextB; rcases _hTmp with ⟨hbShF, hextB⟩
                 have hbShEq : bShape = [outDims.c] := eq_of_bne_false hbShF
                 obtain ⟨hbSz, tbVal, htbEnv, htbSh, htbData⟩ := hPre.2.2.2.2.1 bId bShape bWords hbLu
                 have hInEq := lookupAll_triple hlu htxEnv htwEnv htbEnv; subst hInEq
@@ -1696,11 +1674,11 @@ private theorem extractCorePool_step
       sEnv sEnv' constEnv' aEnv' mat mat' cNodes1 cEnv (Env.set cEnv outId tyVal) cEnvExt := by
   dsimp only [extractCoreDagNode] at hext
   have _hTmp := fp16_guard_some hext; clear hext; rcases _hTmp with ⟨hfreshS, hfreshC, _, hFp16, outDims, hOutLog, houtPos, hext⟩
-  have _hTmp := ite_none_eq_some hext; clear hext; rcases _hTmp with ⟨hOutLen4F, hext⟩
+  have _hTmp := option_ite_none_some hext; clear hext; rcases _hTmp with ⟨hOutLen4F, hext⟩
   have hParseOut4D : parseDims4D? outTy.shape = some outDims :=
     parseDims4D?_of_len4 (eq_of_bne_false hOutLen4F) hOutLog
   have _hTmp := match_single_in_some hext; clear hext; rcases _hTmp with ⟨inId, inLog, inDims, rfl, hinSh, hext⟩
-  have _hTmp := ite_none_eq_some hext; clear hext; rcases _hTmp with ⟨hInLen4F, hext⟩
+  have _hTmp := option_ite_none_some hext; clear hext; rcases _hTmp with ⟨hInLen4F, hext⟩
   have htyLog : logicalToDims? tyVal.shape = some outDims := htyShRaw ▸ hOutLog
   have hPresS := envSet_pres_shape (cEnv := cEnv) (tyVal := tyVal) hfreshS
   obtain ⟨txVal, rxVal, rxLog, htxEnv, htxSh, htxLog, hrxLog, hRInSh, hrxEnv, hRPix, _⟩ :=
@@ -1721,13 +1699,13 @@ private theorem extractCorePool_step
   | ok triple =>
     rcases triple with ⟨backend, gh, gw⟩
     simp only [hRes] at hext
-    have _hTmp := ite_some_none_eq_some hext; clear hext; rcases _hTmp with ⟨hOutOk, hext⟩
+    have _hTmp := option_ite_some_none hext; clear hext; rcases _hTmp with ⟨hOutOk, hext⟩
     change evalCorePoolVal kind kh kw sh sw pad excl txVal outTy = some [tyVal] at hopEval
     simp only [evalCorePoolVal, bne_fp16_false hFp16, Bool.false_eq_true, ↓reduceIte,
       htxSh4D, hpX, hParseOut4D, ↓reduceDIte, hRes, hOutOk] at hopEval
     cases backend <;> dsimp only at hext hopEval
     all_goals
-      have _hTmp := ite_some_none_eq_some hext; clear hext; rcases _hTmp with ⟨hOk, hext⟩
+      have _hTmp := option_ite_some_none hext; clear hext; rcases _hTmp with ⟨hOk, hext⟩
       simp only [Option.some.injEq, Prod.mk.injEq] at hext
       rcases hext with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
       simp only [hOk, ↓reduceIte, Option.some.injEq, List.cons.injEq, and_true] at hopEval
@@ -1965,7 +1943,7 @@ private theorem extractCoreReduce_neComp
   have hOutLt0 : outId < nextSynthId := Nat.lt_of_lt_of_le hOutLt hPre.1
   cases op with
   | rsqrtMeanSquare | rsqrtSumSquare =>
-    have _hTmp := ite_none_eq_some hext; clear hext; rcases _hTmp with ⟨hBadR, hext⟩
+    have _hTmp := option_ite_none_some hext; clear hext; rcases _hTmp with ⟨hBadR, hext⟩
     rw [hBadR] at hopEval; simp only [Bool.false_eq_true, ↓reduceIte] at hopEval
     cases hAct : extractNeActOp? (.lut (.rsqrt 0.0)) with
     | none => simp [hAct] at hext
@@ -2056,7 +2034,7 @@ private theorem extractCoreReduce_step
     | some axTriple =>
       rcases axTriple with ⟨rc, rh, rw⟩
       simp only [hAx] at hext
-      have _hTmp := ite_none_eq_some hext; clear hext; rcases _hTmp with ⟨hExpShF, hext⟩
+      have _hTmp := option_ite_none_some hext; clear hext; rcases _hTmp with ⟨hExpShF, hext⟩
       have hExpEq : (expectedReduceLogicalShape? inLog rc rh rw == some outTy.shape.toList) = true := by
         cases hb : (expectedReduceLogicalShape? inLog rc rh rw == some outTy.shape.toList) with
         | true => rfl | false => simp [bne, hb] at hExpShF
@@ -2085,11 +2063,11 @@ private theorem extractCoreReduce_step
         · cases hopEval
       have hopEval := hopEval0
       unfold evalCoreReduceTensor? at hopEval
-      have _hTmp := ite_none_eq_some hext; clear hext; rcases _hTmp with ⟨hBadOut, hext⟩
+      have _hTmp := option_ite_none_some hext; clear hext; rcases _hTmp with ⟨hBadOut, hext⟩
       simp only [hBadOut, Bool.false_eq_true, ↓reduceIte] at hopEval
       by_cases hPePath : (rw || inDims.w == 1) = true
       · clear hopEval0; simp only [hPePath, ↓reduceIte] at hext hopEval
-        have _hTmp := ite_some_none_eq_some hext; clear hext; rcases _hTmp with ⟨hPeOk, hext⟩
+        have _hTmp := option_ite_some_none hext; clear hext; rcases _hTmp with ⟨hPeOk, hext⟩
         simp only [Option.some.injEq, Prod.mk.injEq] at hext
         rcases hext with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
         simp only [hPeOk, ↓reduceIte, Option.map_some, Option.some.injEq, List.cons.injEq, and_true] at hopEval
@@ -2100,7 +2078,7 @@ private theorem extractCoreReduce_step
               subst hopEval
               exact tensorToTensorValLogical_data_flatIdx4D outLog outDims houtLog _ ch r col⟩
       · simp only [hPePath, Bool.false_eq_true, ↓reduceIte] at hext hopEval
-        have _hTmp := ite_some_none_eq_some hext; clear hext; rcases _hTmp with ⟨hNeC, hext⟩
+        have _hTmp := option_ite_some_none hext; clear hext; rcases _hTmp with ⟨hNeC, hext⟩
         simp only [hNeC, ↓reduceIte] at hopEval
         by_cases hSup : op.isNeChannelSupported = true
         · clear hopEval0; simp only [hSup, ↓reduceIte] at hext hopEval
@@ -2136,8 +2114,8 @@ private theorem evalSlice_pixel_eq {beg en st : Array Nat} {inDims outDims : Ten
     tensorValToTensorLogical outDims slVal htyLog ch r col =
       tensorValToTensorLogical inDims txVal htxLog inCh inR inCol := by
   unfold evalSlice at hEvSl
-  have _hTmp := ite_some_none_eq_some hEvSl; clear hEvSl; rcases _hTmp with ⟨_, hEvSl⟩
-  have _hTmp := dite_some_none_eq_some hEvSl; clear hEvSl; rcases _hTmp with ⟨_, hEvSl⟩
+  have _hTmp := option_ite_some_none hEvSl; clear hEvSl; rcases _hTmp with ⟨_, hEvSl⟩
+  have _hTmp := option_dite_some hEvSl; clear hEvSl; rcases _hTmp with ⟨_, hEvSl⟩
   simp only [Option.some.injEq] at hEvSl
   subst hEvSl
   dsimp only [tensorValToTensorLogical]
@@ -2186,7 +2164,7 @@ private theorem extractCoreSlice_4d
       else none) = some (cNodes1, sEnv', constEnv', aEnv', mat', nextSynthId')) :
     ExtractStepPost synthBase nextSynthId nextSynthId'
       sEnv sEnv' constEnv' aEnv' mat mat' cNodes1 cEnv (Env.set cEnv outId slVal) cEnvExt := by
-  have _hTmp := ite_some_none_eq_some hext; clear hext; rcases _hTmp with ⟨hSlCond, hext⟩
+  have _hTmp := option_ite_some_none hext; clear hext; rcases _hTmp with ⟨hSlCond, hext⟩
   simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hSlCond
   rcases hSlCond with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hsCGe, hsHGe⟩, _⟩, hc01⟩, hc1Le⟩, hh01⟩, hh1Le⟩, hw01⟩, hw1Le⟩, hoc⟩, hoh⟩, how⟩
   subst hInD4 hOutD4; dsimp only at *
@@ -2286,7 +2264,7 @@ private theorem extractCoreSlice_3d
       else none) = some (cNodes1, sEnv', constEnv', aEnv', mat', nextSynthId')) :
     ExtractStepPost synthBase nextSynthId nextSynthId'
       sEnv sEnv' constEnv' aEnv' mat mat' cNodes1 cEnv (Env.set cEnv outId slVal) cEnvExt := by
-  have _hTmp := ite_some_none_eq_some hext; clear hext; rcases _hTmp with ⟨hSlCond, hext⟩
+  have _hTmp := option_ite_some_none hext; clear hext; rcases _hTmp with ⟨hSlCond, hext⟩
   simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hSlCond
   rcases hSlCond with ⟨⟨⟨⟨⟨⟨⟨⟨hb0e, he0L⟩, hb1e⟩, he1L⟩, hb2e⟩, he2L⟩, hhOEq⟩, hmOEq⟩, hkOEq⟩
   subst hInD3 hOutD3; dsimp only at *
@@ -2338,7 +2316,7 @@ private theorem extractCoreSlice_3d
       have hRec : ch.val / mOut * mIn + ch.val % mOut = ch.val := by rw [← hmEq, Nat.mul_comm, Nat.div_add_mod]
       rw [hPix3 ch r col, ← hRPix]; congr 1 <;> apply Fin.ext <;> simp [hb00, hb10, hRec]
     · simp only [hWSl, Bool.false_eq_true, ↓reduceIte] at hext
-      have _hTmp := ite_some_none_eq_some hext; clear hext; rcases _hTmp with ⟨hHSl, hext⟩
+      have _hTmp := option_ite_some_none hext; clear hext; rcases _hTmp with ⟨hHSl, hext⟩
       simp only [Option.some.injEq, Prod.mk.injEq] at hext
       rcases hext with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
       simp only [Bool.and_eq_true, beq_iff_eq] at hHSl
@@ -2390,7 +2368,7 @@ private theorem extractCoreSlice_2d
       else none) = some (cNodes1, sEnv', constEnv', aEnv', mat', nextSynthId')) :
     ExtractStepPost synthBase nextSynthId nextSynthId'
       sEnv sEnv' constEnv' aEnv' mat mat' cNodes1 cEnv (Env.set cEnv outId slVal) cEnvExt := by
-  have _hTmp := ite_some_none_eq_some hext; clear hext; rcases _hTmp with ⟨hSlCond, hext⟩
+  have _hTmp := option_ite_some_none hext; clear hext; rcases _hTmp with ⟨hSlCond, hext⟩
   simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hSlCond
   rcases hSlCond with ⟨⟨⟨hsCGe, hc01⟩, hc1Le⟩, hcOEq⟩
   subst hInD2 hOutD2; dsimp only at *
@@ -2561,9 +2539,9 @@ private theorem evalConcat_pixel_eq {axis : Nat} {v0 : TensorVal UInt16} {vsRest
     tensorValToTensorLogical outDims catVal htyLog ch r col =
       srcT.data ⟨flatIndex srcT.shape inCoords, hFlt⟩ := by
   unfold evalConcat at hEvCat
-  have _hTmp := ite_none_eq_some hEvCat; clear hEvCat; rcases _hTmp with ⟨_, hEvCat⟩
-  have _hTmp := ite_none_eq_some hEvCat; clear hEvCat; rcases _hTmp with ⟨_, hEvCat⟩
-  have _hTmp := dite_some_none_eq_some hEvCat; clear hEvCat; rcases _hTmp with ⟨_, hEvCat⟩
+  have _hTmp := option_ite_none_some hEvCat; clear hEvCat; rcases _hTmp with ⟨_, hEvCat⟩
+  have _hTmp := option_ite_none_some hEvCat; clear hEvCat; rcases _hTmp with ⟨_, hEvCat⟩
+  have _hTmp := option_dite_some hEvCat; clear hEvCat; rcases _hTmp with ⟨_, hEvCat⟩
   simp only [Option.some.injEq] at hEvCat
   subst hEvCat
   dsimp only [tensorValToTensorLogical]
@@ -2626,7 +2604,7 @@ private theorem extractCoreConcat_step
         dsimp only at hext htyShRaw houtLog
         rcases logicalToDims_cases houtLog with
           ⟨a1, rfl, hOutD2, _⟩ | ⟨a0, a1, a2, rfl, hOutD3, _, _, _⟩ | ⟨a1, a2, a3, rfl, hOutD4, _, _, _⟩
-        · have ⟨hCond2, hext⟩ := ite_some_none_eq_some hext
+        · have ⟨hCond2, hext⟩ := option_ite_some_none hext
           simp only [Option.some.injEq, Prod.mk.injEq] at hext
           rcases hext with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
           simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at hCond2
@@ -2653,7 +2631,7 @@ private theorem extractCoreConcat_step
             else none) = some (cNodes1, sEnv', constEnv', aEnv', mat', nextSynthId') := by
             rcases a0 with _ | _ | _ <;> exact hext
           clear hext
-          have _hTmp := ite_some_none_eq_some hext3; clear hext3; rcases _hTmp with ⟨hCond3, hext⟩
+          have _hTmp := option_ite_some_none hext3; clear hext3; rcases _hTmp with ⟨hCond3, hext⟩
           simp only [Option.some.injEq, Prod.mk.injEq] at hext
           rcases hext with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
           simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at hCond3
@@ -2682,14 +2660,14 @@ private theorem extractCoreConcat_step
             hv0Len rfl (hInValsCons ▸ hCL) hFlt rfl, hEqPix]
           rfl
         · have htySh4 : catVal.shape = [1, outDims.c, outDims.h, outDims.w] := by rw [htyShRaw, hOutD4]
-          have _hTmp := ite_none_eq_some hext; clear hext; rcases _hTmp with ⟨hNot4F, hext4⟩
+          have _hTmp := option_ite_none_some hext; clear hext; rcases _hTmp with ⟨hNot4F, hext4⟩
           have hAll4 : ∀ p ∈ inPairs, p.1.length = 4 := fun p hp =>
             beq_iff_eq.mp (List.all_eq_true.mp (eq_true_of_not_eq_false hNot4F) p hp)
           have hv0Len : v0.shape.length = 4 := hv0ShOf 4 hAll4
           by_cases hAx1 : (axis == 1) = true
           · simp only [hAx1, ↓reduceIte] at hext4
             have hAxEq1 : axis = 1 := beq_iff_eq.mp hAx1; subst hAxEq1
-            have _hTmp := ite_some_none_eq_some hext4; clear hext4; rcases _hTmp with ⟨hCatCond, hext4'⟩
+            have _hTmp := option_ite_some_none hext4; clear hext4; rcases _hTmp with ⟨hCatCond, hext4'⟩
             simp only [Option.some.injEq, Prod.mk.injEq] at hext4'
             rcases hext4' with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
             simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at hCatCond
@@ -2705,9 +2683,9 @@ private theorem extractCoreConcat_step
               hv0Len rfl (hInValsCons ▸ hCL) hFlt rfl]
             exact hEqPix
           · simp only [hAx1, Bool.false_eq_true, ↓reduceIte] at hext4
-            have _hTmp := ite_some_none_eq_some hext4; clear hext4; rcases _hTmp with ⟨hHwAx, hext4'⟩
+            have _hTmp := option_ite_some_none hext4; clear hext4; rcases _hTmp with ⟨hHwAx, hext4'⟩
             simp only [Bool.or_eq_true, beq_iff_eq] at hHwAx
-            have _hTmp := ite_some_none_eq_some hext4'; clear hext4'; rcases _hTmp with ⟨hCatCond, hext4''⟩
+            have _hTmp := option_ite_some_none hext4'; clear hext4'; rcases _hTmp with ⟨hCatCond, hext4''⟩
             simp only [Option.some.injEq, Prod.mk.injEq] at hext4''
             rcases hext4'' with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
             simp only [Bool.and_eq_true] at hCatCond
@@ -2756,7 +2734,7 @@ private theorem extractCoreReshape_step
   dsimp only [extractCoreDagNode] at hext
   have _hTmp := fp16_guard_some hext; clear hext; rcases _hTmp with ⟨hfreshS, hfreshC, _, _, outDims, hOutLog, houtPos, hext⟩
   have _hTmp := match_single_in_some hext; clear hext; rcases _hTmp with ⟨inId, inLog, inDims, rfl, hlsIn, hext⟩
-  have _hTmp := ite_some_none_eq_some hext; clear hext; rcases _hTmp with ⟨hCond, hext⟩
+  have _hTmp := option_ite_some_none hext; clear hext; rcases _hTmp with ⟨hCond, hext⟩
   simp only [Bool.and_eq_true, beq_iff_eq] at hCond
   have hCntEq : inDims.c * inDims.h * inDims.w = outDims.c * outDims.h * outDims.w := hCond.2
   have htyLog : logicalToDims? tyVal.shape = some outDims := htyShRaw ▸ hOutLog
@@ -2782,8 +2760,8 @@ private theorem extractCoreReshape_step
     have hflatEq : (ch.val * outDims.h + r.val) * outDims.w + col.val =
         ch.val * (outDims.h * outDims.w) + (r.val * outDims.w + col.val) := by
       rw [Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
-    have ⟨hDiv1, hMod1⟩ := div_mod_add_mul (a := ch.val) hremLt
-    have ⟨hDiv2, hMod2⟩ := div_mod_add_mul (a := r.val) col.isLt
+    have hDiv1 := mul_add_div (a := ch.val) hremLt; have hMod1 := mul_add_mod (a := ch.val) hremLt
+    have hDiv2 := mul_add_div (a := r.val) col.isLt; have hMod2 := mul_add_mod (a := r.val) col.isLt
     dsimp only [tensorValToTensorLogical]; congr 1; apply Fin.ext
     simp only [flatIdx4D, hflatEq, hDiv1, hMod1, hDiv2, hMod2]
   · simp only [hNoOp, Bool.false_eq_true, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hext
@@ -2856,7 +2834,7 @@ private theorem extractCoreTranspose_3d_swap_multi
       setSynth_at0 _ _ tv1 [tv2], fun bi ri ci => ?_⟩
     simp only [Bool.false_eq_true, ↓reduceIte]
     rw [tensorValToTensorLogical_tensorToTensorVal (hPos := hPosSh4In)]
-    have ⟨hDiv1, hMod1⟩ := div_mod_add_mul (a := bi.val * r0 + ri.val) ci.isLt
+    have hDiv1 := mul_add_div (a := bi.val * r0 + ri.val) ci.isLt; have hMod1 := mul_add_mod (a := bi.val * r0 + ri.val) ci.isLt
     dsimp only [tV1, tensorValToTensorLogical]; congr 1; apply Fin.ext
     simp only [flatIdx4D, sh4In, Nat.one_mul, hDiv1, hMod1, Nat.div_eq_of_lt ci.isLt, Nat.mod_eq_of_lt ci.isLt]
   · refine dagNodeOk_synth_to_synth hPre.1 (by decide : 0 < 2) (by decide : 1 < 2) rfl (by simp [DagAneNode.inIds]) ?_
@@ -2884,8 +2862,8 @@ private theorem extractCoreTranspose_3d_swap_multi
       rw [Nat.add_mul, Nat.one_mul] at h1; omega
     have hFlatEq : (ch.val * 1 + 0) * r0 + col.val = (ch.val / c0) * (c0 * r0) + (ch.val % c0 * r0 + col.val) := by
       conv => lhs; rw [Nat.mul_one, Nat.add_zero, ← hRec, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc]
-    have ⟨hDiv1, hMod1⟩ := div_mod_add_mul (a := ch.val / c0) hRemLt
-    have ⟨hDiv2, hMod2⟩ := div_mod_add_mul (a := ch.val % c0) col.isLt
+    have hDiv1 := mul_add_div (a := ch.val / c0) hRemLt; have hMod1 := mul_add_mod (a := ch.val / c0) hRemLt
+    have hDiv2 := mul_add_div (a := ch.val % c0) col.isLt; have hMod2 := mul_add_mod (a := ch.val % c0) col.isLt
     dsimp only [sh4Out, tV2, tV1]
     simp only [hFlatEq, hDiv1, hMod1, hDiv2, hMod2]
     rw [hRPix]
@@ -2925,7 +2903,7 @@ private theorem extractCoreTranspose_step
   · subst hInEq
     rcases logicalToDims_cases hOutLog with
       ⟨cOut, rfl, hOutD2, _⟩ | ⟨hO, rO, cO, rfl, _, _, _, _⟩ | ⟨cO, hO, wO, rfl, _, _, _, _⟩
-    · have _hTmp := ite_some_none_eq_some hext; clear hext; rcases _hTmp with ⟨hCond, hext⟩
+    · have _hTmp := option_ite_some_none hext; clear hext; rcases _hTmp with ⟨hCond, hext⟩
       simp only [Option.some.injEq, Prod.mk.injEq] at hext
       rcases hext with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
       simp only [Bool.and_eq_true, beq_iff_eq] at hCond
@@ -2981,14 +2959,14 @@ private theorem extractCoreTranspose_step
         subst hOutD3
         exact evalTranspose_3d_id_pixel_eq hTxSh htyShRaw hTxLog htyLog hEvalTr ch r col
       · simp only [hId3, Bool.false_eq_true, ↓reduceIte] at hext3
-        have _hTmp := ite_some_none_eq_some hext3; clear hext3; rcases _hTmp with ⟨hSwap, hextSwap⟩
+        have _hTmp := option_ite_some_none hext3; clear hext3; rcases _hTmp with ⟨hSwap, hextSwap⟩
         simp only [Bool.and_eq_true, beq_iff_eq] at hSwap
         rcases hSwap with ⟨⟨⟨rfl, hHEq⟩, hREq⟩, hCEq⟩
         subst hO rO cO
         by_cases hH1 : (h0 == 1) = true
         · simp only [hH1, ↓reduceIte] at hextSwap
           have hH01 : h0 = 1 := beq_iff_eq.mp hH1; subst hH01
-          have _hTmp := ite_some_none_eq_some hextSwap; clear hextSwap; rcases _hTmp with ⟨_, hext'⟩
+          have _hTmp := option_ite_some_none hextSwap; clear hextSwap; rcases _hTmp with ⟨_, hext'⟩
           simp only [Option.some.injEq, Prod.mk.injEq] at hext'
           rcases hext' with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
           have hInD1 : inDims = { c := r0, h := 1, w := c0 } := by simpa [Nat.one_mul] using hInD3
@@ -3013,7 +2991,7 @@ private theorem extractCoreTranspose_step
           have hrEq : r = ⟨0, Nat.zero_lt_one⟩ := Fin.ext hr0
           rw [hRPix]; subst hrEq; exact hTr
         · simp only [hH1, Bool.false_eq_true, ↓reduceIte] at hextSwap
-          have _hTmp := ite_some_none_eq_some hextSwap; clear hextSwap; rcases _hTmp with ⟨_, hext'⟩
+          have _hTmp := option_ite_some_none hextSwap; clear hextSwap; rcases _hTmp with ⟨_, hext'⟩
           simp only [Option.some.injEq, Prod.mk.injEq] at hext'
           rcases hext' with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
           exact extractCoreTranspose_3d_swap_multi (htyLog := htyLog) hPre hOutLt hfreshS hfreshC houtPos
@@ -3024,7 +3002,7 @@ private theorem extractCoreTranspose_step
       ⟨cO, rfl, _, _⟩ | ⟨hO, rO, cO, rfl, _, _, _, _⟩ | ⟨cO, hO, wO, rfl, hOutD4, _, _, _⟩
     · exact False.elim (option_none_ne_some hext)
     · rcases hO with _ | _ | _ <;> exact False.elim (option_none_ne_some hext)
-    · have _hTmp := ite_some_none_eq_some hext; clear hext; rcases _hTmp with ⟨hCond, hext⟩
+    · have _hTmp := option_ite_some_none hext; clear hext; rcases _hTmp with ⟨hCond, hext⟩
       simp only [Bool.and_eq_true, beq_iff_eq] at hCond
       rcases hCond with ⟨⟨⟨⟨⟨hSz, h0⟩, hV⟩, hOc⟩, hOh⟩, hOw⟩
       have hTxSh4D : txVal.shape = [1, inDims.c, inDims.h, inDims.w] := by rw [hTxSh, hInD4]
@@ -3228,7 +3206,7 @@ private theorem extractCoreDagNode_inputs_fp16
   | pool _ _ _ _ _ _ _ =>
     dsimp only [extractCoreDagNode] at hext
     have _hTmp := fp16_guard_some hext; clear hext; rcases _hTmp with ⟨_, _, hfQ, _, _, _, _, hext⟩
-    have _hTmp := ite_none_eq_some hext; clear hext; rcases _hTmp with ⟨_, hext⟩
+    have _hTmp := option_ite_none_some hext; clear hext; rcases _hTmp with ⟨_, hext⟩
     obtain ⟨_, _, _, rfl, hl, _⟩ := match_single_in_some hext
     exact ⟨hfQ, forall_mem_singleton (Or.inl (by simp [hl]))⟩
   | reduce _ _ keepDims _ =>
@@ -3316,12 +3294,12 @@ private theorem extractCoreDagNode_inputs_fp16
               | none => simp [ha] at hext
               | some _ =>
                 simp only [ha] at hext
-                have _hTmp := ite_none_eq_some hext; clear hext; rcases _hTmp with ⟨_, hext⟩
+                have _hTmp := option_ite_none_some hext; clear hext; rcases _hTmp with ⟨_, hext⟩
                 cases hg : checkCoreConvGeom? inDims outDims kh kw sh sw pads groups with
                 | none => simp [hg] at hext
                 | some _ =>
                   simp only [hg] at hext
-                  have _hTmp := ite_none_eq_some hext; clear hext; rcases _hTmp with ⟨_, hext⟩
+                  have _hTmp := option_ite_none_some hext; clear hext; rcases _hTmp with ⟨_, hext⟩
                   cases hbLu : lookupCoreConst constEnv bId with
                   | none => simp [hbLu] at hext
                   | some _ =>
@@ -3646,13 +3624,13 @@ private theorem extractQuantConvWeights?_valid {q : Vane.Quant.QuantWeightSpec}
     (h : extractQuantConvWeights? q cout cin taps = some qw) :
     qw.Valid cout cin taps := by
   unfold extractQuantConvWeights? at h
-  have _hTmp := ite_none_eq_some h; clear h; rcases _hTmp with ⟨hV, h⟩
+  have _hTmp := option_ite_none_some h; clear h; rcases _hTmp with ⟨hV, h⟩
   simp only [Bool.or_eq_false_iff] at hV
   have hFmtV : q.format.isValid = true := eq_true_of_not_eq_false hV.1
   have hSz : q.codes.size = cout * cin * taps := eq_of_bne_false hV.2
   by_cases hPal : q.format.isPalette = true
   · simp only [hPal, ↓reduceIte] at h
-    have _hTmp := ite_some_none_eq_some h; clear h; rcases _hTmp with ⟨hCond, h⟩
+    have _hTmp := option_ite_some_none h; clear h; rcases _hTmp with ⟨hCond, h⟩
     simp only [Option.some.injEq] at h; subst h
     simp only [Bool.and_eq_true, beq_iff_eq] at hCond
     rcases hCond with ⟨⟨⟨⟨_, _⟩, hPalSz⟩, hPalFin⟩, hCodesLt⟩
@@ -3673,8 +3651,8 @@ private theorem extractQuantConvWeights?_valid {q : Vane.Quant.QuantWeightSpec}
     rw [Array.all_eq_true] at hCodesLt ⊢
     intro i hi; rw [hPalSz]; exact hCodesLt i hi
   · simp only [hPal, Bool.false_eq_true, ↓reduceIte] at h
-    have _hTmp := ite_some_none_eq_some h; clear h; rcases _hTmp with ⟨hInt, h⟩
-    have _hTmp := ite_some_none_eq_some h; clear h; rcases _hTmp with ⟨hCond, h⟩
+    have _hTmp := option_ite_some_none h; clear h; rcases _hTmp with ⟨hInt, h⟩
+    have _hTmp := option_ite_some_none h; clear h; rcases _hTmp with ⟨hCond, h⟩
     simp only [Option.some.injEq] at h; subst h
     unfold quantIntValidCond at hCond
     simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
@@ -3705,7 +3683,7 @@ private theorem extractCoreQuantConst_step
       sEnv sEnv' constEnv' aEnv' mat' cNodes1 qEnv qEnv' cEnvExt := by
   dsimp only [extractCoreDagNode] at hext
   have _hTmp := fresh_guard_some hext; clear hext; rcases _hTmp with ⟨hfreshS, hfreshC, hfreshQ, hext1⟩
-  have _hTmp := ite_none_eq_some hext1; clear hext1; rcases _hTmp with ⟨hCond, hext2⟩
+  have _hTmp := option_ite_none_some hext1; clear hext1; rcases _hTmp with ⟨hCond, hext2⟩
   simp only [Bool.or_eq_false_iff] at hCond
   have hInNil : ins = [] := array_toList_nil_of_isEmpty (eq_true_of_not_eq_false hCond.1.1)
   have hPosDims : outTy.hasPositiveDims = true := eq_true_of_not_eq_false hCond.1.2
@@ -3724,7 +3702,7 @@ private theorem extractCoreQuantConst_step
     simp only [coreFp16QuantSem, mkCoreSemantics, coreFp16QuantEvalCompute, lookupAll,
       List.map_cons, List.map_nil, hPosDims, Bool.not_true, hDtF, Bool.or_self,
       Bool.false_eq_true, ↓reduceIte, hQW, shapesMatch, bindOutputs] at hev
-    have _hTmp := ite_some_none_eq_some hev; clear hev; rcases _hTmp with ⟨_, hev⟩
+    have _hTmp := option_ite_some_none hev; clear hev; rcases _hTmp with ⟨_, hev⟩
     injection hev with hEq; subst hEq
     have hPos4 : 0 < cout ∧ 0 < cin ∧ 0 < kh ∧ 0 < kw := by
       unfold TensorType.hasPositiveDims at hPosDims
@@ -3748,7 +3726,7 @@ private theorem extractCoreDequantize_step
       sEnv sEnv' constEnv' aEnv' mat' cNodes1 qEnv qEnv' cEnvExt := by
   dsimp only [extractCoreDagNode] at hext
   have _hTmp := fresh_guard_some hext; clear hext; rcases _hTmp with ⟨hfreshS, hfreshC, hfreshQ, hext⟩
-  have _hTmp := ite_none_eq_some hext; clear hext; rcases _hTmp with ⟨hDtF, hext⟩
+  have _hTmp := option_ite_none_some hext; clear hext; rcases _hTmp with ⟨hDtF, hext⟩
   rcases ins with _ | ⟨qId, _ | _⟩
   · cases hext
   · cases hQLu : lookupCoreQuant mat.qEnv qId with
@@ -3759,7 +3737,7 @@ private theorem extractCoreDequantize_step
       | true => simp [hQLu] at hext
       | false =>
         simp only [hQLu] at hext
-        have _hTmp := ite_some_none_eq_some hext; clear hext; rcases _hTmp with ⟨hCond, hext⟩
+        have _hTmp := option_ite_some_none hext; clear hext; rcases _hTmp with ⟨hCond, hext⟩
         simp only [Option.some.injEq, Prod.mk.injEq] at hext
         rcases hext with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
         simp only [Bool.and_eq_true, beq_iff_eq] at hCond
@@ -3989,7 +3967,7 @@ private theorem extractCoreQuantConv_step
         | none => simp [hQLu, hActExt] at hextQ
         | some actDesc =>
           simp only [hQLu, hActExt] at hextQ
-          have _hTmp := ite_none_eq_some hextQ; clear hextQ; rcases _hTmp with ⟨hCond, hextQ⟩
+          have _hTmp := option_ite_none_some hextQ; clear hextQ; rcases _hTmp with ⟨hCond, hextQ⟩
           simp only [Bool.or_eq_false_iff] at hCond
           rcases hCond with ⟨⟨⟨⟨⟨⟨hGrp, hSh1⟩, hSw1⟩, hKwKh⟩, hActSup⟩, hPairOk⟩, hWShOk⟩
           have hGrp1 : groups = 1 := eq_of_bne_false hGrp
@@ -4051,7 +4029,7 @@ private theorem extractCoreQuantConv_step
                 | some bPair =>
                   rcases bPair with ⟨bShape, bWords⟩
                   simp only [hbLu] at hextQ
-                  have _hTmp := ite_some_none_eq_some hextQ; clear hextQ; rcases _hTmp with ⟨hbCond, hextQ⟩
+                  have _hTmp := option_ite_some_none hextQ; clear hextQ; rcases _hTmp with ⟨hbCond, hextQ⟩
                   simp only [Option.some.injEq, Prod.mk.injEq] at hextQ
                   rcases hextQ with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
                   simp only [Bool.and_eq_true, beq_iff_eq] at hbCond

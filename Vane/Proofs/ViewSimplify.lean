@@ -2,12 +2,14 @@ module
 
 public import Vane.IR.Passes.ViewSimplify
 import Vane.Proofs.CoreIR
+import Vane.Proofs.ProofHelpers
 
 public section
 
 namespace Vane.Proofs
 
 open Vane.IR
+open Vane.Proofs.ProofHelpers
 
 -- 23.6 Functional Equivalence of `ViewSimplify` Rules & Full `viewSimplify` Pass
 
@@ -111,10 +113,6 @@ theorem findSoleProducerBefore_some {Op : Type} {nodes : List (IRNode Op)}
   | [] | _ :: _ :: _ => simp [hout] at hpred
 
 -- Shared list, environment & SSA well-formedness helpers
-
-private theorem list_split_at {α : Type} {l : List α} {j : Nat} (hj : j < l.length) :
-    l = l.take j ++ [l[j]] ++ l.drop (j + 1) := by
-  rw [List.append_assoc, List.singleton_append, ← List.drop_eq_getElem_cons hj, List.take_append_drop]
 
 private theorem array_toList_modify_split {α : Type} {a : Array α} {idx : Nat}
     (hidx : idx < a.size) (f : α → α) :

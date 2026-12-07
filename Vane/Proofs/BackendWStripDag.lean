@@ -5,6 +5,7 @@ public import Vane.Spec.CoreFp16Sem
 public import Vane.Proofs.BackendDag.Core
 import Vane.Proofs.BackendDag
 import Vane.Proofs.BackendNeAct
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -49,45 +50,21 @@ open Vane.Backend.ValidateWStripDag
 open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Proofs
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- 1. Small `Except` / `forIn` / Arithmetic Helpers
 -- ============================================================================
 
-private theorem ex_bind_ws {ε α β : Type} {x : Except ε α} {f : α → Except ε β} {b : β}
-    (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b := by
-  cases x with | error _ => cases h | ok a => exact ⟨a, rfl, h⟩
-
-private theorem guardOk_ws {c : Bool} {msg : String} (h : guardOk c msg = .ok ()) : c = true := by
-  unfold guardOk at h; cases c <;> first | rfl | cases h
-
-private theorem requireSome_ws {α : Type} {o : Option α} {msg : String} {a : α}
-    (h : requireSome o msg = .ok a) : o = some a := by
-  unfold requireSome at h; cases o with | none => cases h | some _ => cases h; rfl
-
 private theorem ex_bind_guard_ws {α : Type} {c : Bool} {msg : String}
     {f : Unit → Except String α} {a : α}
     (h : (guardOk c msg >>= f) = .ok a) : c = true ∧ f () = .ok a := by
-  obtain ⟨_, hg, hf⟩ := ex_bind_ws h; exact ⟨guardOk_ws hg, hf⟩
+  obtain ⟨_, hg, hf⟩ := except_bind_ok h; exact ⟨guardOk_ok_dag hg, hf⟩
 
 private theorem ex_bind_some_ws {α β : Type} {o : Option α} {msg : String}
     {f : α → Except String β} {b : β}
     (h : (requireSome o msg >>= f) = .ok b) : ∃ a, o = some a ∧ f a = .ok b := by
-  obtain ⟨a, hs, hf⟩ := ex_bind_ws h; exact ⟨a, requireSome_ws hs, hf⟩
-
-private theorem forIn_list_do_ws {α : Type} {f : α → Except String Unit} :
-    ∀ {l : List α},
-      forIn (m := Except String) l () (fun x _ => f x >>= fun _ => pure (.yield ())) = .ok () →
-      ∀ x ∈ l, f x = .ok ()
-  | [], _, _, hm => nomatch hm
-  | a :: rest, h, x, hm => by
-    rw [List.forIn_cons] at h
-    obtain ⟨_, hFa, hRest⟩ := ex_bind_ws h
-    obtain ⟨_, h1, h2⟩ := ex_bind_ws hFa
-    cases h2
-    rcases List.mem_cons.mp hm with rfl | hm'
-    · exact h1
-    · exact forIn_list_do_ws hRest x hm'
+  obtain ⟨a, hs, hf⟩ := except_bind_ok h; exact ⟨a, requireSome_ok_dag hs, hf⟩
 
 private theorem ceilDiv_mul_ge_ws {a b : Nat} (hb : 0 < b) : a ≤ ceilDiv a b * b := by
   unfold ceilDiv
@@ -128,10 +105,6 @@ private theorem alignUp64_of_dvd (a : Nat) (ha : a % 64 = 0) : alignUp a 64 = a 
 
 private theorem alignUp64_mono {a b : Nat} (hle : a ≤ b) : alignUp a 64 ≤ alignUp b 64 :=
   alignUp64_le_of_le_dvd (Nat.le_trans hle (alignUp64_ge b)) (alignUp64_dvd b)
-
-private theorem mul_sub_one_add {a b : Nat} (ha : 0 < a) : (a - 1) * b + b = a * b := by
-  have h : (a - 1 + 1) * b = (a - 1) * b + b := by rw [Nat.add_mul, Nat.one_mul]
-  rw [Nat.sub_add_cancel ha] at h; exact h.symm
 
 -- ============================================================================
 -- 2. `packedOutOffset` Arithmetic & Disjointness Lemmas
@@ -378,21 +351,6 @@ private theorem NormRel16.congr {α : Type} (f : UInt16 → α) {u1 u2 : UInt16}
   · rfl
   · exact hf u1 hN
 
-private theorem list_foldl_congr_ws {α β : Type} {f g : β → α → β} :
-    ∀ {xs : List α} {init : β},
-      (∀ acc, ∀ x ∈ xs, f acc x = g acc x) →
-      xs.foldl f init = xs.foldl g init
-  | [], _, _ => rfl
-  | x :: rest, init, h => by
-    simp only [List.foldl_cons, h init x (List.mem_cons_self ..)]
-    exact list_foldl_congr_ws fun acc y hy => h acc y (List.mem_cons_of_mem _ hy)
-
-private theorem array_foldl_congr_ws {α β : Type} {f g : β → α → β}
-    {arr : Array α} {init : β}
-    (h : ∀ acc, ∀ x ∈ arr.toList, f acc x = g acc x) :
-    arr.foldl f init = arr.foldl g init := by
-  rw [← Array.foldl_toList, ← Array.foldl_toList]; exact list_foldl_congr_ws h
-
 private theorem evalNeConvPixel_neNorm
     {hin win cinW kh kw sy sx pt pl : Nat} {isDw edgePad : Bool}
     {read1 read2 : Nat → Nat → Nat → UInt16}
@@ -402,8 +360,8 @@ private theorem evalNeConvPixel_neNorm
     evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw read2 weightAt biasAt oc oy ox edgePad =
       evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw read1 weightAt biasAt oc oy ox edgePad := by
   unfold evalNeConvPixel; dsimp only; congr 1
-  apply list_foldl_congr_ws; intro _ ci _
-  apply array_foldl_congr_ws; intro _ tpOpt _
+  apply list_foldl_congr; intro _ ci _
+  apply array_foldl_congr; intro _ tpOpt _
   cases tpOpt with
   | none => rfl
   | some tp =>
@@ -632,7 +590,7 @@ private theorem dagNodeValid_stripNodeW {sEnv : List (ValueId × TensorDims)}
       by simp [lookupShape_stripShapeEnvW, hIn], hOpV⟩
   | binary xId zId outId xDims zDims outDims binOp rev =>
     rcases hNdV with ⟨hc0, hh0, _, hFresh, hX, hZ, _, _, _⟩
-    have hE := guardOk_ws hElig; simp only [Bool.and_eq_true, beq_iff_eq] at hE
+    have hE := guardOk_ok_dag hElig; simp only [Bool.and_eq_true, beq_iff_eq] at hE
     have hxEq : xDims = outDims := tensorDims_eq_of_beq hE.1.2
     have hzEq : zDims = outDims := tensorDims_eq_of_beq hE.2
     subst xDims; subst zDims
@@ -644,7 +602,7 @@ private theorem dagNodeValid_stripNodeW {sEnv : List (ValueId × TensorDims)}
   | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
     rcases hNdV with ⟨hc0, hh0, _, hFresh, hIn, hic0, hih0, _, hkh1, hkh16, hkw1, hkw8,
       hsy, hsx, hhx, hvy, _, _, hpt, hpl, _, _, _, hwSz, hbSz, hActV, hEff⟩
-    have hE := guardOk_ws hElig; simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hE
+    have hE := guardOk_ok_dag hElig; simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hE
     rcases hE with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
     exact ⟨hc0, hh0, hCurW, by simp [lookupShape_stripShapeEnvW, hFresh],
       by simp [lookupShape_stripShapeEnvW, hIn], hic0, hih0, hCurW, hkh1, hkh16, hkw1, hkw8,
@@ -653,7 +611,7 @@ private theorem dagNodeValid_stripNodeW {sEnv : List (ValueId × TensorDims)}
       hwSz, hbSz, hActV, hEff⟩
   | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
     rcases hNdV with ⟨hc0, hh0, _, hFresh, hIn, hic0, hih0, _, hK, hPt, hPl, hQW, hBiasOk, hActV, hActQ⟩
-    have hE := guardOk_ws hElig; simp only [Bool.and_eq_true, beq_iff_eq] at hE
+    have hE := guardOk_ok_dag hElig; simp only [Bool.and_eq_true, beq_iff_eq] at hE
     rcases hE with ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
     exact ⟨hc0, hh0, hCurW, by simp [lookupShape_stripShapeEnvW, hFresh],
       by simp [lookupShape_stripShapeEnvW, hIn], hic0, hih0, hCurW, hK, hPt, hPl, hQW, hBiasOk, hActV, hActQ⟩
@@ -711,8 +669,8 @@ private theorem stripW_neConv1x1_eval_eq
       evalNeConvPixel inDims.h inDims.w inDims.c 1 1 1 1 0 0 false readGlobal weightAt biasAt oc oy (w0 + dx) := by
   intro tSlice readLocal readGlobal
   unfold evalNeConvPixel; dsimp only; congr 1
-  apply list_foldl_congr_ws; intro _ ci _
-  apply array_foldl_congr_ws; intro _ tpOpt htpMem
+  apply list_foldl_congr; intro _ ci _
+  apply array_foldl_congr; intro _ tpOpt htpMem
   cases tpOpt with
   | none => rfl
   | some tp =>
@@ -781,7 +739,7 @@ private theorem evalDagNode_stripNodeW_neConv
       evalDagNode vEnvStrip (stripNodeW (w1 - w0)
         (.neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad)) = some vEnvStrip' ∧
       WEnvSliceMatch wFull w0 w1 hW1 vEnvFull' vEnvStrip' := by
-  have hE := guardOk_ws hElig; simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hE
+  have hE := guardOk_ok_dag hElig; simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hE
   rcases hE with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hInW⟩, hOutH⟩, hOutW⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
   unfold evalDagNode at hEvFull
   cases hlu : lookupDagVal vEnvFull inId with
@@ -819,7 +777,7 @@ private theorem evalDagNode_stripNodeW_neConvQuant
       evalDagNode vEnvStrip (stripNodeW (w1 - w0)
         (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act)) = some vEnvStrip' ∧
       WEnvSliceMatch wFull w0 w1 hW1 vEnvFull' vEnvStrip' := by
-  have hE := guardOk_ws hElig; simp only [Bool.and_eq_true, beq_iff_eq] at hE
+  have hE := guardOk_ok_dag hElig; simp only [Bool.and_eq_true, beq_iff_eq] at hE
   rcases hE with ⟨⟨⟨⟨⟨⟨⟨_, hInW⟩, hOutH⟩, hOutW⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
   unfold evalDagNode at hEvFull
   cases hlu : lookupDagVal vEnvFull inId with
@@ -871,7 +829,7 @@ private theorem evalDagNode_stripNodeW
       WEnvSliceMatch wFull w0 w1 hW1 vEnvFull' vEnvStrip' := by
   cases nd with
   | unary inId outId dims op =>
-    have hE := guardOk_ws hElig; simp only [Bool.and_eq_true, beq_iff_eq] at hE
+    have hE := guardOk_ok_dag hElig; simp only [Bool.and_eq_true, beq_iff_eq] at hE
     rcases hE with ⟨hH1, hWF⟩
     unfold evalDagNode at hEvFull
     cases hlu : lookupDagVal vEnvFull inId with
@@ -885,7 +843,7 @@ private theorem evalDagNode_stripNodeW
           hMatch.cons outId hH1 hWF _⟩
       · cases hEvFull
   | binary xId zId outId xDims zDims outDims binOp rev =>
-    have hE := guardOk_ws hElig; simp only [Bool.and_eq_true, beq_iff_eq] at hE
+    have hE := guardOk_ok_dag hElig; simp only [Bool.and_eq_true, beq_iff_eq] at hE
     have hOutH : outDims.h = 1 := hE.1.1.1.2
     have hOutW : outDims.w = wFull := hE.1.1.2
     have hxEq : xDims = outDims := tensorDims_eq_of_beq hE.1.2
@@ -988,7 +946,7 @@ private theorem outputWStrip_extent_bound
   · rw [hSpanEq, hc1]; simp only [Nat.sub_self, Nat.zero_mul, Nat.add_zero, Nat.one_mul]; omega
   · rw [hChanGt1 (by omega), hSpanEq]
     have hMulDvd : ((d.c - 1) * surfRow d) % 64 = 0 := by rw [Nat.mul_mod, surfRow, alignUp64_dvd]; simp
-    rw [Nat.add_comm (2 * (w1 - w0)), alignUp64_add_mul64 _ _ hMulDvd, ← mul_sub_one_add hcPos]
+    rw [Nat.add_comm (2 * (w1 - w0)), alignUp64_add_mul64 _ _ hMulDvd, ← pred_mul_add hcPos]
     omega
 
 private theorem memPort_coordOf_disjoint_ws {p : MemPort} {c h w b : Nat}
@@ -1078,7 +1036,7 @@ theorem outputWStrip_outside_col
         · have hchPos : 0 < ch := Nat.pos_of_ne_zero fun hc0 => by subst hc0; simp at hbEq; omega
           have hDiff : slotOff + ch * surfRow d + 2 * col - (slotOff + 2 * w0) =
               (ch - 1) * surfRow d + (surfRow d - 2 * w0 + 2 * col) := by
-            rw [← mul_sub_one_add hchPos]; omega
+            rw [← pred_mul_add hchPos]; omega
           rw [hDiff, (div_mod_linear (a := ch - 1) (show surfRow d - 2 * w0 + 2 * col < surfRow d by omega)).2]
           omega
         · have hAlignEq := alignUp64_of_dvd (2 * (w1 - w0)) (by have := hTail32 (by omega); omega)
@@ -1147,24 +1105,24 @@ private theorem validateDagViewCopy_sound_neNorm
   · simp only [hView] at hVal
     obtain ⟨hClsRaw, hVal⟩ := ex_bind_guard_ws hVal
     have hCls := taskKind_eq_of_beq hClsRaw
-    obtain ⟨_, hDwReg, hVal⟩ := ex_bind_ws hVal
-    obtain ⟨_, hDwDec, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hDwReg, hVal⟩ := except_bind_ok hVal
+    obtain ⟨_, hDwDec, hVal⟩ := except_bind_ok hVal
     obtain ⟨hPgi, hVal⟩ := ex_bind_guard_ws hVal; have hPgi := beq_iff_eq.mp hPgi
-    obtain ⟨_, hNcReg, hVal⟩ := ex_bind_ws hVal
-    obtain ⟨_, hKindDec, hVal⟩ := ex_bind_ws hVal
-    obtain ⟨_, hWideDec, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hNcReg, hVal⟩ := except_bind_ok hVal
+    obtain ⟨_, hKindDec, hVal⟩ := except_bind_ok hVal
+    obtain ⟨_, hWideDec, hVal⟩ := except_bind_ok hVal
     obtain ⟨hNcOk, hVal⟩ := ex_bind_guard_ws hVal; simp only [Bool.and_eq_true, beq_iff_eq] at hNcOk
-    obtain ⟨_, hNtReg, hVal⟩ := ex_bind_ws hVal
-    obtain ⟨_, hOcgDec, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hNtReg, hVal⟩ := except_bind_ok hVal
+    obtain ⟨_, hOcgDec, hVal⟩ := except_bind_ok hVal
     obtain ⟨hOcg, hVal⟩ := ex_bind_guard_ws hVal; have hOcg := beq_iff_eq.mp hOcg
-    obtain ⟨_, hOpReg, hVal⟩ := ex_bind_ws hVal
-    obtain ⟨_, hNoShDec, hVal⟩ := ex_bind_ws hVal
-    obtain ⟨_, hReluDec, hVal⟩ := ex_bind_ws hVal
-    obtain ⟨_, hLutDec, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hOpReg, hVal⟩ := except_bind_ok hVal
+    obtain ⟨_, hNoShDec, hVal⟩ := except_bind_ok hVal
+    obtain ⟨_, hReluDec, hVal⟩ := except_bind_ok hVal
+    obtain ⟨_, hLutDec, hVal⟩ := except_bind_ok hVal
     obtain ⟨hBits, hVal⟩ := ex_bind_guard_ws hVal; simp only [Bool.and_eq_true, beq_iff_eq] at hBits
     rcases hBits with ⟨⟨hNoSh, hLut0⟩, hRelu0⟩
-    obtain ⟨_, hScReg, hVal⟩ := ex_bind_ws hVal
-    obtain ⟨_, hScDec, hVal⟩ := ex_bind_ws hVal
+    obtain ⟨_, hScReg, hVal⟩ := except_bind_ok hVal
+    obtain ⟨_, hScDec, hVal⟩ := except_bind_ok hVal
     obtain ⟨hSc, hOne⟩ := ex_bind_guard_ws hVal; have hSc := beq_iff_eq.mp hSc
     obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
       validateDagOneSrc_sound hPos hOuts hSrcM hOne neNorm
@@ -1229,11 +1187,11 @@ private theorem validateWSliceTasks_sound
   | (surf, inp) :: restIns, taskId, task :: restTasks, remTasks, nextTaskId, loc, locFinal, st,
       hInM, hInv, hVal => by
     unfold validateWSliceTasks at hVal
-    obtain ⟨⟨dst, stages⟩, hCopy, hVal1⟩ := ex_bind_ws hVal; dsimp only at hVal1
+    obtain ⟨⟨dst, stages⟩, hCopy, hVal1⟩ := except_bind_ok hVal; dsimp only at hVal1
     obtain ⟨hNotOutB, hVal2⟩ := ex_bind_guard_ws hVal1
     have hNotOut : ∀ a sp, dst.target ≠ .outputSurf a sp := fun a sp hEq => by rw [hEq] at hNotOutB; cases hNotOutB
-    obtain ⟨_, hDisjAll, hVal3⟩ := ex_bind_ws hVal2
-    obtain ⟨_, hStageAll, hRestVal⟩ := ex_bind_ws hVal3
+    obtain ⟨_, hDisjAll, hVal3⟩ := except_bind_ok hVal2
+    obtain ⟨_, hStageAll, hRestVal⟩ := except_bind_ok hVal3
     obtain ⟨hcPos, hH1, hWF, t, htLookup, hRead⟩ := hInM surf inp (List.mem_cons_self ..)
     have hSrcM : RegionMatches st (inputWStripSurfRegion surf inp.dims w0)
         { inp.dims with w := w1 - w0 } (sliceTensorW inp.dims t w0 w1 (hWF.symm ▸ hW1)) :=
@@ -1328,10 +1286,10 @@ private theorem validateWStitchTasks_sound
     have hDimsEq : srcD = { outSpec.dims with w := w1 - w0 } := of_decide_eq_true hDimsEq
     subst hDimsEq
     obtain ⟨hNormOk, hVal3⟩ := ex_bind_guard_ws hVal2
-    obtain ⟨⟨dst, stages⟩, hCopy, hVal4⟩ := ex_bind_ws hVal3; dsimp only at hVal4
+    obtain ⟨⟨dst, stages⟩, hCopy, hVal4⟩ := except_bind_ok hVal3; dsimp only at hVal4
     obtain ⟨hEquiv, hVal5⟩ := ex_bind_guard_ws hVal4
-    obtain ⟨_, hDisjAll, hVal6⟩ := ex_bind_ws hVal5
-    obtain ⟨_, hStageAll, hRestVal⟩ := ex_bind_ws hVal6
+    obtain ⟨_, hDisjAll, hVal6⟩ := except_bind_ok hVal5
+    obtain ⟨_, hStageAll, hRestVal⟩ := except_bind_ok hVal6
     have hOiLt : oi < allOuts.size := by simp at hLen; omega
     have hSpecEq : outSpec = allOuts[oi] := by have h0 := hIdxEq 0 (by simp); simpa using h0
     have ⟨hOutH, hOutW⟩ : outSpec.dims.h = 1 ∧ outSpec.dims.w = wFull := by
@@ -1487,7 +1445,7 @@ private theorem validateWStripLoop_sound
   | 0, s, _, tasks, st, hRem, _, hOutM, hLoop => by
     have hsGe : sCount ≤ s := by omega
     unfold validateWStripLoop at hLoop; simp only [hsGe, ↓reduceIte] at hLoop
-    have hEmpty := guardOk_ws hLoop
+    have hEmpty := guardOk_ok_dag hLoop
     obtain rfl : tasks = [] := by cases tasks with | nil => rfl | cons _ _ => simp at hEmpty
     have hMinEq : min wFull (s * stripW) = min wFull (sCount * stripW) := by
       have := hSCountEq ▸ ceilDiv_mul_ge_ws (a := wFull) hStripWPos
@@ -1498,9 +1456,9 @@ private theorem validateWStripLoop_sound
     unfold validateWStripLoop at hLoop; simp only [show ¬(s ≥ sCount) by omega, ↓reduceIte] at hLoop
     obtain ⟨hBandOk, hLoop1⟩ := ex_bind_guard_ws hLoop
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hBandOk
-    obtain ⟨⟨locAfterSlice, afterSliceId, afterSliceTasks⟩, hSliceVal, hLoop2⟩ := ex_bind_ws hLoop1
+    obtain ⟨⟨locAfterSlice, afterSliceId, afterSliceTasks⟩, hSliceVal, hLoop2⟩ := except_bind_ok hLoop1
     dsimp only at hLoop2
-    obtain ⟨⟨afterStitchId, remTasks⟩, hStepsVal, hRestLoop⟩ := ex_bind_ws hLoop2
+    obtain ⟨⟨afterStitchId, remTasks⟩, hStepsVal, hRestLoop⟩ := except_bind_ok hLoop2
     dsimp only at hRestLoop
     let w0 := (stripOutBand wFull stripW s).1
     let w1 := (stripOutBand wFull stripW s).2
@@ -1562,7 +1520,7 @@ private theorem validateWStripLoop_sound
       evalDagNodes_stripNodeW hw01 hw1Le hEligAll hSliceMatch0 hEvNorm
     obtain rfl : vEnvStripF = vEnvStripF' := Option.some.inj (hEvStrip.symm.trans hEvStrip')
     -- Step 3: `validateWStitchTasks_sound`
-    obtain ⟨_, _, hStitchVal⟩ := ex_bind_ws hContVal
+    obtain ⟨_, _, hStitchVal⟩ := except_bind_ok hContVal
     have hMinPrev : min wFull (s * stripW) = w0 :=
       Nat.min_eq_right (Nat.le_of_lt (stripOutBand_lt_full_ws hStripWPos (hSCountEq ▸ hsLt)))
     have hOutMNodes : WOutputsMatch out0 desc.outputs vEnvNormOut w0 w1 0 stAfterNodes := by
@@ -1693,7 +1651,7 @@ private theorem wStrip_runProgram_of_runTasksFrom
 private theorem ex_bind_ite_ws {ε α β : Type} {c : Prop} [Decidable c]
     {x y : Except ε α} {f : α → Except ε β} {b : β}
     (h : (if c then x >>= f else y >>= f) = .ok b) : ∃ a, f a = .ok b := by
-  split at h <;> (obtain ⟨a, _, hf⟩ := ex_bind_ws h; exact ⟨a, hf⟩)
+  split at h <;> (obtain ⟨a, _, hf⟩ := except_bind_ok h; exact ⟨a, hf⟩)
 
 private theorem wStrip_unpack_header
     {aneIn aneOut : AneProgram} {hwx : ByteArray} {info : HwxInfo} {strict : Bool}
@@ -1727,14 +1685,14 @@ private theorem wStrip_unpack_header
   obtain ⟨hStripWOk, hVal⟩ := ex_bind_guard_ws hVal
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hStripWOk
   obtain ⟨_, hVal⟩ := ex_bind_guard_ws hVal
-  obtain ⟨out0Spec, _, hVal⟩ := ex_bind_ws hVal
+  obtain ⟨out0Spec, _, hVal⟩ := except_bind_ok hVal
   obtain ⟨_, hVal⟩ := ex_bind_guard_ws hVal
   obtain ⟨hSCountEqB, hVal⟩ := ex_bind_guard_ws hVal
-  obtain ⟨_, hInsLoop, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hOutsLoop, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨_, hNodesLoop, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨text, hSlice, hVal⟩ := ex_bind_ws hVal
-  obtain ⟨tasks, hDecode, hVal⟩ := ex_bind_ws hVal
+  obtain ⟨_, hInsLoop, hVal⟩ := except_bind_ok hVal
+  obtain ⟨_, hOutsLoop, hVal⟩ := except_bind_ok hVal
+  obtain ⟨_, hNodesLoop, hVal⟩ := except_bind_ok hVal
+  obtain ⟨text, hSlice, hVal⟩ := except_bind_ok hVal
+  obtain ⟨tasks, hDecode, hVal⟩ := except_bind_ok hVal
   obtain ⟨hTGe, hVal⟩ := ex_bind_guard_ws hVal
   obtain ⟨hInSz, hVal⟩ := ex_bind_guard_ws hVal
   obtain ⟨hOutSz, hVal⟩ := ex_bind_guard_ws hVal
@@ -1743,17 +1701,17 @@ private theorem wStrip_unpack_header
   obtain ⟨out0, hOut0, hVal⟩ := ex_bind_some_ws hVal
   dsimp only at hVal
   obtain ⟨_, hVal⟩ := ex_bind_ite_ws hVal
-  obtain ⟨_, hSpanLoop, hLoop⟩ := ex_bind_ws hVal
+  obtain ⟨_, hSpanLoop, hLoop⟩ := except_bind_ok hVal
   rw [← Array.forIn_toList] at hInsLoop hOutsLoop hNodesLoop
   have hAllInsH : ∀ inp ∈ desc.inputs.toList, inp.dims.h = 1 ∧ inp.dims.w = out0Spec.dims.w := fun inp hm => by
-    have := guardOk_ws (forIn_list_do_ws hInsLoop inp hm); simpa [Bool.and_eq_true, beq_iff_eq] using this
+    have := guardOk_ok_dag (forIn_list_except_unit hInsLoop inp hm); simpa [Bool.and_eq_true, beq_iff_eq] using this
   have hAllOutsH : ∀ oi : Fin desc.outputs.size, desc.outputs[oi].dims.h = 1 ∧ desc.outputs[oi].dims.w = out0Spec.dims.w := fun oi => by
-    have := guardOk_ws (forIn_list_do_ws hOutsLoop desc.outputs[oi] (Array.getElem_mem_toList oi.isLt))
+    have := guardOk_ok_dag (forIn_list_except_unit hOutsLoop desc.outputs[oi] (Array.getElem_mem_toList oi.isLt))
     simpa [Bool.and_eq_true, beq_iff_eq] using this
   have hSpans : ∀ (s : ValidatedSurface) (inp : DagAneInput),
       (s, inp) ∈ (info.surfaces.filter (·.direction == .input)).toList.zip desc.inputs.toList →
       s.span.toNat = surfSpan inp.dims := fun s inp hm =>
-    beq_iff_eq.mp (guardOk_ws (forIn_list_do_ws hSpanLoop (s, inp) hm))
+    beq_iff_eq.mp (guardOk_ok_dag (forIn_list_except_unit hSpanLoop (s, inp) hm))
   have hOutsEq : info.surfaces.filter (·.direction == .output) = #[out0] := by
     have hOutSz := beq_iff_eq.mp hOutSz
     cases h : info.surfaces.filter (·.direction == .output) with
@@ -1763,7 +1721,7 @@ private theorem wStrip_unpack_header
         | nil => rw [h] at hOut0; simp at hOut0; subst hOut0; rfl
         | cons _ _ => simp [h] at hOutSz
   exact ⟨out0Spec, text, tasks, out0, hStripWOk.1, hStripWOk.2, beq_iff_eq.mp hSCountEqB,
-    hAllInsH, hAllOutsH, forIn_list_do_ws hNodesLoop, hSlice, hDecode, by simpa using hTGe,
+    hAllInsH, hAllOutsH, forIn_list_except_unit hNodesLoop, hSlice, hDecode, by simpa using hTGe,
     beq_iff_eq.mp hInSz, hOutsEq, hInNdB, hOutNdB, hSpans, hLoop⟩
 
 /-- Reusable Translation Validator soundness theorem for W/sequence-stripped (`stripAxis = 3`)

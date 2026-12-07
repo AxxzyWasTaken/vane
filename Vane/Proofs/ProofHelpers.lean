@@ -5,8 +5,9 @@ public section
 /-!
 # Lightweight Polymorphic Proof Helpers
 
-Zero-import, pure-theorem inversion lemmas for `Option`, `Except`, `Bool`, `BEq`, and `List`
-patterns that recur across translation-validation and static-verifier soundness proofs.
+Zero-import, pure-theorem inversion, arithmetic, collection, and bit-level lemmas for
+`Option`, `Except`, `Bool`, `BEq`, `Nat`, `UInt16`, `List`, and `Array` patterns that
+recur across translation-validation and static-verifier soundness proofs.
 -/
 
 namespace Vane.Proofs.ProofHelpers
@@ -38,8 +39,16 @@ theorem option_dite_some {p : Prop} [Decidable p] {α : Type} {f : p → Option 
   · simp only [hp, ↓reduceDIte] at h; exact ⟨hp, h⟩
   · simp only [hp, ↓reduceDIte] at h; cases h
 
+theorem option_ite_some_none {α : Type} {c : Bool} {a : Option α} {y : α}
+    (h : (if c = true then a else none) = some y) : c = true ∧ a = some y := by
+  cases c with | false => cases h | true => exact ⟨rfl, h⟩
+
+theorem option_ite_none_some {α : Type} {c : Bool} {a : Option α} {y : α}
+    (h : (if c = true then none else a) = some y) : c = false ∧ a = some y := by
+  cases c with | true => cases h | false => exact ⟨rfl, h⟩
+
 -- ============================================================================
--- 3. Except Monadic & Guard Inversion (Polymorphic in Error Type `ε`)
+-- 3. Except Monadic, Guard & `forIn` Inversion (Polymorphic in Error Type `ε`)
 -- ============================================================================
 
 theorem except_bind_ok {ε α β : Type} {x : Except ε α} {f : α → Except ε β} {b : β}
@@ -64,6 +73,17 @@ theorem except_ite_err_ok {ε α : Type} {c : Bool} {e : ε} {a b : α}
   cases c with
   | true => cases h
   | false => cases h; exact ⟨rfl, rfl⟩
+
+theorem except_ite_error_ok {ε α : Type} {c : Bool} {e : ε} {k : Except ε α} {r : α}
+    (h : (if c = true then Except.error e else k) = .ok r) : c = false ∧ k = .ok r := by
+  cases c with | true => cases h | false => exact ⟨rfl, h⟩
+
+theorem except_ite_prop_error_ok {ε α : Type} {p : Prop} [Decidable p] {e : ε}
+    {k : Except ε α} {r : α}
+    (h : (if p then Except.error e else k) = .ok r) : ¬ p ∧ k = .ok r := by
+  by_cases hp : p
+  · simp only [hp, ↓reduceIte] at h; cases h
+  · simp only [hp, ↓reduceIte] at h; exact ⟨hp, h⟩
 
 theorem except_ite_throw_ok {ε α : Type} {c : Bool} {e : ε} {k : Unit → Except ε α} {r : α}
     (h : (if c = true then (throw e >>= k) else k ()) = .ok r) :
@@ -182,17 +202,201 @@ theorem except_ite2_state_ok {ε σ β : Type} {c1 c2 : Bool} {a1 a2 a3 : σ}
   · cases c2 <;> exact ⟨_, h⟩
   · exact ⟨_, h⟩
 
+theorem forIn_list_except_yield {ε α : Type} {f : α → Except ε (ForInStep Unit)}
+    (hYield : ∀ x s, f x = .ok s → s = .yield ()) :
+    ∀ (l : List α),
+      forIn (m := Except ε) l () (fun x _ => f x) = .ok () →
+      ∀ x ∈ l, f x = .ok (.yield ())
+  | [], _, _, hm => nomatch hm
+  | a :: rest, h, x, hm => by
+    rw [List.forIn_cons] at h
+    obtain ⟨step, hFa, hRest⟩ := except_bind_ok h
+    obtain rfl := hYield a step hFa
+    rcases List.mem_cons.mp hm with rfl | hm'
+    · exact hFa
+    · exact forIn_list_except_yield hYield rest hRest x hm'
+
+theorem forIn_list_except_unit {ε α : Type} {f : α → Except ε Unit} {l : List α}
+    (h : forIn (m := Except ε) l () (fun x _ => f x >>= fun _ => pure (.yield ())) = .ok ()) :
+    ∀ x ∈ l, f x = .ok () := by
+  intro x hx
+  have hY := forIn_list_except_yield (f := fun a => f a >>= fun _ => pure (.yield ()))
+    (fun _ _ hs => by obtain ⟨_, _, hp⟩ := except_bind_ok hs; exact (except_pure_ok hp).symm)
+    l h x hx
+  obtain ⟨_, hfx, _⟩ := except_bind_ok hY; exact hfx
+
 -- ============================================================================
--- 4. List Filter / Map Membership Helpers
+-- 4. Zero-omega Nat Arithmetic Helpers
+-- ============================================================================
+
+theorem mul_add_lt_mul {a b c d : Nat} (ha : a < c) (hb : b < d) : a * d + b < c * d :=
+  Nat.lt_of_lt_of_le (Nat.add_lt_add_left hb _)
+    (by rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right d ha)
+
+theorem mul_add_div {a b c : Nat} (hc : c < b) : (a * b + c) / b = a := by
+  rw [Nat.add_comm, Nat.add_mul_div_right _ _ (Nat.lt_of_le_of_lt (Nat.zero_le _) hc),
+    Nat.div_eq_of_lt hc, Nat.zero_add]
+
+theorem mul_add_mod {a b c : Nat} (hc : c < b) : (a * b + c) % b = c := by
+  rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hc]
+
+theorem mul_mod_zero_of_right {a b d : Nat} (h : b % d = 0) : (a * b) % d = 0 := by
+  rw [Nat.mul_mod, h, Nat.mul_zero, Nat.zero_mod]
+
+theorem add_mod_zero_of_both {a b d : Nat} (ha : a % d = 0) (hb : b % d = 0) : (a + b) % d = 0 := by
+  rw [Nat.add_mod, ha, hb, Nat.add_zero, Nat.zero_mod]
+
+theorem mul_eq_of_eq_one_or_eq {x d a b : Nat} (hx : x < d) (h : d = 1 ∨ a = b) : x * a = x * b := by
+  rcases h with rfl | rfl
+  · rw [Nat.lt_one_iff.mp hx, Nat.zero_mul, Nat.zero_mul]
+  · rfl
+
+theorem pred_mul_eq_of_eq_one_or_eq {d a b : Nat} (h : d = 1 ∨ a = b) : (d - 1) * a = (d - 1) * b := by
+  rcases h with rfl | rfl <;> simp
+
+theorem pred_mul_add {a s : Nat} (ha : 0 < a) : (a - 1) * s + s = a * s := by
+  cases a with | zero => exact absurd ha (Nat.lt_irrefl 0) | succ _ => rw [Nat.add_sub_cancel, Nat.succ_mul]
+
+theorem add_pred_mul {a s : Nat} (ha : 0 < a) : s + (a - 1) * s = a * s :=
+  Nat.add_comm s _ ▸ pred_mul_add ha
+
+-- ============================================================================
+-- 5. List / Array Helpers
 -- ============================================================================
 
 theorem mem_map_filter_iff {α β : Type} {xs : List α} {p : α → Bool} {f : α → β} {y : β} :
-    y ∈ (xs.filter p).map f ↔ ∃ x ∈ xs, p x = true ∧ f x = y := by
-  grind
+    y ∈ (xs.filter p).map f ↔ ∃ x ∈ xs, p x = true ∧ f x = y :=
+  ⟨fun h =>
+    let ⟨x, hx, hfx⟩ := List.mem_map.mp h
+    let ⟨hxs, hpx⟩ := List.mem_filter.mp hx
+    ⟨x, hxs, hpx, hfx⟩,
+   fun ⟨x, hxs, hpx, hfx⟩ =>
+    List.mem_map.mpr ⟨x, List.mem_filter.mpr ⟨hxs, hpx⟩, hfx⟩⟩
 
 theorem mem_map_map_filter_iff {α β γ : Type} {xs : List α} {p : α → Bool}
     {f : α → β} {g : β → γ} {z : γ} :
-    z ∈ ((xs.filter p).map f).map g ↔ ∃ x ∈ xs, p x = true ∧ g (f x) = z := by
-  grind
+    z ∈ ((xs.filter p).map f).map g ↔ ∃ x ∈ xs, p x = true ∧ g (f x) = z :=
+  ⟨fun h =>
+    let ⟨_, hy, hgy⟩ := List.mem_map.mp h
+    let ⟨x, hxs, hpx, hfx⟩ := mem_map_filter_iff.mp hy
+    ⟨x, hxs, hpx, hfx ▸ hgy⟩,
+   fun ⟨x, hxs, hpx, hgfx⟩ =>
+    List.mem_map.mpr ⟨f x, mem_map_filter_iff.mpr ⟨x, hxs, hpx, rfl⟩, hgfx⟩⟩
+
+theorem list_foldl_congr {α β : Type} {f g : β → α → β} :
+    ∀ {xs : List α} {init : β},
+      (∀ acc, ∀ x ∈ xs, f acc x = g acc x) → xs.foldl f init = xs.foldl g init
+  | [], _, _ => rfl
+  | x :: rest, init, h => by
+    simp only [List.foldl_cons, h init x (List.mem_cons_self ..)]
+    exact list_foldl_congr fun acc y hy => h acc y (List.mem_cons_of_mem _ hy)
+
+theorem array_foldl_congr {α β : Type} {f g : β → α → β} {arr : Array α} {init : β}
+    (h : ∀ acc, ∀ x ∈ arr.toList, f acc x = g acc x) : arr.foldl f init = arr.foldl g init := by
+  rw [← Array.foldl_toList, ← Array.foldl_toList]; exact list_foldl_congr h
+
+theorem array_extract_getD {α : Type} (a : Array α) (start stop i : Nat) (d : α)
+    (hStop : stop ≤ a.size) (hi : i < stop - start) :
+    (a.extract start stop).getD i d = a.getD (start + i) d := by
+  have hsz : (a.extract start stop).size = stop - start := by rw [Array.size_extract, Nat.min_eq_left hStop]
+  have hlt : i < (a.extract start stop).size := hsz ▸ hi
+  have hlt2 : start + i < a.size := Nat.lt_of_lt_of_le (Nat.add_lt_of_lt_sub' hi) hStop
+  simp only [Array.getD, hlt, hlt2, ↓reduceDIte]; exact Array.getElem_extract hlt
+
+theorem array_replicate_getD {α : Type} (n : Nat) (v : α) (i : Nat) :
+    (Array.replicate n v).getD i v = v := by
+  rw [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]; split <;> rfl
+
+theorem array_eq_singleton_of_size_one {α : Type} {a : Array α} {x : α}
+    (hSz : a.size = 1) (h0 : a[0]? = some x) : a = #[x] := by
+  cases a with | mk l => cases l with
+    | nil => simp at hSz
+    | cons _ tl => cases tl with | nil => simp at h0; subst h0; rfl | cons _ _ => simp at hSz
+
+theorem list_nodup_getElem_inj {α : Type} {l : List α} (hnd : l.Nodup)
+    {i j : Nat} (hi : i < l.length) (hj : j < l.length) (heq : l[i] = l[j]) : i = j := by
+  induction l generalizing i j with
+  | nil => cases hi
+  | cons x xs ih =>
+    rw [List.nodup_cons] at hnd
+    match i, j with
+    | 0, 0 => rfl
+    | 0, _ + 1 =>
+      simp only [List.getElem_cons_zero, List.getElem_cons_succ] at heq
+      exact absurd (heq ▸ List.getElem_mem (Nat.lt_of_succ_lt_succ hj)) hnd.1
+    | _ + 1, 0 =>
+      simp only [List.getElem_cons_zero, List.getElem_cons_succ] at heq
+      exact absurd (heq.symm ▸ List.getElem_mem (Nat.lt_of_succ_lt_succ hi)) hnd.1
+    | _ + 1, _ + 1 =>
+      exact congrArg Nat.succ
+        (ih hnd.2 (Nat.lt_of_succ_lt_succ hi) (Nat.lt_of_succ_lt_succ hj) (by simpa using heq))
+
+theorem list_split_at {α : Type} {l : List α} {j : Nat} (hj : j < l.length) :
+    l = l.take j ++ [l[j]] ++ l.drop (j + 1) := by
+  rw [List.append_assoc, List.singleton_append, ← List.drop_eq_getElem_cons hj, List.take_append_drop]
+
+theorem list_foldl_ge_init {α : Type} (step : Nat → α → Nat)
+    (hStep : ∀ acc x, acc ≤ step acc x) (xs : List α) (init : Nat) :
+    init ≤ xs.foldl step init := by
+  induction xs generalizing init with
+  | nil => exact Nat.le_refl _
+  | cons x rest ih => exact Nat.le_trans (hStep init x) (ih _)
+
+theorem list_foldl_ge_of_mem {α : Type} (step : Nat → α → Nat)
+    (hMono : ∀ acc x, acc ≤ step acc x) {xs : List α} {y : α} {b : Nat}
+    (hy : y ∈ xs) (hb : ∀ acc, b ≤ step acc y) (init : Nat) :
+    b ≤ xs.foldl step init := by
+  induction xs generalizing init with
+  | nil => cases hy
+  | cons x rest ih =>
+    rcases List.mem_cons.mp hy with rfl | hmem
+    · exact Nat.le_trans (hb init) (list_foldl_ge_init step hMono rest _)
+    · exact ih hmem _
+
+theorem list_foldl_max_ge_init {α : Type} (f : α → Nat) (xs : List α) (init : Nat) :
+    init ≤ xs.foldl (fun a x => max a (f x)) init :=
+  list_foldl_ge_init _ (fun _ _ => Nat.le_max_left _ _) xs init
+
+theorem list_foldl_max_ge_mem {α : Type} (f : α → Nat) (xs : List α) (init : Nat)
+    {x : α} (hx : x ∈ xs) : f x ≤ xs.foldl (fun a y => max a (f y)) init :=
+  list_foldl_ge_of_mem (fun a y => max a (f y))
+    (fun _ _ => Nat.le_max_left _ _) hx (fun _ => Nat.le_max_right _ _) init
+
+theorem foldl_min_preserves {P : Nat → Prop} {xs : List Nat} {init : Nat}
+    (hinit : P init) (hxs : ∀ x ∈ xs, P x) : P (xs.foldl min init) := by
+  induction xs generalizing init with
+  | nil => exact hinit
+  | cons hd tl ih =>
+    refine ih ?_ (fun x hx => hxs x (List.mem_cons_of_mem _ hx))
+    by_cases h : init ≤ hd
+    · rwa [Nat.min_eq_left h]
+    · rw [Nat.min_eq_right (Nat.le_of_not_le h)]; exact hxs hd List.mem_cons_self
+
+-- ============================================================================
+-- 6. Pure Nat / UInt16 Bit Helpers
+-- ============================================================================
+
+theorem u16_eq_of_toNat {a b : UInt16} (h : a.toNat = b.toNat) : a = b :=
+  UInt16.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h)
+
+theorem nat_toUInt16_toNat (n : Nat) : n.toUInt16.toNat = n % 65536 :=
+  UInt16.toNat_ofNat
+
+theorem nat_testBit_add_two_pow_mul {a b k : Nat} (ha : a < 2 ^ k) (i : Nat) :
+    (a + 2 ^ k * b).testBit i = if i < k then a.testBit i else b.testBit (i - k) := by
+  rw [Nat.testBit_eq_decide_div_mod_eq]
+  by_cases hi : i < k
+  · simp only [hi, ↓reduceIte, Nat.testBit_eq_decide_div_mod_eq]
+    have hpow : 2 ^ k = 2 ^ i * (2 * 2 ^ (k - i - 1)) := by
+      rw [← Nat.pow_succ', Nat.succ_eq_add_one, Nat.sub_add_cancel (Nat.sub_pos_of_lt hi),
+        ← Nat.pow_add, Nat.add_sub_of_le (Nat.le_of_lt hi)]
+    have hmul : 2 ^ k * b = (2 * (2 ^ (k - i - 1) * b)) * 2 ^ i := by
+      rw [hpow]; simp only [Nat.mul_comm, Nat.mul_left_comm]
+    rw [hmul, Nat.add_mul_div_right _ _ (Nat.two_pow_pos i), Nat.add_mul_mod_self_left]
+  · simp only [hi, ↓reduceIte, Nat.testBit_eq_decide_div_mod_eq]
+    have hpow : 2 ^ i = 2 ^ k * 2 ^ (i - k) := by
+      rw [← Nat.pow_add, Nat.add_sub_of_le (Nat.le_of_not_lt hi)]
+    rw [hpow, ← Nat.div_div_eq_div_mul, Nat.mul_comm (2 ^ k) b,
+      Nat.add_mul_div_right _ _ (Nat.two_pow_pos k), Nat.div_eq_of_lt ha, Nat.zero_add]
 
 end Vane.Proofs.ProofHelpers

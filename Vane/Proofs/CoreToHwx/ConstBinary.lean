@@ -1,6 +1,7 @@
 module
 
 public import Vane.Proofs.CoreToHwx.Common
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -28,6 +29,7 @@ open Vane.Pe
 open Vane.Lut
 open Vane.Tiling
 open Vane.IR
+open Vane.Proofs.ProofHelpers
 open Vane.Ane
 open Vane.Backend.ValidateCoreToAne
 open Vane.Spec
@@ -615,33 +617,15 @@ private theorem q15BiasRoundtripOk_getD {words : Array UInt16}
   rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem hi, Option.getD_some]
   exact hAll
 
-private theorem replicate_getD_zero (n i : Nat) :
-    (Array.replicate n (0x0000 : UInt16)).getD i 0x0000 = 0x0000 := by
-  rw [Array.getD_eq_getD_getElem?]
-  by_cases hi : i < n
-  · rw [Array.getElem?_eq_getElem (by simp [hi])]; simp
-  · rw [Array.getElem?_eq_none (by simp; omega)]; rfl
-
-private theorem mul_add_lt {a b c d : Nat} (ha : a < b) (hc : c < d) : a * d + c < b * d := by
-  have h1 : (a + 1) * d ≤ b * d := Nat.mul_le_mul_right d ha
-  rw [Nat.add_mul, Nat.one_mul] at h1; omega
-
-private theorem mul_add_div_eq {a c d : Nat} (hc : c < d) : (a * d + c) / d = a := by
-  rw [Nat.add_comm, Nat.add_mul_div_right _ _ (Nat.lt_of_le_of_lt (Nat.zero_le _) hc),
-    Nat.div_eq_of_lt hc, Nat.zero_add]
-
-private theorem mul_add_mod_eq {a c d : Nat} (hc : c < d) : (a * d + c) % d = c := by
-  rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hc]
-
 private theorem packMatConstWords_getD {ch wc : Nat} {words : Array UInt16}
     {wIdx chIdx : Nat} (hw : wIdx < wc) (hch : chIdx < ch) :
     (packMatConstWords ch wc words).getD (wIdx * ch + chIdx) 0x0000 =
       words.getD (chIdx * wc + wIdx) 0x0000 := by
-  have hlt : wIdx * ch + chIdx < ch * wc := Nat.mul_comm wc ch ▸ mul_add_lt hw hch
+  have hlt : wIdx * ch + chIdx < ch * wc := Nat.mul_comm wc ch ▸ mul_add_lt_mul hw hch
   rw [Array.getD_eq_getD_getElem?]
   unfold packMatConstWords
   rw [Array.getElem?_ofFn, dite_eq_left_of_eq_true (eq_true hlt), Option.getD_some,
-    mul_add_div_eq hch, mul_add_mod_eq hch]
+    mul_add_div hch, mul_add_mod hch]
 
 private theorem coreNodeSatisfied_zeroWeightConstConv
     {env : Env UInt16} {ancVid outVid : ValueId} {n : Nat} {bias : Array UInt16}
@@ -662,7 +646,7 @@ private theorem coreNodeSatisfied_zeroWeightConstConv
   rw [tensorToTensorVal_data_flatIdx4D { c := n, h := 1, w := 1 } _ c0 r0 col0]
   simp only [Bool.false_eq_true, ↓reduceIte, ConvActDesc.eval,
     Nat.lt_one_iff.mp r0.isLt, Nat.lt_one_iff.mp col0.isLt]
-  rw [evalNeConvPixel_zeroWeights _ _ _ c0.val (replicate_getD_zero n _)]
+  rw [evalNeConvPixel_zeroWeights _ _ _ c0.val (array_replicate_getD n 0x0000 _)]
   exact (hQ15 c0.val c0.isLt).symm
 
 private theorem coreNodeSatisfied_reshape_flat11
@@ -683,7 +667,7 @@ private theorem coreNodeSatisfied_reshape_flat11
   change (tensorToTensorVal { c := cOut, h := hOut, w := 1 } fOut).data _ = _
   rw [tensorToTensorVal_data_flatIdx4D { c := cOut, h := hOut, w := 1 } _ c0 r0 col0]
   simp only [Bool.false_eq_true, ↓reduceIte, Nat.mul_one, Nat.div_one, hcol0, Nat.add_zero]
-  have hlt : c0.val * hOut + r0.val < n := hProd ▸ mul_add_lt c0.isLt r0.isLt
+  have hlt : c0.val * hOut + r0.val < n := hProd ▸ mul_add_lt_mul c0.isLt r0.isLt
   rw [hPix c0 r0 col0 hlt]
   have hGet := tensorToTensorVal_data_flatIdx4D { c := n, h := 1, w := 1 } (fun i _ _ => fIn i)
     ⟨c0.val * hOut + r0.val, hlt⟩ ⟨0, Nat.zero_lt_one⟩ ⟨0, Nat.zero_lt_one⟩
@@ -821,7 +805,7 @@ theorem buildMaterializeConstDagNodes_satisfies
     have hci : i % ch < ch := Nat.mod_lt _ hChPos
     rw [← (show (i / ch) * ch + i % ch = i by rw [Nat.mul_comm]; exact Nat.div_add_mod i ch),
       packMatConstWords_getD hwi hci]
-    exact q15BiasRoundtripOk_getD hQ15 (hWordsSz ▸ mul_add_lt hci hwi)
+    exact q15BiasRoundtripOk_getD hQ15 (hWordsSz ▸ mul_add_lt_mul hci hwi)
   let t0 : TensorVal UInt16 := tensorToTensorVal flatD (fun i _ _ => packed.getD i.val 0x0000)
   let tPre : TensorVal UInt16 := tensorToTensorVal preTrD
     (fun wIdx chIdx _ => words.getD (chIdx.val * wc + wIdx.val) 0x0000)
@@ -949,13 +933,13 @@ theorem buildMaterializeConstDagNodes_satisfies
       have hIdxP : flatIdx4D postTrD (flat / (ch * wc)) (flat % (ch * wc) / wc) (flat % (ch * wc) % wc) =
           flatIdx4D postTrD 0 (c0.val * hc + r0.val) col0.val := by
         rw [Nat.div_eq_of_lt hFlatLt, Nat.mod_eq_of_lt hFlatLt,
-          mul_add_div_eq col0.isLt, mul_add_mod_eq col0.isLt]
+          mul_add_div col0.isLt, mul_add_mod col0.isLt]
       rw [hFlatEq]
       calc words.getD flat 0x0000
           = tPost.data ⟨flatIdx4D postTrD 0 (c0.val * hc + r0.val) col0.val, _⟩ :=
             (tensorToTensorVal_data_flatIdx4D postTrD
               (fun _ chIdx wIdx => words.getD (chIdx.val * wc + wIdx.val) 0x0000)
-              ⟨0, Nat.zero_lt_one⟩ ⟨c0.val * hc + r0.val, mul_add_lt c0.isLt r0.isLt⟩ col0).symm
+              ⟨0, Nat.zero_lt_one⟩ ⟨c0.val * hc + r0.val, mul_add_lt_mul c0.isLt r0.isLt⟩ col0).symm
         _ = tPost.data _ := by congr 1; exact Fin.ext hIdxP.symm
     · cases hRs2
 
@@ -978,7 +962,7 @@ private theorem extractConstWChunk_getD {cDims : TensorDims} {words : Array UInt
   unfold extractConstWChunk
   rw [Array.getElem?_ofFn, dite_eq_left_of_eq_true (eq_true hlt), Option.getD_some]
   dsimp only
-  rw [hFlatEq, mul_add_div_eq col.isLt, mul_add_mod_eq col.isLt,
+  rw [hFlatEq, mul_add_div col.isLt, mul_add_mod col.isLt,
     show (ch.val * cDims.h + r.val) * cDims.w + w0 + col.val =
       flatIdx4D cDims ch.val r.val (w0 + col.val) by unfold flatIdx4D; rw [Nat.add_mul, Nat.mul_assoc]; omega]
 
@@ -995,7 +979,7 @@ private theorem q15BiasRoundtripOk_extractConstWChunk {cDims : TensorDims} {word
   have hWiLt : i % cw < cw := Nat.mod_lt _ hcwPos
   have hSrcLt : (i / cw) * cDims.w + w0 + i % cw < words.size := by
     rw [hSz, ← Nat.mul_assoc, Nat.add_assoc]
-    exact mul_add_lt hChLt (by omega)
+    exact mul_add_lt_mul hChLt (by omega)
   simp only [extractConstWChunk, Array.getElem_ofFn, beq_iff_eq]
   exact q15BiasRoundtripOk_getD hQ15 hSrcLt
 
@@ -1404,18 +1388,6 @@ private theorem envSet_synth_pres {synthBase nid outId : ValueId} {baseEnv : Env
   ⟨fun v hlo hhi => by rw [envSet_ne _ (Nat.ne_of_gt (Nat.lt_of_lt_of_le hOutLt hlo)), envSet_ne _ (Nat.ne_of_lt hhi)],
    fun hge => by rw [envSet_ne _ (Nat.ne_of_gt (Nat.lt_of_lt_of_le hOutLt hge)), envSet_self]⟩
 
-private theorem ite_none_eq_some {α : Type} {c : Bool} {e : Option α} {x : α}
-    (h : (if c = true then none else e) = some x) : c = false ∧ e = some x := by
-  cases c
-  · exact ⟨rfl, h⟩
-  · cases h
-
-private theorem ite_some_eq_some {α : Type} {c : Bool} {e : Option α} {x : α}
-    (h : (if c = true then e else none) = some x) : c = true ∧ e = some x := by
-  cases c
-  · cases h
-  · exact ⟨rfl, h⟩
-
 private theorem matNodes_lift_final
     {synthBase nid1 nidF : ValueId} {sEnv sEnv' : CoreShapeEnv}
     {cEnvMat envF : Env UInt16} {matNodes : List DagAneNode}
@@ -1502,10 +1474,10 @@ theorem extractCoreConstBinary_step
     obtain ⟨p, hp, hpid⟩ := lookupLogicalShape_mem_id hXSh; rw [← hpid]; exact hShapeLt p hp
   have hXPos := logicalToDims_pos hTxLog
   unfold extractCoreConstBinary? at hExt
-  obtain ⟨hMaxBad, hExt1⟩ := ite_none_eq_some hExt
+  obtain ⟨hMaxBad, hExt1⟩ := option_ite_none_some hExt
   have hMaxLen : max xLog.length cSh.length = outLog.length :=
     Classical.byContradiction fun hne => by simp [bne_iff_ne.mpr hne] at hMaxBad
-  obtain ⟨_, hExt2⟩ := ite_none_eq_some hExt1
+  obtain ⟨_, hExt2⟩ := option_ite_none_some hExt1
   cases hAlignX : alignToLogical? xLog outLog with
   | none => simp only [hAlignX] at hExt2; cases hExt2
   | some xAlDims =>
@@ -1513,7 +1485,7 @@ theorem extractCoreConstBinary_step
   | none => simp only [hAlignX, hAlignC] at hExt2; cases hExt2
   | some cDims =>
   simp only [hAlignX, hAlignC] at hExt2
-  obtain ⟨hAlNe, hExt3⟩ := ite_none_eq_some hExt2
+  obtain ⟨hAlNe, hExt3⟩ := option_ite_none_some hExt2
   have hAlEq : xAlDims = xDims := tensorDims_eq_of_not_bne_c2a (by simp [hAlNe])
   subst xAlDims
   have hCPos := alignToLogical_pos hAlignC
@@ -1525,7 +1497,7 @@ theorem extractCoreConstBinary_step
   let rhsVal := if constOnLeft then txVal else tcVal
   let lhsDims := if constOnLeft then cDims else xDims
   let rhsDims := if constOnLeft then xDims else cDims
-  obtain ⟨hBad, hExt⟩ := ite_none_eq_some hExt3
+  obtain ⟨hBad, hExt⟩ := option_ite_none_some hExt3
   clear hExt1 hExt2 hExt3
   have hBad' := Bool.or_eq_false_iff.mp hBad
   have hCWordsSz : cWords.size = cDims.c * (cDims.h * cDims.w) :=
@@ -1633,7 +1605,7 @@ theorem extractCoreConstBinary_step
     cases bop with
     | add =>
       dsimp only at hExt
-      obtain ⟨hRtB, hExt⟩ := ite_some_eq_some hExt
+      obtain ⟨hRtB, hExt⟩ := option_ite_some_none hExt
       simp only [Option.some.injEq, Prod.mk.injEq] at hExt; rcases hExt with ⟨rfl, rfl, rfl⟩
       refine finishChain1 (.peChain none (some scBits) none) fun ch r col => ?_
       rw [hEvalUnpack.1 .add rfl ch r col, peF16Chain_scalarAdd_eq hScFin (beq_iff_eq.mp hRtB)]
@@ -1643,7 +1615,7 @@ theorem extractCoreConstBinary_step
       · obtain ⟨hc, hx⟩ := (hLRVals ch r col).2 hcol; rw [hx, ← hc, peF16Binary_add_canonicalZero_right, peF16Binary_add_comm]
     | mul =>
       dsimp only at hExt
-      obtain ⟨hRtB, hExt⟩ := ite_some_eq_some hExt
+      obtain ⟨hRtB, hExt⟩ := option_ite_some_none hExt
       simp only [Option.some.injEq, Prod.mk.injEq] at hExt; rcases hExt with ⟨rfl, rfl, rfl⟩
       refine finishChain1 (.peChain none none (some scBits)) fun ch r col => ?_
       rw [hEvalUnpack.1 .mul rfl ch r col, peF16Chain_scalarMul_eq hScFin (beq_iff_eq.mp hRtB)]
@@ -1656,7 +1628,7 @@ theorem extractCoreConstBinary_step
       cases hcol : constOnLeft with
       | true =>
         simp only [hcol, ↓reduceIte] at hExt
-        obtain ⟨hRtB, hExt⟩ := ite_some_eq_some hExt
+        obtain ⟨hRtB, hExt⟩ := option_ite_some_none hExt
         simp only [Option.some.injEq, Prod.mk.injEq] at hExt; rcases hExt with ⟨rfl, rfl, rfl⟩
         refine finishChain1 (.peChain (some f16NegOne) (some scBits) none) fun ch r col => ?_
         rw [hEvalUnpack.1 .sub rfl ch r col, peF16Chain_scalarRSub_eq hScFin (beq_iff_eq.mp hRtB)]
@@ -1664,7 +1636,7 @@ theorem extractCoreConstBinary_step
         obtain ⟨hc, hx⟩ := (hLRVals ch r col).2 hcol; rw [hx, ← hc, peF16Binary_sub_canonicalZero_left]
       | false =>
         simp only [hcol, Bool.false_eq_true, ↓reduceIte] at hExt
-        obtain ⟨hCondN, hExt⟩ := ite_some_eq_some hExt
+        obtain ⟨hCondN, hExt⟩ := option_ite_some_none hExt
         simp only [Option.some.injEq, Prod.mk.injEq] at hExt; rcases hExt with ⟨rfl, rfl, rfl⟩
         simp only [Bool.and_eq_true, beq_iff_eq] at hCondN
         refine finishChain1 (.peChain none (some (negF16CanonicalZero scBits)) none) fun ch r col => ?_
@@ -1682,7 +1654,7 @@ theorem extractCoreConstBinary_step
       cases hcol : constOnLeft with
       | false =>
         simp only [hcol, Bool.not_false, ↓reduceIte] at hExt
-        obtain ⟨hDivCond, hExt⟩ := ite_some_eq_some hExt
+        obtain ⟨hDivCond, hExt⟩ := option_ite_some_none hExt
         simp only [Option.some.injEq, Prod.mk.injEq] at hExt; rcases hExt with ⟨rfl, rfl, rfl⟩
         simp only [Bool.and_eq_true, bne_iff_ne, beq_iff_eq] at hDivCond
         rcases hDivCond with ⟨⟨hScNZ, hInvFin⟩, hInvRt⟩
@@ -1697,7 +1669,7 @@ theorem extractCoreConstBinary_step
         rw [hx, hCEq]
       | true =>
         simp only [hcol, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hExt
-        obtain ⟨hRtB, hExt⟩ := ite_some_eq_some hExt
+        obtain ⟨hRtB, hExt⟩ := option_ite_some_none hExt
         simp only [Option.some.injEq, Prod.mk.injEq] at hExt; rcases hExt with ⟨rfl, rfl, rfl⟩
         have hRt : f32ToF16 (f16ToF32Bits scBits) = scBits := beq_iff_eq.mp hRtB
         let tInv : TensorVal UInt16 := tensorToTensorVal outDims
@@ -1734,7 +1706,7 @@ theorem extractCoreConstBinary_step
     | max | min => cases hExt
   | none =>
     simp only [hUnif] at hExt
-    obtain ⟨hMatBad, hExt⟩ := ite_none_eq_some hExt
+    obtain ⟨hMatBad, hExt⟩ := option_ite_none_some hExt
     have hQ15 : q15BiasRoundtripOk cWords = true := by
       cases hq : q15BiasRoundtripOk cWords
       · rw [hq] at hMatBad; cases hMatBad

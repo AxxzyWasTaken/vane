@@ -2,6 +2,7 @@ module
 
 public import Vane.Alloc
 public import Vane.Reach
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -9,6 +10,7 @@ namespace Vane.Proofs
 
 open Vane.Alloc
 open Vane.Reach
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- 8. Milestone 4: Vane.Alloc formal disjointness, packing & capacity proofs
@@ -35,21 +37,6 @@ private theorem le_topOf {ps : List PlacedBuf} {p : PlacedBuf} (hp : p ∈ ps) :
 theorem allocate_le_top (firstFit : Bool) (bs : List LiveBuf) :
     ∀ p ∈ allocate firstFit bs, p.hi ≤ topOf (allocate firstFit bs) :=
   fun _ hp => le_topOf hp
-
-private theorem foldl_min_preserves {P : Nat → Prop} (xs : List Nat) (init : Nat)
-    (hinit : P init) (hxs : ∀ x ∈ xs, P x) :
-    P (xs.foldl min init) := by
-  induction xs generalizing init with
-  | nil => exact hinit
-  | cons hd tl ih =>
-    simp only [List.foldl_cons]
-    apply ih
-    · by_cases hle : init ≤ hd
-      · rwa [Nat.min_eq_left hle]
-      · rw [Nat.min_eq_right (Nat.le_of_not_le hle)]
-        exact hxs hd List.mem_cons_self
-    · intro x hx
-      exact hxs x (List.mem_cons_of_mem _ hx)
 
 private theorem clearFor_topOf (conf : List PlacedBuf) (bytes : Nat) :
     clearFor conf bytes (topOf conf) = true := by
@@ -250,7 +237,7 @@ theorem findFreeOffset_sound (occupied : List Range) (bytes cap off : Nat)
       have hcond := hx.2
       simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hcond
       exact hcond
-    exact foldl_min_preserves rest first
+    exact foldl_min_preserves
       (hpred first List.mem_cons_self)
       (fun x hx => hpred x (List.mem_cons_of_mem _ hx))
 
