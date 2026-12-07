@@ -1,6 +1,7 @@
 module
 
 public import Vane.Backend.ValidateCoreToAne
+import Vane.Proofs.Fp16Helpers
 import Vane.Proofs.ProofHelpers
 
 public section
@@ -26,6 +27,7 @@ open Vane.IR
 open Vane.Backend.ValidateCoreToAne
 open Vane.Spec
 open Vane.Spec.Machine
+open Vane.Proofs.Fp16Helpers
 open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
@@ -55,19 +57,8 @@ private theorem tensorVal_eq_of_dims {d1 d2 : TensorDims} {tv : TensorVal UInt16
   cases Fin.ext hc; cases Fin.ext hr; cases Fin.ext hw
   rfl
 
-theorem neNorm_idem_mv (u : UInt16) : neNorm (neNorm u) = neNorm u := by
-  unfold neNorm
-  by_cases h1 : u == 0x8000
-  · simp [h1]
-  · simp only [h1, Bool.false_eq_true, ↓reduceIte]
-    by_cases h2 : (u &&& 0x7c00) == 0x7c00
-    · have h2eq : u &&& 0x7c00 = 0x7c00 := beq_iff_eq.mp h2
-      have hfc : (u &&& 0xfc00) &&& 0x7c00 = 0x7c00 := by rw [UInt16.and_assoc]; exact h2eq
-      have hne : u &&& 0xfc00 ≠ 0x8000 := fun heq => by
-        have hc := congrArg (· &&& 0x7c00) heq; rw [hfc] at hc; cases hc
-      have hfc2 : (u &&& 0xfc00) &&& 0xfc00 = u &&& 0xfc00 := by rw [UInt16.and_assoc]; rfl
-      simp [h2, beq_eq_false_iff_ne.mpr hne, hfc, hfc2]
-    · simp [h1, h2]
+theorem neNorm_idem_mv (u : UInt16) : neNorm (neNorm u) = neNorm u :=
+  neNorm_idem u
 
 theorem validPerm4_cases_mv {perm : Array Nat}
     (hSz : perm.size = 4) (h0 : perm[0]! = 0) (hV : isValidPerm perm = true) :

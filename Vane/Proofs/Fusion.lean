@@ -4,6 +4,7 @@ public import Vane.Spec.FrozenFusion
 import all Vane.Conv
 import all Vane.IR.Passes.CoreFuse
 import all Vane.IR.Passes.HighFuse
+import Vane.Proofs.Fp16Helpers
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.CoreIR
 import Vane.Proofs.ViewSimplify
@@ -28,6 +29,7 @@ open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine
 open Vane.Spec.MachineMicroOp
 open Vane.Proofs
+open Vane.Proofs.Fp16Helpers
 open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
@@ -3652,181 +3654,24 @@ theorem highFuse_sound : S_highFuse := by
 
 -- 6a. `q15ToFp16` normalization & non-NaN properties
 
-private abbrev ValidFp16Bits (u : UInt16) : Prop :=
-  u = 0x0000 ∨ u = 0x7c00 ∨ u = 0xfc00 ∨ ((u &&& 0x7c00) ≠ 0x7c00 ∧ u ≠ 0x8000)
-
-private theorem nat_log2_mono {a b : Nat} (h : a ≤ b) : Nat.log2 a ≤ Nat.log2 b := by
-  by_cases ha : a = 0
-  · subst ha; simp
-  · exact (Nat.le_log2 (by omega)).mpr (Nat.le_trans (Nat.log2_self_le ha) h)
-
-private theorem round_shift_bounds {m k : Nat} (hk : 10 < k) (hmLo : 2 ^ k ≤ m) (hmHi : m < 2 ^ (k + 1)) :
-    1024 ≤ (m + (1 <<< (k - 10 - 1))) >>> (k - 10) ∧ (m + (1 <<< (k - 10 - 1))) >>> (k - 10) ≤ 2048 := by
-  let s := k - 10
-  have h2sPos : 0 < 2 ^ s := Nat.pow_pos (by omega)
-  have hpowLo : 1024 * 2 ^ s = 2 ^ k := by
-    rw [show (1024 : Nat) = 2 ^ 10 by decide, ← Nat.pow_add, Nat.add_sub_cancel' (by omega)]
-  have hpowHi : 2048 * 2 ^ s = 2 ^ (k + 1) := by
-    rw [show (2048 : Nat) = 2 ^ 11 by decide, ← Nat.pow_add, show 11 + s = k + 1 by omega]
-  have hhalfLt : 1 <<< (s - 1) < 2 ^ s := by
-    rw [Nat.shiftLeft_eq, Nat.one_mul]; exact Nat.pow_lt_pow_right (by omega) (by omega)
-  refine ⟨?_, ?_⟩
-  · rw [Nat.shiftRight_eq_div_pow]
-    exact (Nat.le_div_iff_mul_le h2sPos).mpr (by
-      calc 1024 * 2 ^ s = 2 ^ k := hpowLo
-        _ ≤ m := hmLo
-        _ ≤ m + (1 <<< (s - 1)) := Nat.le_add_right _ _)
-  · rw [Nat.shiftRight_eq_div_pow]
-    have hlt : (m + (1 <<< (s - 1))) / 2 ^ s < 2049 :=
-      (Nat.div_lt_iff_lt_mul h2sPos).mpr (by
-        have h2049 : 2049 * 2 ^ s = 2048 * 2 ^ s + 2 ^ s := by
-          show (2048 + 1) * 2 ^ s = _; rw [Nat.add_mul, Nat.one_mul]
-        omega)
-    dsimp only [s] at hlt; omega
-
 private theorem uint16_exp_ne_31_of_and_ne {v : UInt16} (hfin : (v &&& 0x7c00) ≠ 0x7c00) :
     ((v >>> 10) &&& 0x1f).toNat ≠ 31 := by
-  intro h31; apply hfin; apply u16_eq_of_toNat
-  rw [UInt16.toNat_and]; change (v.toNat &&& 0x7c00) = 0x7c00
-  apply Nat.eq_of_testBit_eq; intro i; rw [Nat.testBit_and]
-  by_cases h10 : 10 ≤ i ∧ i < 15
-  · have hbit : Nat.testBit (((v >>> 10) &&& 0x1f).toNat) (i - 10) = true := by
-      rw [h31]; exact (show ∀ j : Nat, j < 5 → Nat.testBit 31 j = true by decide) (i - 10) (by omega)
-    have hvBit : Nat.testBit v.toNat i = true := by
-      simp only [UInt16.toNat_and, UInt16.toNat_shiftRight, Nat.testBit_and,
-        Nat.testBit_shiftRight, Bool.and_eq_true] at hbit
-      have hadd : 10 + (i - 10) = i := by omega
-      rw [← hadd]; exact hbit.1
-    have hmask : Nat.testBit 0x7c00 i = true :=
-      (show ∀ j : Nat, j < 15 → 10 ≤ j → Nat.testBit 0x7c00 j = true by decide) i h10.2 h10.1
-    rw [hvBit, hmask]; rfl
-  · have hmask : Nat.testBit 0x7c00 i = false := by
-      by_cases hlt16 : i < 16
-      · exact (show ∀ j : Nat, j < 16 → ¬(10 ≤ j ∧ j < 15) → Nat.testBit 0x7c00 j = false by decide) i hlt16 h10
-      · exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (show 0x7c00 < 2 ^ 16 by decide)
-          (Nat.pow_le_pow_right (by omega) (by omega : 16 ≤ i)))
-    rw [hmask, Bool.and_false]
-
-private theorem uint16_and_0x7c00_of_lt_1024 {f : Nat} (hf : f < 1024) :
-    f.toUInt16 &&& 0x7c00 = 0 := by
-  apply u16_eq_of_toNat; rw [UInt16.toNat_and, UInt16.toNat_ofNat]
-  change (f % 65536 &&& 0x7c00) = 0
-  apply Nat.eq_of_testBit_eq; intro i; rw [Nat.testBit_and, Nat.zero_testBit, Nat.mod_eq_of_lt (by omega)]
-  by_cases hlt10 : i < 10
-  · rw [(show ∀ j : Nat, j < 10 → Nat.testBit 0x7c00 j = false by decide) i hlt10, Bool.and_false]
-  · rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hf (Nat.le_trans (show 1024 ≤ 2 ^ 10 by decide)
-      (Nat.pow_le_pow_right (by omega) (by omega : 10 ≤ i)))), Bool.false_and]
-
-private theorem uint16_or_and_0x7c00_of_zero {a b : UInt16} (ha : (a &&& 0x7c00) = 0) :
-    ((a ||| b) &&& 0x7c00) = (b &&& 0x7c00) := by
-  apply u16_eq_of_toNat; apply Nat.eq_of_testBit_eq; intro i
-  simp only [UInt16.toNat_and, UInt16.toNat_or, Nat.testBit_and, Nat.testBit_or]
-  have ha0 : (Nat.testBit a.toNat i && Nat.testBit (0x7c00 : UInt16).toNat i) = false := by
-    simpa [UInt16.toNat_and, Nat.testBit_and] using congrArg (fun x : UInt16 => Nat.testBit x.toNat i) ha
-  cases hbit : Nat.testBit (0x7c00 : UInt16).toNat i <;> simp_all
-
-private theorem uint16_sign_and_0x7c00 (sign : Bool) :
-    ((if sign then (0x8000 : UInt16) else 0x0000) &&& 0x7c00) = 0 := by cases sign <;> decide
-
-private theorem uint16_exp_shift_and_0x7c00 {e : Nat} (he1 : 1 ≤ e) (he2 : e < 31) :
-    ((e.toUInt16 <<< 10) &&& 0x7c00) ≠ 0x7c00 ∧ ((e.toUInt16 <<< 10) &&& 0x7c00) ≠ 0 :=
-  (show ∀ n : Nat, n < 31 → 1 ≤ n →
-    ((n.toUInt16 <<< 10) &&& 0x7c00) ≠ 0x7c00 ∧ ((n.toUInt16 <<< 10) &&& 0x7c00) ≠ 0 by decide) e he2 he1
-
-private theorem uint16_normal_fp16_valid (sign : Bool) {e f : Nat}
-    (he1 : 1 ≤ e) (he2 : e < 31) (hf : f < 1024) :
-    let u := (if sign then (0x8000 : UInt16) else 0x0000) ||| (e.toUInt16 <<< 10) ||| f.toUInt16
-    (u &&& 0x7c00) ≠ 0x7c00 ∧ u ≠ 0x8000 := by
-  have hMask : (((if sign then (0x8000 : UInt16) else 0x0000) |||
-      (e.toUInt16 <<< 10) ||| f.toUInt16) &&& (0x7c00 : UInt16)) =
-      ((e.toUInt16 <<< 10) &&& (0x7c00 : UInt16)) := by
-    have h1 := uint16_or_and_0x7c00_of_zero (b := (if sign then (0x8000 : UInt16) else 0x0000) ||| (e.toUInt16 <<< 10))
-      (uint16_and_0x7c00_of_lt_1024 hf)
-    have hcomm : ((if sign then (0x8000 : UInt16) else 0x0000) ||| (e.toUInt16 <<< 10) ||| f.toUInt16) =
-        (f.toUInt16 ||| ((if sign then (0x8000 : UInt16) else 0x0000) ||| (e.toUInt16 <<< 10))) := by
-      apply u16_eq_of_toNat; simp [UInt16.toNat_or, Nat.or_comm]
-    rw [hcomm, h1, uint16_or_and_0x7c00_of_zero (uint16_sign_and_0x7c00 sign)]
-  have ⟨hNeInf, hNeZero⟩ := uint16_exp_shift_and_0x7c00 he1 he2
-  refine ⟨by rw [hMask]; exact hNeInf, fun hEqNeg0 => ?_⟩
-  have hAnd := congrArg (fun x : UInt16 => x &&& 0x7c00) hEqNeg0
-  rw [hMask] at hAnd; exact hNeZero (hAnd.trans (by decide))
-
-private theorem q15ToFp16_valid (a : MacAcc) : ValidFp16Bits (q15ToFp16 a) := by
-  unfold q15ToFp16; dsimp only
-  split; · exact Or.inl rfl
-  split; · exact Or.inr (Or.inl rfl)
-  split; · exact Or.inr (Or.inr (Or.inl rfl))
-  split; · exact Or.inl rfl
-  rename_i _ _ _ hValNe
-  have hmPos : 0 < a.val.natAbs := Int.natAbs_pos.mpr (by simpa [beq_iff_eq] using hValNe)
-  split
-  · rename_i hmLt4
-    apply Or.inr ∘ Or.inr ∘ Or.inr
-    have hmCases : a.val.natAbs = 1 ∨ a.val.natAbs = 2 ∨ a.val.natAbs = 3 := by omega
-    by_cases hneg : a.val < 0 <;> (simp only [hneg, ↓reduceIte]; rcases hmCases with h | h | h <;> (rw [h]; decide))
-  · rename_i hmGe4
-    let m := a.val.natAbs
-    let k := Nat.log2 m
-    have hkGe2 : 2 ≤ k := Nat.le_trans (show 2 ≤ Nat.log2 4 by decide) (nat_log2_mono (by omega : 4 ≤ m))
-    have hmLo : 2 ^ k ≤ m := Nat.log2_self_le (by omega)
-    have hmHi : m < 2 ^ (k + 1) := (Nat.log2_lt (by omega)).mp (Nat.lt_succ_self k)
-    let pair : Nat × Nat :=
-      if k ≤ 10 then (k - 1, m <<< (10 - k))
-      else
-        let s := k - 10
-        let rounded := (m + (1 <<< (s - 1))) >>> s
-        if rounded == 2048 then (k - 1 + 1, 1024) else (k - 1, rounded)
-    have hPairBounds : 1 ≤ pair.1 ∧ 1024 ≤ pair.2 ∧ pair.2 < 2048 := by
-      dsimp only [pair]; split
-      · rename_i hkLe10
-        refine ⟨by omega, ?_, ?_⟩
-        · rw [Nat.shiftLeft_eq]
-          have hpow : 2 ^ k * 2 ^ (10 - k) = 1024 := by rw [← Nat.pow_add, Nat.add_sub_cancel' hkLe10]
-          have := Nat.mul_le_mul_right (2 ^ (10 - k)) hmLo; omega
-        · rw [Nat.shiftLeft_eq]
-          have hpow : 2 ^ (k + 1) * 2 ^ (10 - k) = 2048 := by rw [← Nat.pow_add, show k + 1 + (10 - k) = 11 by omega]
-          have := Nat.mul_lt_mul_of_pos_right hmHi (Nat.pow_pos (a := 2) (n := 10 - k) (by omega)); omega
-      · rename_i hkGt10
-        have ⟨hRGe, hRLe⟩ := round_shift_bounds (by omega) hmLo hmHi
-        split
-        · exact ⟨by omega, by omega, by omega⟩
-        · rename_i hne2048
-          exact ⟨by omega, hRGe, Nat.lt_of_le_of_ne hRLe (by simpa using hne2048)⟩
-    change ValidFp16Bits (let sign : UInt16 := if a.val < 0 then 0x8000 else 0x0000
-      if pair.1 ≥ 31 then sign ||| 0x7c00 else sign ||| (pair.1.toUInt16 <<< 10) ||| (pair.2 - 1024).toUInt16)
-    dsimp only; split
-    · by_cases hneg : a.val < 0 <;> simp only [hneg, ↓reduceIte]
-      · exact Or.inr (Or.inr (Or.inl (by decide)))
-      · exact Or.inr (Or.inl (by decide))
-    · rename_i hexpLt31
-      apply Or.inr ∘ Or.inr ∘ Or.inr
-      simpa [decide_eq_true_eq] using
-        uint16_normal_fp16_valid (decide (a.val < 0)) hPairBounds.1 (by omega) (by omega : pair.2 - 1024 < 1024)
-
-private theorem neNorm_eq_of_valid {u : UInt16} (hu : ValidFp16Bits u) : neNorm u = u := by
-  unfold neNorm
-  rcases hu with rfl | rfl | rfl | ⟨hfin, hne⟩
-  · decide
-  · decide
-  · decide
-  · simp [beq_eq_false_iff_ne.mpr hne, beq_eq_false_iff_ne.mpr hfin]
+  rw [u16_expRaw_toNat]; intro h31
+  have hiff := u16_and_7c00_eq_iff v
+  rw [beq_eq_false_iff_ne.mpr hfin] at hiff
+  exact absurd (show 31744 ≤ v.toNat % 32768 by omega) (of_decide_eq_false hiff.symm)
 
 private theorem f16ToExtRaw_eq_f16ToExt_of_fin_norm {v : UInt16}
     (hfin : (v &&& 0x7c00) ≠ 0x7c00) (hneNeg0 : v ≠ 0x8000) :
     f16ToExtRaw v = f16ToExt v := by
-  have hnorm : neNorm v = v := neNorm_eq_of_valid (Or.inr (Or.inr (Or.inr ⟨hfin, hneNeg0⟩)))
+  have hnorm : neNorm v = v := neNorm_of_fin_ne_negZero hfin hneNeg0
   unfold f16ToExtRaw f16ToExt; rw [hnorm]
   have hZeroIff : ((v &&& 0x7fff) == 0) = (v == 0) := by
     by_cases hv0 : v = 0
     · subst hv0; decide
-    · have h2 : ((v &&& 0x7fff) == 0) = false := by
-        simp only [beq_eq_false_iff_ne]; intro hand
-        have hlo : v.toNat % 32768 = 0 := by
-          simpa [UInt16.toNat_and, Nat.and_two_pow_sub_one_eq_mod (n := 15)] using congrArg UInt16.toNat hand
-        have hlt := v.toNat_lt
-        rcases (show v.toNat = 0 ∨ v.toNat = 32768 by omega) with h0 | h8
-        · exact hv0 (u16_eq_of_toNat h0)
-        · exact hneNeg0 (u16_eq_of_toNat h8)
+    · have h2 : ((v &&& 0x7fff) == 0) = false :=
+        beq_eq_false_iff_ne.mpr fun hand =>
+          (u16_and_7fff_eq_zero hand).elim hv0 hneNeg0
       rw [beq_eq_false_iff_ne.mpr hv0, h2]
   rw [hZeroIff]; dsimp only
   by_cases hv0 : (v == 0) = true
@@ -3842,16 +3687,11 @@ private theorem preScale_ge_one_props {p : UInt16}
   have ⟨hneInf, hnorm⟩ := hfin
   have hneNeg0 : p ≠ 0x8000 := fun heq => by subst heq; exact absurd hnorm (by decide)
   have hpNe0 : p ≠ 0 := fun heq => by subst heq; exact absurd hge (by decide)
-  have hexpMod : ((p >>> 10) &&& 0x1f).toNat = (p >>> 10).toNat % 32 := by
-    simpa [UInt16.toNat_and] using Nat.and_two_pow_sub_one_eq_mod (p >>> 10).toNat 5
+  have hexpEq := u16_expRaw_toNat p
   have hexpGe15 : 15 ≤ ((p >>> 10) &&& 0x1f).toNat := by
     have hmagGe : 0x3c00 ≤ (p &&& 0x7fff).toNat := hge
-    have hmagEq : (p &&& 0x7fff).toNat = p.toNat % 32768 := by
-      simpa [UInt16.toNat_and] using Nat.and_two_pow_sub_one_eq_mod p.toNat 15
-    have h1 : (p >>> 10).toNat = p.toNat / 1024 := by simp [UInt16.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
-    omega
+    rw [u16_and_7fff_toNat] at hmagGe; omega
   have hexpLt31 : ((p >>> 10) &&& 0x1f).toNat < 31 := by
-    have hlt32 : ((p >>> 10) &&& 0x1f).toNat < 32 := by rw [hexpMod]; exact Nat.mod_lt _ (by omega)
     have := uint16_exp_ne_31_of_and_ne hneInf; omega
   refine ⟨hneInf, hneNeg0, ?_, ?_, ?_⟩
   all_goals
@@ -3874,7 +3714,7 @@ private theorem clampExt_extMul_inf_raw_eq (s : Bool) {p : ExtF16}
   simp only [show (1024 * p.mant == 0) = false by simp; omega, Bool.false_eq_true, ↓reduceIte]
   let m := 1024 * p.mant
   let msb := Nat.log2 m
-  have hmsbGe20 : 20 ≤ msb := Nat.le_trans (show 20 ≤ Nat.log2 1048576 by decide) (nat_log2_mono hprodGe)
+  have hmsbGe20 : 20 ≤ msb := (Nat.le_log2 (by omega)).mpr (show 2 ^ 20 ≤ m by dsimp only [m]; omega)
   simp only [show ¬(Nat.log2 (1024 * p.mant) ≤ 10) from by change ¬(msb ≤ 10); omega, ↓reduceIte]
   have ⟨hqGe, _⟩ := round_shift_bounds (m := m) (k := msb) (by omega)
     (Nat.log2_self_le (by omega)) ((Nat.log2_lt (by omega)).mp (Nat.lt_succ_self _))
@@ -3891,7 +3731,7 @@ private theorem clampExt_extMul_inf_raw_eq (s : Bool) {p : ExtF16}
     unfold clampExt; simp [hqNe, hge6]
 
 private theorem lutTable_eval_fromConv_eq_of_valid (tbl : LutTable) (preScale u : UInt16)
-    (hu : ValidFp16Bits u)
+    (hu : neNorm u = u)
     (hSc : (preScale == 0x3c00 || (isFiniteNormF16 preScale && (preScale &&& 0x7fff) >= 0x3c00)) = true) :
     tbl.eval preScale none u true = tbl.eval preScale none u false := by
   have hxEq :
@@ -3920,14 +3760,14 @@ private theorem lutTable_eval_fromConv_eq_of_valid (tbl : LutTable) (preScale u 
           if preScale == 0x3c00 then f16ToExt u
           else clampExt (extMul (f16ToExtRaw u) (f16ToExtRaw preScale))) := by
     simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [neNorm_eq_of_valid hu]
+    rw [hu]
     by_cases h1 : preScale == 0x3c00
     · simp [h1]
     · simp only [h1, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq] at hSc
       simp only [h1, Bool.false_eq_true, ↓reduceIte]
       have ⟨hpFin, hpNeNeg0, hpNotInf, hpMant, hpExp⟩ := preScale_ge_one_props hSc.1 hSc.2
       rw [f16ToExtRaw_eq_f16ToExt_of_fin_norm hpFin hpNeNeg0]
-      rcases hu with rfl | rfl | rfl | ⟨huFin, huNeNeg0⟩
+      rcases neNorm_cases hu with rfl | rfl | rfl | ⟨huFin, huNeNeg0⟩
       · rw [show f16ToExtRaw 0x0000 = f16ToExt 0x0000 by decide]
       · rw [show f16ToExt 0x7c00 = extInf false by decide,
             show f16ToExtRaw 0x7c00 = { sign := false, isInf := false, mant := 1024, exp := 6 } by decide]
@@ -4021,7 +3861,7 @@ private theorem bitExact_convAct_desc_valid {neAct : NeActSpec} {convAct : ConvA
     ∃ actDesc : ConvActDesc,
       extractConvAct? convAct = some actDesc ∧
       actDesc.inputShift? = none ∧
-      ∀ u : UInt16, ValidFp16Bits u → actDesc.eval u = actOp.eval u := by
+      ∀ u : UInt16, neNorm u = u → actDesc.eval u = actOp.eval u := by
   unfold isBitExactConvAct at hBit; rw [hExt] at hBit
   cases neAct with
   | copy => simp [neActToConvAct] at hAct
@@ -4096,7 +3936,7 @@ private theorem evalCoreConvVal_bitExact_act
                 simp only [hGeom, hWB, ↓reduceIte, effectiveConvBias?, hNoShift]
                 congr 2; congr 1; funext ch r col
                 rw [tensorValToTensorLogical_tensorToTensorValLogical]
-                exact hEvalEq _ (q15ToFp16_valid _)
+                exact hEvalEq _ (Fp16Helpers.neNorm_q15ToFp16 _)
               · rename_i hN; exact False.elim (hN inD outD actDesc hxD hoD hExtC)
             · cases hLut
       · cases hConv
@@ -5086,96 +4926,32 @@ private theorem evalNeConvQuantTensor_act {inD outD : Vane.Pe.TensorDims} {kh kw
       | error _ => simp [hFold] at h
       | ok bf => rcases bf with ⟨bShift, folded⟩; simp only [hFold] at h ⊢; cases h; rfl
 
-private theorem normRtaz_mant_lt (sign : Bool) (m : Nat) (e : Int) :
-    (normRtaz sign m e).mant < 2048 := by
-  unfold normRtaz; split
-  · decide
-  · rename_i hm0
-    have hmPos : m ≠ 0 := fun h => by subst h; simp at hm0
-    have hmLo : 2 ^ Nat.log2 m ≤ m := Nat.log2_self_le hmPos
-    have hmHi : m < 2 ^ (Nat.log2 m + 1) := (Nat.log2_lt hmPos).mp (Nat.lt_succ_self _)
-    dsimp only; split
-    · rename_i hLe; dsimp only; rw [Nat.shiftLeft_eq]
-      have hPow : 2 ^ (Nat.log2 m + 1) * 2 ^ (10 - Nat.log2 m) = 2048 := by
-        rw [← Nat.pow_add, show Nat.log2 m + 1 + (10 - Nat.log2 m) = 11 by omega]
-      exact Nat.lt_of_lt_of_eq (Nat.mul_lt_mul_of_pos_right hmHi (Nat.pow_pos (by omega))) hPow
-    · rename_i hGt
-      have ⟨_, hRLe⟩ := round_shift_bounds (by omega) hmLo hmHi
-      split
-      · dsimp only; rw [Nat.shiftRight_eq_div_pow]; omega
-      · rename_i hQLt; dsimp only; omega
-
-private theorem extMul_mant_lt (a b : ExtF16) : (extMul a b).mant < 2048 := by
-  unfold extMul; split
-  · split <;> simp [extZero, extInf]
-  · split
-    · decide
-    · exact normRtaz_mant_lt _ _ _
-
-private theorem extToF16_valid (x : ExtF16) (hm : x.mant < 2048) : ValidFp16Bits (extToF16 x) := by
-  unfold extToF16; dsimp only
-  split; · cases x.sign <;> simp [ValidFp16Bits]
-  split; · exact Or.inl rfl
-  split
-  · cases x.sign <;> simp [ValidFp16Bits, show (0x8000 : UInt16) ||| 0x7c00 = 0xfc00 by decide,
-      show (0x0000 : UInt16) ||| 0x7c00 = 0x7c00 by decide]
-  rename_i _ _ hexpLt31
-  split
-  · rename_i hexpGe1; exact Or.inr (Or.inr (Or.inr (uint16_normal_fp16_valid x.sign (by omega) (by omega) (by omega))))
-  split; · exact Or.inl rfl
-  split; · exact Or.inl rfl
-  rename_i _ _ _ hqNe0
-  split
-  · apply Or.inr ∘ Or.inr ∘ Or.inr; cases x.sign <;> decide
-  · rename_i hqLt; apply Or.inr ∘ Or.inr ∘ Or.inr
-    let q := (x.mant + (1 <<< ((-24 - x.exp).toNat - 1))) >>> (-24 - x.exp).toNat
-    have hqLt' : q < 1024 := by omega
-    have hqNe0' : q ≠ 0 := by simpa [beq_iff_eq] using hqNe0
-    change (((if x.sign then (0x8000 : UInt16) else 0x0000) ||| q.toUInt16) &&& 0x7c00 ≠ 0x7c00 ∧
-      ((if x.sign then (0x8000 : UInt16) else 0x0000) ||| q.toUInt16) ≠ 0x8000)
-    have hMask0 : (((if x.sign then (0x8000 : UInt16) else 0x0000) ||| q.toUInt16) &&& 0x7c00) = 0 := by
-      rw [uint16_or_and_0x7c00_of_zero (uint16_sign_and_0x7c00 x.sign), uint16_and_0x7c00_of_lt_1024 hqLt']
-    refine ⟨by rw [hMask0]; decide, fun hEq => hqNe0' ?_⟩
-    apply Nat.eq_of_testBit_eq; intro i; rw [Nat.zero_testBit]
-    by_cases hi : i < 10
-    · have h0 : Nat.testBit (0x8000 : UInt16).toNat i = false :=
-        (show ∀ j : Nat, j < 10 → Nat.testBit (0x8000 : UInt16).toNat j = false by decide) i hi
-      have hs0 : Nat.testBit (if x.sign then (0x8000 : UInt16) else 0x0000).toNat i = false := by
-        cases x.sign with
-        | false => simp
-        | true => exact h0
-      have hT := congrArg (fun v : UInt16 => Nat.testBit v.toNat i) hEq
-      simp only [UInt16.toNat_or, Nat.testBit_or, hs0, Bool.false_or, h0] at hT
-      simpa [UInt16.toNat_ofNat, Nat.mod_eq_of_lt (by omega : q < 65536)] using hT
-    · exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (show q < 2 ^ 10 from hqLt')
-        (Nat.pow_le_pow_right (by omega : 0 < 2) (by omega : 10 ≤ i)))
-
 private theorem evalNeConvQuantTensor_valid {inD outD : Vane.Pe.TensorDims} {kh kw pt pl : Nat}
     {qW : QuantConvWeights} {bWords? : Option (Array UInt16)} {tx : Tensor UInt16 inD} {outT : Tensor UInt16 outD}
     (h : evalNeConvQuantTensor inD outD kh kw pt pl qW bWords? .none tx = some outT) :
-    ∀ ch r col, ValidFp16Bits (outT ch r col) := by
+    ∀ ch r col, neNorm (outT ch r col) = outT ch r col := by
   unfold evalNeConvQuantTensor at h
   cases qW with
-  | pal _ _ _ => cases h; intro ch r col; exact q15ToFp16_valid _
+  | pal _ _ _ => cases h; intro ch r col; exact Fp16Helpers.neNorm_q15ToFp16 _
   | int _ _ storedScales scalePexp _ fbs? =>
     cases bWords? with
     | none =>
       cases h; intro ch r col
       unfold ConvActDesc.eval evalNeConvQuantIntPixel; simp only [Bool.false_eq_true, ↓reduceIte]
-      exact extToF16_valid _ (extMul_mant_lt _ _)
+      exact neNorm_extToF16 (extMul_wf _ _)
     | some bWords =>
       cases hFold : Vane.Quant.foldQuantBiasesExact storedScales scalePexp bWords fbs? with
       | error _ => simp [hFold] at h
       | ok bf =>
         rcases bf with ⟨bShift, folded⟩; simp only [hFold] at h; cases h; intro ch r col
         unfold ConvActDesc.eval evalNeConvQuantIntPixel; simp only [Bool.false_eq_true, ↓reduceIte]
-        exact extToF16_valid _ (extMul_mant_lt _ _)
+        exact neNorm_extToF16 (extMul_wf _ _)
 
 private theorem evalCoreConvQuantOutTensor_valid {kh kw pt pl : Nat} {inD outD : Vane.Pe.TensorDims}
     {tx : Tensor UInt16 inD} {w : TensorVal CoreQuantScalar}
     {bWords? : Option (Array UInt16)} {outT : Tensor UInt16 outD}
     (h : evalCoreConvQuantOutTensor? kh kw pt pl .none inD outD tx w bWords? = some outT) :
-    ∀ ch r col, ValidFp16Bits (outT ch r col) := by
+    ∀ ch r col, neNorm (outT ch r col) = outT ch r col := by
   unfold evalCoreConvQuantOutTensor? at h; dsimp only at h
   obtain ⟨_, h⟩ := option_ite_none_some h
   by_cases hPos : 0 < shapeProd w.shape
@@ -5183,7 +4959,7 @@ private theorem evalCoreConvQuantOutTensor_valid {kh kw pt pl : Nat} {inD outD :
     cases hw0 : w.data ⟨0, hPos⟩ with
     | deqPal _ _ _ =>
       rw [hw0] at h; dsimp only at h; obtain ⟨_, h⟩ := option_ite_none_some h
-      cases h; intro ch r col; exact q15ToFp16_valid _
+      cases h; intro ch r col; exact Fp16Helpers.neNorm_q15ToFp16 _
     | deqInt _ _ _ _ _ _ =>
       rw [hw0] at h; dsimp only at h; obtain ⟨_, h⟩ := option_ite_none_some h
       exact evalNeConvQuantTensor_valid h

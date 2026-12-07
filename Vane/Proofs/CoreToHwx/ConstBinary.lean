@@ -1,6 +1,7 @@
 module
 
 public import Vane.Proofs.CoreToHwx.Common
+import Vane.Proofs.Fp16Helpers
 import Vane.Proofs.ProofHelpers
 
 public section
@@ -29,6 +30,7 @@ open Vane.Pe
 open Vane.Lut
 open Vane.Tiling
 open Vane.IR
+open Vane.Proofs.Fp16Helpers
 open Vane.Proofs.ProofHelpers
 open Vane.Ane
 open Vane.Backend.ValidateCoreToAne
@@ -57,35 +59,6 @@ private theorem log2_eq_of_bounds {n k : Nat} (hlo : 2 ^ k ≤ n) (hhi : n < 2 ^
   have h2 : Nat.log2 n < k + 1 := (Nat.log2_lt (by omega)).mpr hhi
   omega
 
-private theorem scaleRna_norm_bounds_cb {m : Nat} (hm : m ≠ 0) :
-    1024 ≤ scaleRna m (10 - (Nat.log2 m : Int)) ∧
-    scaleRna m (10 - (Nat.log2 m : Int)) ≤ 2048 := by
-  have hlo : 2 ^ Nat.log2 m ≤ m := Nat.log2_self_le hm
-  have hhi : m < 2 ^ (Nat.log2 m + 1) := Nat.lt_log2_self
-  unfold scaleRna
-  by_cases hge : (10 - (Nat.log2 m : Int)) ≥ 0
-  · simp only [hge, ↓reduceIte, show (10 - (Nat.log2 m : Int)).toNat = 10 - Nat.log2 m by omega]
-    have hpow1 : 2 ^ Nat.log2 m * 2 ^ (10 - Nat.log2 m) = 1024 := by
-      rw [← Nat.pow_add, show Nat.log2 m + (10 - Nat.log2 m) = 10 by omega]
-    have hpow2 : 2 ^ (Nat.log2 m + 1) * 2 ^ (10 - Nat.log2 m) = 2048 := by
-      rw [← Nat.pow_add, show Nat.log2 m + 1 + (10 - Nat.log2 m) = 11 by omega]
-    exact ⟨hpow1 ▸ Nat.mul_le_mul_right _ hlo,
-      Nat.le_of_lt (hpow2 ▸ Nat.mul_lt_mul_of_pos_right hhi (Nat.two_pow_pos _))⟩
-  · simp only [hge, ↓reduceIte, show (-(10 - (Nat.log2 m : Int))).toNat = Nat.log2 m - 10 by omega]
-    let s := Nat.log2 m - 10
-    change 1024 ≤ (m + 2 ^ s / 2) / 2 ^ s ∧ (m + 2 ^ s / 2) / 2 ^ s ≤ 2048
-    have hdPos : 0 < 2 ^ s := Nat.two_pow_pos s
-    have hpow1 : 1024 * 2 ^ s = 2 ^ Nat.log2 m := by
-      rw [show (1024 : Nat) = 2 ^ 10 from rfl, ← Nat.pow_add, show 10 + s = Nat.log2 m by omega]
-    have hpow2 : 2048 * 2 ^ s = 2 ^ (Nat.log2 m + 1) := by
-      rw [show (2048 : Nat) = 2 ^ 11 from rfl, ← Nat.pow_add, show 11 + s = Nat.log2 m + 1 by omega]
-    have hHalfLt : 2 ^ s / 2 < 2 ^ s := Nat.div_lt_self hdPos (by omega)
-    constructor
-    · rw [Nat.le_div_iff_mul_le hdPos, hpow1]; omega
-    · have hNumLt : m + 2 ^ s / 2 < 2049 * 2 ^ s := by
-        rw [show 2049 * 2 ^ s = 2048 * 2 ^ s + 2 ^ s by omega, hpow2]; omega
-      exact Nat.le_of_lt_succ ((Nat.div_lt_iff_lt_mul hdPos).mpr hNumLt)
-
 /-- `round16 (round11 v) = round16 v` for every `v : F16Exact`. -/
 theorem round16_round11 (v : F16Exact) :
     F16Exact.round16 (F16Exact.round11 v) = F16Exact.round16 v := by
@@ -96,7 +69,7 @@ theorem round16_round11 (v : F16Exact) :
     simp only [h0b, Bool.false_eq_true, ↓reduceIte]
     let l := Nat.log2 v.mag
     let n1 := scaleRna v.mag (10 - (l : Int))
-    have ⟨hn1Lo, hn1Hi⟩ := scaleRna_norm_bounds_cb h0
+    have ⟨hn1Lo, hn1Hi⟩ := scaleRna_norm_bounds h0
     have hn1Lo' : 1024 ≤ n1 := hn1Lo
     have hn1Hi' : n1 ≤ 2048 := hn1Hi
     let r : F16Exact := ⟨v.neg, n1, v.exp + ↑l - 10⟩
@@ -287,21 +260,9 @@ theorem peF16Chain_scalarMul_eq {scBits : UInt16}
   simp only [Option.map_none, Option.map_some, ofReg_f16ToF32Bits_eq hFin hRt]
   exact congrArg (fun u => F16Exact.round16 (F16Exact.ofBits u)) (round16_round11 _)
 
-private theorem uint16_and_7fff_zero {w : UInt16} (h : (w &&& 0x7fff) = 0) :
-    w = 0 ∨ w = 0x8000 := by
-  have hNat : w.toNat % 32768 = 0 := by
-    have h1 : (w &&& 0x7fff).toNat = 0 := congrArg UInt16.toNat h
-    rw [UInt16.toNat_and] at h1
-    change w.toNat &&& (2 ^ 15 - 1) = 0 at h1
-    rwa [Nat.and_two_pow_sub_one_eq_mod] at h1
-  have hwLt : w.toNat < 65536 := w.toBitVec.isLt
-  rcases (show w.toNat = 0 ∨ w.toNat = 32768 by omega) with h0 | h1
-  · exact Or.inl (UInt16.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h0))
-  · exact Or.inr (UInt16.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h1))
-
 private theorem uint16_eq_of_testBit {a b : UInt16}
     (h : ∀ k, a.toNat.testBit k = b.toNat.testBit k) : a = b :=
-  UInt16.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq (Nat.eq_of_testBit_eq h))
+  u16_eq_of_toNat (Nat.eq_of_testBit_eq h)
 
 private theorem testBit_32768 {j : Nat} (hj : j ≠ 15) : Nat.testBit 32768 j = false := by
   rw [show (32768 : Nat) = 2 ^ 15 from rfl, Nat.testBit_two_pow]; simp [Ne.symm hj]
@@ -318,7 +279,7 @@ private theorem ofBits_negF16CanonicalZero_sigAt (b : UInt16) :
   unfold negF16CanonicalZero
   by_cases hz : ((b &&& 0x7fff) == 0) = true
   · simp only [hz, ↓reduceIte]
-    rcases uint16_and_7fff_zero (beq_iff_eq.mp hz) with rfl | rfl <;> rfl
+    rcases u16_and_7fff_eq_zero (beq_iff_eq.mp hz) with rfl | rfl <;> rfl
   · simp only [hz, Bool.false_eq_true, ↓reduceIte]
     have hXorF : ((b ^^^ 0x8000) &&& 0x3ff) = (b &&& 0x3ff) := uint16_eq_of_testBit fun k => by
       simp only [UInt16.toNat_and, UInt16.toNat_xor, Nat.testBit_and, Nat.testBit_xor]
@@ -377,12 +338,8 @@ private theorem f16NegOne_const_eq :
 private theorem ofBits_bounds (x : UInt16) :
     (F16Exact.ofBits x).mag < 2048 ∧ (F16Exact.ofBits x).exp ≤ 6 := by
   unfold F16Exact.ofBits; dsimp only
-  have hf : (x &&& 0x3ff).toNat < 1024 := by
-    rw [UInt16.toNat_and]; change (x.toNat &&& (2 ^ 10 - 1)) < 1024
-    rw [Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by omega)
-  have he : ((x >>> 10) &&& 0x1f).toNat < 32 := by
-    rw [UInt16.toNat_and]; change ((x >>> 10).toNat &&& (2 ^ 5 - 1)) < 32
-    rw [Nat.and_two_pow_sub_one_eq_mod]; exact Nat.mod_lt _ (by omega)
+  have hf : (x &&& 0x3ff).toNat < 1024 := by rw [u16_and_3ff_toNat]; exact Nat.mod_lt _ (by decide)
+  have he : ((x >>> 10) &&& 0x1f).toNat < 32 := by rw [u16_expRaw_toNat]; omega
   split <;> dsimp only <;> omega
 
 private theorem round11_mul_negOne_sigAt (x : UInt16) :
@@ -453,7 +410,7 @@ private theorem canonicalZeroF16_sigAt (w : UInt16) :
   unfold canonicalZeroF16
   by_cases hz : ((w &&& 0x7fff) == 0) = true
   · simp only [hz, ↓reduceIte]
-    rcases uint16_and_7fff_zero (beq_iff_eq.mp hz) with rfl | rfl <;> rfl
+    rcases u16_and_7fff_eq_zero (beq_iff_eq.mp hz) with rfl | rfl <;> rfl
   · simp only [hz, Bool.false_eq_true, ↓reduceIte]
 
 theorem peF16Binary_add_canonicalZero_right (x w : UInt16) :
@@ -469,7 +426,7 @@ theorem peF16Binary_sub_canonicalZero_right (x w : UInt16) :
   unfold canonicalZeroF16
   by_cases hz : ((w &&& 0x7fff) == 0) = true
   · simp only [hz, ↓reduceIte]
-    rcases uint16_and_7fff_zero (beq_iff_eq.mp hz) with rfl | rfl
+    rcases u16_and_7fff_eq_zero (beq_iff_eq.mp hz) with rfl | rfl
     · rfl
     · unfold peF16Binary BinaryOp.apply
       change F16Exact.round16 (F16Exact.ofBits (F16Exact.round16 (F16Exact.add (F16Exact.ofBits x) _))) =
@@ -488,7 +445,7 @@ theorem peF16Binary_mul_canonicalZero_right (x w : UInt16) :
   unfold canonicalZeroF16
   by_cases hz : ((w &&& 0x7fff) == 0) = true
   · simp only [hz, ↓reduceIte]
-    rcases uint16_and_7fff_zero (beq_iff_eq.mp hz) with rfl | rfl
+    rcases u16_and_7fff_eq_zero (beq_iff_eq.mp hz) with rfl | rfl
     · rfl
     · unfold peF16Binary BinaryOp.apply
       change F16Exact.round16 (F16Exact.ofBits (F16Exact.round16
