@@ -257,13 +257,13 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
       | .l2 base bytes =>
         l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := true, role := .resL2 }
       | .dramScratch off _ =>
-        let sz := if cp.direct then ((1 : Nat) <<< (cp.tiling.f + effOcgConv sh cp.tiling + cp.tiling.fat)) * 512
+        let sz := if cp.direct then neDirectResBytes cp.tiling.f cp.tiling.fat cp.tiling.wu (effOcgConv sh cp.tiling)
                   else cp.tiling.tileHeight * resRowStrideConv sh cp.tiling
         l2Accs := l2Accs.push { lo := cp.resStageBase, hi := cp.resStageBase + sz, isWrite := true, role := .resStage }
         let span := dramSpanDims sh.cout sh.outH sh.outW
         dramAccs := dramAccs.push { resource := .scratch, lo := off, hi := off + span, isWrite := true, port := .resDma, coverage := .dense off (off + span) }
       | .surface idx _ _ bOff win _ =>
-        let sz := if cp.direct then ((1 : Nat) <<< (cp.tiling.f + effOcgConv sh cp.tiling + cp.tiling.fat)) * 512
+        let sz := if cp.direct then neDirectResBytes cp.tiling.f cp.tiling.fat cp.tiling.wu (effOcgConv sh cp.tiling)
                   else cp.tiling.tileHeight * resRowStrideConv sh cp.tiling
         l2Accs := l2Accs.push { lo := cp.resStageBase, hi := cp.resStageBase + sz, isWrite := true, role := .resStage }
         let (wOff, _, _, ext) := surfaceDmaWindow win sh.cout sh.outH sh.outW
@@ -379,7 +379,7 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
         dramAccs := dramAccs.push { resource := .surface idx (surfNameAt allSurfs idx), lo := bOff + wOff, hi := bOff + wOff + ext, isWrite := false, port := .src1Dma }
 
       let drow := 2 * min (alignUp dims.w 8) (max stripW 32)
-      let szRes := if lp.direct then neActDirectResBytes lp.tiling.f lp.tiling.fat else lp.tiling.tileHeight * (dims.c * drow)
+      let szRes := if lp.direct then neActDirectResBytes lp.tiling.f lp.tiling.fat lp.tiling.wu else lp.tiling.tileHeight * (dims.c * drow)
       match resSt with
       | .l2 base bytes => l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := true, role := .resL2 }
       | .dramScratch off _ =>
@@ -457,7 +457,7 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
         l2Accs := l2Accs.push { lo := np.srcStageBase, hi := np.srcStageBase + sz, isWrite := true, role := .src1Stage }
         dramAccs := dramAccs.push { resource := .surface idx (surfNameAt allSurfs idx), lo := 0, hi := dramSpanDims dims.c dims.h dims.w, isWrite := false, port := .src1Dma }
       let drow := 2 * min (alignUp gw.out 8) (max stripW 32)
-      let resSz := if np.direct then neActDirectResBytes np.f np.fat else alignUp (np.tileHeight * dims.c * drow) dmaLineBytes
+      let resSz := if np.direct then neActDirectResBytes np.f np.fat np.wu else alignUp (np.tileHeight * dims.c * drow) dmaLineBytes
       let outSpan := dramSpanDims mt.outShape.c mt.outShape.h mt.outShape.w
       match resSt with
       | .l2 base bytes => l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := true, role := .resL2 }
@@ -483,7 +483,7 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
         l2Accs := l2Accs.push { lo := nc.srcStageBase, hi := nc.srcStageBase + sz, isWrite := true, role := .src1Stage }
         dramAccs := dramAccs.push { resource := .surface idx (surfNameAt allSurfs idx), lo := 0, hi := dramSpanDims dims.c dims.h dims.w, isWrite := false, port := .src1Dma }
       let drow := 2 * min (alignUp dims.w 8) (max stripW 32)
-      let resSz := if nc.direct then neActDirectResBytes nc.f nc.fat else alignUp (nc.tileHeight * drow) dmaLineBytes
+      let resSz := if nc.direct then neActDirectResBytes nc.f nc.fat nc.wu else alignUp (nc.tileHeight * drow) dmaLineBytes
       let outSpan := dramSpanDims mt.outShape.c mt.outShape.h mt.outShape.w
       match resSt with
       | .l2 base bytes => l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := true, role := .resL2 }
@@ -580,7 +580,7 @@ private def buildPreparedEmitTasks (mp : MachineProgram) :
 
       let yBatchSt := effTotalM * rowBN
       let dchs := 2 * min (alignUp nCols 8) (max stripW 32)
-      let szRes := if mmPlan.direct then ((1 : Nat) <<< mmPlan.tiling.f) * 512 else m * dchs
+      let szRes := if mmPlan.direct then neDirectResBytes mmPlan.tiling.f mmPlan.tiling.fat mmPlan.tiling.wu 0 else m * dchs
       match resSt with
       | .l2 base bytes => l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := true, role := .resL2 }
       | .dramScratch off _ =>

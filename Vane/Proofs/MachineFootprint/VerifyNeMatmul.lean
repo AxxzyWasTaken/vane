@@ -90,12 +90,13 @@ theorem verifyNeMatmulTaskMulti_footprint
   obtain ⟨⟨taskId, _, h7, extProd?⟩, ⟨⟩, ⟨⟩, ⟨⟩, _, _, _, _, hVer⟩ := ex_bind_4 hVer
   -- Step 3: dims, convCfg, TH, neCommon, neTile, targetCfg
   obtain ⟨wWin, wHin, wCin, wWout, wHout, hWinW, _, hCinW, _, _, hVer_⟩ := ex_bind_5 hVer; clear hVer; revert hVer_; intro hVer
-  obtain ⟨wCout, wConvCfg, wTH, wNeCommon, wNeTile, wTargetCfg, hCoutW, _, _, hNCW, _, _, hVer_⟩ := ex_bind_6 hVer; clear hVer; revert hVer_; intro hVer
+  obtain ⟨wCout, wConvCfg, wTH, wNeCommon, wNeTile, wTargetCfg, hCoutW, _, _, hNCW, hNTW, _, hVer_⟩ := ex_bind_6 hVer; clear hVer; revert hVer_; intro hVer
   have hfWin := myRequireDecodedWrite_ok hWinW
   have hfCin := myRequireDecodedWrite_ok hCinW
   have hfCout := myRequireDecodedWrite_ok hCoutW
   have hfNC := myRequireDecodedWrite_ok hNCW
-  clear hWinW hCinW hCoutW hNCW
+  have hfNT := myRequireDecodedWrite_ok hNTW
+  clear hWinW hCinW hCoutW hNCW hNTW
   obtain ⟨nU, _, _, _, _, hNU, _, _, _, _, hVer_⟩ := ex_bind_5 hVer; clear hVer; revert hVer_; intro hVer
   obtain ⟨wW', winU', wC', wCo', hfW', hWin', rfl, hfC', rfl, hfCo', rfl,
     hBnNone, hBnSome⟩ := decodeNeMatmulDims_extract hDims
@@ -131,14 +132,17 @@ theorem verifyNeMatmulTaskMulti_footprint
   have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
   have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
   obtain ⟨_, _, _, _, fU, _, _, _, _, _, hFU, _, hVer1_⟩ := ex_bind_6 hVer1; clear hVer1; revert hVer1_; intro hVer1
-  obtain ⟨wNC', fU', hfNC', hF', hCtrlF⟩ := decodeNeMatmulCtrl_extract hCtrl
+  obtain ⟨wNC', wNT', fU', fatU', wuU', hfNC', hF', hCtrlF, hfNT', hFat', hCtrlFat, hWu', hCtrlWu⟩ := decodeNeMatmulCtrl_extract hCtrl
   rw [hfNC] at hfNC'; cases hfNC'
+  rw [hfNT] at hfNT'; cases hfNT'
   rw [hFU] at hF'; cases hF'
-  clear hCtrl hfNC hFU
   have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
   have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
   have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
-  obtain ⟨_, _, _, _, _, _, hVer1_⟩ := ex_bind_3 hVer1; clear hVer1; revert hVer1_; intro hVer1
+  obtain ⟨_, fatU, wuU, _, hFatU, hWuU, hVer1_⟩ := ex_bind_3 hVer1; clear hVer1; revert hVer1_; intro hVer1
+  rw [hFatU] at hFat'; cases hFat'
+  rw [hWuU] at hWu'; cases hWu'
+  clear hCtrl hfNC hfNT hFU hFatU hWuU
   have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
   have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1
   have hVer1_ := (ex_throw_ite_prop hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- 2^f < m
@@ -524,7 +528,7 @@ theorem verifyNeMatmulTaskMulti_footprint
           rw [hfResB] at hfB'; cases hfB'
           have hHi := hD1 hDir1
           refine ⟨_, mem_toList_push_right _ _, trivial, rfl, by simp [resL2B, hLo], ?_⟩
-          rw [hHi, hLo, hCtrlF]; exact Nat.le_refl _
+          rw [hHi, hLo, hCtrlF, hCtrlFat, hCtrlWu]; exact Nat.le_refl _
       | false =>
         simp -zeta only [hDir, Bool.false_eq_true, ↓reduceIte] at hVer6
         obtain ⟨_, wResRow, _, _, _, hRRW, _, _, hVer6_⟩ := ex_bind_4 hVer6; clear hVer6; revert hVer6_; intro hVer6
@@ -545,7 +549,7 @@ theorem verifyNeMatmulTaskMulti_footprint
           refine ⟨_, mem_toList_push_right _ _, trivial, rfl, by simp [resL2B, hLo], ?_⟩
           rw [hHi, hLo]; exact Nat.le_refl _
   obtain ⟨l2_2, hL2_12, hL2_2_res, hL2_2_stg, hVer7⟩ := hStepL2_2
-  dsimp -zeta only [jpL2_2] at hVer7; clear hVer6; try clear resL2B hfResCfg hDirU hfResB hCtrlF hDS jpL2_2
+  dsimp -zeta only [jpL2_2] at hVer7; clear hVer6; try clear resL2B hfResCfg hDirU hfResB hCtrlF hCtrlFat hCtrlWu hDS jpL2_2
   obtain ⟨_, _, hVer7_⟩ := ex_bind_mf hVer7; clear hVer7; revert hVer7_; intro hVer7 -- vCheckTaskL2Accesses
   -- Step 11: DMA accesses (`src1Dma`, `resDma`)
   extract_lets -underBinder +onlyGivenNames rowBN jpD1 at hVer7

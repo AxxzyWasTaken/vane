@@ -113,7 +113,7 @@ private theorem neView_l2_src1_step
 private theorem neView_l2_res_step
     {target : Target} {ws : Array DecodedWrite} {t batchN c h w th : Nat}
     {ctrl : NeViewCtrl} {outC outW : Nat}
-    {resIsL2 direct : Bool} {mResV dirU fU ocgU fatU : UInt32}
+    {resIsL2 direct : Bool} {mResV dirU fU ocgU fatU wuU : UInt32}
     {dst : NeViewDstPort} {dstStage? : Option L2Range}
     {wResCfg wResBase : DecodedWrite}
     {l2_1 : Array VerifiedL2Access}
@@ -133,6 +133,7 @@ private theorem neView_l2_res_step
     (hDirU : decodeFieldChecked resCfgMultiLayout wResCfg.value "direct" = .ok dirU)
     (hfResB : ws.find? (fun x => x.byteAddr == regResBase) = some wResBase)
     (hCtrlF : ctrl.f = fU.toNat) (hCtrlOcg : ctrl.ocg = ocgU.toNat) (hCtrlFat : ctrl.fat = fatU.toNat)
+    (hCtrlWu : ctrl.wu = wuU.toNat)
     (hResL2Ex : mResV = portModeL2 →
       dst.target = .l2 ∧ dst.isL2 = true ∧ ctrl.transposeCW = false ∧
       ∃ wB wR,
@@ -159,7 +160,7 @@ private theorem neView_l2_res_step
            let _ ← mDirB
            k () (l2_1.push
              { lo := resL2B
-               hi := resL2B + ((1 : Nat) <<< (fU.toNat + ocgU.toNat + fatU.toNat)) * 512
+               hi := resL2B + vNeDirectResBytes fU.toNat fatU.toNat wuU.toNat ocgU.toNat
                isWrite := true, role := .resStage })
          else do
            if pDout then throw eDout
@@ -223,7 +224,7 @@ private theorem neView_l2_res_step
         rw [hfResB] at hfB'; cases hfB'
         have hHi := hD1 hDir1
         refine ⟨_, mem_toList_push_right _ _, trivial, rfl, by simp [hLo], ?_⟩
-        rw [hHi, hLo, hCtrlF, hCtrlOcg, hCtrlFat]; simp
+        rw [hHi, hLo, hCtrlF, hCtrlOcg, hCtrlFat, hCtrlWu]; exact Nat.le_refl _
     | false =>
       simp -zeta only [hDir, Bool.false_eq_true, ↓reduceIte] at hVer
       have ⟨_, hVer⟩ := ex_throw_ite_prop hVer
@@ -751,16 +752,17 @@ theorem verifyNeViewTaskMulti_footprint
   have ⟨_, _, hVer3⟩ := ex_throw_ite_2 hVer3
   obtain ⟨_, _, hVer3⟩ := ex_bind_mf hVer3 -- gotCode
   have ⟨_, _, hVer3⟩ := ex_throw_ite_2 hVer3
-  obtain ⟨ocgU, fatU, _, hOcgU, hFatU, _, hVer3⟩ := ex_bind_3 hVer3
-  obtain ⟨wNC', wNT', fU', tOutU', ocgU', fatU', hfNC', hF', hCtrlF, hTOut', hCtrlTcw,
-    hfNT', hOcg', hCtrlOcg, hFat', hCtrlFat⟩ := decodeNeViewCtrl_extract hCtrl
+  obtain ⟨ocgU, fatU, wuU, hOcgU, hFatU, hWuU, hVer3⟩ := ex_bind_3 hVer3
+  obtain ⟨wNC', wNT', fU', tOutU', ocgU', fatU', wuU', hfNC', hF', hCtrlF, hTOut', hCtrlTcw,
+    hfNT', hOcg', hCtrlOcg, hFat', hCtrlFat, hWu', hCtrlWu⟩ := decodeNeViewCtrl_extract hCtrl
   rw [hfNC] at hfNC'; cases hfNC'
   rw [hfNT] at hfNT'; cases hfNT'
   rw [hFU] at hF'; cases hF'
   rw [hTOutU] at hTOut'; cases hTOut'
   rw [hOcgU] at hOcg'; cases hOcg'
   rw [hFatU] at hFat'; cases hFat'
-  clear hCtrl hfNC hfNT hFU hTOutU hOcgU hFatU
+  rw [hWuU] at hWu'; cases hWu'
+  clear hCtrl hfNC hfNT hFU hTOutU hOcgU hFatU hWuU
   have ⟨_, hVer3⟩ := ex_throw_ite hVer3 -- ocg != expOcg
   have ⟨_, hVer3⟩ := ex_throw_ite hVer3 -- fat/wu
   have ⟨_, hVer3⟩ := ex_throw_ite hVer3 -- stripW
@@ -850,11 +852,11 @@ theorem verifyNeViewTaskMulti_footprint
   obtain ⟨l2_2, hL2_12, hL2_2_res, hL2_2_stg, hVer7⟩ :=
     neView_l2_res_step (t := t) (batchN := batchN) (c := wCin.value.toNat) (h := hU.toNat) (w := wU.toNat)
       (th := thU.toNat) (outC := outC) (outW := outW) (k := jpL2_2)
-      hResIsL2 hDirectEq hfResCfg hDirU hfResB hCtrlF hCtrlOcg hCtrlFat
+      hResIsL2 hDirectEq hfResCfg hDirU hfResB hCtrlF hCtrlOcg hCtrlFat hCtrlWu
       hResL2Ex (fun hne => (hResDmaEx hne).2.1) hDS hVer6
       (by intro _ h; exact myRequireDecodedWrite_ok h)
       (by intro _ h; exact myRequireDecodedWrite_ok h)
-  dsimp -zeta only [jpL2_2] at hVer7; clear hVer6; try clear resL2B hfResCfg hDirU hfResB hCtrlF hCtrlOcg hCtrlFat hDS jpL2_2
+  dsimp -zeta only [jpL2_2] at hVer7; clear hVer6; try clear resL2B hfResCfg hDirU hfResB hCtrlF hCtrlOcg hCtrlFat hCtrlWu hDS jpL2_2
   obtain ⟨⟨⟩, _, hVer7⟩ := ex_bind_mf hVer7 -- vCheckTaskL2Accesses
   -- Step 7: DMA accesses (`src1Dma`, `resDma`) with exact `ane_hx_dma_tile` bounds
   extract_lets -underBinder +onlyGivenNames chkStride jpD1 at hVer7

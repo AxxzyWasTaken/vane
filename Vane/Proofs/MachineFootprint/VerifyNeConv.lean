@@ -65,7 +65,7 @@ theorem verifyConvTaskMulti_footprint
   have hVer_ := (ex_throw_ite hVer).2; clear hVer; revert hVer_; intro hVer; dsimp -zeta only at hVer
   have hVer_ := (ex_throw_ite_prop hVer).2; clear hVer; revert hVer_; intro hVer
   have hVer_ := (ex_throw_ite_prop hVer).2; clear hVer; revert hVer_; intro hVer; dsimp -zeta only at hVer
-  obtain ⟨ocgU, fatU, _, hOcgU, hFatU, _, hVer_⟩ := ex_bind_3 hVer; clear hVer; revert hVer_; intro hVer
+  obtain ⟨ocgU, fatU, wuU, hOcgU, hFatU, hWuU, hVer_⟩ := ex_bind_3 hVer; clear hVer; revert hVer_; intro hVer
   have hVer_ := (ex_throw_ite_prop hVer).2; clear hVer; revert hVer_; intro hVer; dsimp -zeta only at hVer
   have hVer_ := (ex_throw_ite_prop hVer).2; clear hVer; revert hVer_; intro hVer; dsimp -zeta only at hVer
   have hVer_ := (ex_throw_ite hVer).2; clear hVer; revert hVer_; intro hVer
@@ -121,7 +121,7 @@ theorem verifyConvTaskMulti_footprint
   obtain ⟨cfgWR', mR', hfCR', hmR', hResL2Ex, hResDmaEx⟩ := decodeResMemPort_extract hDst
   rw [hfResCfg] at hfCR'; cases hfCR'; rw [hmResV] at hmR'; cases hmR'
   clear hDims hCfg hTh hNeCom hNeTile hSrc hDst hfWin hWinU hfHin hHinU hfCin hfWout hWoutU hfHout hHoutU
-    hfCout hfCC hKwU hKhU hSxU hSyU hPlU hPtU hfTh hThU hfNC hFU hfNT hOcgU hFatU hfS1Cfg hm1V hmResV
+    hfCout hfCC hKwU hKhU hSxU hSyU hPlU hPtU hfTh hThU hfNC hFU hOcgU hFatU hfS1Cfg hm1V hmResV
   -- Step 5: resolve `(fullH, fullW, src1DmaTarget?)` and `resDmaTarget?`
   extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 jpS1Tgt at hVer1
   obtain ⟨hS1IsL2, hVer1⟩ := ex_ite_infer_cond hVer1 (b := (m1V == portModeL2)) (by subst hS1CfgEq; rfl)
@@ -410,7 +410,8 @@ theorem verifyConvTaskMulti_footprint
             decodeNeConvResStage_some_extract (hDS.trans (congrArg Except.ok hr))
           rw [hfResCfg] at hfCfg'; cases hfCfg'; rw [hDirU] at hDir'; cases hDir'
           rw [hfResB] at hfB'; cases hfB'
-          have hHi := hD1 hDir1
+          obtain ⟨wNT', wuU', hfNT', hWu', hHi⟩ := hD1 hDir1
+          rw [hfNT] at hfNT'; cases hfNT'; rw [hWuU] at hWu'; cases hWu'
           refine ⟨_, mem_toList_push_right _ _, trivial, rfl, by simp [resL2B, hLo], ?_⟩
           rw [hHi]; exact Nat.le_refl _
       | false =>
@@ -433,7 +434,7 @@ theorem verifyConvTaskMulti_footprint
           refine ⟨_, mem_toList_push_right _ _, trivial, rfl, by simp [resL2B, hLo], ?_⟩
           rw [hHi]; exact Nat.le_refl _
   obtain ⟨l2_2, hL2_12, hL2_2_res, hL2_2_stg, hVer6⟩ := hStepL2_2
-  dsimp -zeta only [jpL2_2] at hVer6; clear hVer5; try clear resL2B hfResCfg hDirU hfResB hDS jpL2_2
+  dsimp -zeta only [jpL2_2] at hVer6; clear hVer5; try clear resL2B hfResCfg hDirU hfResB hfNT hWuU hDS jpL2_2
   obtain ⟨⟨⟩, ⟨⟩, _, _, _, _, _, _, _, _, _, _, hVer6⟩ := ex_bind_6 hVer6
   obtain ⟨_, _, _, _, _, _, hVer6_⟩ := ex_bind_3 hVer6; clear hVer6; revert hVer6_; intro hVer6
   have hVer6_ := (ex_throw_ite hVer6).2; clear hVer6; revert hVer6_; intro hVer6

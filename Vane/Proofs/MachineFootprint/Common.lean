@@ -2692,6 +2692,7 @@ theorem decodeResStage_props {ws : Array DecodedWrite} {isNe : Bool} {dst : MemR
              obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
              obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
              obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+             obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
              exact ⟨_, _, hOk⟩
            · obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
              obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
@@ -2732,7 +2733,9 @@ theorem decodeNeConvResStage_props {ws : Array DecodedWrite} {dst : MemRegion}
        obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
        have hFinal : ∃ lo sz, (some <$> checkStageRange lo sz lbl) = .ok st? := by
          split at hOk
-         · exact ⟨_, _, hOk⟩
+         · obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+           obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+           exact ⟨_, _, hOk⟩
          · obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
            exact ⟨_, _, hOk⟩
        obtain ⟨lo, sz, hMap⟩ := hFinal

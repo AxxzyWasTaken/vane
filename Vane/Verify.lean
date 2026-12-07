@@ -104,8 +104,8 @@ private def vVerifyPoolAxisGeom
       throw s!"{prefixMsg}: pool {axisLabel} output extent {outExt} out of bounds for used={usedExt}, stride={s}, pad={padBefore}"
   pure ()
 
-private def vNeActDirectResBytes (f fat : Nat) : Nat :=
-  ((1 : Nat) <<< (f + fat)) * 512
+private def vNeDirectResBytes (f fat wu effOcg : Nat) : Nat :=
+  ((1 : Nat) <<< (f + fat + wu + effOcg)) * 512
 
 private def vGroupCode (c : Nat) : Nat :=
   if c <= 16 then 1
@@ -1466,7 +1466,7 @@ def verifyConvTaskMulti
         (regResChanStride, "resChanStride"), (regResRowStride, "resRowStride"),
         (regResRowBytesA, "resRowBytesA"), (regResRowBytesB, "resRowBytesB")
       ] "direct mode" prefixMsg
-      let resBytes := ((1 : Nat) <<< (f + effOcg + fat)) * 512
+      let resBytes := vNeDirectResBytes f fat wu effOcg
       l2Accs := l2Accs.push { lo := resBase, hi := resBase + resBytes, isWrite := true, role := .resStage }
     else
       let wResChs ← requireDecodedWrite task.writes regResChanStride "resChanStride"
@@ -2600,7 +2600,7 @@ def verifyNeActTaskMulti
         (regResChanStride, "resChanStride"), (regResRowStride, "resRowStride"),
         (regResRowBytesA, "resRowBytesA"), (regResRowBytesB, "resRowBytesB")
       ] "direct mode" prefixMsg
-      let resDirectBytes := vNeActDirectResBytes f fat
+      let resDirectBytes := vNeDirectResBytes f fat wu 0
       l2Accs := l2Accs.push { lo := resL2Base, hi := resL2Base + resDirectBytes, isWrite := true, role := .resStage }
     else
       let wResChs ← requireDecodedWrite task.writes regResChanStride "resChanStride"
@@ -3682,7 +3682,7 @@ def verifyNePoolTaskMulti
         (regResChanStride, "resChanStride"), (regResRowStride, "resRowStride"),
         (regResRowBytesA, "resRowBytesA"), (regResRowBytesB, "resRowBytesB")
       ] "direct mode" prefixMsg
-      let resDirectBytes := vNeActDirectResBytes f fat
+      let resDirectBytes := vNeDirectResBytes f fat wu 0
       l2Accs := l2Accs.push { lo := resBase, hi := resBase + resDirectBytes, isWrite := true, role := .resStage }
     else
       let wResChs ← requireDecodedWrite task.writes regResChanStride "resChanStride"
@@ -4024,7 +4024,7 @@ def verifyNeChannelReduceTaskMulti
         (regResChanStride, "resChanStride"), (regResRowStride, "resRowStride"),
         (regResRowBytesA, "resRowBytesA"), (regResRowBytesB, "resRowBytesB")
       ] "direct mode" prefixMsg
-      let resDirectBytes := vNeActDirectResBytes f fat
+      let resDirectBytes := vNeDirectResBytes f fat wu 0
       l2Accs := l2Accs.push { lo := resBase, hi := resBase + resDirectBytes, isWrite := true, role := .resStage }
     else
       let wResChs ← requireDecodedWrite task.writes regResChanStride "resChanStride"
@@ -4385,7 +4385,7 @@ def verifyNeViewTaskMulti
         (regResChanStride, "resChanStride"), (regResRowStride, "resRowStride"),
         (regResRowBytesA, "resRowBytesA"), (regResRowBytesB, "resRowBytesB")
       ] "direct mode" prefixMsg
-      let resDirectBytes := ((1 : Nat) <<< (f + ocg + fat)) * 512
+      let resDirectBytes := vNeDirectResBytes f fat wu ocg
       l2Accs := l2Accs.push { lo := resL2Base, hi := resL2Base + resDirectBytes, isWrite := true, role := .resStage }
     else
       if dOut > 1 then
@@ -4965,7 +4965,7 @@ def verifyNeMatmulTaskMulti
         (regResChanStride, "resChanStride"), (regResRowStride, "resRowStride"),
         (regResRowBytesA, "resRowBytesA"), (regResRowBytesB, "resRowBytesB")
       ] "direct mode" prefixMsg
-      let resBytes := ((1 : Nat) <<< f) * 512
+      let resBytes := vNeDirectResBytes f fat wu 0
       l2Accs := l2Accs.push { lo := resL2Base, hi := resL2Base + resBytes, isWrite := true, role := .resStage }
     else
       let wResChs ← requireDecodedWrite task.writes regResChanStride "resChanStride"

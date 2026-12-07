@@ -654,7 +654,7 @@ def chooseNePoolTilingForL2
     (target : Target) (c : Nat) (gh gw : PoolAxisGeom)
     (srcIsL2 resIsL2 : Bool) (occupied : List Range) : Except String NeWeightlessPlan := do
   let owAligned := alignUp gw.out 8
-  let resSz := if resIsL2 then 0 else ((1 : Nat) <<< 4) * 512
+  let resSz := if resIsL2 then 0 else neDirectResBytes 4 0 0 0
   let mut best? : Option (NeWeightlessPlan × Nat × Nat × Nat) := none
 
   for shP in [:3] do
@@ -711,7 +711,7 @@ def chooseNeChannelReduceTilingForL2
     (target : Target) (dims : TensorDims)
     (srcIsL2 resIsL2 : Bool) (occupied : List Range) : Except String NeWeightlessPlan := do
   let wAligned := alignUp dims.w 8
-  let resSz := if resIsL2 then 0 else ((1 : Nat) <<< 4) * 512
+  let resSz := if resIsL2 then 0 else neDirectResBytes 4 0 0 0
   let mut best? : Option (NeWeightlessPlan × Nat × Nat × Nat) := none
 
   for shP in [:3] do

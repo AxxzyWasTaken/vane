@@ -1002,12 +1002,13 @@ theorem decodeResStage_some_extract {ws : Array DecodedWrite} {isNeAct : Bool}
       r.lo = wB.value.toNat ∧
       (directU = 1 →
         if isNeAct then
-          ∃ wNC fU wNT fatU,
+          ∃ wNC fU wNT fatU wuU,
             ws.find? (fun w => w.byteAddr == regNeCommon) = some wNC ∧
             decodeFieldChecked neCommonLayout wNC.value "F" = .ok fU ∧
             ws.find? (fun w => w.byteAddr == regNeTile) = some wNT ∧
             decodeFieldChecked neTileLayout wNT.value "fat" = .ok fatU ∧
-            r.hi = wB.value.toNat + ((1 : Nat) <<< (fU.toNat + fatU.toNat)) * 512
+            decodeFieldChecked neTileLayout wNT.value "WU" = .ok wuU ∧
+            r.hi = wB.value.toNat + neDirectResBytes fU.toNat fatU.toNat wuU.toNat 0
         else
           ∃ wPT kU,
             ws.find? (fun w => w.byteAddr == regPeTile) = some wPT ∧
@@ -1039,13 +1040,14 @@ theorem decodeResStage_some_extract {ws : Array DecodedWrite} {isNeAct : Bool}
         obtain ⟨fU, hF, hOk⟩ := ex_bind_mf hOk
         obtain ⟨ntV, hNT, hOk⟩ := ex_bind_mf hOk
         obtain ⟨fatU, hFat, hOk⟩ := ex_bind_mf hOk
+        obtain ⟨wuU, hWu, hOk⟩ := ex_bind_mf hOk
         obtain ⟨r0, hChk, hEq⟩ := ex_map_ok hOk
         cases hEq
         have hR0 := checkStageRange_ok hChk; subst hR0
         obtain ⟨wNC, hfNC, rfl⟩ := reg_eq_find hNC
         obtain ⟨wNT, hfNT, rfl⟩ := reg_eq_find hNT
         exact ⟨(by intro hc; cases hc), wCfg, dirU, wB, hfCfg, hDir, hfB, rfl,
-          fun _ => ⟨wNC, fU, wNT, fatU, hfNC, hF, hfNT, hFat, rfl⟩, fun hNe => absurd hD1 hNe⟩
+          fun _ => ⟨wNC, fU, wNT, fatU, wuU, hfNC, hF, hfNT, hFat, hWu, rfl⟩, fun hNe => absurd hD1 hNe⟩
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte] at hOk
         obtain ⟨ptV, hPT, hOk⟩ := ex_bind_mf hOk
@@ -1099,7 +1101,11 @@ theorem decodeNeConvResStage_some_extract {ws : Array DecodedWrite} {dst : MemRe
       decodeFieldChecked resCfgMultiLayout wCfg.value "direct" = .ok directU ∧
       ws.find? (fun w => w.byteAddr == regResBase) = some wB ∧
       r.lo = wB.value.toNat ∧
-      (directU = 1 → r.hi = wB.value.toNat + ((1 : Nat) <<< (f + effOcg + fat)) * 512) ∧
+      (directU = 1 →
+        ∃ wNT wuU,
+          ws.find? (fun w => w.byteAddr == regNeTile) = some wNT ∧
+          decodeFieldChecked neTileLayout wNT.value "WU" = .ok wuU ∧
+          r.hi = wB.value.toNat + neDirectResBytes f fat wuU.toNat effOcg) ∧
       (directU ≠ 1 → ∃ wR, ws.find? (fun w => w.byteAddr == regResRowStride) = some wR ∧
         r.hi = wB.value.toNat + th * wR.value.toNat) := by
   unfold decodeNeConvResStage at hOk
@@ -1115,12 +1121,15 @@ theorem decodeNeConvResStage_some_extract {ws : Array DecodedWrite} {dst : MemRe
     cases hD : (dirU == 1) with
     | true =>
       have hD1 : dirU = 1 := by simpa using hD
-      simp only [hD, ↓reduceIte, pure, Except.pure, bind, Except.bind] at hOk
+      simp only [hD, ↓reduceIte] at hOk
+      obtain ⟨ntV, hNT, hOk⟩ := ex_bind_mf hOk
+      obtain ⟨wuU, hWu, hOk⟩ := ex_bind_mf hOk
       obtain ⟨r0, hChk, hEq⟩ := ex_map_ok hOk
       cases hEq
       have hR0 := checkStageRange_ok hChk; subst hR0
+      obtain ⟨wNT, hfNT, rfl⟩ := reg_eq_find hNT
       exact ⟨(by intro hc; cases hc), wCfg, dirU, wB, hfCfg, hDir, hfB, rfl,
-        fun _ => rfl, fun hNe => absurd hD1 hNe⟩
+        fun _ => ⟨wNT, wuU, hfNT, hWu, rfl⟩, fun hNe => absurd hD1 hNe⟩
     | false =>
       have hDNe : dirU ≠ 1 := by simpa using hD
       simp only [hD, Bool.false_eq_true, ↓reduceIte] at hOk
@@ -2564,7 +2573,7 @@ theorem decodeNeViewDims_extract {ws : Array DecodedWrite} {batchN c h w : Nat}
 
 theorem decodeNeViewCtrl_extract {target : Target} {ws : Array DecodedWrite} {c w : Nat}
     {ctrl : NeViewCtrl} (hOk : decodeNeViewCtrl target ws c w = .ok ctrl) :
-    ∃ wNC wNT fU tOutU ocgU fatU,
+    ∃ wNC wNT fU tOutU ocgU fatU wuU,
       ws.find? (fun x => x.byteAddr == regNeCommon) = some wNC ∧
       decodeFieldChecked neViewCommonLayout wNC.value "F" = .ok fU ∧
       ctrl.f = fU.toNat ∧
@@ -2574,7 +2583,9 @@ theorem decodeNeViewCtrl_extract {target : Target} {ws : Array DecodedWrite} {c 
       decodeFieldChecked neTileLayout wNT.value "ocg" = .ok ocgU ∧
       ctrl.ocg = ocgU.toNat ∧
       decodeFieldChecked neTileLayout wNT.value "fat" = .ok fatU ∧
-      ctrl.fat = fatU.toNat := by
+      ctrl.fat = fatU.toNat ∧
+      decodeFieldChecked neTileLayout wNT.value "WU" = .ok wuU ∧
+      ctrl.wu = wuU.toNat := by
   unfold decodeNeViewCtrl at hOk
   obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
@@ -2597,7 +2608,7 @@ theorem decodeNeViewCtrl_extract {target : Target} {ws : Array DecodedWrite} {c 
   obtain ⟨wNT, hfNT, rfl⟩ := reg_eq_find hNT
   obtain ⟨ocgU, hOcgU, hOk⟩ := ex_bind_mf hOk -- ocg
   obtain ⟨fatU, hFatU, hOk⟩ := ex_bind_mf hOk -- fat
-  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk -- wu
+  obtain ⟨wuU, hWuU, hOk⟩ := ex_bind_mf hOk -- wu
   have ⟨_, hOk⟩ := ex_ite_err hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
@@ -2621,7 +2632,7 @@ theorem decodeNeViewCtrl_extract {target : Target} {ws : Array DecodedWrite} {c 
   have ⟨_, hOk1⟩ := ex_ite_err hOk1
   simp only [pure, Except.pure, Except.ok.injEq] at hOk1
   subst hOk1
-  exact ⟨wNC, wNT, fU, tOutU, ocgU, fatU, hfNC, hFU, rfl, hTOutU, rfl, hfNT, hOcgU, rfl, hFatU, rfl⟩
+  exact ⟨wNC, wNT, fU, tOutU, ocgU, fatU, wuU, hfNC, hFU, rfl, hTOutU, rfl, hfNT, hOcgU, rfl, hFatU, rfl, hWuU, rfl⟩
 
 theorem decodeNeViewDmaStride_extract {ws : Array DecodedWrite} {dim addr sv : Nat}
     {nm dirLbl : String}
@@ -2893,7 +2904,7 @@ theorem decodeNeViewDstStage_some_extract {target : Target} {ws : Array DecodedW
       decodeFieldChecked resCfgMultiLayout wCfg.value "direct" = .ok dirU ∧
       ws.find? (fun x => x.byteAddr == regResBase) = some wB ∧
       r.lo = wB.value.toNat ∧
-      (dirU = 1 → r.hi = r.lo + ((1 : Nat) <<< (ctrl.f + ctrl.ocg + ctrl.fat)) * 512) ∧
+      (dirU = 1 → r.hi = r.lo + neDirectResBytes ctrl.f ctrl.fat ctrl.wu ctrl.ocg) ∧
       (dirU ≠ 1 → ∃ wR, ws.find? (fun x => x.byteAddr == regResRowStride) = some wR ∧
         r.hi = r.lo + th * wR.value.toNat) := by
   unfold decodeNeViewDstStage at hOk
@@ -3032,10 +3043,15 @@ theorem decodeNeMatmulDims_extract {ws : Array DecodedWrite} {b m k n : Nat}
 theorem decodeNeMatmulCtrl_extract {target : Target} {ws : Array DecodedWrite}
     {taskId : Nat} {isLast : Bool} {b m n : Nat} {ctrl : NeMatmulCtrl}
     (hOk : decodeNeMatmulCtrl target ws taskId isLast b m n = .ok ctrl) :
-    ∃ wNC fU,
+    ∃ wNC wNT fU fatU wuU,
       ws.find? (fun x => x.byteAddr == regNeCommon) = some wNC ∧
       decodeFieldChecked neMatmulCommonLayout wNC.value "F" = .ok fU ∧
-      ctrl.f = fU.toNat := by
+      ctrl.f = fU.toNat ∧
+      ws.find? (fun x => x.byteAddr == regNeTile) = some wNT ∧
+      decodeFieldChecked neTileLayout wNT.value "fat" = .ok fatU ∧
+      ctrl.fat = fatU.toNat ∧
+      decodeFieldChecked neTileLayout wNT.value "WU" = .ok wuU ∧
+      ctrl.wu = wuU.toNat := by
   unfold decodeNeMatmulCtrl at hOk
   obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk -- convCfg
   obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
@@ -3060,10 +3076,11 @@ theorem decodeNeMatmulCtrl_extract {target : Target} {ws : Array DecodedWrite}
   have ⟨_, hOk⟩ := ex_ite_err hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
-  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk -- neTile
-  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
-  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
-  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk
+  obtain ⟨vNT, hNT, hOk⟩ := ex_bind_mf hOk -- neTile
+  obtain ⟨wNT, hfNT, rfl⟩ := reg_eq_find hNT
+  obtain ⟨_, _, hOk⟩ := ex_bind_mf hOk -- ocg
+  obtain ⟨fatU, hFatU, hOk⟩ := ex_bind_mf hOk -- fat
+  obtain ⟨wuU, hWuU, hOk⟩ := ex_bind_mf hOk -- wu
   have ⟨_, hOk⟩ := ex_ite_err hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
   have ⟨_, hOk⟩ := ex_ite_err hOk
@@ -3089,7 +3106,7 @@ theorem decodeNeMatmulCtrl_extract {target : Target} {ws : Array DecodedWrite}
   have ⟨_, hOk⟩ := ex_ite_err hOk
   simp only [pure, Except.pure, Except.ok.injEq] at hOk
   subst hOk
-  exact ⟨wNC, fU, hfNC, hFU, rfl⟩
+  exact ⟨wNC, wNT, fU, fatU, wuU, hfNC, hFU, rfl, hfNT, hFatU, rfl, hWuU, rfl⟩
 
 theorem decodeNeMatmulKernPort_extract {info : HwxInfo} {ws : Array DecodedWrite}
     {taskId : Nat} {isLast : Bool} {b m k : Nat} {kern : NeMatmulKernPort}
@@ -3593,7 +3610,7 @@ theorem decodeNeMatmulDstStage_some_extract {target : Target} {ws : Array Decode
       decodeFieldChecked resCfgMultiLayout wCfg.value "direct" = .ok dirU ∧
       ws.find? (fun x => x.byteAddr == regResBase) = some wB ∧
       r.lo = wB.value.toNat ∧
-      (dirU = 1 → r.hi = r.lo + ((1 : Nat) <<< ctrl.f) * 512) ∧
+      (dirU = 1 → r.hi = r.lo + neDirectResBytes ctrl.f ctrl.fat ctrl.wu 0) ∧
       (dirU ≠ 1 → ∃ wR, ws.find? (fun x => x.byteAddr == regResRowStride) = some wR ∧
         r.hi = r.lo + wR.value.toNat) := by
   unfold decodeNeMatmulDstStage at hOk
@@ -4085,7 +4102,7 @@ theorem decodePoolSrcStage_l2_bounds {ws : Array DecodedWrite} {isNe : Bool} {sr
 
 /-- Direct-mode result stage-range bound for NE `decodeResStage`. -/
 theorem decodeResStage_l2_ne_dir_bounds {ws : Array DecodedWrite} {dst : MemRegion} {c w th : Nat}
-    {dstStage? : Option L2Range} {wResCfg wResBase wNC wNT : DecodedWrite} {dirU fU fatU : UInt32}
+    {dstStage? : Option L2Range} {wResCfg wResBase wNC wNT : DecodedWrite} {dirU fU fatU wuU : UInt32}
     (hfResCfg : ws.find? (fun x => x.byteAddr == regResCfg) = some wResCfg)
     (hDirU : decodeFieldChecked resCfgMultiLayout wResCfg.value "direct" = .ok dirU)
     (hfResB : ws.find? (fun x => x.byteAddr == regResBase) = some wResBase)
@@ -4093,17 +4110,19 @@ theorem decodeResStage_l2_ne_dir_bounds {ws : Array DecodedWrite} {dst : MemRegi
     (hFU : decodeFieldChecked neCommonLayout wNC.value "F" = .ok fU)
     (hfNT : ws.find? (fun x => x.byteAddr == regNeTile) = some wNT)
     (hFatU : decodeFieldChecked neTileLayout wNT.value "fat" = .ok fatU)
+    (hWuU : decodeFieldChecked neTileLayout wNT.value "WU" = .ok wuU)
     (hDS : decodeResStage ws true dst c w th "result port" = .ok dstStage?) :
     dirU = 1 → ∀ r, dstStage? = some r →
-      r.lo = wResBase.value.toNat ∧ r.hi ≤ wResBase.value.toNat + ((1 : Nat) <<< (fU.toNat + fatU.toNat)) * 512 := by
+      r.lo = wResBase.value.toNat ∧ r.hi ≤ wResBase.value.toNat + neDirectResBytes fU.toNat fatU.toNat wuU.toNat 0 := by
   intro hDir1 r hr
   obtain ⟨_, wCfg', dirU', wB', hfCfg', hDir', hfB', hLo, hD1, _⟩ :=
     decodeResStage_some_extract (hDS.trans (congrArg Except.ok hr))
   rw [hfResCfg] at hfCfg'; cases hfCfg'; rw [hDirU] at hDir'; cases hDir'
   rw [hfResB] at hfB'; cases hfB'
-  obtain ⟨wNC', fU', wNT', fatU', hfNC', hF', hfNT', hFat', hHi⟩ := hD1 hDir1
+  obtain ⟨wNC', fU', wNT', fatU', wuU', hfNC', hF', hfNT', hFat', hWu', hHi⟩ := hD1 hDir1
   rw [hfNC] at hfNC'; cases hfNC'; rw [hFU] at hF'; cases hF'
   rw [hfNT] at hfNT'; cases hfNT'; rw [hFatU] at hFat'; cases hFat'
+  rw [hWuU] at hWu'; cases hWu'
   exact ⟨hLo, by rw [hHi]; simp⟩
 
 /-- Direct-mode result stage-range bound for PE `decodeResStage`. -/

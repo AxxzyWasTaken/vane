@@ -577,7 +577,7 @@ def viewResRowStride (cp : ViewCopy) (t : Tiling) : Nat :=
 /-- Result L2 footprint in bytes (direct or staged mode). -/
 def viewResL2Bytes (target : Target) (cp : ViewCopy) (t : Tiling) : Nat :=
   if viewIsDirect target cp t then
-    ((1 : Nat) <<< (t.f + t.ocg + t.fat)) * 512
+    neDirectResBytes t.f t.fat t.wu t.ocg
   else
     min t.tileHeight cp.h * viewResRowStride cp t
 

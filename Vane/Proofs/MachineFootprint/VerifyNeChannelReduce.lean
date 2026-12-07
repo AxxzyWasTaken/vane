@@ -91,7 +91,7 @@ theorem verifyNeChannelReduceTaskMulti_footprint
   have ⟨_, hVerB⟩ := ex_throw_ite hVerB -- shifts
   obtain ⟨_, _, hVerB⟩ := ex_bind_mf hVerB -- ocg
   obtain ⟨fatU, hFatU, hVerB⟩ := ex_bind_mf hVerB -- fat
-  obtain ⟨_, _, hVerB⟩ := ex_bind_mf hVerB -- wu
+  obtain ⟨wuU, hWuU, hVerB⟩ := ex_bind_mf hVerB -- wu
   have ⟨_, hVerB⟩ := ex_throw_ite hVerB -- ocg != 3
   have ⟨_, hVerB⟩ := ex_throw_ite hVerB -- fat/wu
   have ⟨_, hVerB⟩ := ex_throw_ite hVerB -- stripW
@@ -195,18 +195,18 @@ theorem verifyNeChannelReduceTaskMulti_footprint
   extract_lets -underBinder +onlyGivenNames resL2B jpL2_2 at hVer4
   obtain ⟨l2_2, hL2_12, hL2_2_res, hL2_2_stg, hVer5⟩ :=
     vL2Res_step (t := t) (c := 1) (h := hinU.toNat) (w := winU.toNat)
-      (directBytes := ((1 : Nat) <<< (fU.toNat + fatU.toNat)) * 512)
+      (directBytes := neDirectResBytes fU.toNat fatU.toNat wuU.toNat 0)
       (nonDirectBytes := fun wResRow => alignUp (thU.toNat * wResRow.value.toNat) 64)
       (k := jpL2_2) hResIsL2 hDirectEq hfResB
       hResL2Ex (fun hne => (hResDmaEx hne).2.1)
       (decodeResStage_props hDS).1
-      (decodeResStage_l2_ne_dir_bounds hfResCfg hDirU hfResB hfNC hFU hfNT hFatU hDS)
+      (decodeResStage_l2_ne_dir_bounds hfResCfg hDirU hfResB hfNC hFU hfNT hFatU hWuU hDS)
       (decodeResStage_l2_nondir_bounds_align64 hfResCfg hDirU hfResB hDS)
       hVer4
       (by intro _ h; exact myRequireDecodedWrite_ok h)
       (by intro _ h; exact myRequireDecodedWrite_ok h)
       (by intro _ h; exact myRequireDecodedWrite_ok h)
-  dsimp -zeta only [jpL2_2] at hVer5; clear hVer4; try clear resL2B hfResCfg hDirU hfResB hfNC hFU hfNT hFatU hDS jpL2_2
+  dsimp -zeta only [jpL2_2] at hVer5; clear hVer4; try clear resL2B hfResCfg hDirU hfResB hfNC hFU hfNT hFatU hWuU hDS jpL2_2
   obtain ⟨⟨⟩, _, hVer5⟩ := ex_bind_mf hVer5 -- vCheckTaskL2Accesses
   -- DRAM accesses (`src1Dma`, `resDma`)
   extract_lets -underBinder +onlyGivenNames jpD1 at hVer5

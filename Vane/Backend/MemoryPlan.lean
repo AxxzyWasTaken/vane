@@ -53,7 +53,7 @@ private def convStageBasesForTh
   let srcSz := if srcIsL2 then 0 else srcL2BytesConv sh cand
   let resSz :=
     if resIsL2 then 0
-    else if direct then ((1 : Nat) <<< (cand.f + effOcgConv sh cand + cand.fat)) * 512
+    else if direct then neDirectResBytes cand.f cand.fat cand.wu (effOcgConv sh cand)
     else th * resRowStrideConv sh cand
   if srcIsL2 && resIsL2 then
     some (0, 0, maxEndOfRanges occupied)
@@ -275,7 +275,7 @@ private def neActStageBasesForTh
   let du := c * drow
   let resSz :=
     if resIsL2 then 0
-    else if direct then neActDirectResBytes probe.f probe.fat
+    else if direct then neActDirectResBytes probe.f probe.fat probe.wu
     else th * du
   if srcIsL2 && resIsL2 then
     some (0, 0, maxEndOfRanges occupied)
@@ -1463,7 +1463,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       | .neConv cp _ _ =>
         let rSrc := if !src1IsL2Buf then [{ base := cp.srcStageBase, bytes := alignUp (srcL2BytesConv cp.shape cp.tiling) dmaLineBytes }] else []
         let rRes := if !resIsL2Buf then
-          let rsz := if cp.direct then ((1 : Nat) <<< (cp.tiling.f + effOcgConv cp.shape cp.tiling + cp.tiling.fat)) * 512
+          let rsz := if cp.direct then neDirectResBytes cp.tiling.f cp.tiling.fat cp.tiling.wu (effOcgConv cp.shape cp.tiling)
                      else cp.tiling.tileHeight * resRowStrideConv cp.shape cp.tiling
           [{ base := cp.resStageBase, bytes := alignUp rsz dmaLineBytes }]
         else []
@@ -1474,7 +1474,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         let rSrc := if !src1IsL2Buf then [{ base := ap.srcStageBase, bytes := alignUp (ap.tiling.tileHeight * u) dmaLineBytes }] else []
         let du := pt.outShape.c * (2 * min (alignUp pt.outShape.w 8) (max stripW 32))
         let rRes := if !resIsL2Buf then
-          let rsz := if ap.direct then neActDirectResBytes ap.tiling.f ap.tiling.fat else ap.tiling.tileHeight * du
+          let rsz := if ap.direct then neActDirectResBytes ap.tiling.f ap.tiling.fat ap.tiling.wu else ap.tiling.tileHeight * du
           [{ base := ap.resStageBase, bytes := alignUp rsz dmaLineBytes }]
         else []
         rSrc ++ rRes
@@ -1487,7 +1487,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         else []
         let drow := 2 * min (alignUp gw.out 8) (max stripW 32)
         let rRes := if !resIsL2Buf then
-          let rsz := if np.direct then neActDirectResBytes np.f np.fat else alignUp (np.tileHeight * inSh.c * drow) dmaLineBytes
+          let rsz := if np.direct then neActDirectResBytes np.f np.fat np.wu else alignUp (np.tileHeight * inSh.c * drow) dmaLineBytes
           [{ base := np.resStageBase, bytes := alignUp rsz dmaLineBytes }]
         else []
         rSrc ++ rRes
@@ -1498,7 +1498,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         let rSrc := if !src1IsL2Buf then [{ base := nc.srcStageBase, bytes := alignUp (nc.tileHeight * inSh.c * 2 * px) dmaLineBytes }] else []
         let drow := 2 * min (alignUp inSh.w 8) (max stripW 32)
         let rRes := if !resIsL2Buf then
-          let rsz := if nc.direct then neActDirectResBytes nc.f nc.fat else alignUp (nc.tileHeight * drow) dmaLineBytes
+          let rsz := if nc.direct then neActDirectResBytes nc.f nc.fat nc.wu else alignUp (nc.tileHeight * drow) dmaLineBytes
           [{ base := nc.resStageBase, bytes := alignUp rsz dmaLineBytes }]
         else []
         rSrc ++ rRes
@@ -1510,7 +1510,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           let rSrc := if !bIsL2 then [{ base := mp.srcStageBase, bytes := alignUp (k * (2 * min (alignUp nCols 8) (max stripW 32))) dmaLineBytes }] else []
           let dchs := 2 * min (alignUp nCols 8) (max stripW 32)
           let rRes := if !resIsL2Buf then
-            let rsz := if mp.direct then ((1 : Nat) <<< mp.tiling.f) * 512 else m * dchs
+            let rsz := if mp.direct then neDirectResBytes mp.tiling.f mp.tiling.fat mp.tiling.wu 0 else m * dchs
             [{ base := mp.resStageBase, bytes := alignUp rsz dmaLineBytes }]
           else []
           rSrc ++ rRes
