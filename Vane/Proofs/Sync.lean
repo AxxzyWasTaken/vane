@@ -5,6 +5,7 @@ public import Vane.Backend.SyncAndEmit
 import all Vane.Verify
 import all Vane.Backend.SyncAndEmit
 import Vane.Proofs.Alloc
+import Vane.Proofs.DmaView
 import Vane.Proofs.Verify
 public import Vane.Reach
 
@@ -849,23 +850,6 @@ private theorem sweepCover_ge_init (ivs : List (Nat × Nat)) (cur : Nat) :
     · exact Nat.le_trans (Nat.le_max_left _ _) (ih _)
     · exact Nat.le_refl _
 
-private theorem mem_insertInterval (x y : Nat × Nat) (xs : List (Nat × Nat)) :
-    x ∈ insertInterval y xs ↔ x = y ∨ x ∈ xs := by
-  induction xs with
-  | nil => simp [insertInterval]
-  | cons hd tl ih =>
-    unfold insertInterval
-    split
-    · simp
-    · simp only [List.mem_cons, ih]
-      constructor <;> (intro h; rcases h with rfl | rfl | hmem <;> simp [*])
-
-private theorem mem_sortIntervals (x : Nat × Nat) (xs : List (Nat × Nat)) :
-    x ∈ sortIntervals xs ↔ x ∈ xs := by
-  induction xs with
-  | nil => simp [sortIntervals]
-  | cons hd tl ih => simp only [sortIntervals, mem_insertInterval, ih, List.mem_cons]
-
 private theorem insertInterval_sorted (y : Nat × Nat) (xs : List (Nat × Nat))
     (hs : xs.Pairwise (fun a b => a.1 ≤ b.1)) :
     (insertInterval y xs).Pairwise (fun a b => a.1 ≤ b.1) := by
@@ -882,7 +866,7 @@ private theorem insertInterval_sorted (y : Nat × Nat) (xs : List (Nat × Nat))
         · exact Nat.le_trans hle (hHd z hmem)) hs
     · rename_i hgt
       exact List.Pairwise.cons (fun z hz => by
-        rcases (mem_insertInterval z y tl).mp hz with rfl | hmem
+        rcases (mem_insertInterval y z tl).mp hz with rfl | hmem
         · exact Nat.le_of_lt (Nat.lt_of_not_ge hgt)
         · exact hHd z hmem) (ih hTl)
 
