@@ -3789,22 +3789,70 @@ theorem myDecodeSrcPortCfgGen_eq {α : Type}
       have ⟨_, h⟩ := ex_throw_ite h
       cases h; exact ⟨mode, _, _, _, _, hMode, by rw [hm]⟩
 
-/-- Peel a 2-guard surface / 2-guard scratch DMA target resolver (used by `src1DmaTarget?` and
-    `resDmaTarget?` across op-family verifiers) against an opaque continuation `k`. -/
-theorem vResolveDmaTarget22_step
-    {info : HwxInfo} {ws : Array DecodedWrite} {loAddr hiAddr : Nat}
-    {isL2 : Bool} {mV : UInt32}
-    {portBase : Nat} {portTgt : MemTarget} {isOut : Bool}
-    {mOmit : Except String Unit}
-    {mBp : Except String (UInt8 × BarTarget × Nat × Nat)}
-    {sC1 sC2 : ValidatedSurface → Bool}
-    {sE1 sE2 : (UInt8 × BarTarget × Nat × Nat) → ValidatedSurface → String}
-    {scC1 scC2 : (UInt8 × BarTarget × Nat × Nat) → Bool}
-    {scE1 scE2 : (UInt8 × BarTarget × Nat × Nat) → String}
-    {eOther : (UInt8 × BarTarget × Nat × Nat) → String}
-    {k : Option (UInt8 × BarTarget × Nat) → Except String VerifiedTaskFootprint}
-    {fp : VerifiedTaskFootprint}
+/-- Elimination lemma for `Vane.Verify.vResolveDmaPort`. -/
+theorem vResolveDmaPort_ok
+    {info : HwxInfo} {ws : Array DecodedWrite}
+    {isL2 isOutput forbidScratch requireSingleBatch : Bool}
+    {loAddr hiAddr : Nat} {loName hiName baseName l2Reason prefixMsg : String}
+    {omittedRegs : Array (Nat × String)}
+    {checkSurface : UInt8 → ValidatedSurface → Except String Unit}
+    {rTgt : Option (UInt8 × BarTarget × Nat)}
+    (h : vResolveDmaPort info ws isL2 isOutput forbidScratch requireSingleBatch
+          loAddr hiAddr loName hiName baseName l2Reason prefixMsg omittedRegs checkSurface = .ok rTgt) :
+    (isL2 = true → rTgt = none) ∧
+    (isL2 = false →
+      ∃ slot tgt off wLo wHi,
+        rTgt = some (slot, tgt, off) ∧
+        ws.find? (fun w => w.byteAddr == loAddr) = some wLo ∧
+        ws.find? (fun w => w.byteAddr == hiAddr) = some wHi ∧
+        wLo.barSlot = some slot ∧ wHi.barSlot = some slot ∧
+        resolveBarTarget info slot = .ok tgt ∧
+        off = ((wHi.value.toNat <<< 32) ||| wLo.value.toNat)) := by
+  unfold vResolveDmaPort at h
+  cases hL : isL2 with
+  | true =>
+    simp only [hL, ↓reduceIte] at h
+    obtain ⟨⟨⟩, _, hP⟩ := ex_bind_mf h
+    cases hP
+    exact ⟨fun _ => rfl, fun hc => by cases hc⟩
+  | false =>
+    simp only [hL, Bool.false_eq_true, ↓reduceIte] at h
+    obtain ⟨⟨slot, tgt, off, _⟩, hBp, h⟩ := ex_bind_mf h
+    obtain ⟨wLo, wHi, hfLo, hfHi, hSLo, hSHi, hResT, hOff⟩ := myResolveBasePair_ok hBp
+    cases tgt with
+    | surface s =>
+      dsimp -zeta only at h
+      have ⟨_, h⟩ := ex_throw_ite h
+      have ⟨_, h⟩ := ex_throw_ite h
+      obtain ⟨⟨⟩, _, hP⟩ := ex_bind_mf h
+      cases hP
+      exact ⟨(fun hc => by cases hc), fun _ => ⟨slot, .surface s, off, wLo, wHi, rfl, hfLo, hfHi, hSLo, hSHi, hResT, hOff⟩⟩
+    | scratch sc =>
+      dsimp -zeta only at h
+      have ⟨_, h⟩ := ex_throw_ite h
+      cases forbidScratch with
+      | true =>
+        simp only [↓reduceIte] at h
+        cases isOutput <;> simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte] at h
+        cases h
+        exact ⟨(fun hc => by cases hc), fun _ => ⟨slot, .scratch sc, off, wLo, wHi, rfl, hfLo, hfHi, hSLo, hSHi, hResT, hOff⟩⟩
+    | kernel _ => simp [throw, throwThe, MonadExceptOf.throw] at h
+    | configZero => simp [throw, throwThe, MonadExceptOf.throw] at h
+
+/-- Match `vResolveDmaPort` against a decoded DMA port specification (`hDmaEx`). -/
+theorem vResolveDmaPort_match
+    {info : HwxInfo} {ws : Array DecodedWrite}
+    {isL2 isOutput forbidScratch requireSingleBatch : Bool}
+    {loAddr hiAddr : Nat} {loName hiName baseName l2Reason prefixMsg : String}
+    {omittedRegs : Array (Nat × String)}
+    {checkSurface : UInt8 → ValidatedSurface → Except String Unit}
+    {mV : UInt32} {portBase : Nat} {portTgt : MemTarget}
+    {rTgt : Option (UInt8 × BarTarget × Nat)}
     (hIsL2 : isL2 = (mV == portModeL2))
+    (hRes : vResolveDmaPort info ws isL2 isOutput forbidScratch requireSingleBatch
+          loAddr hiAddr loName hiName baseName l2Reason prefixMsg omittedRegs checkSurface = .ok rTgt)
     (hDmaEx : mV ≠ portModeL2 →
       ∃ wLo wHi slot tgt,
         ws.find? (fun w => w.byteAddr == loAddr) = some wLo ∧
@@ -3814,170 +3862,284 @@ theorem vResolveDmaTarget22_step
         portBase = ((wHi.value.toNat <<< 32) ||| wLo.value.toNat) ∧
         match tgt with
         | .surface s =>
-          if isOut then portTgt = .outputSurf s.sect.addr s.span.toNat
+          if isOutput then portTgt = .outputSurf s.sect.addr s.span.toNat
           else portTgt = .inputSurf s.sect.addr s.span.toNat
         | .scratch sc => portTgt = .scratch sc.size.toNat
-        | _ => False)
-    (hVer :
-      (if isL2 = true then do
-          let _ ← mOmit
-          let r ← (pure none : Except String (Option (UInt8 × BarTarget × Nat)))
-          k r
-        else do
-          let x ← mBp
-          match x.2.1 with
-          | .surface s =>
-            if sC1 s then throw (sE1 x s)
-            if sC2 s then throw (sE2 x s)
-            let r ← (pure (some (x.1, x.2.1, x.2.2.1)) : Except String (Option (UInt8 × BarTarget × Nat)))
-            k r
-          | .scratch _ =>
-            if scC1 x then throw (scE1 x)
-            if scC2 x then throw (scE2 x)
-            let r ← (pure (some (x.1, x.2.1, x.2.2.1)) : Except String (Option (UInt8 × BarTarget × Nat)))
-            k r
-          | _ =>
-            let r ← (throw (eOther x) : Except String (Option (UInt8 × BarTarget × Nat)))
-            k r) = .ok fp)
-    (hBpOk : ∀ slot tgt off r, mBp = .ok (slot, tgt, off, r) →
-      ∃ wLo wHi,
-        ws.find? (fun w => w.byteAddr == loAddr) = some wLo ∧
-        ws.find? (fun w => w.byteAddr == hiAddr) = some wHi ∧
+        | _ => False) :
+    (isL2 = true → rTgt = none) ∧
+    (isL2 = false → ∃ slot tgt off, rTgt = some (slot, tgt, off) ∧
+      resolveBarTarget info slot = .ok tgt ∧
+      portBase = off ∧
+      match tgt with
+      | .surface s =>
+        if isOutput then portTgt = .outputSurf s.sect.addr s.span.toNat
+        else portTgt = .inputSurf s.sect.addr s.span.toNat
+      | .scratch sc => portTgt = .scratch sc.size.toNat
+      | _ => False) := by
+  obtain ⟨hL2, hDma⟩ := vResolveDmaPort_ok hRes
+  refine ⟨hL2, fun hF => ?_⟩
+  obtain ⟨slot, tgt, off, wLo, wHi, hEq, hfLo, hfHi, hSLo, _, hResT, hOff⟩ := hDma hF
+  have hNe : mV ≠ portModeL2 := beq_eq_false_iff_ne.mp (hIsL2.symm.trans hF)
+  obtain ⟨wLo', wHi', slot', tgt', hfLo', hfHi', hSLo', _, hResT', hB, hTgtMatch⟩ := hDmaEx hNe
+  rw [hfLo] at hfLo'; cases hfLo'; rw [hfHi] at hfHi'; cases hfHi'
+  rw [hSLo] at hSLo'; cases hSLo'; rw [hResT] at hResT'; cases hResT'
+  exact ⟨slot, tgt, off, hEq, hResT, hB.trans hOff.symm, hTgtMatch⟩
+
+theorem vResolveSrc1Port_match
+    {info : HwxInfo} {ws : Array DecodedWrite}
+    {isL2 isFirst requireSingleBatch hasDStride hasNStride : Bool}
+    {l2Reason prefixMsg : String}
+    {checkSurface : UInt8 → ValidatedSurface → Except String Unit}
+    {mV : UInt32} {portBase : Nat} {portTgt : MemTarget}
+    {rTgt : Option (UInt8 × BarTarget × Nat)}
+    (hIsL2 : isL2 = (mV == portModeL2))
+    (hRes : vResolveSrc1Port info ws isL2 isFirst requireSingleBatch hasDStride hasNStride
+          l2Reason prefixMsg checkSurface = .ok rTgt)
+    (hDmaEx : mV ≠ portModeL2 →
+      ∃ wLo wHi slot tgt,
+        ws.find? (fun w => w.byteAddr == regSrc1BaseLo) = some wLo ∧
+        ws.find? (fun w => w.byteAddr == regSrc1BaseHi) = some wHi ∧
         wLo.barSlot = some slot ∧ wHi.barSlot = some slot ∧
         resolveBarTarget info slot = .ok tgt ∧
-        off = ((wHi.value.toNat <<< 32) ||| wLo.value.toNat)) :
-    ∃ rTgt,
-      (isL2 = true → rTgt = none) ∧
-      (isL2 = false → ∃ slot tgt off, rTgt = some (slot, tgt, off) ∧
-        resolveBarTarget info slot = .ok tgt ∧
-        portBase = off ∧
+        portBase = ((wHi.value.toNat <<< 32) ||| wLo.value.toNat) ∧
         match tgt with
-        | .surface s =>
-          if isOut then portTgt = .outputSurf s.sect.addr s.span.toNat
-          else portTgt = .inputSurf s.sect.addr s.span.toNat
+        | .surface s => portTgt = .inputSurf s.sect.addr s.span.toNat
         | .scratch sc => portTgt = .scratch sc.size.toNat
-        | _ => False) ∧
-      k rTgt = .ok fp := by
-  cases hL : isL2 with
-  | true =>
-    simp only [hL, ↓reduceIte] at hVer
-    obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-    obtain ⟨_, hP, hVer⟩ := ex_bind_mf hVer; cases hP
-    exact ⟨none, fun _ => rfl, (fun hc => by cases hc), hVer⟩
-  | false =>
-    simp only [hL, Bool.false_eq_true, ↓reduceIte] at hVer
-    obtain ⟨⟨slot, tgt, off, r⟩, hBp, hVer⟩ := ex_bind_mf hVer
-    obtain ⟨wLo, wHi, hfLo, hfHi, hSLo, hSHi, hResT, hOff⟩ := hBpOk slot tgt off r hBp
-    have hNe : mV ≠ portModeL2 := beq_eq_false_iff_ne.mp (hIsL2.symm.trans hL)
-    obtain ⟨wLo', wHi', slot', tgt', hfLo', hfHi', hSLo', _, hResT', hB, hTgtMatch⟩ := hDmaEx hNe
-    rw [hfLo] at hfLo'; cases hfLo'; rw [hfHi] at hfHi'; cases hfHi'
-    rw [hSLo] at hSLo'; cases hSLo'; rw [hResT] at hResT'; cases hResT'
-    cases tgt with
-    | surface s =>
-      dsimp -zeta only at hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨_, hP, hVer⟩ := ex_bind_mf hVer; cases hP
-      exact ⟨some (slot, .surface s, off), (fun hc => by cases hc),
-        fun _ => ⟨slot, .surface s, off, rfl, hResT, hB.trans hOff.symm, hTgtMatch⟩, hVer⟩
-    | scratch sc =>
-      dsimp -zeta only at hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨_, hP, hVer⟩ := ex_bind_mf hVer; cases hP
-      exact ⟨some (slot, .scratch sc, off), (fun hc => by cases hc),
-        fun _ => ⟨slot, .scratch sc, off, rfl, hResT, hB.trans hOff.symm, hTgtMatch⟩, hVer⟩
-    | kernel _ => exact False.elim hTgtMatch
-    | configZero => exact False.elim hTgtMatch
+        | _ => False) :
+    (isL2 = true → rTgt = none) ∧
+    (isL2 = false → ∃ slot tgt off, rTgt = some (slot, tgt, off) ∧
+      resolveBarTarget info slot = .ok tgt ∧
+      portBase = off ∧
+      match tgt with
+      | .surface s => portTgt = .inputSurf s.sect.addr s.span.toNat
+      | .scratch sc => portTgt = .scratch sc.size.toNat
+      | _ => False) :=
+  vResolveDmaPort_match (isOutput := false) hIsL2 hRes hDmaEx
 
-/-- Peel a standard `src1Dma` `vVerifyDmaStridesAndBounds` block against an opaque continuation `k`. -/
-theorem vDramSrc1MemPort_step
-    {info : HwxInfo} {t c h w : Nat}
+theorem vResolveSrc2Port_match
+    {info : HwxInfo} {ws : Array DecodedWrite}
+    {isL2 isFirst requireSingleBatch : Bool}
+    {l2Reason prefixMsg : String}
+    {checkSurface : UInt8 → ValidatedSurface → Except String Unit}
+    {mV : UInt32} {portBase : Nat} {portTgt : MemTarget}
+    {rTgt : Option (UInt8 × BarTarget × Nat)}
+    (hIsL2 : isL2 = (mV == portModeL2))
+    (hRes : vResolveSrc2Port info ws isL2 isFirst requireSingleBatch
+          l2Reason prefixMsg checkSurface = .ok rTgt)
+    (hDmaEx : mV ≠ portModeL2 →
+      ∃ wLo wHi slot tgt,
+        ws.find? (fun w => w.byteAddr == regSrc2BaseLo) = some wLo ∧
+        ws.find? (fun w => w.byteAddr == regSrc2BaseHi) = some wHi ∧
+        wLo.barSlot = some slot ∧ wHi.barSlot = some slot ∧
+        resolveBarTarget info slot = .ok tgt ∧
+        portBase = ((wHi.value.toNat <<< 32) ||| wLo.value.toNat) ∧
+        match tgt with
+        | .surface s => portTgt = .inputSurf s.sect.addr s.span.toNat
+        | .scratch sc => portTgt = .scratch sc.size.toNat
+        | _ => False) :
+    (isL2 = true → rTgt = none) ∧
+    (isL2 = false → ∃ slot tgt off, rTgt = some (slot, tgt, off) ∧
+      resolveBarTarget info slot = .ok tgt ∧
+      portBase = off ∧
+      match tgt with
+      | .surface s => portTgt = .inputSurf s.sect.addr s.span.toNat
+      | .scratch sc => portTgt = .scratch sc.size.toNat
+      | _ => False) :=
+  vResolveDmaPort_match (isOutput := false) hIsL2 hRes hDmaEx
+
+theorem vResolveResPort_match
+    {info : HwxInfo} {ws : Array DecodedWrite}
+    {isL2 isLast requireSingleBatch hasDStride hasNStride : Bool}
+    {l2Reason prefixMsg : String}
+    {checkSurface : UInt8 → ValidatedSurface → Except String Unit}
+    {mV : UInt32} {portBase : Nat} {portTgt : MemTarget}
+    {rTgt : Option (UInt8 × BarTarget × Nat)}
+    (hIsL2 : isL2 = (mV == portModeL2))
+    (hRes : vResolveResPort info ws isL2 isLast requireSingleBatch hasDStride hasNStride
+          l2Reason prefixMsg checkSurface = .ok rTgt)
+    (hDmaEx : mV ≠ portModeL2 →
+      ∃ wLo wHi slot tgt,
+        ws.find? (fun w => w.byteAddr == regResBaseLo) = some wLo ∧
+        ws.find? (fun w => w.byteAddr == regResBaseHi) = some wHi ∧
+        wLo.barSlot = some slot ∧ wHi.barSlot = some slot ∧
+        resolveBarTarget info slot = .ok tgt ∧
+        portBase = ((wHi.value.toNat <<< 32) ||| wLo.value.toNat) ∧
+        match tgt with
+        | .surface s => portTgt = .outputSurf s.sect.addr s.span.toNat
+        | .scratch sc => portTgt = .scratch sc.size.toNat
+        | _ => False) :
+    (isL2 = true → rTgt = none) ∧
+    (isL2 = false → ∃ slot tgt off, rTgt = some (slot, tgt, off) ∧
+      resolveBarTarget info slot = .ok tgt ∧
+      portBase = off ∧
+      match tgt with
+      | .surface s => portTgt = .outputSurf s.sect.addr s.span.toNat
+      | .scratch sc => portTgt = .scratch sc.size.toNat
+      | _ => False) :=
+  vResolveDmaPort_match (isOutput := true) hIsL2 hRes hDmaEx
+
+theorem vDmaTargetInfo_surface_res (info : HwxInfo) (s : ValidatedSurface) :
+    (vDmaTargetInfo info (.surface s)).1 = mySurfRes info s := by rfl
+
+theorem vDmaTargetInfo_scratch_res (info : HwxInfo) (sc : SectionInfo) :
+    (vDmaTargetInfo info (.scratch sc)).1 = .scratch := by rfl
+
+theorem vVerifySrcDmaHeader_ok
+    {info : HwxInfo} {ws : Array DecodedWrite} {tgt : BarTarget}
+    {depAddr cfgAddr fmtAddr : Nat} {depName cfgName fmtName : String}
+    {taskId : Nat} {isFirst : Bool} {prefixMsg : String}
+    {dk dd cap : Nat} {resId : BarResource} {isSurf : Bool} {lbl : String}
+    (h : vVerifySrcDmaHeader info ws tgt depAddr cfgAddr fmtAddr depName cfgName fmtName taskId isFirst prefixMsg =
+          .ok (dk, dd, resId, cap, isSurf, lbl)) :
+    (resId, cap, isSurf, lbl) = vDmaTargetInfo info tgt := by
+  unfold vVerifySrcDmaHeader at h
+  obtain ⟨⟨_, _⟩, _, h⟩ := ex_bind_mf h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  have ⟨_, h⟩ := ex_throw_ite h
+  cases h; rfl
+
+theorem vVerifyResDmaHeader_ok
+    {info : HwxInfo} {ws : Array DecodedWrite} {tgt : BarTarget}
+    {taskId : Nat} {direct : Bool} {prefixMsg : String}
+    {resId : BarResource} {cap : Nat} {isSurf : Bool} {lbl : String}
+    (h : vVerifyResDmaHeader info ws tgt taskId direct prefixMsg = .ok (resId, cap, isSurf, lbl)) :
+    (resId, cap, isSurf, lbl) = vDmaTargetInfo info tgt := by
+  unfold vVerifyResDmaHeader at h
+  obtain ⟨czTgt, _, h⟩ := ex_bind_mf h
+  extract_lets -underBinder +onlyGivenNames jpCz at h
+  have hCz : jpCz () = .ok (resId, cap, isSurf, lbl) := by
+    cases czTgt <;> first | exact h | simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+  dsimp -zeta only [jpCz] at hCz
+  obtain ⟨_, _, h⟩ := ex_bind_mf hCz
+  have ⟨_, h⟩ := ex_throw_ite h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  have ⟨_, h⟩ := ex_throw_ite h
+  have ⟨_, h⟩ := ex_throw_ite h
+  have ⟨_, h⟩ := ex_throw_ite h
+  obtain ⟨_, _, h⟩ := ex_bind_mf h
+  have ⟨_, h⟩ := ex_throw_ite h
+  simp only [pure, Except.pure, Except.ok.injEq] at h
+  exact h.symm
+
+theorem vVerifySrcDma3D_ok
+    {info : HwxInfo} {ws : Array DecodedWrite} {tgt : BarTarget}
+    {c h w off depAddr cfgAddr fmtAddr rowAddr planeAddr : Nat}
+    {depName cfgName fmtName rowName planeName : String}
+    {port : DramAccessPort} {taskId : Nat} {isFirst : Bool} {prefixMsg : String}
+    {dk dd : Nat} {acc : VerifiedDramAccess}
+    (hOk : vVerifySrcDma3D info ws tgt c h w off depAddr cfgAddr fmtAddr rowAddr planeAddr
+            depName cfgName fmtName rowName planeName port taskId isFirst prefixMsg = .ok (dk, dd, acc)) :
+    ∃ ext cov,
+      myVerifyDmaStridesAndBounds ws c h w off (vDmaTargetInfo info tgt).2.1 (vDmaTargetInfo info tgt).2.2.1
+        rowAddr planeAddr rowName planeName "input DMA" (vDmaTargetInfo info tgt).2.2.2 prefixMsg = .ok (ext, cov) ∧
+      acc = { resource := (vDmaTargetInfo info tgt).1, lo := off, hi := off + ext, isWrite := false, port := port } := by
+  unfold vVerifySrcDma3D at hOk
+  obtain ⟨⟨dk', dd', resId, cap, isSurf, lbl⟩, hHdr, hOk⟩ := ex_bind_mf hOk
+  have hInfo := vVerifySrcDmaHeader_ok hHdr
+  obtain ⟨⟨ext, cov⟩, hExt, hP⟩ := ex_bind_mf hOk
+  cases hP
+  have h1 : resId = (vDmaTargetInfo info tgt).1 := congrArg Prod.fst hInfo
+  have h2 : cap = (vDmaTargetInfo info tgt).2.1 := congrArg (fun x => x.2.1) hInfo
+  have h3 : isSurf = (vDmaTargetInfo info tgt).2.2.1 := congrArg (fun x => x.2.2.1) hInfo
+  have h4 : lbl = (vDmaTargetInfo info tgt).2.2.2 := congrArg (fun x => x.2.2.2) hInfo
+  subst h1; subst h2; subst h3; subst h4
+  exact ⟨ext, cov, hExt, rfl⟩
+
+theorem vVerifyResDma3D_ok
+    {info : HwxInfo} {ws : Array DecodedWrite} {tgt : BarTarget}
+    {c h w off taskId : Nat} {direct : Bool} {prefixMsg : String}
+    {acc : VerifiedDramAccess}
+    (hOk : vVerifyResDma3D info ws tgt c h w off taskId direct prefixMsg = .ok acc) :
+    ∃ ext cov,
+      myVerifyDmaStridesAndBounds ws c h w off (vDmaTargetInfo info tgt).2.1 (vDmaTargetInfo info tgt).2.2.1
+        regResDmaRowStride regResDmaPlaneStride "resDmaRowStride" "resDmaPlaneStride" "output DMA" (vDmaTargetInfo info tgt).2.2.2 prefixMsg = .ok (ext, cov) ∧
+      acc = { resource := (vDmaTargetInfo info tgt).1, lo := off, hi := off + ext, isWrite := true, port := .resDma, coverage := cov } := by
+  unfold vVerifyResDma3D at hOk
+  obtain ⟨⟨resId, cap, isSurf, lbl⟩, hHdr, hOk⟩ := ex_bind_mf hOk
+  have hInfo := vVerifyResDmaHeader_ok hHdr
+  obtain ⟨⟨ext, cov⟩, hExt, hP⟩ := ex_bind_mf hOk
+  cases hP
+  have h1 : resId = (vDmaTargetInfo info tgt).1 := congrArg Prod.fst hInfo
+  have h2 : cap = (vDmaTargetInfo info tgt).2.1 := congrArg (fun x => x.2.1) hInfo
+  have h3 : isSurf = (vDmaTargetInfo info tgt).2.2.1 := congrArg (fun x => x.2.2.1) hInfo
+  have h4 : lbl = (vDmaTargetInfo info tgt).2.2.2 := congrArg (fun x => x.2.2.2) hInfo
+  subst h1; subst h2; subst h3; subst h4
+  exact ⟨ext, cov, hExt, rfl⟩
+
+/-- Peel a standard 3D source DMA block (`vVerifySrcDma3D`, for `src1` or `src2`) against an opaque continuation `k`. -/
+theorem vDramSrc3D_step
+    {info : HwxInfo} {ws : Array DecodedWrite} {t c h w cV hV wV : Nat}
+    {depAddr cfgAddr fmtAddr rowAddr planeAddr taskId : Nat}
+    {depName cfgName fmtName rowName planeName prefixMsg : String}
+    {port : DramAccessPort} {op : MicroOp} {isFirst : Bool}
     {mV : UInt32} {src : MemRegion} {d0 : Array VerifiedDramAccess} {sy0 : TaskSyncInfo}
-    {src1DmaTgt? : Option (UInt8 × BarTarget × Nat)}
-    {mDep : Except String (Nat × Nat)}
-    {mFmt : Except String DecodedWrite}
-    {fmtCond : DecodedWrite → Bool} {fmtErr : DecodedWrite → String}
-    {resOf : BarTarget → BarResource}
-    {mExt : BarTarget → Nat → Except String (Nat × WriteCoverage)}
-    {mkSy : Nat × Nat → TaskSyncInfo}
+    {srcDmaTgt? : Option (UInt8 × BarTarget × Nat)}
+    {mkSy : Nat × Nat × VerifiedDramAccess → TaskSyncInfo}
     {k : Unit → Array VerifiedDramAccess → TaskSyncInfo → Except String VerifiedTaskFootprint}
     {fp : VerifiedTaskFootprint}
     (hL2Ex : mV = portModeL2 → src.target = .l2)
-    (hTgtL2 : mV = portModeL2 → src1DmaTgt? = none)
-    (hTgtDma : mV ≠ portModeL2 → ∃ slot tgt off, src1DmaTgt? = some (slot, tgt, off) ∧
+    (hTgtL2 : mV = portModeL2 → srcDmaTgt? = none)
+    (hTgtDma : mV ≠ portModeL2 → ∃ slot tgt off, srcDmaTgt? = some (slot, tgt, off) ∧
       resolveBarTarget info slot = .ok tgt ∧ src.port.base = off ∧
       match tgt with
       | .surface s => src.target = .inputSurf s.sect.addr s.span.toNat
       | .scratch sc => src.target = .scratch sc.size.toNat
       | _ => False)
+    (hPort : mV ≠ portModeL2 → DmaPortSpec ws rowAddr planeAddr c h w src.port)
+    (hStr : mfPortStridesOk src.port c h w)
+    (hc0 : 0 < c) (hh0 : 0 < h) (hcLe : c ≤ cV) (hhLe : h ≤ hV) (hwLe : w ≤ wV)
     (hVer :
-      (if let some (_, tgt, off) := src1DmaTgt? then do
-         let dep ← mDep
-         let sy1 := mkSy dep
-         let wFmt ← mFmt
-         if fmtCond wFmt then throw (fmtErr wFmt)
-         let extPair ← mExt tgt off
-         k () (d0.push { resource := resOf tgt, lo := off, hi := off + extPair.1, isWrite := false, port := .src1Dma })
-           sy1
+      (if let some (_, tgt, off) := srcDmaTgt? then do
+         let x ← vVerifySrcDma3D info ws tgt cV hV wV off
+           depAddr cfgAddr fmtAddr rowAddr planeAddr
+           depName cfgName fmtName rowName planeName port taskId isFirst prefixMsg
+         let sync := mkSy x
+         let dramAccs := d0.push x.2.2
+         k () dramAccs sync
        else k () d0 sy0) = .ok fp)
-    (hExtOk : mV ≠ portModeL2 → ∀ tgt off ext cov,
-      mExt tgt off = .ok (ext, cov) → src.port.extent c h w ≤ ext)
-    (hResSurf : ∀ s, resOf (.surface s) = mySurfRes info s := by intro _; rfl)
-    (hResSc : ∀ sc, resOf (.scratch sc) = .scratch := by intro _; rfl) :
+    (hOp : ∀ res lo hi, op = dramAccessOp t { resource := res, lo := lo, hi := hi, isWrite := false, port := port } := by intro _ _ _; rfl) :
     ∃ (d1 : Array VerifiedDramAccess) (sy1 : TaskSyncInfo),
       (∀ x ∈ d0.toList, x ∈ d1.toList) ∧
       (src.target ≠ .l2 →
-        ∃ a ∈ d1.toList, (.s1 t) = dramAccessOp t a ∧ MemTargetRes info (mySurfRes info) src.target a.resource ∧
+        ∃ a ∈ d1.toList, op = dramAccessOp t a ∧ MemTargetRes info (mySurfRes info) src.target a.resource ∧
           a.isWrite = false ∧ a.lo ≤ src.port.base ∧ src.port.base + src.port.extent c h w ≤ a.hi) ∧
       k () d1 sy1 = .ok fp := by
   by_cases hMode : mV = portModeL2
-  · have hNone := hTgtL2 hMode
-    cases src1DmaTgt? with
+  · cases srcDmaTgt? with
     | none => exact ⟨d0, sy0, fun _ hx => hx, fun hne => absurd (hL2Ex hMode) hne, hVer⟩
-    | some _ => cases hNone
+    | some _ => cases hTgtL2 hMode
   · obtain ⟨slot, tgt, off, hSome, hResT, hB1, hTgtMatch⟩ := hTgtDma hMode
-    cases src1DmaTgt? with
+    cases srcDmaTgt? with
     | none => cases hSome
     | some v =>
       cases hSome; dsimp -zeta only at hVer
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨⟨ext, cov⟩, hExt, hVer⟩ := ex_bind_mf hVer
-      have hExtGe := hExtOk hMode tgt off ext cov hExt
+      obtain ⟨⟨dk, dd, acc⟩, hAcc, hVer⟩ := ex_bind_mf hVer
+      obtain ⟨ext, cov, hExt, rfl⟩ := vVerifySrcDma3D_ok hAcc
+      have hExtGe := myVerifyDmaStridesAndBounds_extent_ge hExt (hPort hMode) hStr hc0 hh0 hcLe hhLe hwLe
       cases tgt with
       | surface s =>
         refine ⟨_, _, fun _ hx => mem_toList_push_left hx, ?_, hVer⟩
         intro _
-        refine ⟨_, mem_toList_push_right _ _, rfl,
-          by dsimp only; rw [hTgtMatch, hResSurf s]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩, rfl, ?_, ?_⟩
-        · dsimp only; rw [hB1]; exact Nat.le_refl _
-        · dsimp only; rw [hB1]; omega
+        refine ⟨_, mem_toList_push_right _ _, hOp _ _ _,
+          by dsimp only; rw [hTgtMatch, vDmaTargetInfo_surface_res]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩,
+          rfl, by dsimp only; rw [hB1]; exact Nat.le_refl _, by dsimp only; rw [hB1]; omega⟩
       | scratch sc =>
         refine ⟨_, _, fun _ hx => mem_toList_push_left hx, ?_, hVer⟩
         intro _
-        refine ⟨_, mem_toList_push_right _ _, rfl, by dsimp only; rw [hTgtMatch, hResSc sc]; rfl, rfl, ?_, ?_⟩
-        · dsimp only; rw [hB1]; exact Nat.le_refl _
-        · dsimp only; rw [hB1]; omega
+        refine ⟨_, mem_toList_push_right _ _, hOp _ _ _,
+          by dsimp only; rw [hTgtMatch, vDmaTargetInfo_scratch_res]; rfl,
+          rfl, by dsimp only; rw [hB1]; exact Nat.le_refl _, by dsimp only; rw [hB1]; omega⟩
       | kernel _ => exact False.elim hTgtMatch
       | configZero => exact False.elim hTgtMatch
 
-/-- Peel a standard `resDma` block (with `czTgt`, 5 checked register reads, and `vVerifyDmaStridesAndBounds`)
-against an opaque continuation `k`. -/
-theorem vDramResMemPort5_step
-    {info : HwxInfo} {t c h w : Nat}
-    {resIsL2 : Bool} {mResV : UInt32} {dst : MemRegion} {d1 : Array VerifiedDramAccess}
+/-- Peel a standard 3D result DMA block (`vVerifyResDma3D`) against an opaque continuation `k`. -/
+theorem vDramRes3D_step
+    {info : HwxInfo} {ws : Array DecodedWrite} {t c h w taskId : Nat}
+    {resIsL2 direct : Bool} {prefixMsg : String}
+    {mResV : UInt32} {dst : MemRegion} {d1 : Array VerifiedDramAccess}
     {resDmaTgt? : Option (UInt8 × BarTarget × Nat)}
-    {α1 α2 α3 α4 α5 : Type}
-    {mCz : Except String BarTarget} {eCz : String}
-    {m1 : Except String α1} {c1 : α1 → Bool} {e1 : α1 → String}
-    {m2 : α1 → Except String α2} {c2 : BarTarget → α1 → α2 → Bool} {e2 : BarTarget → α1 → α2 → String}
-    {m3 : α1 → α2 → Except String α3} {c3 : α1 → α2 → α3 → Bool} {e3 : α1 → α2 → α3 → String}
-    {m4 : α1 → α2 → α3 → Except String α4} {c4 : α1 → α2 → α3 → α4 → Bool} {e4 : α1 → α2 → α3 → α4 → String}
-    {m5 : α1 → α2 → α3 → α4 → Except String α5} {c5 : α1 → α2 → α3 → α4 → α5 → Bool} {e5 : α1 → α2 → α3 → α4 → α5 → String}
-    {resOf : BarTarget → BarResource}
-    {mExt : BarTarget → Nat → Except String (Nat × WriteCoverage)}
     {k : Unit → Array VerifiedDramAccess → Except String VerifiedTaskFootprint}
     {fp : VerifiedTaskFootprint}
     (hResIsL2 : resIsL2 = (mResV == portModeL2))
@@ -3989,28 +4151,15 @@ theorem vDramResMemPort5_step
       | .surface s => dst.target = .outputSurf s.sect.addr s.span.toNat
       | .scratch sc => dst.target = .scratch sc.size.toNat
       | _ => False)
+    (hPort : mResV ≠ portModeL2 → DmaPortSpec ws regResDmaRowStride regResDmaPlaneStride c h w dst.port)
+    (hStr : mfPortStridesOk dst.port c h w)
+    (hc0 : 0 < c) (hh0 : 0 < h)
     (hVer :
       (if let some (_, tgt, off) := resDmaTgt? then do
-         match ← mCz with
-         | .configZero => pure ()
-         | _ => throw eCz
-         let x1 ← m1
-         if c1 x1 then throw (e1 x1)
-         let x2 ← m2 x1
-         if c2 tgt x1 x2 then throw (e2 tgt x1 x2)
-         let x3 ← m3 x1 x2
-         if c3 x1 x2 x3 then throw (e3 x1 x2 x3)
-         let x4 ← m4 x1 x2 x3
-         if c4 x1 x2 x3 x4 then throw (e4 x1 x2 x3 x4)
-         let x5 ← m5 x1 x2 x3 x4
-         if c5 x1 x2 x3 x4 x5 then throw (e5 x1 x2 x3 x4 x5)
-         let extPair ← mExt tgt off
-         k () (d1.push { resource := resOf tgt, lo := off, hi := off + extPair.1, isWrite := true, port := .resDma, coverage := extPair.2 })
-       else k () d1) = .ok fp)
-    (hExtOk : mResV ≠ portModeL2 → ∀ tgt off ext cov,
-      mExt tgt off = .ok (ext, cov) → dst.port.extent c h w ≤ ext)
-    (hResSurf : ∀ s, resOf (.surface s) = mySurfRes info s := by intro _; rfl)
-    (hResSc : ∀ sc, resOf (.scratch sc) = .scratch := by intro _; rfl) :
+         let acc ← vVerifyResDma3D info ws tgt c h w off taskId direct prefixMsg
+         let dramAccs := d1.push acc
+         k () dramAccs
+       else k () d1) = .ok fp) :
     ∃ (d2 : Array VerifiedDramAccess),
       (∀ x ∈ d1.toList, x ∈ d2.toList) ∧
       (dst.target ≠ .l2 →
@@ -4019,51 +4168,61 @@ theorem vDramResMemPort5_step
       k () d2 = .ok fp := by
   cases hRL2 : resIsL2 with
   | true =>
-    have hNone := hTgtL2 hRL2
     have hModeL2 : mResV = portModeL2 := beq_iff_eq.mp (hResIsL2.symm.trans hRL2)
     cases resDmaTgt? with
     | none => exact ⟨d1, fun _ hx => hx, fun hne => absurd (hL2Ex hModeL2) hne, hVer⟩
-    | some _ => cases hNone
+    | some _ => cases hTgtL2 hRL2
   | false =>
     obtain ⟨slot, tgt, off, hSome, hResT, hBR, hTgtMatch⟩ := hTgtDma hRL2
+    have hModeNe : mResV ≠ portModeL2 := beq_eq_false_iff_ne.mp (hResIsL2.symm.trans hRL2)
     cases resDmaTgt? with
     | none => cases hSome
     | some v =>
       cases hSome; dsimp -zeta only at hVer
-      obtain ⟨czTgt, _, hVer⟩ := ex_bind_mf hVer
-      extract_lets -underBinder +onlyGivenNames jpCz at hVer
-      have hVerCz : jpCz () = .ok fp := by
-        cases czTgt <;> first | exact hVer | simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at hVer
-      dsimp -zeta only [jpCz] at hVerCz; clear hVer; try clear jpCz
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVerCz
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨_, _, hVer⟩ := ex_bind_mf hVer
-      have ⟨_, hVer⟩ := ex_throw_ite hVer
-      obtain ⟨⟨ext, cov⟩, hExt, hVer⟩ := ex_bind_mf hVer
-      have hModeNe : mResV ≠ portModeL2 := beq_eq_false_iff_ne.mp (hResIsL2.symm.trans hRL2)
-      have hExtGe := hExtOk hModeNe tgt off ext cov hExt
+      obtain ⟨acc, hAcc, hVer⟩ := ex_bind_mf hVer
+      obtain ⟨ext, cov, hExt, rfl⟩ := vVerifyResDma3D_ok hAcc
+      have hExtGe := myVerifyDmaStridesAndBounds_extent_ge hExt (hPort hModeNe) hStr hc0 hh0 (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _)
       cases tgt with
       | surface s =>
         refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, hVer⟩
         intro _
         refine ⟨_, mem_toList_push_right _ _, rfl,
-          by dsimp only; rw [hTgtMatch, hResSurf s]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩, rfl, ?_, ?_⟩
-        · dsimp only; rw [hBR]; exact Nat.le_refl _
-        · dsimp only; rw [hBR]; omega
+          by dsimp only; rw [hTgtMatch, vDmaTargetInfo_surface_res]; exact ⟨s, resolveBarTarget_surface_find hResT, rfl⟩,
+          rfl, by dsimp only; rw [hBR]; exact Nat.le_refl _, by dsimp only; rw [hBR]; omega⟩
       | scratch sc =>
         refine ⟨_, fun _ hx => mem_toList_push_left hx, ?_, hVer⟩
         intro _
-        refine ⟨_, mem_toList_push_right _ _, rfl, by dsimp only; rw [hTgtMatch, hResSc sc]; rfl, rfl, ?_, ?_⟩
-        · dsimp only; rw [hBR]; exact Nat.le_refl _
-        · dsimp only; rw [hBR]; omega
+        refine ⟨_, mem_toList_push_right _ _, rfl,
+          by dsimp only; rw [hTgtMatch, vDmaTargetInfo_scratch_res]; rfl,
+          rfl, by dsimp only; rw [hBR]; exact Nat.le_refl _, by dsimp only; rw [hBR]; omega⟩
       | kernel _ => exact False.elim hTgtMatch
       | configZero => exact False.elim hTgtMatch
+
+/-- Extract `hinReg ≤ fullH ∧ winReg ≤ fullW` from pooling geometry checks over resolved `src1DmaTgt?`. -/
+theorem pool_fullDims_le
+    {hinReg winReg kh kw sy sx pt pl hout wout : Nat}
+    {src1DmaTgt? : Option (UInt8 × BarTarget × Nat)} {prefixMsg : String}
+    (hGeomH :
+      let d := match src1DmaTgt? with
+        | some (_, .surface s, _) => (s.height.toNat, s.width.toNat, true)
+        | _ => (hinReg, winReg, false)
+      myVerifyPoolAxisGeom d.1 kh sy pt hinReg hout d.2.2 "H" prefixMsg = .ok ())
+    (hGeomW :
+      let d := match src1DmaTgt? with
+        | some (_, .surface s, _) => (s.height.toNat, s.width.toNat, true)
+        | _ => (hinReg, winReg, false)
+      myVerifyPoolAxisGeom d.2.1 kw sx pl winReg wout d.2.2 "W" prefixMsg = .ok ()) :
+    let d := match src1DmaTgt? with
+      | some (_, .surface s, _) => (s.height.toNat, s.width.toNat, true)
+      | _ => (hinReg, winReg, false)
+    hinReg ≤ d.1 ∧ winReg ≤ d.2.1 := by
+  cases src1DmaTgt? with
+  | none => exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+  | some p =>
+    rcases p with ⟨_, tgt, _⟩
+    cases tgt with
+    | surface s => exact ⟨myVerifyPoolAxisGeom_le hGeomH rfl, myVerifyPoolAxisGeom_le hGeomW rfl⟩
+    | scratch _ | kernel _ | configZero => exact ⟨Nat.le_refl _, Nat.le_refl _⟩
 
 /-- Stage-range bound for `decodeSrcStage` (unaligned staging extent). -/
 theorem decodeSrcStage_l2_bounds {ws : Array DecodedWrite} {src : MemRegion} {h th : Nat}

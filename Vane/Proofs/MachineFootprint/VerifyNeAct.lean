@@ -40,7 +40,7 @@ theorem verifyNeActTaskMulti_footprint
   have ⟨hsSrc, _⟩ := decodeSrcMemPort_props hSrc
   have ⟨hsDst, _⟩ := decodeResMemPort_props hDst
   unfold verifyNeActTaskMulti at hVer
-  obtain ⟨⟨taskId, _, h7⟩, ⟨⟩, _, _, hVer_⟩ := ex_bind_2 hVer; clear hVer; revert hVer_; intro hVer
+  obtain ⟨⟨taskId, _, h7, _⟩, ⟨⟩, _, _, hVer_⟩ := ex_bind_2 hVer; clear hVer; revert hVer_; intro hVer
   have hVer_ := (ex_throw_ite hVer).2; clear hVer; revert hVer_; intro hVer -- convCfg omitted
   obtain ⟨_, _, _, _, hVer_⟩ := ex_bind_2 hVer; clear hVer; revert hVer_; intro hVer
   have hVer_ := (ex_throw_ite hVer).2; clear hVer; revert hVer_; intro hVer -- perGroupIn == 1
@@ -53,12 +53,7 @@ theorem verifyNeActTaskMulti_footprint
   have hfNC := myRequireDecodedWrite_ok hNCW
   have hfNT := myRequireDecodedWrite_ok hNTW
   clear hWinW hHinW hCinW hThW hNCW hNTW
-  extract_lets -underBinder +onlyGivenNames jpBatch at hVer
-  have hVer1 : jpBatch () = Except.ok fp := by
-    split at hVer
-    · exact (ex_throw_ite hVer).2
-    · exact hVer
-  dsimp -zeta only [jpBatch] at hVer1; clear hVer; try clear jpBatch
+  obtain ⟨⟨⟩, _, hVer1⟩ := ex_bind_mf hVer; clear hVer -- vCheckSingleBatchN
   obtain ⟨wU, hU, _, _, thU, hWU, hHU, _, _, hThU, hVer1_⟩ := ex_bind_5 hVer1; clear hVer1; revert hVer1_; intro hVer1
   have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- dims pos
   have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- out == in
@@ -71,22 +66,10 @@ theorem verifyNeActTaskMulti_footprint
   have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- ocg == 0
   have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- fat/wu
   have hVer1_ := (ex_throw_ite hVer1).2; clear hVer1; revert hVer1_; intro hVer1 -- stripW
-  obtain ⟨wSrc1Cfg, src1Cfg, hS1CfgW, hS1Cfg, hVer1_⟩ := ex_bind_2 hVer1; clear hVer1; revert hVer1_; intro hVer1
+  obtain ⟨wSrc1Cfg, src1Cfg, ⟨⟩, hS1CfgW, hS1Cfg, _, hVer1b⟩ := ex_bind_3 hVer1; clear hVer1
   have hfS1Cfg := myRequireDecodedWrite_ok hS1CfgW; clear hS1CfgW
   obtain ⟨m1V, _, _, _, _, hm1V, hS1CfgEq⟩ := myDecodeSrcPortCfgGen_eq hS1Cfg
   clear hS1Cfg
-  extract_lets -underBinder +onlyGivenNames jpS2Cfg at hVer1
-  have hVer1b : jpS2Cfg () = Except.ok fp := by
-    cases hFirst : (task.taskIndex == 0) with
-    | true =>
-      simp -zeta only [hFirst, ↓reduceIte] at hVer1
-      obtain ⟨_, _, hVer1_⟩ := ex_bind_mf hVer1; clear hVer1; revert hVer1_; intro hVer1
-      exact (ex_throw_ite hVer1).2
-    | false =>
-      simp -zeta only [hFirst, Bool.false_eq_true, ↓reduceIte] at hVer1
-      obtain ⟨⟨⟩, _, hVer1_⟩ := ex_bind_mf hVer1; clear hVer1; revert hVer1_; intro hVer1
-      exact hVer1
-  dsimp -zeta only [jpS2Cfg] at hVer1b; clear hVer1; try clear jpS2Cfg
   obtain ⟨wResCfg, ⟨resIsL2, direct⟩, hResCfgW, hResCfg, hVer1b_⟩ := ex_bind_2 hVer1b; clear hVer1b; revert hVer1b_; intro hVer1b
   have hfResCfg := myRequireDecodedWrite_ok hResCfgW; clear hResCfgW
   obtain ⟨mResV, dirU, hmResV, hDirU, hResIsL2, hDirectEq⟩ := myDecodeResPortCfg_ok hResCfg
@@ -105,17 +88,15 @@ theorem verifyNeActTaskMulti_footprint
   rw [hfResCfg] at hfCR'; cases hfCR'; rw [hmResV] at hmR'; cases hmR'
   clear hDims hTh hSrc hDst hfWin hWU hfHin hHU hfCin hfTh hThU hfS1Cfg hm1V hmResV
   -- Step 5: resolve `src1DmaTarget?`, `resDmaTarget?`
-  extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 jpS1Tgt at hVer1b
-  obtain ⟨hS1IsL2, hVer1b⟩ := ex_ite_infer_cond hVer1b (b := (m1V == portModeL2)) (by subst hS1CfgEq; rfl)
-  obtain ⟨src1DmaTgt?, hS1TgtL2, hS1TgtDma, hVer2⟩ :=
-    vResolveDmaTarget22_step (isOut := false) (loAddr := regSrc1BaseLo) (hiAddr := regSrc1BaseHi) (k := jpS1Tgt)
-      rfl (fun hne => (hS1DmaEx hne).2.2.2) hVer1b (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
-  dsimp -zeta only [jpS1Tgt] at hVer2; clear hVer1b; try clear jpS1Tgt
-  extract_lets -underBinder +onlyGivenNames jpResTgt at hVer2
-  obtain ⟨resDmaTgt?, hResTgtL2, hResTgtDma, hVer3⟩ :=
-    vResolveDmaTarget22_step (isOut := true) (loAddr := regResBaseLo) (hiAddr := regResBaseHi) (k := jpResTgt)
-      hResIsL2 (fun hne => (hResDmaEx hne).2.2.2) hVer2 (by intro _ _ _ _ h; exact myResolveBasePair_ok h)
-  dsimp -zeta only [jpResTgt] at hVer3; clear hVer2; try clear jpResTgt
+  dsimp -zeta only at hVer1b
+  extract_lets -underBinder +onlyGivenNames dramAccs0 sync0 at hVer1b
+  have hS1IsL2 : src1Cfg.isL2 = (m1V == portModeL2) := by subst hS1CfgEq; rfl
+  obtain ⟨src1DmaTgt?, hS1TgtOk, hVer2⟩ := ex_bind_mf hVer1b; clear hVer1b
+  have ⟨hS1TgtL2, hS1TgtDma⟩ := vResolveSrc1Port_match hS1IsL2 hS1TgtOk (fun hne => (hS1DmaEx hne).2.2.2)
+  clear hS1TgtOk
+  obtain ⟨resDmaTgt?, hResTgtOk, hVer3⟩ := ex_bind_mf hVer2; clear hVer2
+  have ⟨hResTgtL2, hResTgtDma⟩ := vResolveResPort_match hResIsL2 hResTgtOk (fun hne => (hResDmaEx hne).2.2.2)
+  clear hResTgtOk
   -- Step 6: skip NE act mode, input shift, kernelStage, standalone LUT (yielding `d0`)
   obtain ⟨_, noShiftBit, _, lutBit, _, _, _, _, hVer3_⟩ := ex_bind_4 hVer3; clear hVer3; revert hVer3_; intro hVer3
   have hVer3_ := (ex_throw_ite hVer3).2; clear hVer3; revert hVer3_; intro hVer3 -- relu && lut
@@ -221,60 +202,33 @@ theorem verifyNeActTaskMulti_footprint
   -- Step 8: DMA accesses (`src1Dma`, `resDma`)
   extract_lets -underBinder +onlyGivenNames jpD1 at hVer6
   obtain ⟨d1, _, _, hD1Cov, hVer7⟩ :=
-    vDramSrc1MemPort_step (t := t) (c := wCin.value.toNat) (h := hU.toNat) (w := wU.toNat) (k := jpD1)
+    vDramSrc3D_step (t := t) (c := wCin.value.toNat) (h := hU.toNat) (w := wU.toNat)
+      (op := .s1 t) (k := jpD1)
       (fun h => (hS1L2Ex h).1)
-      (fun h => hS1TgtL2 (beq_iff_eq.mpr h))
-      (fun h => hS1TgtDma (beq_eq_false_iff_ne.mpr h)) hVer6
-      (by intro h _ _ _ _ hExt; exact myVerifyDmaStridesAndBounds_extent_ge hExt (hS1DmaEx h).2.2.1 hsSrc hc0 hh0 (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _))
+      (fun h => hS1TgtL2 (hS1IsL2.trans (beq_iff_eq.mpr h)))
+      (fun h => hS1TgtDma (hS1IsL2.trans (beq_eq_false_iff_ne.mpr h)))
+      (fun h => (hS1DmaEx h).2.2.1) hsSrc hc0 hh0 (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _) hVer6
   dsimp -zeta only [jpD1] at hVer7; clear hVer6; try clear sync0 src1DmaTgt? hS1TgtL2 hS1TgtDma hS1L2Ex hS1DmaEx jpD1
   extract_lets -underBinder +onlyGivenNames jpD2 at hVer7
   obtain ⟨d2, hD12, hD2Cov, hVer8⟩ :=
-    vDramResMemPort5_step (t := t) (c := wCin.value.toNat) (h := hU.toNat) (w := wU.toNat) (k := jpD2)
-      hResIsL2 (fun h => (hResL2Ex h).1) hResTgtL2 hResTgtDma hVer7
-      (by intro h _ _ _ _ hExt; exact myVerifyDmaStridesAndBounds_extent_ge hExt (hResDmaEx h).2.2.1 hsDst hc0 hh0 (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _))
+    vDramRes3D_step (t := t) (c := wCin.value.toNat) (h := hU.toNat) (w := wU.toNat) (k := jpD2)
+      hResIsL2 (fun h => (hResL2Ex h).1) hResTgtL2 hResTgtDma
+      (fun h => (hResDmaEx h).2.2.1) hsDst hc0 hh0 hVer7
   dsimp -zeta only [jpD2] at hVer8; clear hVer7; try clear resDmaTgt? hResTgtL2 hResTgtDma hResL2Ex hResDmaEx jpD2
-  obtain ⟨⟨⟩, _, hVer8_⟩ := ex_bind_mf hVer8; clear hVer8; revert hVer8_; intro hVer8 -- vVerifyOutputStageMulti
-  have hFpEq : fp.l2Accesses = l2_2 ∧ fp.dramAccesses = d2 := by
-    clear hL2_1_res hL2_1_stg hL2_12 hL2_2_res hL2_2_stg hD1Cov hD12 hD2Cov hc0 hh0 hsSrc hsDst
-    extract_lets -underBinder +onlyGivenNames allow0 jpAl1 at hVer8
-    have hAl1 : ∃ a, jpAl1 () a = Except.ok fp := by split at hVer8 <;> exact ⟨_, hVer8⟩
-    obtain ⟨_, hVer8_⟩ := hAl1; clear hVer8; revert hVer8_; intro hVer8; dsimp -zeta only [jpAl1] at hVer8; try clear jpAl1
-    extract_lets -underBinder +onlyGivenNames jpAl2 at hVer8
-    have hAl2 : ∃ a, jpAl2 () a = Except.ok fp := by split at hVer8 <;> exact ⟨_, hVer8⟩
-    obtain ⟨_, hVer8_⟩ := hAl2; clear hVer8; revert hVer8_; intro hVer8; dsimp -zeta only [jpAl2] at hVer8; try clear jpAl2
-    extract_lets -underBinder +onlyGivenNames jpAl3 at hVer8
-    have hAl3 : ∃ a, jpAl3 () a = Except.ok fp := by
-      split at hVer8
-      · exact ⟨_, hVer8⟩
-      · split at hVer8 <;> exact ⟨_, hVer8⟩
-    obtain ⟨_, hVer8_⟩ := hAl3; clear hVer8; revert hVer8_; intro hVer8; dsimp -zeta only [jpAl3] at hVer8; try clear jpAl3
-    extract_lets -underBinder +onlyGivenNames jpAl4 at hVer8
-    have hAl4 : ∃ a, jpAl4 () a = Except.ok fp := by
-      split at hVer8
-      · exact ⟨_, hVer8⟩
-      · split at hVer8 <;> exact ⟨_, hVer8⟩
-    obtain ⟨_, hVer8_⟩ := hAl4; clear hVer8; revert hVer8_; intro hVer8; dsimp -zeta only [jpAl4] at hVer8; try clear jpAl4
-    extract_lets -underBinder +onlyGivenNames jpAl5 at hVer8
-    have hAl5 : ∃ a, jpAl5 () a = Except.ok fp := by split at hVer8 <;> exact ⟨_, hVer8⟩
-    obtain ⟨_, hVer8_⟩ := hAl5; clear hVer8; revert hVer8_; intro hVer8; dsimp -zeta only [jpAl5] at hVer8; try clear jpAl5
-    extract_lets -underBinder +onlyGivenNames jpAl6 at hVer8
-    have hAl6 : ∃ a, jpAl6 () a = Except.ok fp := by split at hVer8 <;> exact ⟨_, hVer8⟩
-    obtain ⟨_, hVer8_⟩ := hAl6; clear hVer8; revert hVer8_; intro hVer8; dsimp -zeta only [jpAl6] at hVer8; try clear jpAl6
-    obtain ⟨⟨⟩, _, hPureFp⟩ := ex_bind_mf hVer8
-    cases hPureFp; exact ⟨rfl, rfl⟩
-  rcases hFpEq with ⟨hFpL2, hFpD⟩
+  obtain ⟨⟨⟩, ⟨⟩, _, _, hPureFp⟩ := ex_bind_2 hVer8 -- vVerifyOutputStageMulti, vCheckAllowedRegsAndBars
+  cases hPureFp
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hEq; obtain ⟨a, ha, ht, hlo, hhi⟩ := hL2_1_res hEq
-    exact ⟨a, hFpL2 ▸ hL2_12 _ ha, ht, Or.inl rfl, hlo, hhi⟩
+    exact ⟨a, hL2_12 _ ha, ht, Or.inl rfl, hlo, hhi⟩
   · intro hNe; obtain ⟨a, ha, hop, hres, hw, hlo, hhi⟩ := hD1Cov hNe
-    exact ⟨a, hFpD ▸ hD12 _ ha, hop, hres, hw, hlo, hhi⟩
+    exact ⟨a, hD12 _ ha, hop, hres, hw, hlo, hhi⟩
   · intro r hr; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_1_stg r hr
-    exact ⟨a, hFpL2 ▸ hL2_12 _ ha, ht, Or.inr hw, hlo, hhi⟩
+    exact ⟨a, hL2_12 _ ha, ht, Or.inr hw, hlo, hhi⟩
   · intro hEq; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_2_res hEq
-    exact ⟨a, hFpL2 ▸ ha, ht, Or.inr hw, hlo, hhi⟩
+    exact ⟨a, ha, ht, Or.inr hw, hlo, hhi⟩
   · intro hNe; obtain ⟨a, ha, hop, hres, hw, hlo, hhi⟩ := hD2Cov hNe
-    exact ⟨a, hFpD ▸ ha, hop, hres, hw, hlo, hhi⟩
+    exact ⟨a, ha, hop, hres, hw, hlo, hhi⟩
   · intro r hr; obtain ⟨a, ha, ht, hw, hlo, hhi⟩ := hL2_2_stg r hr
-    exact ⟨a, hFpL2 ▸ ha, ht, Or.inr hw, hlo, hhi⟩
+    exact ⟨a, ha, ht, Or.inr hw, hlo, hhi⟩
 
 end Vane.Proofs
