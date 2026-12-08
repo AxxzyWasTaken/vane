@@ -34,6 +34,23 @@ open Vane.Conv
 open Vane.Quant
 open Vane.IR
 
+private theorem u32_lt_of_ble {a b : UInt32} (h : (a.toNat + 1).ble b.toNat = true) : a < b :=
+  UInt32.lt_iff_toNat_lt.mpr (Nat.lt_of_succ_le (Nat.le_of_ble_eq_true h))
+
+private theorem reach_both_of_iff {R : Array VerifiedTaskFootprint → Nat → Nat → Prop}
+    {sel : (Array (Array Bool) × Array (Array Bool)) → Array (Array Bool)}
+    (hIff : ∀ fps k i, i < fps.size → (reachB (sel (buildHBReachTables fps)) k i = true ↔ R fps k i))
+    (pre : Array Vane.Backend.SyncAndEmit.PreparedEmitTask) (syncs : Array TaskSyncInfo)
+    {k i : Nat} (hi : i < pre.size)
+    (hReach : reachB (sel (buildHBReachTables (Vane.Backend.SyncAndEmit.buildSyncFootprints pre syncs))) k i = true) :
+    let fps := Vane.Backend.SyncAndEmit.buildSyncFootprints pre syncs
+    R fps k i ∧ R (Sync.cleanupFootprints fps) k i := by
+  intro fps
+  have hiF : i < fps.size := Array.size_ofFn (f := _) ▸ hi
+  exact ⟨(hIff fps k i hiF).mp hReach,
+    (hIff (Sync.cleanupFootprints fps) k i (Array.size_map.symm ▸ hiF)).mp
+      ((congrArg sel (Sync.cleanupFootprints_preserves_buildHBReachTables fps)).symm ▸ hReach)⟩
+
 -- ============================================================================
 -- 24. End-to-End Milestone C3 Compiler-to-Verifier Soundness Composition
 -- ============================================================================
@@ -151,23 +168,15 @@ theorem c3_memoryPlan_l2_complete_soundness
     rw [hPlaced]; exact MemoryPlan.allocateL2Buffers_aligned_64 bs hSizes
   have hW := MemoryPlan.witness_l2WithinCapacity_sound w hCap
   have hLeCap : ∀ p ∈ w.l2Placed, p.hi ≤ w.l2Capacity := by
-    intro p hp
-    have hLeTop : ∀ ps : List PlacedBuf, ∀ q ∈ ps, q.hi ≤ topOf ps := by
-      intro ps
+    have hLeTop : ∀ ps : List PlacedBuf, ∀ q ∈ ps, q.hi ≤ topOf ps := fun ps => by
       induction ps with
       | nil => intro _ h; cases h
       | cons hd tl ih =>
-        intro q hq
-        simp only [topOf]
-        rcases List.mem_cons.mp hq with rfl | htl
-        · exact Nat.le_max_left _ _
-        · exact Nat.le_trans (ih q htl) (Nat.le_max_right _ _)
-    exact Nat.le_trans (hLeTop w.l2Placed p hp) hW.2.1
-  refine ⟨hDisj, ?_, ?_⟩
-  · intro p hp
-    exact ⟨(hAl p hp).1, (hAl p hp).2, hLeCap p hp⟩
-  · intro t
-    exact liveAt_sum w.l2Placed t w.l2Capacity hDisj hLeCap
+        intro q hq; simp only [topOf]
+        exact (List.mem_cons.mp hq).elim (· ▸ Nat.le_max_left _ _) fun htl => Nat.le_trans (ih q htl) (Nat.le_max_right _ _)
+    exact fun p hp => Nat.le_trans (hLeTop w.l2Placed p hp) hW.2.1
+  exact ⟨hDisj, fun p hp => ⟨(hAl p hp).1, (hAl p hp).2, hLeCap p hp⟩,
+    fun t => liveAt_sum w.l2Placed t w.l2Capacity hDisj hLeCap⟩
 
 /-- Pillar 2 end-to-end packed multi-output soundness: `packOutputSlots` + `computeHwxOutShape`
     guarantee every logical `OutputSlot` is 64B-aligned, strictly within `hwxShape.span`, and
@@ -228,9 +237,9 @@ theorem c3_memoryPlan_multiOutput_pack_complete_soundness
           have hSpan64 : shapes[i].span % 64 = 0 := (MemoryPlan.shape4D_strides_dvd_64 shapes[i]).2.2.2
           change alignUp shapes[i].span 64 = shapes[i].span
           unfold alignUp
-          simp [hSpan64]
+          simp only [show ((64 : Nat) == 0) = false from rfl, hSpan64, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte]
     exact hGo shapes.size 0 0 (Array.mkEmpty shapes.size) (Nat.sub_zero _).symm (Nat.zero_le _)
-      (fun k hk => by simp at hk)
+      (fun _ hk => absurd hk (Nat.not_lt_zero _))
   have hCov := MemoryPlan.computeHwxOutShape_span_covers_packed
     (Vane.Backend.MemoryPlan.packOutputSlots shapes names).1
     (Vane.Backend.MemoryPlan.packOutputSlots shapes names).2
@@ -257,18 +266,13 @@ theorem c3_memoryPlan_tempStaging_complete_soundness
   intro trs
   have hS := MemoryPlan.placeTempBuffers_sound (liveAt l2Placed t) temps offs hOk
   have hA := MemoryPlan.placeTempBuffers_aligned_64 (liveAt l2Placed t) temps offs hOcc64 hOk
-  have hPackLive : Packed l2CapacityBytes (liveAt l2Placed t) := by
-    refine ⟨liveAt_pairwise l2Placed t hDisj, ?_⟩
-    intro r hr
-    unfold liveAt at hr
-    rw [List.mem_map] at hr
-    obtain ⟨p, hp, rfl⟩ := hr
-    rw [List.mem_filter] at hp
-    exact hCap p hp.1
+  have hPackLive : Packed l2CapacityBytes (liveAt l2Placed t) :=
+    ⟨liveAt_pairwise l2Placed t hDisj, fun _ hr => by
+      obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hr
+      exact hCap p (List.mem_filter.mp hp).1⟩
   have hPackUnion := MemoryPlan.placeTempBuffers_packed (liveAt l2Placed t) temps offs hPackLive hOk
-  refine ⟨?_, hPackUnion.1, sum_le_of_packed l2CapacityBytes _ hPackUnion⟩
-  intro tr htr
-  exact ⟨(hA tr htr).1, (hA tr htr).2, hS.2.1 tr htr⟩
+  exact ⟨fun tr htr => ⟨(hA tr htr).1, (hA tr htr).2, hS.2.1 tr htr⟩,
+    hPackUnion.1, sum_le_of_packed l2CapacityBytes _ hPackUnion⟩
 
 /-- Pillar 2 end-to-end BAR 3 scratch soundness directly on `allocateScratchBuffers` (called by `planMemory`):
     spilled scratch allocations are live-disjoint, 64B-aligned, bounded by `scratchBytes`, and have
@@ -307,16 +311,9 @@ theorem c3_sync_s1_s2_dram_war_waw_happensBefore
       (Vane.Backend.SyncAndEmit.buildSyncFootprints pre syncs)[i]!.dramAccesses[ib]!.lo
       (Vane.Backend.SyncAndEmit.buildSyncFootprints pre syncs)[i]!.dramAccesses[ib]!.hi = true) :
     let fps := Vane.Backend.SyncAndEmit.buildSyncFootprints pre syncs
-    HappensBefore fps k i ∧ HappensBefore (Sync.cleanupFootprints fps) k i := by
-  intro fps
-  have hSz : fps.size = pre.size := by simp [fps, Vane.Backend.SyncAndEmit.buildSyncFootprints]
-  have hiF : i < fps.size := hSz ▸ hi
-  have hReach := Sync.syncStateConverged_s1_s2_dram_war_waw_hb pre donations syncs hConv i hi k hki ia hia ib hib hRes hBW hPort hOvl
-  have hHb : HappensBefore fps k i := (buildHBReachTables_hb_iff fps k i hiF).mp hReach
-  have hClean : HappensBefore (Sync.cleanupFootprints fps) k i :=
-    (buildHBReachTables_hb_iff (Sync.cleanupFootprints fps) k i (by simp [Sync.cleanupFootprints, hiF])).mp (by
-      rw [Sync.cleanupFootprints_preserves_buildHBReachTables]; exact hReach)
-  exact ⟨hHb, hClean⟩
+    HappensBefore fps k i ∧ HappensBefore (Sync.cleanupFootprints fps) k i :=
+  reach_both_of_iff (sel := Prod.fst) buildHBReachTables_hb_iff pre syncs hi
+    (Sync.syncStateConverged_s1_s2_dram_war_waw_hb pre donations syncs hConv i hi k hki ia hia ib hib hRes hBW hPort hOvl)
 
 /-- Pillar 3 end-to-end S3/S4 L2 slot-reuse soundness directly from `syncStateConverged`:
     EVERY overlapping L2 WAR/WAW slot-reuse pair `(k < i)` writing an L2-resident slot satisfies
@@ -337,16 +334,9 @@ theorem c3_sync_s3_s4_l2_slot_reuse_happensBeforeL2
       (Vane.Backend.SyncAndEmit.buildSyncFootprints pre syncs)[i]!.l2Accesses[ib]!.lo
       (Vane.Backend.SyncAndEmit.buildSyncFootprints pre syncs)[i]!.l2Accesses[ib]!.hi = true) :
     let fps := Vane.Backend.SyncAndEmit.buildSyncFootprints pre syncs
-    HappensBeforeL2 fps k i ∧ HappensBeforeL2 (Sync.cleanupFootprints fps) k i := by
-  intro fps
-  have hSz : fps.size = pre.size := by simp [fps, Vane.Backend.SyncAndEmit.buildSyncFootprints]
-  have hiF : i < fps.size := hSz ▸ hi
-  have hReach := Sync.syncStateConverged_s3_s4_l2_slot_reuse_hbl pre donations syncs hConv i hi k hki ia hia ib hib hResL2 hBW hOvl
-  have hHbl : HappensBeforeL2 fps k i := (buildHBReachTables_hbl_iff fps k i hiF).mp hReach
-  have hClean : HappensBeforeL2 (Sync.cleanupFootprints fps) k i :=
-    (buildHBReachTables_hbl_iff (Sync.cleanupFootprints fps) k i (by simp [Sync.cleanupFootprints, hiF])).mp (by
-      rw [Sync.cleanupFootprints_preserves_buildHBReachTables]; exact hReach)
-  exact ⟨hHbl, hClean⟩
+    HappensBeforeL2 fps k i ∧ HappensBeforeL2 (Sync.cleanupFootprints fps) k i :=
+  reach_both_of_iff (sel := Prod.snd) buildHBReachTables_hbl_iff pre syncs hi
+    (Sync.syncStateConverged_s3_s4_l2_slot_reuse_hbl pre donations syncs hConv i hi k hki ia hia ib hib hResL2 hBW hOvl)
 
 /-- Pillar 3 end-to-end S5, SSA initialization & donation barrier soundness (NO `verifyProgramHazards` assumption!):
     1. Every active `BufferDonation` under `syncStateConverged` has `HappensBefore` both before and
@@ -385,16 +375,10 @@ theorem c3_sync_s5_donation_and_scratch_soundness
       intervalsCover ivs b.lo b.hi = true ∧
       vDramPairOrdered fps (buildHBReachTables fps).1 (vLatestEngArrays fps).2[i]! p i a b = true) := by
   intro fps
-  have hSz : fps.size = pre.size := by simp [fps, Vane.Backend.SyncAndEmit.buildSyncFootprints]
-  refine ⟨?_, Sync.no_uninitialized_ssa_reads hwf, ?_⟩
-  · intro di hdi hlt hfw
-    have hfwF : donations[di].firstWriteTask < fps.size := hSz ▸ hfw
-    have hReach := Sync.syncStateConverged_donation_hb pre donations syncs hConv di hdi hlt hfw
-    have hHb := (buildHBReachTables_hb_iff fps donations[di].lastReadTask donations[di].firstWriteTask hfwF).mp hReach
-    have hClean := (buildHBReachTables_hb_iff (Sync.cleanupFootprints fps)
-      donations[di].lastReadTask donations[di].firstWriteTask (by simp [Sync.cleanupFootprints, hfwF])).mp (by
-        rw [Sync.cleanupFootprints_preserves_buildHBReachTables]; exact hReach)
-    exact ⟨hHb, hClean⟩
+  refine ⟨fun di hdi hlt hfw =>
+      reach_both_of_iff (sel := Prod.fst) buildHBReachTables_hb_iff pre syncs hfw
+        (Sync.syncStateConverged_donation_hb pre donations syncs hConv di hdi hlt hfw),
+    Sync.no_uninitialized_ssa_reads hwf, ?_⟩
   · intro p i hi hpi ia hia ib hib ivs a b hARes hBRes hAW hBR hNonEmpty hLo hHi hMem hKern hNeS1
     have hCov := Sync.dense_writer_covers_scratch_read ivs a.lo a.hi b.lo b.hi hMem hLo hHi
     have hOv : vIntervalsOverlap a.lo a.hi b.lo b.hi = true := by
@@ -538,32 +522,23 @@ theorem c3_emit_neMatmul_complete_soundness
     have hMod : (taskId + 1).toUInt32.toNat = taskId + 1 :=
       Nat.mod_eq_of_lt (Nat.lt_trans ht1 (Nat.ble_eq.mp rfl))
     exact UInt32.lt_iff_toNat_lt.mpr (by rw [hMod]; exact ht1)
-  have hLast2 : (if isLast then (1 : UInt32) else 0) < 2 := by cases isLast <;> decide
+  have hLast2 : (if isLast then (1 : UInt32) else 0) < 2 := by cases isLast <;> exact u32_lt_of_ble rfl
   have h17D2 : (if target.profile.dynKernelStageBit && isDyn then (1 : UInt32) else 0) < 2 := by
-    cases target <;> cases isDyn <;> decide
+    cases target <;> cases isDyn <;> exact u32_lt_of_ble rfl
   have hKsRT := kernelStageDyn_roundTrip 0 1 (if isLast then 1 else 0) 1
     (if target.profile.dynKernelStageBit && isDyn then 1 else 0) (taskId + 1).toUInt32
-    (by decide) (by decide) hLast2 (by decide) h17D2 hs256
+    (u32_lt_of_ble rfl) (u32_lt_of_ble rfl) hLast2 (u32_lt_of_ble rfl) h17D2 hs256
   obtain ⟨wCom, hCE, hLo, _, hMin, _, hCF, hCD⟩ := hCom
   obtain ⟨wKs, hKSEnc, hSp, hEn, hLa, hCfg, h17D, hStg⟩ := hKsRT
   have hWksEq : encodeMatmulKernelStageWord target isLast isDyn taskId = .ok wKs := by
     rw [hKsEq]
-    have hEncOk : encodeWord kernelStageDynLayout #[
-        ("sparse", 0), ("kernEn", 1), ("isLast", if isLast then 1 else 0), ("kernCfg", 1),
-        ("h17Dyn", if target.profile.dynKernelStageBit && isDyn then 1 else 0),
-        ("stage", (taskId + 1).toUInt32)
-      ] = .ok (((((((0 : UInt32) ||| ((0 : UInt32) <<< 5)) ||| ((1 : UInt32) <<< 6)) |||
-        ((if isLast then (1 : UInt32) else 0) <<< 7)) ||| ((1 : UInt32) <<< 9)) |||
-        ((if target.profile.dynKernelStageBit && isDyn then (1 : UInt32) else 0) <<< 10)) |||
-        ((taskId + 1).toUInt32 <<< 16)) := by
-      have hT := hKsEq
-      unfold encodeMatmulKernelStageWord at hT
-      have h1 : natToU32Checked (taskId + 1) "kernelStage.stage" = .ok (taskId + 1).toUInt32 := by
-        have hle : taskId + 1 ≤ maxU32Nat := Nat.le_trans (Nat.le_of_lt ht1) (Nat.ble_eq.mp rfl)
-        simp [natToU32Checked, Nat.not_lt.mpr hle]
-      simpa [bind, Except.bind, h1] using hT
-    rw [hEncOk] at hKSEnc
-    exact hKSEnc
+    have h1 : natToU32Checked (taskId + 1) "kernelStage.stage" = .ok (taskId + 1).toUInt32 := by
+      have hle : taskId + 1 ≤ maxU32Nat := Nat.le_trans (Nat.le_of_lt ht1) (Nat.ble_eq.mp rfl)
+      unfold natToU32Checked; simp only [Nat.not_lt.mpr hle, ↓reduceIte]
+    have hEncOk := hKsEq
+    unfold encodeMatmulKernelStageWord at hEncOk
+    simp only [bind, Except.bind, h1] at hEncOk
+    rw [hEncOk] at hKSEnc; exact hKSEnc
   exact ⟨hF.1, hF.2, ⟨wCom, hCE, hLo, hMin, hCF, hCD⟩, hSt.2.1,
          ⟨wKs, hWksEq, hSp, hEn, hLa, hCfg, h17D, hStg⟩, hOff.2⟩
 

@@ -16,44 +16,50 @@ Proves single-task soundness of `validateDagPePool` and `validateDagNePool` agai
 
 namespace Vane.Proofs
 
-open Vane.Binary
-open Vane.Float16
-open Vane.TaskStream
-open Vane.Hwx
-open Vane.Register
-open Vane.Verify
-open Vane.Lut
-open Vane.Pe
-open Vane.Pool
-open Vane.IR
-open Vane.Ane
-open Vane.Backend.ValidatePe
-open Vane.Backend.ValidateNeAct
-open Vane.Backend.ValidateDag
-open Vane.Spec
-open Vane.Spec.Machine
+open Vane.Binary Vane.Float16 Vane.TaskStream Vane.Hwx Vane.Register Vane.Verify
+open Vane.Lut Vane.Pe Vane.Pool Vane.IR Vane.Ane Vane.Backend.ValidatePe
+open Vane.Backend.ValidateNeAct Vane.Backend.ValidateDag Vane.Spec Vane.Spec.Machine
 open Vane.Proofs.MachinePortHelpers
+
+private theorem ebind {α β : Type} {P : Prop} {m : Except String α} {f : α → Except String β} {r : β}
+    (h : (m >>= f) = .ok r) (k : ∀ a, m = .ok a → f a = .ok r → P) : P := by
+  cases hm : m with | error _ => rw [hm] at h; cases h | ok a => rw [hm] at h; exact k a hm h
+
+private theorem ebind3 {α β γ δ : Type} {P : Prop} {m1 : Except String α} {m2 : α → Except String β}
+    {m3 : α → β → Except String γ} {f : α → β → γ → Except String δ} {r : δ}
+    (h : (m1 >>= fun a => m2 a >>= fun b => m3 a b >>= fun c => f a b c) = .ok r)
+    (k : ∀ a b c, m1 = .ok a → m2 a = .ok b → m3 a b = .ok c → f a b c = .ok r → P) : P :=
+  ebind h fun a h1 h => ebind h fun b h2 h => ebind h fun c h3 h => k a b c h1 h2 h3 h
+
+private theorem ebind4 {α β γ δ ε : Type} {P : Prop} {m1 : Except String α} {m2 : α → Except String β}
+    {m3 : α → β → Except String γ} {m4 : α → β → γ → Except String δ} {f : α → β → γ → δ → Except String ε} {r : ε}
+    (h : (m1 >>= fun a => m2 a >>= fun b => m3 a b >>= fun c => m4 a b c >>= fun d => f a b c d) = .ok r)
+    (k : ∀ a b c d, m1 = .ok a → m2 a = .ok b → m3 a b = .ok c → m4 a b c = .ok d → f a b c d = .ok r → P) : P :=
+  ebind h fun a h1 h => ebind3 h fun b c d h2 h3 h4 h => k a b c d h1 h2 h3 h4 h
+
+private theorem ebind5 {α β γ δ ε ζ : Type} {P : Prop} {m1 : Except String α} {m2 : α → Except String β}
+    {m3 : α → β → Except String γ} {m4 : α → β → γ → Except String δ} {m5 : α → β → γ → δ → Except String ε}
+    {f : α → β → γ → δ → ε → Except String ζ} {r : ζ}
+    (h : (m1 >>= fun a => m2 a >>= fun b => m3 a b >>= fun c => m4 a b c >>= fun d => m5 a b c d >>= fun e => f a b c d e) = .ok r)
+    (k : ∀ a b c d e, m1 = .ok a → m2 a = .ok b → m3 a b = .ok c → m4 a b c = .ok d → m5 a b c d = .ok e → f a b c d e = .ok r → P) : P :=
+  ebind h fun a h1 h => ebind4 h fun b c d e h2 h3 h4 h5 h => k a b c d e h1 h2 h3 h4 h5 h
+
+private theorem ebind6 {α β γ δ ε ζ η : Type} {P : Prop} {m1 : Except String α} {m2 : α → Except String β}
+    {m3 : α → β → Except String γ} {m4 : α → β → γ → Except String δ} {m5 : α → β → γ → δ → Except String ε}
+    {m6 : α → β → γ → δ → ε → Except String ζ} {f : α → β → γ → δ → ε → ζ → Except String η} {r : η}
+    (h : (m1 >>= fun a => m2 a >>= fun b => m3 a b >>= fun c => m4 a b c >>= fun d => m5 a b c d >>= fun e => m6 a b c d e >>= fun g => f a b c d e g) = .ok r)
+    (k : ∀ a b c d e g, m1 = .ok a → m2 a = .ok b → m3 a b = .ok c → m4 a b c = .ok d → m5 a b c d = .ok e → m6 a b c d e = .ok g → f a b c d e g = .ok r → P) : P :=
+  ebind3 h fun a b c h1 h2 h3 h => ebind3 h fun d e g h4 h5 h6 h => k a b c d e g h1 h2 h3 h4 h5 h6 h
 
 private theorem pePoolKind_eq_of_beq {a b : PePoolKind} (h : (a == b) = true) : a = b := by
   cases a with
   | max => cases b <;> first | rfl | cases h
-  | avg e1 =>
-    cases b with
-    | avg e2 =>
-      simp only [BEq.beq, instBEqPePoolKind.beq] at h
-      rw [beq_iff_eq.mp (show (e1 == e2) = true from h)]
-    | _ => cases h
+  | avg e1 => cases b with | avg e2 => exact congrArg _ (beq_iff_eq.mp (show (e1 == e2) = true from h)) | _ => cases h
 
 private theorem nePoolKind_eq_of_beq {a b : NePoolKind} (h : (a == b) = true) : a = b := by
   cases a with
   | max => cases b <;> first | rfl | cases h
-  | avg s1 =>
-    cases b with
-    | avg s2 =>
-      simp only [BEq.beq, instBEqNePoolKind.beq] at h
-      rw [beq_iff_eq.mp (show (s1 == s2) = true from h)]
-    | _ => cases h
-
+  | avg s1 => cases b with | avg s2 => exact congrArg _ (beq_iff_eq.mp (show (s1 == s2) = true from h)) | _ => cases h
 
 private theorem poolBound_iff {dim k s pad outLen o kk : Nat}
     (_hPad : pad < k) (ho : o < outLen) (hkk : kk < k) :
@@ -116,7 +122,7 @@ private theorem pool_write_finish
           ∀ r ∈ stages,
             r.disjoint { lo := liveReg.port.base, hi := liveReg.port.base + liveReg.port.extent liveD.c liveD.h liveD.w } = true) →
         RegionMatches st' liveReg liveD liveT) := by
-  have ⟨hDstStr, hNotIn⟩ := decodeResMemPort_props_dag hDecDst
+  rcases decodeResMemPort_props_dag hDecDst with ⟨hDstStr, hNotIn⟩
   have hDstV : RegionValid dst outDims := ⟨hOutPos.1, hOutPos.2.1, hOutPos.2.2, hDstStr⟩
   obtain ⟨st', hWb, hOuts', hDstM, hOutPres, hFrame⟩ := writeBuf_step hOuts hDstV hNotIn hOutMatch outT val hPixelEq
   have hDstStageDisj : dst.target = .l2 →
@@ -126,16 +132,17 @@ private theorem pool_write_finish
     have hDstNone := hDstL2None hL2
     subst hDstNone; simp only [Option.toList_none, List.append_nil] at hr
     cases hss : srcStage? with
-    | none => simp [hss] at hr
+    | none => rw [hss] at hr; cases hr
     | some s =>
       simp only [hss, Option.toList_some, List.mem_singleton] at hr; subst hr
       have hSplit : poolL2Accesses src inDims.c hin win dst outDims.c outDims.h outDims.w (some r) none =
           ((l2AccessOfRegion src inDims.c hin win false).toList ++ [L2Access.mk r true]) ++
           (l2AccessOfRegion dst outDims.c outDims.h outDims.w true).toList := by
-        simp [poolL2Accesses, List.append_assoc]
+        simp only [poolL2Accesses, Option.map_some, Option.map_none, Option.toList_some, Option.toList_none,
+          List.append_nil, List.append_assoc]
       rw [hss, hSplit] at hL2Ok
       exact checkIntraTaskL2_append hL2Ok (List.mem_append_right _ (List.mem_singleton_self _))
-        (by simp [l2AccessOfRegion, hL2] :
+        (by unfold l2AccessOfRegion; rw [hL2]; exact List.mem_singleton_self _ :
           L2Access.mk ⟨dst.port.base, dst.port.base + dst.port.extent outDims.c outDims.h outDims.w⟩ true ∈
             (l2AccessOfRegion dst outDims.c outDims.h outDims.w true).toList) (Or.inl rfl)
   exact ⟨hDstV, { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) },
@@ -171,6 +178,53 @@ theorem evalNePoolPixel_congr
     evalNePoolPixel hin2 win2 kh kw sy sx pt pl kind readIn2 ch oy ox :=
   MachinePortHelpers.evalNePoolPixel_congr hBoundY hBoundX hRead
 
+private theorem pool_decode_tail {info : HwxInfo} {out0 : ValidatedSurface} {ws : Array DecodedWrite}
+    {isNe : Bool} {inDims : TensorDims} {cin hin win cout hout wout kh sy pt th : Nat}
+    {expSrc dst : MemRegion} {stages : List L2Range} {m1 m2 m3 m4 : String} {P : Prop}
+    (h : (do
+      let src ← Machine.decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
+        regSrc1Base regSrc1ChanStride regSrc1RowStride
+        regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
+        cin hin win "source port"
+      guardOk (memRegionEquiv { c := cin, h := hin, w := win } src expSrc) m1
+      guardOk (match src.target with | .l2 => hin == inDims.h && win == inDims.w | _ => true) m2
+      let d ← Machine.decodeResMemPort info ws cout hout wout "result port"
+      guardOk (match d.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true) m3
+      Machine.checkSrcDstDisjoint src cin hin win d cout hout wout m4
+      let srcStage? ← Machine.decodePoolSrcStage ws isNe src hin kh sy pt hout th "source port"
+      let dstStage? ← Machine.decodeResStage ws isNe d cout wout th "result port"
+      Machine.checkIntraTaskL2 (Machine.poolL2Accesses src cin hin win d cout hout wout srcStage? dstStage?)
+      pure (d, srcStage?.toList ++ dstStage?.toList)) = .ok (dst, stages))
+    (k : ∀ (src : MemRegion) (srcStage? dstStage? : Option L2Range),
+      decodeSrcMemPort info ws regSrc1Cfg "src1Cfg" regSrc1Base regSrc1ChanStride regSrc1RowStride
+        regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride cin hin win "source port" = .ok src →
+      memRegionEquiv { c := cin, h := hin, w := win } src expSrc = true →
+      decodeResMemPort info ws cout hout wout "result port" = .ok dst →
+      (match dst.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true) = true →
+      checkSrcDstDisjoint src cin hin win dst cout hout wout m4 = .ok () →
+      decodePoolSrcStage ws isNe src hin kh sy pt hout th "source port" = .ok srcStage? →
+      decodeResStage ws isNe dst cout wout th "result port" = .ok dstStage? →
+      checkIntraTaskL2 (poolL2Accesses src cin hin win dst cout hout wout srcStage? dstStage?) = .ok () →
+      stages = srcStage?.toList ++ dstStage?.toList → P) : P :=
+  ebind6 h fun src _ _ dst' _ _ hDecSrc hSrcEq _ hDecDst hOutMatch hDisj hRest =>
+    ebind3 hRest fun srcStage? dstStage? _ hDecSrcSt hDecDstSt hL2Ok hPure => by
+      cases hPure
+      exact k src srcStage? dstStage? hDecSrc (guardOk_ok_dag hSrcEq) hDecDst (guardOk_ok_dag hOutMatch)
+        hDisj hDecSrcSt hDecDstSt hL2Ok rfl
+
+private theorem pool_readIn_eq {inDims outDims : TensorDims} {hin win : Nat}
+    {t : Tensor UInt16 inDims} {srcBuf : Surface UInt16} {src : MemRegion}
+    (hCC : outDims.c = inDims.c) (hHinLe : hin ≤ inDims.h) (hWinLe : win ≤ inDims.w)
+    (hSrcElem : ∀ (ch : Nat) (hch : ch < inDims.c) (y : Nat) (hy : y < hin) (x : Nat) (hx : x < win),
+      srcBuf.getD (src.port.offset ch y x / 2) none =
+        some (t ⟨ch, hch⟩ ⟨y, Nat.lt_of_lt_of_le hy hHinLe⟩ ⟨x, Nat.lt_of_lt_of_le hx hWinLe⟩))
+    (ch : Fin outDims.c) {y x : Nat} (hy : y < hin) (hx : x < win) :
+    (srcBuf.getD (src.port.offset ch.val y x / 2) none).getD 0x0000 =
+      if hc : ch.val < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨ch.val, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000 := by
+  have hchIn : ch.val < inDims.c := hCC ▸ ch.isLt
+  rw [hSrcElem ch.val hchIn y hy x hx, Option.getD_some]
+  simp only [hchIn, Nat.lt_of_lt_of_le hy hHinLe, Nat.lt_of_lt_of_le hx hWinLe, and_self, ↓reduceDIte]
+
 theorem validateDagPePool_sound
     {info : HwxInfo} {out0 : ValidatedSurface} {taskId : Nat} {ws : Array DecodedWrite}
     {inDims outDims : TensorDims} {kh kw sy sx pt pl : Nat} {kind : PePoolKind}
@@ -201,39 +255,21 @@ theorem validateDagPePool_sound
         RegionMatches st' liveReg liveD liveT) := by
   intro readIn outT
   unfold validateDagPePool at hVal
-  obtain ⟨_, hKnown, hVal0⟩ := except_bind_ok_dag hVal; have hKnown := requireNone_ok_dag hKnown
-  obtain ⟨⟨cin, hin, win, cout, hout, wout⟩, hDims, hVal1⟩ := except_bind_ok_dag hVal0; dsimp only at hVal1
-  obtain ⟨_, hDimsEq, hVal2⟩ := except_bind_ok_dag hVal1
-  have hDimsEq := guardOk_ok_dag hDimsEq
-  simp only [Bool.and_eq_true, beq_iff_eq] at hDimsEq
+  refine ebind3 hVal fun _ dTuple _ hKnown hDims hDimsEq hVal1 => ?_; clear hVal
+  have hKnown := requireNone_ok_dag hKnown
+  rcases dTuple with ⟨cin, hin, win, cout, hout, wout⟩; dsimp only at hDimsEq hVal1
+  have hDimsEq := guardOk_ok_dag hDimsEq; simp only [Bool.and_eq_true, beq_iff_eq] at hDimsEq
   rcases hDimsEq with ⟨⟨⟨⟨⟨rfl, hHinEq⟩, hWinEq⟩, rfl⟩, rfl⟩, rfl⟩
-  obtain ⟨tgtCfg, hTgtReg, hVal3⟩ := except_bind_ok_dag hVal2
-  obtain ⟨_, hTgt0, hVal4⟩ := except_bind_ok_dag hVal3; have hTgt0 := beq_iff_eq.mp (guardOk_ok_dag hTgt0)
-  obtain ⟨peComW, hPeComReg, hVal5⟩ := except_bind_ok_dag hVal4
-  obtain ⟨mode, hModeDec, hVal6⟩ := except_bind_ok_dag hVal5
-  obtain ⟨_, hModeEq, hVal7⟩ := except_bind_ok_dag hVal6; have hModeEq := beq_iff_eq.mp (guardOk_ok_dag hModeEq)
-  obtain ⟨⟨dkh, dkw, dsy, dsx, dpt, dpl⟩, hCfg, hVal8⟩ := except_bind_ok_dag hVal7; dsimp only at hVal8
-  obtain ⟨_, hCfgEq, hVal9⟩ := except_bind_ok_dag hVal8
-  have hCfgEq := guardOk_ok_dag hCfgEq
-  simp only [Bool.and_eq_true, beq_iff_eq] at hCfgEq
+  refine ebind5 hVal1 fun tgtCfg _ peComW mode _ hTgtReg hTgt0 hPeComReg hModeDec hModeEq hVal2 => ?_; clear hVal1
+  have hTgt0 := beq_iff_eq.mp (guardOk_ok_dag hTgt0); have hModeEq := beq_iff_eq.mp (guardOk_ok_dag hModeEq)
+  refine ebind6 hVal2 fun cfgTuple _ th _ dKind _ hCfg hCfgEq hTh hSrc2 hKindDec hKindEq hVal3 => ?_; clear hVal2
+  rcases cfgTuple with ⟨dkh, dkw, dsy, dsx, dpt, dpl⟩; dsimp only at hCfgEq hVal3
+  have hCfgEq := guardOk_ok_dag hCfgEq; simp only [Bool.and_eq_true, beq_iff_eq] at hCfgEq
   rcases hCfgEq with ⟨⟨⟨⟨⟨hKhEq, hKwEq⟩, hSyEq⟩, hSxEq⟩, hPtEq⟩, hPlEq⟩
   subst dkh dkw dsy dsx dpt dpl
-  obtain ⟨th, hTh, hVal10⟩ := except_bind_ok_dag hVal9
-  obtain ⟨_, hSrc2, hVal11⟩ := except_bind_ok_dag hVal10
-  obtain ⟨dKind, hKindDec, hVal12⟩ := except_bind_ok_dag hVal11
-  obtain ⟨_, hKindEq, hVal13⟩ := except_bind_ok_dag hVal12
-  have hKindEq : dKind = kind := pePoolKind_eq_of_beq (guardOk_ok_dag hKindEq)
-  subst dKind
-  obtain ⟨src, hDecSrc, hVal14⟩ := except_bind_ok_dag hVal13
-  obtain ⟨_, hSrcEq, hVal15⟩ := except_bind_ok_dag hVal14; have hSrcEq := guardOk_ok_dag hSrcEq
-  obtain ⟨_, _, hVal16⟩ := except_bind_ok_dag hVal15
-  obtain ⟨dst', hDecDst, hVal17⟩ := except_bind_ok_dag hVal16
-  obtain ⟨_, hOutMatch, hVal18⟩ := except_bind_ok_dag hVal17; have hOutMatch := guardOk_ok_dag hOutMatch
-  obtain ⟨_, hSrcDstDisj, hVal19⟩ := except_bind_ok_dag hVal18
-  obtain ⟨srcStage?, hDecSrcSt, hVal20⟩ := except_bind_ok_dag hVal19
-  obtain ⟨dstStage?, hDecDstSt, hVal21⟩ := except_bind_ok_dag hVal20
-  obtain ⟨_, hL2Ok, hPure⟩ := except_bind_ok_dag hVal21
-  cases hPure
+  have hKindEq : dKind = kind := pePoolKind_eq_of_beq (guardOk_ok_dag hKindEq); subst dKind
+  refine pool_decode_tail hVal3 fun src srcStage? dstStage? hDecSrc hSrcEq hDecDst hOutMatch hSrcDstDisj hDecSrcSt hDecDstSt hL2Ok hStEq => ?_
+  clear hVal3; subst hStEq
   have hHinLe : hin ≤ inDims.h := hHinEq ▸ Nat.min_le_left _ _
   have hWinLe : win ≤ inDims.w := hWinEq ▸ Nat.min_le_left _ _
   obtain ⟨srcBuf, hReadSrc, hSrcElem, hAllRead⟩ := pool_src_ready hSrcM hSrcEq hHinLe hWinLe
@@ -250,15 +286,10 @@ theorem validateDagPePool_sound
       cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
       | none => rfl
       | some s2 => simp only [checkDisabledSrc2_elim hSrc2 s2 hs2, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte])
-    (fun ch oy ox => by
-      apply congrArg some
-      apply evalPePoolPixel_congr
-      · intro ky hky; rw [hHinEq]; exact poolBound_iff hPt oy.isLt hky
-      · intro kx hkx; rw [hWinEq]; exact poolBound_iff hPl ox.isLt hkx
-      · intro y hy x hx
-        have hchIn : ch.val < inDims.c := hCC ▸ ch.isLt
-        rw [hSrcElem ch.val hchIn y hy x hx]
-        simp [readIn, hchIn, Nat.lt_of_lt_of_le hy hHinLe, Nat.lt_of_lt_of_le hx hWinLe])
+    (fun ch oy ox => congrArg some <| evalPePoolPixel_congr
+      (fun ky hky => hHinEq.symm ▸ poolBound_iff hPt oy.isLt hky)
+      (fun kx hkx => hWinEq.symm ▸ poolBound_iff hPl ox.isLt hkx)
+      (fun _ hy _ hx => pool_readIn_eq hCC hHinLe hWinLe hSrcElem ch hy hx))
 
 theorem validateDagNePool_sound
     {info : HwxInfo} {out0 : ValidatedSurface} {taskId : Nat} {ws : Array DecodedWrite}
@@ -290,46 +321,24 @@ theorem validateDagNePool_sound
         RegionMatches st' liveReg liveD liveT) := by
   intro readIn outT
   unfold validateDagNePool at hVal
-  obtain ⟨_, hKnown, hVal0⟩ := except_bind_ok_dag hVal; have hKnown := requireNone_ok_dag hKnown
-  obtain ⟨⟨cin, hin, win, cout, hout, wout⟩, hDims, hVal1⟩ := except_bind_ok_dag hVal0; dsimp only at hVal1
-  obtain ⟨_, hDimsEq, hVal2⟩ := except_bind_ok_dag hVal1
-  have hDimsEq := guardOk_ok_dag hDimsEq
-  simp only [Bool.and_eq_true, beq_iff_eq] at hDimsEq
+  refine ebind5 hVal fun _ dTuple _ cfgTuple _ hKnown hDims hDimsEq hCfg hCfgEq hVal1 => ?_; clear hVal
+  have hKnown := requireNone_ok_dag hKnown
+  rcases dTuple with ⟨cin, hin, win, cout, hout, wout⟩
+  rcases cfgTuple with ⟨dkh, dkw, dsy, dsx, dpt, dpl⟩; dsimp only at hDimsEq hCfgEq hVal1
+  have hDimsEq := guardOk_ok_dag hDimsEq; simp only [Bool.and_eq_true, beq_iff_eq] at hDimsEq
   rcases hDimsEq with ⟨⟨⟨⟨⟨rfl, hHinEq⟩, hWinEq⟩, rfl⟩, rfl⟩, rfl⟩
-  obtain ⟨⟨dkh, dkw, dsy, dsx, dpt, dpl⟩, hCfg, hVal3⟩ := except_bind_ok_dag hVal2; dsimp only at hVal3
-  obtain ⟨_, hCfgEq, hVal4⟩ := except_bind_ok_dag hVal3
-  have hCfgEq := guardOk_ok_dag hCfgEq
-  simp only [Bool.and_eq_true, beq_iff_eq] at hCfgEq
+  have hCfgEq := guardOk_ok_dag hCfgEq; simp only [Bool.and_eq_true, beq_iff_eq] at hCfgEq
   rcases hCfgEq with ⟨⟨⟨⟨⟨hKhEq, hKwEq⟩, hSyEq⟩, hSxEq⟩, hPtEq⟩, hPlEq⟩
   subst dkh dkw dsy dsx dpt dpl
-  obtain ⟨dwW, hDwReg, hVal5⟩ := except_bind_ok_dag hVal4
-  obtain ⟨pgi, hPgiDec, hVal6⟩ := except_bind_ok_dag hVal5
-  obtain ⟨_, hPgi1, hVal7⟩ := except_bind_ok_dag hVal6; have hPgi1 := beq_iff_eq.mp (guardOk_ok_dag hPgi1)
-  obtain ⟨neComW, hNeComReg, hVal8⟩ := except_bind_ok_dag hVal7
-  obtain ⟨nKind, hKindDec, hVal9⟩ := except_bind_ok_dag hVal8
-  obtain ⟨wide3x3, hWideDec, hVal10⟩ := except_bind_ok_dag hVal9
-  obtain ⟨_, hNcOk, hVal11⟩ := except_bind_ok_dag hVal10
+  refine ebind6 hVal1 fun dwW pgi _ neComW nKind wide3x3 hDwReg hPgiDec hPgi1 hNeComReg hKindDec hWideDec hVal2 => ?_; clear hVal1
+  have hPgi1 := beq_iff_eq.mp (guardOk_ok_dag hPgi1)
+  refine ebind4 hVal2 fun _ neTileW ocg _ hNcOk hNeTileReg hOcgDec hOcg3 hVal3 => ?_; clear hVal2
   have hNcOk := guardOk_ok_dag hNcOk; simp only [Bool.and_eq_true, beq_iff_eq] at hNcOk
-  rcases hNcOk with ⟨rfl, rfl⟩
-  obtain ⟨neTileW, hNeTileReg, hVal12⟩ := except_bind_ok_dag hVal11
-  obtain ⟨ocg, hOcgDec, hVal13⟩ := except_bind_ok_dag hVal12
-  obtain ⟨_, hOcg3, hVal14⟩ := except_bind_ok_dag hVal13; have hOcg3 := beq_iff_eq.mp (guardOk_ok_dag hOcg3)
-  obtain ⟨th, hTh, hVal15⟩ := except_bind_ok_dag hVal14
-  obtain ⟨_, hSrc2, hVal16⟩ := except_bind_ok_dag hVal15
-  obtain ⟨dKind, hKindDec2, hVal17⟩ := except_bind_ok_dag hVal16
-  obtain ⟨_, hKindEq, hVal18⟩ := except_bind_ok_dag hVal17
-  have hKindEq : dKind = kind := nePoolKind_eq_of_beq (guardOk_ok_dag hKindEq)
-  subst dKind
-  obtain ⟨src, hDecSrc, hVal19⟩ := except_bind_ok_dag hVal18
-  obtain ⟨_, hSrcEq, hVal20⟩ := except_bind_ok_dag hVal19; have hSrcEq := guardOk_ok_dag hSrcEq
-  obtain ⟨_, _, hVal21⟩ := except_bind_ok_dag hVal20
-  obtain ⟨dst', hDecDst, hVal22⟩ := except_bind_ok_dag hVal21
-  obtain ⟨_, hOutMatch, hVal23⟩ := except_bind_ok_dag hVal22; have hOutMatch := guardOk_ok_dag hOutMatch
-  obtain ⟨_, hSrcDstDisj, hVal24⟩ := except_bind_ok_dag hVal23
-  obtain ⟨srcStage?, hDecSrcSt, hVal25⟩ := except_bind_ok_dag hVal24
-  obtain ⟨dstStage?, hDecDstSt, hVal26⟩ := except_bind_ok_dag hVal25
-  obtain ⟨_, hL2Ok, hPure⟩ := except_bind_ok_dag hVal26
-  cases hPure
+  rcases hNcOk with ⟨rfl, rfl⟩; have hOcg3 := beq_iff_eq.mp (guardOk_ok_dag hOcg3)
+  refine ebind4 hVal3 fun th _ dKind _ hTh hSrc2 hKindDec2 hKindEq hVal4 => ?_; clear hVal3
+  have hKindEq : dKind = kind := nePoolKind_eq_of_beq (guardOk_ok_dag hKindEq); subst dKind
+  refine pool_decode_tail hVal4 fun src srcStage? dstStage? hDecSrc hSrcEq hDecDst hOutMatch hSrcDstDisj hDecSrcSt hDecDstSt hL2Ok hStEq => ?_
+  clear hVal4; subst hStEq
   have hHinLe : hin ≤ inDims.h := hHinEq ▸ Nat.min_le_left _ _
   have hWinLe : win ≤ inDims.w := hWinEq ▸ Nat.min_le_left _ _
   obtain ⟨srcBuf, hReadSrc, hSrcElem, hAllRead⟩ := pool_src_ready hSrcM hSrcEq hHinLe hWinLe
@@ -346,15 +355,9 @@ theorem validateDagNePool_sound
       cases hs2 : ws.find? (·.byteAddr == regSrc2Cfg) with
       | none => rfl
       | some s2 => simp only [checkDisabledSrc2_elim hSrc2 s2 hs2, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte])
-    (fun ch oy ox => by
-      apply congrArg some
-      apply evalNePoolPixel_congr
-      · intro ky hky; rw [hHinEq]; exact poolBound_iff hPt oy.isLt hky
-      · intro kx hkx; rw [hWinEq]; exact poolBound_iff hPl ox.isLt hkx
-      · intro y hy x hx
-        have hchIn : ch.val < inDims.c := hCC ▸ ch.isLt
-        rw [hSrcElem ch.val hchIn y hy x hx]
-        simp [readIn, hchIn, Nat.lt_of_lt_of_le hy hHinLe, Nat.lt_of_lt_of_le hx hWinLe])
-
+    (fun ch oy ox => congrArg some <| evalNePoolPixel_congr
+      (fun ky hky => hHinEq.symm ▸ poolBound_iff hPt oy.isLt hky)
+      (fun kx hkx => hWinEq.symm ▸ poolBound_iff hPl ox.isLt hkx)
+      (fun _ hy _ hx => pool_readIn_eq hCC hHinLe hWinLe hSrcElem ch hy hx))
 
 end Vane.Proofs
