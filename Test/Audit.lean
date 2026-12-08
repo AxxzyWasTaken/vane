@@ -22,7 +22,7 @@ re-elaboration) and checks, for every constant defined in a `Vane.*` module:
 * every other constant (definitions, opaques, inductives) obeys the same rule.
 
 The audit fails closed: it requires `Vane.Proofs` to be loaded and at least
-`minProofTheorems` user-declared theorems to be checked in it.
+`requiredClosureHashes.length` user-declared theorems to be checked in it.
 
 It also checks:
 1. a built-in NIST FIPS 180-4 SHA-256 self-test at startup;
@@ -47,10 +47,6 @@ namespace Vane.Audit
 
 /-- Axioms a kernel-clean Vane constant may depend on. -/
 def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
-
-/-- Lower bound on user-declared theorems in `Vane.Proofs`; guards against an
-empty or truncated audit passing silently. -/
-def minProofTheorems : Nat := 1800
 
 def proofsModule : Name := `Vane.Proofs
 
@@ -775,8 +771,8 @@ def audit : CoreM Report := do
           r := { r with proofsTheorems := r.proofsTheorems + 1 }
   if !badAll.isEmpty && !reportedBadAxiom then
     r := { r with errors := r.errors.push s!"Vane.* constants depend on non-standard axioms {badAll.toList}" }
-  if r.proofsTheorems < minProofTheorems then
-    let msg := s!"only {r.proofsTheorems} theorems found in {proofsModule}; expected at least {minProofTheorems}"
+  if r.proofsTheorems < requiredClosureHashes.length then
+    let msg := s!"only {r.proofsTheorems} theorems found in {proofsModule}; expected at least {requiredClosureHashes.length}"
     r := { r with errors := r.errors.push msg }
   if requiredClosureHashes.isEmpty then
     r := { r with errors := r.errors.push "requiredClosureHashes must not be empty" }
