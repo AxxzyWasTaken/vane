@@ -1,6 +1,9 @@
 package ref
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // Transpose permutes the 4D NCHW axes of x according to perm (a permutation of {0,1,2,3}),
 // preserving exact IEEE-754 binary16 bit patterns.
@@ -182,12 +185,16 @@ func Reshape(x Tensor, outShape [4]int) (Tensor, error) {
 	if err := x.Validate(); err != nil {
 		return Tensor{}, err
 	}
+	want := 1
 	for ax, d := range outShape {
 		if d <= 0 {
 			return Tensor{}, fmt.Errorf("reshape: outShape[%d]=%d must be >= 1", ax, d)
 		}
+		if d > math.MaxInt/want {
+			return Tensor{}, fmt.Errorf("reshape: outShape %v element count overflows int", outShape)
+		}
+		want *= d
 	}
-	want := outShape[0] * outShape[1] * outShape[2] * outShape[3]
 	if want != len(x.Data) {
 		return Tensor{}, fmt.Errorf("reshape: element count mismatch (%d != %d)", want, len(x.Data))
 	}
@@ -196,5 +203,127 @@ func Reshape(x Tensor, outShape [4]int) (Tensor, error) {
 		return Tensor{}, err
 	}
 	copy(out.Data, x.Data)
+	return out, nil
+}
+
+// DepthToSpace rearranges depth (channel) data into spatial blocks according to
+// ONNX DepthToSpace semantics (mode "DCR" default or "CRD"), preserving exact
+// IEEE-754 binary16 bit patterns.
+func DepthToSpace(x Tensor, blocksize int, mode string) (Tensor, error) {
+	if err := x.Validate(); err != nil {
+		return Tensor{}, err
+	}
+	if blocksize < 1 {
+		return Tensor{}, fmt.Errorf("depth_to_space: blocksize=%d must be >= 1", blocksize)
+	}
+	if mode == "" {
+		mode = "DCR"
+	}
+	if mode != "DCR" && mode != "CRD" {
+		return Tensor{}, fmt.Errorf("depth_to_space: unsupported mode %q (expected \"DCR\" or \"CRD\")", mode)
+	}
+	if blocksize > x.C || blocksize > x.C/blocksize {
+		return Tensor{}, fmt.Errorf("depth_to_space: blocksize=%d too large for input channels C=%d", blocksize, x.C)
+	}
+	b2 := blocksize * blocksize
+	if x.C%b2 != 0 {
+		return Tensor{}, fmt.Errorf("depth_to_space: input channels C=%d not divisible by blocksize^2=%d", x.C, b2)
+	}
+	if x.H > math.MaxInt/blocksize || x.W > math.MaxInt/blocksize {
+		return Tensor{}, fmt.Errorf("depth_to_space: output spatial dims overflow int for (%dx%d) with blocksize=%d", x.H, x.W, blocksize)
+	}
+
+	outC := x.C / b2
+	outH := x.H * blocksize
+	outW := x.W * blocksize
+	if outC > math.MaxInt/x.N || outH > math.MaxInt/(x.N*outC) || outW > math.MaxInt/(x.N*outC*outH) {
+		return Tensor{}, fmt.Errorf("depth_to_space: output tensor shape (%d,%d,%d,%d) overflows int", x.N, outC, outH, outW)
+	}
+	out, err := NewTensor(x.N, outC, outH, outW)
+	if err != nil {
+		return Tensor{}, err
+	}
+	if blocksize == 1 {
+		copy(out.Data, x.Data)
+		return out, nil
+	}
+
+	for n := 0; n < x.N; n++ {
+		for oc := 0; oc < outC; oc++ {
+			for y := 0; y < x.H; y++ {
+				for by := 0; by < blocksize; by++ {
+					oy := y*blocksize + by
+					for ix := 0; ix < x.W; ix++ {
+						for bx := 0; bx < blocksize; bx++ {
+							ox := ix*blocksize + bx
+							var inC int
+							if mode == "DCR" {
+								inC = (by*blocksize+bx)*outC + oc
+							} else {
+								inC = (oc*blocksize+by)*blocksize + bx
+							}
+							out.Data[out.Index(n, oc, oy, ox)] = x.Data[x.Index(n, inC, y, ix)]
+						}
+					}
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// SpaceToDepth rearranges blocks of spatial data into depth (channels) according
+// to ONNX SpaceToDepth semantics (exact inverse of DepthToSpace in "DCR" mode),
+// preserving exact IEEE-754 binary16 bit patterns.
+func SpaceToDepth(x Tensor, blocksize int) (Tensor, error) {
+	if err := x.Validate(); err != nil {
+		return Tensor{}, err
+	}
+	if blocksize < 1 {
+		return Tensor{}, fmt.Errorf("space_to_depth: blocksize=%d must be >= 1", blocksize)
+	}
+	if blocksize > x.H || blocksize > x.W || x.H%blocksize != 0 || x.W%blocksize != 0 {
+		return Tensor{}, fmt.Errorf("space_to_depth: input spatial dims (%dx%d) not divisible by blocksize=%d", x.H, x.W, blocksize)
+	}
+	if blocksize > math.MaxInt/blocksize {
+		return Tensor{}, fmt.Errorf("space_to_depth: blocksize^2 overflows int for blocksize=%d", blocksize)
+	}
+	b2 := blocksize * blocksize
+	if x.C > math.MaxInt/b2 {
+		return Tensor{}, fmt.Errorf("space_to_depth: output channels overflow int for C=%d and blocksize=%d", x.C, blocksize)
+	}
+
+	outC := x.C * b2
+	outH := x.H / blocksize
+	outW := x.W / blocksize
+	if outC > math.MaxInt/x.N || outH > math.MaxInt/(x.N*outC) || outW > math.MaxInt/(x.N*outC*outH) {
+		return Tensor{}, fmt.Errorf("space_to_depth: output tensor shape (%d,%d,%d,%d) overflows int", x.N, outC, outH, outW)
+	}
+	out, err := NewTensor(x.N, outC, outH, outW)
+	if err != nil {
+		return Tensor{}, err
+	}
+	if blocksize == 1 {
+		copy(out.Data, x.Data)
+		return out, nil
+	}
+
+	for n := 0; n < x.N; n++ {
+		for by := 0; by < blocksize; by++ {
+			for bx := 0; bx < blocksize; bx++ {
+				cBase := (by*blocksize + bx) * x.C
+				for ic := 0; ic < x.C; ic++ {
+					oc := cBase + ic
+					for oy := 0; oy < outH; oy++ {
+						iy := oy*blocksize + by
+						for ox := 0; ox < outW; ox++ {
+							ix := ox*blocksize + bx
+							out.Data[out.Index(n, oc, oy, ox)] = x.Data[x.Index(n, ic, iy, ix)]
+						}
+					}
+				}
+			}
+		}
+	}
 	return out, nil
 }

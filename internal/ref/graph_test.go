@@ -159,3 +159,52 @@ func TestResolvePe1ChainSmulSdivPlacementAndGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestEvalGraphSpaceToDepthAndDepthToSpace(t *testing.T) {
+	rawJSON := `{
+		"target": "h17",
+		"inputs": [{"name": "x", "c": 3, "h": 8, "w": 8}],
+		"nodes": [
+			{"id": "s2d", "op": "space_to_depth", "inputs": ["x"], "blocksize": 2},
+			{"id": "c1", "op": "conv1x1", "inputs": ["s2d"], "cout": 12},
+			{"id": "d2s", "op": "depth_to_space", "inputs": ["c1"], "blocksize": 2, "mode": "CRD"}
+		]
+	}`
+	var spec GraphSpec
+	if err := json.Unmarshal([]byte(rawJSON), &spec); err != nil {
+		t.Fatalf("unmarshal graph JSON: %v", err)
+	}
+	x := makeConstTensor(3, 8, 8, []float64{-0.5, 0.25, 0.75, -0.125, 1.0})
+	// Identity 12x12 conv weights so we can compare directly against DepthToSpace(SpaceToDepth(x))
+	w := make([]uint16, 12*12)
+	for i := 0; i < 12; i++ {
+		w[i*12+i] = fp16.FromFloat64(1.0)
+	}
+	gotQ, envQ, err := EvalGraphQ1516(spec, map[string]Tensor{"x": x}, map[string]GraphNodeWeights{"c1": {Weights: w}})
+	if err != nil {
+		t.Fatalf("EvalGraphQ1516 s2d->conv->d2s: %v", err)
+	}
+	gotF, _, err := EvalGraphF64(spec, map[string]Tensor{"x": x}, map[string]GraphNodeWeights{"c1": {Weights: w}})
+	if err != nil {
+		t.Fatalf("EvalGraphF64 s2d->conv->d2s: %v", err)
+	}
+	if envQ["s2d"].C != 12 || envQ["s2d"].H != 4 || envQ["s2d"].W != 4 {
+		t.Fatalf("unexpected s2d shape: (%d,%d,%d,%d)", envQ["s2d"].N, envQ["s2d"].C, envQ["s2d"].H, envQ["s2d"].W)
+	}
+	if gotQ.C != 3 || gotQ.H != 8 || gotQ.W != 8 {
+		t.Fatalf("unexpected d2s output shape: (%d,%d,%d,%d)", gotQ.N, gotQ.C, gotQ.H, gotQ.W)
+	}
+	manualS2D, err := SpaceToDepth(x, 2)
+	if err != nil {
+		t.Fatalf("manual SpaceToDepth: %v", err)
+	}
+	manualD2S, err := DepthToSpace(manualS2D, 2, "CRD")
+	if err != nil {
+		t.Fatalf("manual DepthToSpace: %v", err)
+	}
+	for i := range manualD2S.Data {
+		if gotQ.Data[i] != manualD2S.Data[i] || gotF.Data[i] != manualD2S.Data[i] {
+			t.Fatalf("mismatch at %d: q=0x%04x f=0x%04x want=0x%04x", i, gotQ.Data[i], gotF.Data[i], manualD2S.Data[i])
+		}
+	}
+}

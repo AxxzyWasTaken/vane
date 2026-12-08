@@ -1097,6 +1097,257 @@ public def runModelsE2ETests (parallel : Bool := true) : IO (Array TestResult) :
     compileOnnx (← parseOnnx (pbWrapModel 17 g)) { target := .h17 }
   ) "duplicate axis")
 
+  -- 12. Phase C2a: ONNX DepthToSpace (DCR & CRD, b=1,2,3) + SpaceToDepth (b=1,2,3)
+  tasks := tasks.push (fun () => checkOk "c2a DepthToSpace (DCR & CRD, b=1,2,3): evalCore pixel-exact + strict HWX verification on H16 & H17" (do
+    let cases : Array (String × Nat × Nat × Nat × Nat × String) := #[
+      ("d2s_b1_dcr", 8, 6, 8, 1, "DCR"),
+      ("d2s_b1_crd", 8, 6, 8, 1, "CRD"),
+      ("d2s_12_8x8_b2_dcr", 12, 8, 8, 2, "DCR"),
+      ("d2s_12_8x8_b2_crd", 12, 8, 8, 2, "CRD"),
+      ("d2s_16_8x8_b2_dcr", 16, 8, 8, 2, "DCR"),
+      ("d2s_16_8x8_b2_crd", 16, 8, 8, 2, "CRD"),
+      ("d2s_4_4x8_b2_dcr", 4, 4, 8, 2, "DCR"),
+      ("d2s_4_4x8_b2_crd", 4, 4, 8, 2, "CRD"),
+      ("d2s_27_4x4_b3_dcr", 27, 4, 4, 3, "DCR"),
+      ("d2s_27_4x4_b3_crd", 27, 4, 4, 3, "CRD")
+    ]
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    for (nm, c, h, w, b, mode) in cases do
+      let cOut := c / (b * b)
+      let hOut := h * b
+      let wOut := w * b
+      let attrs :=
+        if mode == "DCR" && nm == "d2s_12_8x8_b2_dcr" then #[pbAttrInt "blocksize" b] -- test default mode="DCR"
+        else #[pbAttrInt "blocksize" b, pbAttrString "mode" mode]
+      -- For b=1 (zero-copy alias elision), pair with Relu so the graph has >= 1 HW op
+      -- and verify taskCount == 1 && elidedCount >= 1.
+      let nds :=
+        if b == 1 then
+          #[pbNode "Relu" "r0" #["x"] #["xr"], pbNode "DepthToSpace" "d2s" #["xr"] #["y"] attrs]
+        else
+          #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] attrs]
+      let gb := pbGraph nm
+        #[pbVI "x" #[1, c, h, w]] #[pbVI "y" #[1, cOut, hOut, wOut]] #[] nds
+      let m ← parseOnnx (pbWrapModel 13 gb)
+      for tgt in #[Target.h16, Target.h17] do
+        checks := checks.push (fun () => do
+          let co ← compileOnnx m { target := tgt }
+          if b == 1 then
+            if co.lowered.summary.elidedCount == 0 then
+              throw s!"{nm} ({tgt.name}): expected b=1 zero-copy alias elision"
+            if co.compiled.taskCount != 1 then
+              throw s!"{nm} ({tgt.name}): expected b=1 zero-copy alias to emit 1 task (Relu only), got {co.compiled.taskCount}"
+          let _ ← verifyCompiledOnnx co)
+      -- Pixel-by-pixel evalCore check against analytical DCR / CRD formula
+      checks := checks.push (fun () => do
+        let coRef ← compileOnnx m { target := .h17 }
+        let xVals := Array.ofFn (n := c * h * w) fun i => Float.ofNat (i.val + 1)
+        let (got, outSh) ← evalSingleInputCoreF64 coRef.lowered.coreGraph xVals
+        if outSh != [1, cOut, hOut, wOut] then
+          throw s!"{nm}: out shape {outSh} != [1,{cOut},{hOut},{wOut}]"
+        for oc in [:cOut] do
+          for oy in [:hOut] do
+            let iy := oy / b; let byIdx := oy % b
+            for ox in [:wOut] do
+              let ix := ox / b; let bx := ox % b
+              let inC :=
+                if mode == "DCR" then (byIdx * b + bx) * cOut + oc
+                else (oc * b + byIdx) * b + bx
+              let gotV := got[(oc * hOut + oy) * wOut + ox]!
+              let expV := xVals[(inC * h + iy) * w + ix]!
+              if gotV != expV then
+                throw s!"{nm}: mismatch at c={oc} y={oy} x={ox}: got={gotV} != exp={expV}")
+    runChecks parallel checks
+  ))
+
+  tasks := tasks.push (fun () => checkOk "c2a SpaceToDepth (b=1,2,3): evalCore pixel-exact + strict HWX verification on H16 & H17" (do
+    let cases : Array (String × Nat × Nat × Nat × Nat) := #[
+      ("s2d_b1", 4, 8, 8, 1),
+      ("s2d_3_16x16_b2", 3, 16, 16, 2),
+      ("s2d_4_8x16_b2", 4, 8, 16, 2),
+      ("s2d_16_8x8_b2", 16, 8, 8, 2),
+      ("s2d_2_12x12_b3", 2, 12, 12, 3),
+      ("s2d_1_2x2_b2", 1, 2, 2, 2)
+    ]
+    let mut checks : Array (Unit → Except String Unit) := #[]
+    for (nm, c, h, w, b) in cases do
+      let cOut := c * b * b
+      let hOut := h / b
+      let wOut := w / b
+      let nds :=
+        if b == 1 then
+          #[pbNode "Relu" "r0" #["x"] #["xr"], pbNode "SpaceToDepth" "s2d" #["xr"] #["y"] #[pbAttrInt "blocksize" 1]]
+        else
+          #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[pbAttrInt "blocksize" b]]
+      let gb := pbGraph nm
+        #[pbVI "x" #[1, c, h, w]] #[pbVI "y" #[1, cOut, hOut, wOut]] #[] nds
+      let m ← parseOnnx (pbWrapModel 13 gb)
+      for tgt in #[Target.h16, Target.h17] do
+        checks := checks.push (fun () => do
+          let co ← compileOnnx m { target := tgt }
+          if b == 1 then
+            if co.lowered.summary.elidedCount == 0 then
+              throw s!"{nm} ({tgt.name}): expected b=1 zero-copy alias elision"
+            if co.compiled.taskCount != 1 then
+              throw s!"{nm} ({tgt.name}): expected b=1 zero-copy alias to emit 1 task (Relu only), got {co.compiled.taskCount}"
+          let _ ← verifyCompiledOnnx co)
+      checks := checks.push (fun () => do
+        let coRef ← compileOnnx m { target := .h17 }
+        let xVals := Array.ofFn (n := c * h * w) fun i => Float.ofNat (i.val + 1)
+        let (got, outSh) ← evalSingleInputCoreF64 coRef.lowered.coreGraph xVals
+        if outSh != [1, cOut, hOut, wOut] then
+          throw s!"{nm}: out shape {outSh} != [1,{cOut},{hOut},{wOut}]"
+        for byIdx in [:b] do
+          for bx in [:b] do
+            for ic in [:c] do
+              let oc := (byIdx * b + bx) * c + ic
+              for oy in [:hOut] do
+                for ox in [:wOut] do
+                  let gotV := got[(oc * hOut + oy) * wOut + ox]!
+                  let expV := xVals[(ic * h + (oy * b + byIdx)) * w + (ox * b + bx)]!
+                  if gotV != expV then
+                    throw s!"{nm}: mismatch at c={oc} y={oy} x={ox}: got={gotV} != exp={expV}")
+    runChecks parallel checks
+  ))
+
+  tasks := tasks.push (fun () => checkOk "c2a round-trip S2D->D2S(DCR), Conv->D2S(CRD) pixel-shuffle, and 256x256/512x512 camera-denoise pipelines (H16 & H17)" (do
+    let mut checks : Array (Unit → Except String Unit) := #[]
+
+    -- (a) Exact round-trip SpaceToDepth(b=2) -> DepthToSpace(DCR, b=2) on [1,3,16,16]
+    let gRT := pbGraph "s2d_d2s_rt"
+      #[pbVI "x" #[1, 3, 16, 16]] #[pbVI "y" #[1, 3, 16, 16]] #[]
+      #[
+        pbNode "SpaceToDepth" "s2d" #["x"] #["m"] #[pbAttrInt "blocksize" 2],
+        pbNode "DepthToSpace" "d2s" #["m"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "DCR"]
+      ]
+    let mRT ← parseOnnx (pbWrapModel 13 gRT)
+    for tgt in #[Target.h16, Target.h17] do
+      checks := checks.push (fun () => do
+        let _ ← verifyCompiledOnnx (← compileOnnx mRT { target := tgt }))
+    checks := checks.push (fun () => do
+      let co ← compileOnnx mRT { target := .h17 }
+      let xVals := Array.ofFn (n := 3 * 16 * 16) fun i => Float.ofNat (i.val + 1)
+      let (got, outSh) ← evalSingleInputCoreF64 co.lowered.coreGraph xVals
+      if outSh != [1, 3, 16, 16] then throw s!"round-trip out shape {outSh}"
+      for i in [:xVals.size] do
+        if got[i]! != xVals[i]! then
+          throw s!"round-trip mismatch at {i}: got={got[i]!} != exp={xVals[i]!}")
+
+    -- (b) Conv 1x1 -> DepthToSpace(CRD, b=2) pixel-shuffle upsample [1,8,16,16] -> [1,3,32,32]
+    let gPS := pbGraph "conv_pixelshuffle_crd"
+      #[pbVI "x" #[1, 8, 16, 16]] #[pbVI "y" #[1, 3, 32, 32]]
+      #[pbF32Tensor "w" #[12, 8, 1, 1] (Array.replicate (12 * 8) 0.125)]
+      #[
+        pbNode "Conv" "c1" #["x", "w"] #["h"] #[],
+        pbNode "DepthToSpace" "ps" #["h"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "CRD"]
+      ]
+    let mPS ← parseOnnx (pbWrapModel 13 gPS)
+    for tgt in #[Target.h16, Target.h17] do
+      checks := checks.push (fun () => do
+        let _ ← verifyCompiledOnnx (← compileOnnx mPS { target := tgt }))
+
+    -- (c) 256x256 camera-denoise pipeline: SpaceToDepth(b=2) -> Conv 1x1 (12->12) -> DepthToSpace(DCR, b=2)
+    let gCam256 := pbGraph "cam_denoise_256"
+      #[pbVI "x" #[1, 3, 256, 256]] #[pbVI "y" #[1, 3, 256, 256]]
+      #[pbF32Tensor "w" #[12, 12, 1, 1] (Array.replicate (12 * 12) 0.05)]
+      #[
+        pbNode "SpaceToDepth" "s2d" #["x"] #["p"] #[pbAttrInt "blocksize" 2],
+        pbNode "Conv" "c1" #["p", "w"] #["q"] #[],
+        pbNode "DepthToSpace" "d2s" #["q"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "DCR"]
+      ]
+    let mCam256 ← parseOnnx (pbWrapModel 13 gCam256)
+    for tgt in #[Target.h16, Target.h17] do
+      checks := checks.push (fun () => do
+        let _ ← verifyCompiledOnnx (← compileOnnx mCam256 { target := tgt }))
+
+    -- (d) Large standalone 256x256 & 512x512 shapes (S2D & D2S DCR/CRD)
+    let gS2D512 := pbGraph "s2d_512"
+      #[pbVI "x" #[1, 3, 512, 512]] #[pbVI "y" #[1, 12, 256, 256]] #[]
+      #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
+    let mS2D512 ← parseOnnx (pbWrapModel 13 gS2D512)
+    let gD2S512DCR := pbGraph "d2s_512_dcr"
+      #[pbVI "x" #[1, 12, 256, 256]] #[pbVI "y" #[1, 3, 512, 512]] #[]
+      #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "DCR"]]
+    let mD2S512DCR ← parseOnnx (pbWrapModel 13 gD2S512DCR)
+    let gD2S512CRD := pbGraph "d2s_512_crd"
+      #[pbVI "x" #[1, 12, 256, 256]] #[pbVI "y" #[1, 3, 512, 512]] #[]
+      #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "CRD"]]
+    let mD2S512CRD ← parseOnnx (pbWrapModel 13 gD2S512CRD)
+    for tgt in #[Target.h16, Target.h17] do
+      checks := checks.push (fun () => do let _ ← verifyCompiledOnnx (← compileOnnx mS2D512 { target := tgt }))
+      checks := checks.push (fun () => do let _ ← verifyCompiledOnnx (← compileOnnx mD2S512DCR { target := tgt }))
+      checks := checks.push (fun () => do let _ ← verifyCompiledOnnx (← compileOnnx mD2S512CRD { target := tgt }))
+
+    runChecks parallel checks
+  ))
+
+  -- Negative tests for DepthToSpace & SpaceToDepth
+  tasks := tasks.push (fun () => checkErr "c2a neg: DepthToSpace missing blocksize rejected" (do
+    let g := pbGraph "d2s_no_bs" #[pbVI "x" #[1, 12, 4, 4]] #[pbVI "y" #[1, 3, 8, 8]] #[]
+      #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[]]
+    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+  ) "missing required 'blocksize'")
+
+  tasks := tasks.push (fun () => checkErr "c2a neg: DepthToSpace blocksize=0 rejected" (do
+    let g := pbGraph "d2s_bs0" #[pbVI "x" #[1, 12, 4, 4]] #[pbVI "y" #[1, 3, 8, 8]] #[]
+      #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[pbAttrInt "blocksize" 0]]
+    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+  ) "blocksize=0 must be >= 1")
+
+  tasks := tasks.push (fun () => checkErr "c2a neg: DepthToSpace C not divisible by b^2 rejected" (do
+    let g := pbGraph "d2s_bad_c" #[pbVI "x" #[1, 10, 4, 4]] #[pbVI "y" #[1, 2, 8, 8]] #[]
+      #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
+    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+  ) "not divisible by blocksize^2")
+
+  tasks := tasks.push (fun () => checkErr "c2a neg: DepthToSpace unknown mode rejected" (do
+    let g := pbGraph "d2s_bad_mode" #[pbVI "x" #[1, 12, 4, 4]] #[pbVI "y" #[1, 3, 8, 8]] #[]
+      #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[pbAttrInt "blocksize" 2, pbAttrString "mode" "XYZ"]]
+    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+  ) "unsupported mode")
+
+  tasks := tasks.push (fun () => checkErr "c2a neg: DepthToSpace non-4D input rejected" (do
+    let g := pbGraph "d2s_3d" #[pbVI "x" #[4, 4, 4]] #[pbVI "y" #[1, 8, 8]] #[]
+      #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
+    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+  ) "requires 4D [1,C,H,W]")
+
+  tasks := tasks.push (fun () => checkErr "c2a neg: DepthToSpace N!=1 input rejected" (do
+    let g := pbGraph "d2s_n2" #[pbVI "x" #[2, 12, 4, 4]] #[pbVI "y" #[2, 3, 8, 8]] #[]
+      #[pbNode "DepthToSpace" "d2s" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
+    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+  ) "batch dimension")
+
+  tasks := tasks.push (fun () => checkErr "c2a neg: SpaceToDepth missing blocksize rejected" (do
+    let g := pbGraph "s2d_no_bs" #[pbVI "x" #[1, 3, 8, 8]] #[pbVI "y" #[1, 12, 4, 4]] #[]
+      #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[]]
+    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+  ) "missing required 'blocksize'")
+
+  tasks := tasks.push (fun () => checkErr "c2a neg: SpaceToDepth blocksize=-1 rejected" (do
+    let g := pbGraph "s2d_bs_neg" #[pbVI "x" #[1, 3, 8, 8]] #[pbVI "y" #[1, 12, 4, 4]] #[]
+      #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[pbAttrInt "blocksize" (-1)]]
+    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+  ) "blocksize=-1 must be >= 1")
+
+  tasks := tasks.push (fun () => checkErr "c2a neg: SpaceToDepth H not divisible by b rejected" (do
+    let g := pbGraph "s2d_bad_h" #[pbVI "x" #[1, 3, 7, 8]] #[pbVI "y" #[1, 12, 3, 4]] #[]
+      #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
+    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+  ) "not divisible by blocksize")
+
+  tasks := tasks.push (fun () => checkErr "c2a neg: SpaceToDepth W not divisible by b rejected" (do
+    let g := pbGraph "s2d_bad_w" #[pbVI "x" #[1, 3, 8, 9]] #[pbVI "y" #[1, 12, 4, 4]] #[]
+      #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
+    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+  ) "not divisible by blocksize")
+
+  tasks := tasks.push (fun () => checkErr "c2a neg: SpaceToDepth non-4D input rejected" (do
+    let g := pbGraph "s2d_3d" #[pbVI "x" #[3, 8, 8]] #[pbVI "y" #[12, 4, 4]] #[]
+      #[pbNode "SpaceToDepth" "s2d" #["x"] #["y"] #[pbAttrInt "blocksize" 2]]
+    compileOnnx (← parseOnnx (pbWrapModel 13 g)) { target := .h17 }
+  ) "requires 4D [1,C,H,W]")
+
   runTasks parallel tasks
 
 end ModelsE2ETests
