@@ -1,6 +1,8 @@
 package ref
 
 import (
+	"math"
+	"math/bits"
 	"testing"
 
 	"github.com/aurora-silicon/vane/internal/fp16"
@@ -257,5 +259,233 @@ func TestEvalGraphM5cUnetAndTransformerFFN(t *testing.T) {
 		if yVQ.Data[i] != yVF.Data[i] {
 			t.Fatalf("view graph exact mismatch at %d", i)
 		}
+	}
+}
+
+func TestDepthToSpaceAndSpaceToDepth(t *testing.T) {
+	// 1. DepthToSpace DCR and CRD for blocksize = 1, 2, 3 (including N > 1)
+	for _, tc := range []struct {
+		n, cOut, h, w, b int
+	}{
+		{1, 3, 4, 6, 1},
+		{2, 3, 4, 5, 2},
+		{1, 2, 3, 4, 3},
+	} {
+		inC := tc.cOut * tc.b * tc.b
+		x := mkSeqTensor(t, tc.n, inC, tc.h, tc.w)
+
+		for _, mode := range []string{"", "DCR", "CRD"} {
+			got, err := DepthToSpace(x, tc.b, mode)
+			if err != nil {
+				t.Fatalf("DepthToSpace(b=%d, mode=%q) failed: %v", tc.b, mode, err)
+			}
+			if got.N != tc.n || got.C != tc.cOut || got.H != tc.h*tc.b || got.W != tc.w*tc.b {
+				t.Fatalf("DepthToSpace(b=%d, mode=%q) shape (%d,%d,%d,%d)", tc.b, mode, got.N, got.C, got.H, got.W)
+			}
+			effMode := mode
+			if effMode == "" {
+				effMode = "DCR"
+			}
+			for n := 0; n < tc.n; n++ {
+				for c := 0; c < tc.cOut; c++ {
+					for oy := 0; oy < tc.h*tc.b; oy++ {
+						y, by := oy/tc.b, oy%tc.b
+						for ox := 0; ox < tc.w*tc.b; ox++ {
+							ix, bx := ox/tc.b, ox%tc.b
+							var ic int
+							if effMode == "DCR" {
+								ic = (by*tc.b+bx)*tc.cOut + c
+							} else {
+								ic = (c*tc.b+by)*tc.b + bx
+							}
+							want := x.Data[x.Index(n, ic, y, ix)]
+							actual := got.Data[got.Index(n, c, oy, ox)]
+							if actual != want {
+								t.Fatalf("DepthToSpace(b=%d, %s) at (%d,%d,%d,%d) = 0x%04x, want 0x%04x",
+									tc.b, effMode, n, c, oy, ox, actual, want)
+							}
+						}
+					}
+				}
+			}
+
+			// Exact inverse round-trip: SpaceToDepth(DepthToSpace_DCR(x)) == x
+			if effMode == "DCR" {
+				rt, err := SpaceToDepth(got, tc.b)
+				if err != nil {
+					t.Fatalf("SpaceToDepth round-trip (b=%d) failed: %v", tc.b, err)
+				}
+				if rt.N != x.N || rt.C != x.C || rt.H != x.H || rt.W != x.W {
+					t.Fatalf("SpaceToDepth round-trip shape mismatch")
+				}
+				for i := range x.Data {
+					if rt.Data[i] != x.Data[i] {
+						t.Fatalf("SpaceToDepth(DepthToSpace_DCR(x)) mismatch at %d (b=%d): got 0x%04x, want 0x%04x",
+							i, tc.b, rt.Data[i], x.Data[i])
+					}
+				}
+			}
+		}
+	}
+
+	// 2. SpaceToDepth forward + inverse DepthToSpace(DCR) round-trip
+	for _, tc := range []struct {
+		n, c, hOut, wOut, b int
+	}{
+		{1, 3, 4, 6, 1},
+		{2, 3, 5, 4, 2},
+		{1, 2, 3, 4, 3},
+	} {
+		x := mkSeqTensor(t, tc.n, tc.c, tc.hOut*tc.b, tc.wOut*tc.b)
+		s2d, err := SpaceToDepth(x, tc.b)
+		if err != nil {
+			t.Fatalf("SpaceToDepth(b=%d) failed: %v", tc.b, err)
+		}
+		if s2d.N != tc.n || s2d.C != tc.c*tc.b*tc.b || s2d.H != tc.hOut || s2d.W != tc.wOut {
+			t.Fatalf("SpaceToDepth(b=%d) shape (%d,%d,%d,%d)", tc.b, s2d.N, s2d.C, s2d.H, s2d.W)
+		}
+		for n := 0; n < tc.n; n++ {
+			for by := 0; by < tc.b; by++ {
+				for bx := 0; bx < tc.b; bx++ {
+					for c := 0; c < tc.c; c++ {
+						oc := (by*tc.b+bx)*tc.c + c
+						for oy := 0; oy < tc.hOut; oy++ {
+							for ox := 0; ox < tc.wOut; ox++ {
+								got := s2d.Data[s2d.Index(n, oc, oy, ox)]
+								want := x.Data[x.Index(n, c, oy*tc.b+by, ox*tc.b+bx)]
+								if got != want {
+									t.Fatalf("SpaceToDepth(b=%d) mismatch at (%d,%d,%d,%d): got 0x%04x, want 0x%04x",
+										tc.b, n, oc, oy, ox, got, want)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		rt, err := DepthToSpace(s2d, tc.b, "DCR")
+		if err != nil {
+			t.Fatalf("DepthToSpace(DCR) round-trip (b=%d) failed: %v", tc.b, err)
+		}
+		for i := range x.Data {
+			if rt.Data[i] != x.Data[i] {
+				t.Fatalf("DepthToSpace_DCR(SpaceToDepth(x)) mismatch at %d (b=%d)", i, tc.b)
+			}
+		}
+	}
+
+	// 3. Negative error checks
+	x := mkSeqTensor(t, 1, 12, 6, 8)
+	if _, err := DepthToSpace(x, 0, "DCR"); err == nil {
+		t.Fatal("expected error for DepthToSpace blocksize=0")
+	}
+	if _, err := DepthToSpace(x, -2, "DCR"); err == nil {
+		t.Fatal("expected error for DepthToSpace negative blocksize")
+	}
+	if _, err := DepthToSpace(x, 2, "BAD"); err == nil {
+		t.Fatal("expected error for DepthToSpace unknown mode")
+	}
+	if _, err := DepthToSpace(x, 3, "DCR"); err == nil {
+		t.Fatal("expected error for DepthToSpace C=12 not divisible by 9")
+	}
+	if _, err := SpaceToDepth(x, 0); err == nil {
+		t.Fatal("expected error for SpaceToDepth blocksize=0")
+	}
+	if _, err := SpaceToDepth(x, -1); err == nil {
+		t.Fatal("expected error for SpaceToDepth negative blocksize")
+	}
+	if _, err := SpaceToDepth(x, 4); err == nil {
+		t.Fatal("expected error for SpaceToDepth H=6 not divisible by 4")
+	}
+	if _, err := SpaceToDepth(x, 3); err == nil {
+		t.Fatal("expected error for SpaceToDepth W=8 not divisible by 3")
+	}
+}
+
+func TestDepthToSpaceAndSpaceToDepthOverflow(t *testing.T) {
+	halfShift := 1 << (bits.UintSize / 2)       // 1 << 32 on 64-bit (square wraps to 0)
+	nearHalfShift := 1 << (bits.UintSize/2 - 1) // 1 << 31 on 64-bit (square is 1 << 62)
+
+	x := mkSeqTensor(t, 1, 12, 6, 8)
+
+	// DepthToSpace: overflow-inducing and out-of-range blocksize values must return errors without panicking.
+	d2sBlocks := []struct {
+		name string
+		b    int
+	}{
+		{"blocksize_gt_sqrt_C", 4},
+		{"blocksize_gt_C", x.C + 1},
+		{"near_half_word_shift", nearHalfShift},
+		{"half_word_shift_zero_square", halfShift},
+		{"max_int_one_square", math.MaxInt},
+	}
+	for _, tc := range d2sBlocks {
+		for _, mode := range []string{"DCR", "CRD"} {
+			if _, err := DepthToSpace(x, tc.b, mode); err == nil {
+				t.Fatalf("DepthToSpace(%s, b=%d, mode=%s): expected error, got nil", tc.name, tc.b, mode)
+			}
+		}
+	}
+
+	// DepthToSpace: output spatial dimension overflow (x.H * blocksize overflows int).
+	d2sHugeH := Tensor{N: 1, C: 4, H: 1 << (bits.UintSize - 2), W: 1, Data: nil}
+	if _, err := DepthToSpace(d2sHugeH, 2, "DCR"); err == nil {
+		t.Fatal("DepthToSpace(huge H): expected overflow error, got nil")
+	}
+	d2sHugeW := Tensor{N: 1, C: 4, H: 1, W: 1 << (bits.UintSize - 2), Data: nil}
+	if _, err := DepthToSpace(d2sHugeW, 2, "CRD"); err == nil {
+		t.Fatal("DepthToSpace(huge W): expected overflow error, got nil")
+	}
+
+	// SpaceToDepth: overflow-inducing and out-of-range blocksize values on normal tensor.
+	s2dBlocks := []struct {
+		name string
+		b    int
+	}{
+		{"blocksize_gt_H", x.H + 1},
+		{"blocksize_gt_W", x.W + 1},
+		{"blocksize_gt_C", x.C + 1},
+		{"near_half_word_shift", nearHalfShift},
+		{"half_word_shift_zero_square", halfShift},
+		{"max_int_one_square", math.MaxInt},
+	}
+	for _, tc := range s2dBlocks {
+		if _, err := SpaceToDepth(x, tc.b); err == nil {
+			t.Fatalf("SpaceToDepth(%s, b=%d): expected error, got nil", tc.name, tc.b)
+		}
+	}
+
+	// SpaceToDepth: crafted tensors where blocksize divides H and W, exercising b*b and C*b^2 overflow checks.
+	s2dCrafted := []struct {
+		name string
+		in   Tensor
+		b    int
+	}{
+		{
+			name: "b2_wraps_to_zero",
+			in:   Tensor{N: 1, C: 1, H: halfShift, W: halfShift, Data: nil},
+			b:    halfShift,
+		},
+		{
+			name: "b2_wraps_to_one",
+			in:   Tensor{N: 1, C: 1, H: math.MaxInt, W: math.MaxInt, Data: []uint16{0}},
+			b:    math.MaxInt,
+		},
+		{
+			name: "outC_overflows_int",
+			in:   Tensor{N: 1, C: 4, H: nearHalfShift, W: nearHalfShift, Data: nil},
+			b:    nearHalfShift,
+		},
+	}
+	for _, tc := range s2dCrafted {
+		if _, err := SpaceToDepth(tc.in, tc.b); err == nil {
+			t.Fatalf("SpaceToDepth(%s, b=%d): expected overflow error, got nil", tc.name, tc.b)
+		}
+	}
+
+	// Reshape: outShape product wrapping to len(x.Data) must return an error.
+	one := mkSeqTensor(t, 1, 1, 1, 1)
+	if _, err := Reshape(one, [4]int{1, 1, math.MaxInt, math.MaxInt}); err == nil {
+		t.Fatal("Reshape(overflowing outShape): expected error, got nil")
 	}
 }

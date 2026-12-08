@@ -199,6 +199,7 @@ type GraphNodeSpec struct {
 	Step         []int           `json:"step,omitempty"`
 	Axis         *int            `json:"axis,omitempty"`
 	OutShape     []int           `json:"out_shape,omitempty"`
+	Blocksize    int             `json:"blocksize,omitempty"`
 	Heads        int             `json:"heads,omitempty"`
 	TransposeA   bool            `json:"transpose_a,omitempty"`
 	TransposeB   bool            `json:"transpose_b,omitempty"`
@@ -761,6 +762,26 @@ func evalGraph(spec GraphSpec, inputs map[string]Tensor, nodeWeights map[string]
 				return Tensor{}, nil, fmt.Errorf("node %q (reshape): out_shape must have length 4 or 3, got %d", nd.ID, len(nd.OutShape))
 			}
 			out, err = Reshape(x, osh)
+
+		case "depth_to_space", "depthtospace":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input", nd.ID, nd.Op)
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
+			}
+			out, err = DepthToSpace(x, nd.Blocksize, nd.Mode)
+
+		case "space_to_depth", "spacetodepth":
+			if len(nd.Inputs) != 1 {
+				return Tensor{}, nil, fmt.Errorf("node %q (%s): expected 1 input", nd.ID, nd.Op)
+			}
+			x, ok := env[nd.Inputs[0]]
+			if !ok {
+				return Tensor{}, nil, fmt.Errorf("node %q: unknown input %q", nd.ID, nd.Inputs[0])
+			}
+			out, err = SpaceToDepth(x, nd.Blocksize)
 
 		case "matmul":
 			if len(nd.Inputs) != 2 {

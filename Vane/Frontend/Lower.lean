@@ -344,6 +344,336 @@ private def nodeNameOrOut (nd : OnnxNode) (idx : Nat) : String :=
   else if !nd.outputs.isEmpty && !nd.outputs[0]!.isEmpty then nd.outputs[0]!
   else s!"{nd.opType.toLower}_{idx}"
 
+/-- Lower ONNX `DepthToSpace` (`blocksize = b >= 2`, `mode ∈ {"DCR", "CRD"}`) on 4D `[1, C, H, W]`
+    into pure verified `CoreOp` view ops (`slice`, `concat`, `reshape`, `transpose`) with 64B-aligned
+    `<= 128` T-mode tiling. -/
+private def emitDepthToSpaceIR
+    (xVid0 : ValueId) (xTy0 : TensorType) (c h w b : Nat) (mode lbl ctx : String)
+    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
+    Except String (ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId) := do
+  let mut nodes := nodes0
+  let mut tyOf := tyOf0
+  let mut nextId := nextId0
+  let b2 := b * b
+  let cOut := c / b2
+  let c1 := b * cOut
+
+  -- Step 0: Reorder channels from DCR (by, bx, cOut) or CRD (cOut, by, bx)
+  -- into (bx, by, cOut) via b*b channel slices + concat(axis=1).
+  let mut chSlices : Array ValueId := Array.mkEmpty b2
+  let slChTy : TensorType := { shape := #[1, cOut, h, w], dtype := xTy0.dtype }
+  for bx in [:b] do
+    for byIdx in [:b] do
+      let sv := nextId; nextId := nextId + 1
+      let (beg, en, st) :=
+        if mode == "DCR" then
+          let c0 := (byIdx * b + bx) * cOut
+          (#[0, c0, 0, 0], #[1, c0 + cOut, h, w], #[1, 1, 1, 1])
+        else
+          let c0 := byIdx * b + bx
+          (#[0, c0, 0, 0], #[1, c, h, w], #[1, b2, 1, 1])
+      nodes := nodes.push {
+        name := s!"{lbl}_ch_{bx}_{byIdx}"
+        op := .core (.slice beg en st)
+        inputs := #[xVid0]
+        outputs := #[(sv, slChTy)]
+      }
+      tyOf := tyOf.push (sv, slChTy)
+      chSlices := chSlices.push sv
+  let reordVid := nextId; nextId := nextId + 1
+  let reordTy : TensorType := { shape := #[1, c, h, w], dtype := xTy0.dtype }
+  nodes := nodes.push {
+    name := s!"{lbl}_reord"
+    op := .core (.concat 1)
+    inputs := chSlices
+    outputs := #[(reordVid, reordTy)]
+  }
+  tyOf := tyOf.push (reordVid, reordTy)
+
+  -- Phase 1: W-interleave [1, b*c1, H, W] (bx, by, cOut, y, x) -> [1, c1, H, W*b] (by, cOut, y, x, bx).
+  let emitD2SWBlock := fun (inV : ValueId) (bh bw : Nat) (tag : String)
+      (nds : Array (IRNode HighOp)) (tm : Array (ValueId × TensorType)) (nid : ValueId) =>
+    let t1 := nid; let t2 := nid + 1; let t3 := nid + 2; let t4 := nid + 3; let t5 := nid + 4
+    let ty1 : TensorType := { shape := #[1, c, bw, bh], dtype := xTy0.dtype }
+    let ty2 : TensorType := { shape := #[1, b, c1 * bw, bh], dtype := xTy0.dtype }
+    let ty3 : TensorType := { shape := #[1, c1 * bw, b, bh], dtype := xTy0.dtype }
+    let ty4 : TensorType := { shape := #[1, c1, bw * b, bh], dtype := xTy0.dtype }
+    let ty5 : TensorType := { shape := #[1, c1, bh, bw * b], dtype := xTy0.dtype }
+    let nds' := nds
+      |>.push { name := s!"{tag}_tr1", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[inV], outputs := #[(t1, ty1)] }
+      |>.push { name := s!"{tag}_rs1", op := .core (.reshape ty2.shape), inputs := #[t1], outputs := #[(t2, ty2)] }
+      |>.push { name := s!"{tag}_tr2", op := .core (.transpose #[0, 2, 1, 3]), inputs := #[t2], outputs := #[(t3, ty3)] }
+      |>.push { name := s!"{tag}_rs2", op := .core (.reshape ty4.shape), inputs := #[t3], outputs := #[(t4, ty4)] }
+      |>.push { name := s!"{tag}_tr3", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[t4], outputs := #[(t5, ty5)] }
+    let tm' := tm.push (t1, ty1) |>.push (t2, ty2) |>.push (t3, ty3) |>.push (t4, ty4) |>.push (t5, ty5)
+    (t5, nds', tm', nid + 5)
+
+  let wOut := w * b
+  let hOut := h * b
+  let midVid ←
+    if h <= 128 && wOut <= 128 && c1 * w <= 16384 then
+      let (vW, nds', tm', nid') := emitD2SWBlock reordVid h w s!"{lbl}_w" nodes tyOf nextId
+      nodes := nds'; tyOf := tm'; nextId := nid'
+      pure vW
+    else
+      let hStep := min h 128
+      let rawMaxW := min (128 / b) (16384 / c1)
+      let wStep := if wOut <= 128 && c1 * w <= 16384 then w else (rawMaxW / 32) * 32
+      if wStep == 0 || wStep * b > 128 || c1 * wStep > 16384 || (w > wStep && wStep % 32 != 0) then
+        throw s!"{ctx}: DepthToSpace blocksize={b} on [1,{c},{h},{w}] cannot be tiled into 64B-aligned <=128 chunks"
+      let nH := ceilDiv h hStep
+      let nW := ceilDiv w wStep
+      let mut hBandVids : Array ValueId := Array.mkEmpty nH
+      for hi in [:nH] do
+        let y0 := hi * hStep; let y1 := min h (y0 + hStep); let bh := y1 - y0
+        let mut wBandVids : Array ValueId := Array.mkEmpty nW
+        for wi in [:nW] do
+          let x0 := wi * wStep; let x1 := min w (x0 + wStep); let bw := x1 - x0
+          let slV := nextId; nextId := nextId + 1
+          let slTy : TensorType := { shape := #[1, c, bh, bw], dtype := xTy0.dtype }
+          nodes := nodes.push {
+            name := s!"{lbl}_sl_{hi}_{wi}"
+            op := .core (.slice #[0, 0, y0, x0] #[1, c, y1, x1] #[1, 1, 1, 1])
+            inputs := #[reordVid]
+            outputs := #[(slV, slTy)]
+          }
+          tyOf := tyOf.push (slV, slTy)
+          let (vB, nds', tm', nid') := emitD2SWBlock slV bh bw s!"{lbl}_w_{hi}_{wi}" nodes tyOf nextId
+          nodes := nds'; tyOf := tm'; nextId := nid'
+          wBandVids := wBandVids.push vB
+        let rowBandV ←
+          if wBandVids.size == 1 then pure wBandVids[0]!
+          else
+            let rv := nextId; nextId := nextId + 1
+            let rTy : TensorType := { shape := #[1, c1, bh, wOut], dtype := xTy0.dtype }
+            nodes := nodes.push {
+              name := s!"{lbl}_wcat_{hi}"
+              op := .core (.concat 3)
+              inputs := wBandVids
+              outputs := #[(rv, rTy)]
+            }
+            tyOf := tyOf.push (rv, rTy)
+            pure rv
+        hBandVids := hBandVids.push rowBandV
+      if hBandVids.size == 1 then pure hBandVids[0]!
+      else
+        let fv := nextId; nextId := nextId + 1
+        let fTy : TensorType := { shape := #[1, c1, h, wOut], dtype := xTy0.dtype }
+        nodes := nodes.push {
+          name := s!"{lbl}_hcat"
+          op := .core (.concat 2)
+          inputs := hBandVids
+          outputs := #[(fv, fTy)]
+        }
+        tyOf := tyOf.push (fv, fTy)
+        pure fv
+
+  -- Phase 2: H-interleave [1, b*cOut, H, W*b] (by, cOut, y, x_out) -> [1, cOut, H*b, W*b].
+  let emitD2SHBlock := fun (inV : ValueId) (bh : Nat) (tag finalNm : String)
+      (nds : Array (IRNode HighOp)) (tm : Array (ValueId × TensorType)) (nid : ValueId) =>
+    let u1 := nid; let u2 := nid + 1; let u3 := nid + 2
+    let ty1 : TensorType := { shape := #[1, b, cOut * bh, wOut], dtype := xTy0.dtype }
+    let ty2 : TensorType := { shape := #[1, cOut * bh, b, wOut], dtype := xTy0.dtype }
+    let ty3 : TensorType := { shape := #[1, cOut, bh * b, wOut], dtype := xTy0.dtype }
+    let nds' := nds
+      |>.push { name := s!"{tag}_hrs1", op := .core (.reshape ty1.shape), inputs := #[inV], outputs := #[(u1, ty1)] }
+      |>.push { name := s!"{tag}_htr", op := .core (.transpose #[0, 2, 1, 3]), inputs := #[u1], outputs := #[(u2, ty2)] }
+      |>.push { name := finalNm, op := .core (.reshape ty3.shape), inputs := #[u2], outputs := #[(u3, ty3)] }
+    let tm' := tm.push (u1, ty1) |>.push (u2, ty2) |>.push (u3, ty3)
+    (u3, nds', tm', nid + 3)
+
+  let outVid ←
+    if cOut * h <= 16384 then
+      let (ov, nds', tm', nid') := emitD2SHBlock midVid h lbl lbl nodes tyOf nextId
+      nodes := nds'; tyOf := tm'; nextId := nid'
+      pure ov
+    else
+      let hStep2 := max 1 (16384 / cOut)
+      let nH2 := ceilDiv h hStep2
+      let mut hOutBands : Array ValueId := Array.mkEmpty nH2
+      for hi in [:nH2] do
+        let y0 := hi * hStep2; let y1 := min h (y0 + hStep2); let bh := y1 - y0
+        let slV := nextId; nextId := nextId + 1
+        let slTy : TensorType := { shape := #[1, c1, bh, wOut], dtype := xTy0.dtype }
+        nodes := nodes.push {
+          name := s!"{lbl}_hsl_{hi}"
+          op := .core (.slice #[0, 0, y0, 0] #[1, c1, y1, wOut] #[1, 1, 1, 1])
+          inputs := #[midVid]
+          outputs := #[(slV, slTy)]
+        }
+        tyOf := tyOf.push (slV, slTy)
+        let (ovB, nds', tm', nid') := emitD2SHBlock slV bh s!"{lbl}_h_{hi}" s!"{lbl}_h_{hi}_out" nodes tyOf nextId
+        nodes := nds'; tyOf := tm'; nextId := nid'
+        hOutBands := hOutBands.push ovB
+      let fv := nextId; nextId := nextId + 1
+      let fTy : TensorType := { shape := #[1, cOut, hOut, wOut], dtype := xTy0.dtype }
+      nodes := nodes.push {
+        name := lbl
+        op := .core (.concat 2)
+        inputs := hOutBands
+        outputs := #[(fv, fTy)]
+      }
+      tyOf := tyOf.push (fv, fTy)
+      pure fv
+  pure (outVid, nodes, tyOf, nextId)
+
+/-- Lower ONNX `SpaceToDepth` (`blocksize = b >= 2`) on 4D `[1, C, H, W]`
+    into pure verified `CoreOp` view ops (`slice`, `concat`, `reshape`, `transpose`) with 64B-aligned
+    `<= 128` T-mode tiling. -/
+private def emitSpaceToDepthIR
+    (xVid0 : ValueId) (xTy0 : TensorType) (c h w b : Nat) (lbl : String)
+    (nodes0 : Array (IRNode HighOp)) (tyOf0 : Array (ValueId × TensorType)) (nextId0 : ValueId) :
+    ValueId × Array (IRNode HighOp) × Array (ValueId × TensorType) × ValueId := Id.run do
+  let mut nodes := nodes0
+  let mut tyOf := tyOf0
+  let mut nextId := nextId0
+  let hOut := h / b
+  let wOut := w / b
+  let cMid := b * c
+  let cOut := b * b * c
+
+  -- Phase 1: W-unshuffle [1, C, H, W'*b] (c, y_full, x, bx) -> [1, b*C, H, W'] (bx, c, y_full, x).
+  let emitS2DWBlock := fun (inV : ValueId) (bh bw : Nat) (tag : String)
+      (nds : Array (IRNode HighOp)) (tm : Array (ValueId × TensorType)) (nid : ValueId) =>
+    let bwOut := bw / b
+    let t1 := nid
+    let ty1 : TensorType := { shape := #[1, c, bw, bh], dtype := xTy0.dtype }
+    let nds1 := nds.push { name := s!"{tag}_tr1", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[inV], outputs := #[(t1, ty1)] }
+    let tm1 := tm.push (t1, ty1)
+    let (tMid, nds2, tm2, nid2) :=
+      if c * bwOut <= 16384 then
+        let t2 := nid + 1; let t3 := nid + 2; let t4 := nid + 3
+        let ty2 : TensorType := { shape := #[1, c * bwOut, b, bh], dtype := xTy0.dtype }
+        let ty3 : TensorType := { shape := #[1, b, c * bwOut, bh], dtype := xTy0.dtype }
+        let ty4 : TensorType := { shape := #[1, cMid, bwOut, bh], dtype := xTy0.dtype }
+        let nds' := nds1
+          |>.push { name := s!"{tag}_rs1", op := .core (.reshape ty2.shape), inputs := #[t1], outputs := #[(t2, ty2)] }
+          |>.push { name := s!"{tag}_tr2", op := .core (.transpose #[0, 2, 1, 3]), inputs := #[t2], outputs := #[(t3, ty3)] }
+          |>.push { name := s!"{tag}_rs2", op := .core (.reshape ty4.shape), inputs := #[t3], outputs := #[(t4, ty4)] }
+        let tm' := tm1.push (t2, ty2) |>.push (t3, ty3) |>.push (t4, ty4)
+        (t4, nds', tm', nid + 4)
+      else Id.run do
+        let mut ndsC := nds1; let mut tmC := tm1; let mut nidC := nid + 1
+        let mut bxSlices : Array ValueId := Array.mkEmpty b
+        let slTy : TensorType := { shape := #[1, c, bwOut, bh], dtype := xTy0.dtype }
+        for bx in [:b] do
+          let sv := nidC; nidC := nidC + 1
+          ndsC := ndsC.push {
+            name := s!"{tag}_slx_{bx}"
+            op := .core (.slice #[0, 0, bx, 0] #[1, c, bw, bh] #[1, 1, b, 1])
+            inputs := #[t1]
+            outputs := #[(sv, slTy)]
+          }
+          tmC := tmC.push (sv, slTy)
+          bxSlices := bxSlices.push sv
+        let cv := nidC; nidC := nidC + 1
+        let cTy : TensorType := { shape := #[1, cMid, bwOut, bh], dtype := xTy0.dtype }
+        ndsC := ndsC.push {
+          name := s!"{tag}_catx"
+          op := .core (.concat 1)
+          inputs := bxSlices
+          outputs := #[(cv, cTy)]
+        }
+        tmC := tmC.push (cv, cTy)
+        return (cv, ndsC, tmC, nidC)
+    let tOut := nid2
+    let tyOut : TensorType := { shape := #[1, cMid, bh, bwOut], dtype := xTy0.dtype }
+    let nds3 := nds2.push { name := s!"{tag}_tr3", op := .core (.transpose #[0, 1, 3, 2]), inputs := #[tMid], outputs := #[(tOut, tyOut)] }
+    let tm3 := tm2.push (tOut, tyOut)
+    (tOut, nds3, tm3, nid2 + 1)
+
+  let mut midVid : ValueId := xVid0
+  if h <= 128 && wOut <= 128 then
+    let (vW, nds', tm', nid') := emitS2DWBlock xVid0 h w s!"{lbl}_w" nodes tyOf nextId
+    nodes := nds'; tyOf := tm'; nextId := nid'; midVid := vW
+  else
+    let hStep := min h 128
+    let wStep := if wOut <= 128 then w else 128 * b
+    let nH := ceilDiv h hStep
+    let nW := ceilDiv w wStep
+    let mut hBandVids : Array ValueId := Array.mkEmpty nH
+    for hi in [:nH] do
+      let y0 := hi * hStep; let y1 := min h (y0 + hStep); let bh := y1 - y0
+      let mut wBandVids : Array ValueId := Array.mkEmpty nW
+      for wi in [:nW] do
+        let x0 := wi * wStep; let x1 := min w (x0 + wStep); let bw := x1 - x0
+        let slV := nextId; nextId := nextId + 1
+        let slTy : TensorType := { shape := #[1, c, bh, bw], dtype := xTy0.dtype }
+        nodes := nodes.push {
+          name := s!"{lbl}_sl_{hi}_{wi}"
+          op := .core (.slice #[0, 0, y0, x0] #[1, c, y1, x1] #[1, 1, 1, 1])
+          inputs := #[xVid0]
+          outputs := #[(slV, slTy)]
+        }
+        tyOf := tyOf.push (slV, slTy)
+        let (vB, nds', tm', nid') := emitS2DWBlock slV bh bw s!"{lbl}_w_{hi}_{wi}" nodes tyOf nextId
+        nodes := nds'; tyOf := tm'; nextId := nid'
+        wBandVids := wBandVids.push vB
+      let mut rowBandV : ValueId := wBandVids[0]!
+      if wBandVids.size > 1 then
+        let rv := nextId; nextId := nextId + 1
+        let rTy : TensorType := { shape := #[1, cMid, bh, wOut], dtype := xTy0.dtype }
+        nodes := nodes.push {
+          name := s!"{lbl}_wcat_{hi}"
+          op := .core (.concat 3)
+          inputs := wBandVids
+          outputs := #[(rv, rTy)]
+        }
+        tyOf := tyOf.push (rv, rTy)
+        rowBandV := rv
+      hBandVids := hBandVids.push rowBandV
+    if hBandVids.size == 1 then
+      midVid := hBandVids[0]!
+    else
+      let fv := nextId; nextId := nextId + 1
+      let fTy : TensorType := { shape := #[1, cMid, h, wOut], dtype := xTy0.dtype }
+      nodes := nodes.push {
+        name := s!"{lbl}_hcat"
+        op := .core (.concat 2)
+        inputs := hBandVids
+        outputs := #[(fv, fTy)]
+      }
+      tyOf := tyOf.push (fv, fTy)
+      midVid := fv
+
+  -- Phase 2: H-unshuffle [1, b*C, H'*b, W'] (bx, c, y, by, x) -> [1, b*b*C, H', W'] (by, bx, c, y, x).
+  let mut outVid : ValueId := midVid
+  if cMid * hOut <= 16384 then
+    let u1 := nextId; let u2 := nextId + 1; let u3 := nextId + 2; nextId := nextId + 3
+    let ty1 : TensorType := { shape := #[1, cMid * hOut, b, wOut], dtype := xTy0.dtype }
+    let ty2 : TensorType := { shape := #[1, b, cMid * hOut, wOut], dtype := xTy0.dtype }
+    let ty3 : TensorType := { shape := #[1, cOut, hOut, wOut], dtype := xTy0.dtype }
+    nodes := nodes
+      |>.push { name := s!"{lbl}_hrs1", op := .core (.reshape ty1.shape), inputs := #[midVid], outputs := #[(u1, ty1)] }
+      |>.push { name := s!"{lbl}_htr", op := .core (.transpose #[0, 2, 1, 3]), inputs := #[u1], outputs := #[(u2, ty2)] }
+      |>.push { name := lbl, op := .core (.reshape ty3.shape), inputs := #[u2], outputs := #[(u3, ty3)] }
+    tyOf := tyOf.push (u1, ty1) |>.push (u2, ty2) |>.push (u3, ty3)
+    outVid := u3
+  else
+    let mut bySlices : Array ValueId := Array.mkEmpty b
+    let slTy : TensorType := { shape := #[1, cMid, hOut, wOut], dtype := xTy0.dtype }
+    for byIdx in [:b] do
+      let sv := nextId; nextId := nextId + 1
+      nodes := nodes.push {
+        name := s!"{lbl}_sly_{byIdx}"
+        op := .core (.slice #[0, 0, byIdx, 0] #[1, cMid, h, wOut] #[1, 1, b, 1])
+        inputs := #[midVid]
+        outputs := #[(sv, slTy)]
+      }
+      tyOf := tyOf.push (sv, slTy)
+      bySlices := bySlices.push sv
+    let fv := nextId; nextId := nextId + 1
+    let fTy : TensorType := { shape := #[1, cOut, hOut, wOut], dtype := xTy0.dtype }
+    nodes := nodes.push {
+      name := lbl
+      op := .core (.concat 1)
+      inputs := bySlices
+      outputs := #[(fv, fTy)]
+    }
+    tyOf := tyOf.push (fv, fTy)
+    outVid := fv
+  return (outVid, nodes, tyOf, nextId)
+
 /-- Decode an `OnnxModel` + optional `SafeTensorsFile` mechanically into a typed
     `SSAGraph HighOp` (zero lookahead fusion or composite op decomposition!). -/
 def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
@@ -1832,6 +2162,56 @@ def decodeOnnxToHighGraph (model : OnnxModel) (opts : LowerOptions := {}) :
             tyOf := tyOf.push (u1, ty1) |>.push (u2, ty2) |>.push (u3, ty3)
             curVid := u3
           valOf := setAssoc valOf out0 curVid
+
+      | "DepthToSpace" =>
+        if inps.size != 1 then throw s!"{ctx}: DepthToSpace requires 1 input, got {inps.size}"
+        let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+        if xTy0.shape.size != 4 || xTy0.shape[0]! != 1 then
+          throw s!"{ctx}: DepthToSpace requires 4D [1,C,H,W] input, got {xTy0.shape.toList}"
+        let c := xTy0.shape[1]!; let h := xTy0.shape[2]!; let w := xTy0.shape[3]!
+        if c == 0 || h == 0 || w == 0 then
+          throw s!"{ctx}: DepthToSpace input dims [1,{c},{h},{w}] must all be > 0"
+        let some bsAttr := nd.attr? "blocksize"
+          | throw s!"{ctx}: DepthToSpace missing required 'blocksize' attribute"
+        if bsAttr.i <= 0 then
+          throw s!"{ctx}: DepthToSpace blocksize={bsAttr.i} must be >= 1"
+        let b := bsAttr.i.toNat
+        let mode ← nd.attrStringChecked "mode" "DCR"
+        if mode != "DCR" && mode != "CRD" then
+          throw s!"{ctx}: DepthToSpace unsupported mode '{mode}' (expected 'DCR' or 'CRD')"
+        let b2 := b * b
+        if c % b2 != 0 then
+          throw s!"{ctx}: DepthToSpace input channels C={c} not divisible by blocksize^2={b2}"
+        if b == 1 then
+          aliases := setAssoc aliases out0 inps[0]!
+          elidedCount := elidedCount + 1
+        else
+          let (outVid, nds', tm', nid') ← emitDepthToSpaceIR xVid0 xTy0 c h w b mode lbl ctx nodes tyOf nextId
+          nodes := nds'; tyOf := tm'; nextId := nid'
+          valOf := setAssoc valOf out0 outVid
+
+      | "SpaceToDepth" =>
+        if inps.size != 1 then throw s!"{ctx}: SpaceToDepth requires 1 input, got {inps.size}"
+        let (xVid0, xTy0) ← lookupRuntime valOf tyOf inps[0]! ctx
+        if xTy0.shape.size != 4 || xTy0.shape[0]! != 1 then
+          throw s!"{ctx}: SpaceToDepth requires 4D [1,C,H,W] input, got {xTy0.shape.toList}"
+        let c := xTy0.shape[1]!; let h := xTy0.shape[2]!; let w := xTy0.shape[3]!
+        if c == 0 || h == 0 || w == 0 then
+          throw s!"{ctx}: SpaceToDepth input dims [1,{c},{h},{w}] must all be > 0"
+        let some bsAttr := nd.attr? "blocksize"
+          | throw s!"{ctx}: SpaceToDepth missing required 'blocksize' attribute"
+        if bsAttr.i <= 0 then
+          throw s!"{ctx}: SpaceToDepth blocksize={bsAttr.i} must be >= 1"
+        let b := bsAttr.i.toNat
+        if h % b != 0 || w % b != 0 then
+          throw s!"{ctx}: SpaceToDepth input spatial dims ({h}x{w}) not divisible by blocksize={b}"
+        if b == 1 then
+          aliases := setAssoc aliases out0 inps[0]!
+          elidedCount := elidedCount + 1
+        else
+          let (outVid, nds', tm', nid') := emitSpaceToDepthIR xVid0 xTy0 c h w b lbl nodes tyOf nextId
+          nodes := nds'; tyOf := tm'; nextId := nid'
+          valOf := setAssoc valOf out0 outVid
 
       | "Reshape" =>
         if inps.size != 2 then throw s!"{ctx}: Reshape requires 2 inputs (data, shape)"
