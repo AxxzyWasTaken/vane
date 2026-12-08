@@ -32,6 +32,13 @@ open Vane.Proofs
 -- 1. Conv Geometry, Staging, and Decoder Extraction
 -- ============================================================================
 
+private theorem ex_ite1 {α : Type} {c : Bool} {msg : String} {k : Unit → Except String α} {r : α}
+    (h : (if c = true then (throw msg >>= k) else k ()) = .ok r) : k () = .ok r := (ex_throw_ite h).2
+private theorem ex_ite1p {α : Type} {p : Prop} [Decidable p] {msg : String} {k : Unit → Except String α} {r : α}
+    (h : (if p then (throw msg >>= k) else k ()) = .ok r) : k () = .ok r := (ex_throw_ite_prop h).2
+private theorem ite_bt {α : Type} {c : Bool} {t e : α} (h : c = true) : (if c = true then t else e) = t := by cases h; rfl
+private theorem ite_bf {α : Type} {c : Bool} {t e : α} (h : c = false) : (if c = true then t else e) = e := by cases h; rfl
+
 @[expose] def myVerifyConvGeometry
     (fullH fullW kh kw sy sx hout wout pt pl : Nat) (edgePad : Bool := false) : Except String (Nat × Nat) := do
   if hout == 0 || wout == 0 then
@@ -63,43 +70,43 @@ theorem myVerifyConvGeometry_le
     (h : myVerifyConvGeometry fullH fullW kh kw sy sx hout wout pt pl edgePad = .ok (expWin, expHin)) :
     expWin ≤ fullW ∧ expHin ≤ fullH := by
   unfold myVerifyConvGeometry at h
-  have ⟨_, _, _, _, h⟩ := ex_throw_ite_4 h
-  obtain ⟨_, _, _, _, h⟩ := ProofHelpers.except_bind_2 h
-  have ⟨_, h⟩ := ex_throw_ite h
-  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
-  rcases h with ⟨hW, hH⟩
+  have h1 := ex_ite1 (ex_ite1 (ex_ite1 (ex_ite1 h))); clear h
+  obtain ⟨_, _, _, _, h2⟩ := ProofHelpers.except_bind_2 h1; clear h1
+  have h3 := ex_ite1 h2; clear h2
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h3
+  rcases h3 with ⟨hW, hH⟩
   constructor
-  · rw [← hW]; split
-    · exact Nat.le_refl _
+  · rw [← hW]
+    cases (sx == 1 || edgePad) <;> simp only [Bool.false_eq_true, ↓reduceIte]
     · exact Nat.min_le_left _ _
-  · rw [← hH]; split
     · exact Nat.le_refl _
+  · rw [← hH]
+    cases (sy == 1 || edgePad) <;> simp only [Bool.false_eq_true, ↓reduceIte]
     · exact Nat.min_le_left _ _
+    · exact Nat.le_refl _
 
 private theorem forIn_list_mono_max {α : Type} (f1 f2 : α → Nat)
     (hf : ∀ x, f1 x ≤ f2 x) :
     ∀ (l : List α) (b1 b2 : Nat), b1 ≤ b2 →
       (Id.run (forIn l b1 (fun x b => pure (ForInStep.yield (if f1 x > b then f1 x else b))))) ≤
       (Id.run (forIn l b2 (fun x b => pure (ForInStep.yield (if f2 x > b then f2 x else b)))))
-  | [], b1, b2, hle => by simpa [Id.run, pure] using hle
+  | [], _, _, hle => hle
   | x :: xs, b1, b2, hle => by
     simp only [Id.run, List.forIn_cons, pure, bind]
     have hx := hf x
     apply forIn_list_mono_max f1 f2 hf xs
-    split
-    · split
-      · exact hx
-      · exact Nat.le_trans hx (Nat.le_of_not_lt ‹_›)
-    · split
-      · exact Nat.le_trans hle (Nat.le_of_lt ‹_›)
-      · exact hle
+    by_cases h1 : f1 x > b1 <;> by_cases h2 : f2 x > b2 <;> simp only [h1, h2, ↓reduceIte]
+    · exact hx
+    · exact Nat.le_trans hx (Nat.le_of_not_lt h2)
+    · exact Nat.le_trans hle (Nat.le_of_lt h2)
+    · exact hle
 
 theorem convInRows_mono {kh kw h1 h2 sy sx pt hout th : Nat} (hle : h1 ≤ h2) :
     convInRows kh kw h1 sy sx pt hout th ≤ convInRows kh kw h2 sy sx pt hout th := by
   unfold convInRows
   simp only [Id.run]
   cases h0 : (th == 0 || hout == 0) with
-  | true => simp
+  | true => exact Nat.le_refl 0
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte]
     cases h11 : (kh == 1 && kw == 1 && sx == 1 && sy == 1) with
@@ -128,12 +135,14 @@ theorem convInRows_mono {kh kw h1 h2 sy sx pt hout th : Nat} (hle : h1 ≤ h2) :
         intro h
         rw [Std.Legacy.Range.forIn_eq_forIn_range']
         have hSz : [:convCeilDiv hout th].size = convCeilDiv hout th := by
-          simp [Std.Legacy.Range.size]
+          simp only [Std.Legacy.Range.size, Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one]
         rw [hSz]
         congr 1; funext i b
         dsimp only
         by_cases hgt : min hout (i * th + th) > i * th
-        · simp only [hgt, ↓reduceIte]; split <;> rfl
+        · simp only [hgt, ↓reduceIte]
+          by_cases hr : min h ((min hout (i * th + th) - 1) * sy + alignUp kh sy - pt) - (i * th * sy - pt) > b <;>
+            simp only [hr, ↓reduceIte]
         · simp only [hgt, ↓reduceIte, Nat.not_lt_zero b]
       change (Id.run (forIn [:convCeilDiv hout th] (0 : Nat) _)) ≤
              (Id.run (forIn [:convCeilDiv hout th] (0 : Nat) _))
@@ -144,10 +153,11 @@ theorem convInRows_mono {kh kw h1 h2 sy sx pt hout th : Nat} (hle : h1 ≤ h2) :
         (fun i => if min hout (i * th + th) > i * th then
           min h2 ((min hout (i * th + th) - 1) * sy + alignUp kh sy - pt) - (i * th * sy - pt) else 0)
         (fun i => by
-          split
-          · exact Nat.sub_le_sub_right
+          by_cases hgt : min hout (i * th + th) > i * th
+          · simp only [hgt, ↓reduceIte]
+            exact Nat.sub_le_sub_right
               (Nat.le_min.mpr ⟨Nat.le_trans (Nat.min_le_left _ _) hle, Nat.min_le_right _ _⟩) _
-          · exact Nat.le_refl 0)
+          · simp only [hgt, ↓reduceIte]; exact Nat.le_refl 0)
         _ 0 0 (Nat.le_refl 0)
 
 theorem decodeNeConvSrcStage_some_extract {ws : Array DecodedWrite} {src : MemRegion}
@@ -183,16 +193,16 @@ theorem decodeNeConvResStage_some_extract {ws : Array DecodedWrite} {dst : MemRe
   obtain ⟨wB, hfB, rfl⟩ := reg_eq_find hB
   cases hD : (dirU == 1) with
   | true =>
-    have hD1 : dirU = 1 := by simpa using hD
-    simp only [hD, ↓reduceIte] at hOk
+    have hD1 : dirU = 1 := beq_iff_eq.mp hD
+    rw [ite_bt hD] at hOk
     obtain ⟨ntV, wuU, hNT, hWu, hOk⟩ := ProofHelpers.except_bind_2 hOk
     cases checkStageRange_map_some_ok hOk
     obtain ⟨wNT, hfNT, rfl⟩ := reg_eq_find hNT
     exact ⟨hNe, wCfg, dirU, wB, hfCfg, hDir, hfB, rfl,
       fun _ => ⟨wNT, wuU, hfNT, hWu, rfl⟩, fun hNe => absurd hD1 hNe⟩
   | false =>
-    have hDNe : dirU ≠ 1 := by simpa using hD
-    simp only [hD, Bool.false_eq_true, ↓reduceIte] at hOk
+    have hDNe : dirU ≠ 1 := beq_eq_false_iff_ne.mp hD
+    rw [ite_bf hD] at hOk
     obtain ⟨rV, hR, hOk⟩ := ex_bind_mf hOk
     cases checkStageRange_map_some_ok hOk
     obtain ⟨wR, hfR, rfl⟩ := reg_eq_find hR
@@ -200,34 +210,32 @@ theorem decodeNeConvResStage_some_extract {ws : Array DecodedWrite} {dst : MemRe
       fun hEq1 => absurd hEq1 hDNe, fun _ => ⟨wR, hfR, rfl⟩⟩
 
 private theorem vDecodeCommonDims_match_6 {ws : Array DecodedWrite} {d : DecodedCommonDims}
-    {cin hin win cout hout wout th : Nat}
+    {cin hin win cout hout wout th : Nat} {vW winU vH hinU vC vWo woutU vHo houtU vCo : UInt32}
     (hV : vDecodeCommonDims ws = .ok d)
-    (hDims :
-      ∃ wWin winU wHin hinU wCin wWout woutU wHout houtU wCout,
-        ws.find? (fun x => x.byteAddr == regWin) = some wWin ∧
-        decodeFieldChecked (dim16Layout "Win") wWin.value "val" = .ok winU ∧ win = winU.toNat ∧
-        ws.find? (fun x => x.byteAddr == regHin) = some wHin ∧
-        decodeFieldChecked (dim16Layout "Hin") wHin.value "val" = .ok hinU ∧ hin = hinU.toNat ∧
-        ws.find? (fun x => x.byteAddr == regCin) = some wCin ∧ cin = wCin.value.toNat ∧
-        ws.find? (fun x => x.byteAddr == regWout) = some wWout ∧
-        decodeFieldChecked (dim16Layout "Wout") wWout.value "val" = .ok woutU ∧ wout = woutU.toNat ∧
-        ws.find? (fun x => x.byteAddr == regHout) = some wHout ∧
-        decodeFieldChecked (dim16Layout "Hout") wHout.value "val" = .ok houtU ∧ hout = houtU.toNat ∧
-        ws.find? (fun x => x.byteAddr == regCout) = some wCout ∧ cout = wCout.value.toNat)
+    (hW : reg ws regWin "Win" = .ok vW) (hWin : decodeFieldChecked (dim16Layout "Win") vW "val" = .ok winU)
+    (hH : reg ws regHin "Hin" = .ok vH) (hHin : decodeFieldChecked (dim16Layout "Hin") vH "val" = .ok hinU)
+    (hC : reg ws regCin "Cin" = .ok vC)
+    (hWo : reg ws regWout "Wout" = .ok vWo) (hWout : decodeFieldChecked (dim16Layout "Wout") vWo "val" = .ok woutU)
+    (hHo : reg ws regHout "Hout" = .ok vHo) (hHout : decodeFieldChecked (dim16Layout "Hout") vHo "val" = .ok houtU)
+    (hCo : reg ws regCout "Cout" = .ok vCo)
+    (hPure : (pure (vC.toNat, hinU.toNat, winU.toNat, vCo.toNat, houtU.toNat, woutU.toNat) : Except String _) =
+      .ok (cin, hin, win, cout, hout, wout))
     (hTh : decodeTh ws hout = .ok th) :
     cin = d.cin ∧ hin = d.hin ∧ win = d.win ∧
     cout = d.cout ∧ hout = d.hout ∧ wout = d.wout ∧ th = d.th := by
-  obtain ⟨wWin, winU, wHin, hinU, wCin, wWout, woutU, wHout, houtU, wCout, wTH, thU,
+  cases hPure
+  obtain ⟨wWin, winU', wHin, hinU', wCin, wWout, woutU', wHout, houtU', wCout, wTH, thU,
     hfWin, hWinU, hdW, hfHin, hHinU, hdH, hfCin, hdC, hfWout, hWoutU, hdWo, hfHout, hHoutU, hdHo,
     hfCout, hdCo, hfTh, hThU, hdTh⟩ := vDecodeCommonDims_ok hV
-  obtain ⟨wW', winU', wH', hinU', wC', wWo', woutU', wHo', houtU', wCo',
-    hfW', hWin', rfl, hfH', hHin', rfl, hfC', rfl, hfWo', hWout', rfl, hfHo', hHout', rfl, hfCo', rfl⟩ := hDims
+  obtain ⟨wW', hfW', rfl⟩ := reg_eq_find hW; obtain ⟨wH', hfH', rfl⟩ := reg_eq_find hH
+  obtain ⟨wC', hfC', rfl⟩ := reg_eq_find hC; obtain ⟨wWo', hfWo', rfl⟩ := reg_eq_find hWo
+  obtain ⟨wHo', hfHo', rfl⟩ := reg_eq_find hHo; obtain ⟨wCo', hfCo', rfl⟩ := reg_eq_find hCo
   obtain ⟨wT', thU', hfT', hThU', rfl⟩ := decodeTh_extract hTh
-  rw [hfWin] at hfW'; cases hfW'; rw [hWinU] at hWin'; cases hWin'
-  rw [hfHin] at hfH'; cases hfH'; rw [hHinU] at hHin'; cases hHin'
+  rw [hfWin] at hfW'; cases hfW'; rw [hWinU] at hWin; cases hWin
+  rw [hfHin] at hfH'; cases hfH'; rw [hHinU] at hHin; cases hHin
   rw [hfCin] at hfC'; cases hfC'
-  rw [hfWout] at hfWo'; cases hfWo'; rw [hWoutU] at hWout'; cases hWout'
-  rw [hfHout] at hfHo'; cases hfHo'; rw [hHoutU] at hHout'; cases hHout'
+  rw [hfWout] at hfWo'; cases hfWo'; rw [hWoutU] at hWout; cases hWout
+  rw [hfHout] at hfHo'; cases hfHo'; rw [hHoutU] at hHout; cases hHout
   rw [hfCout] at hfCo'; cases hfCo'
   rw [hfTh] at hfT'; cases hfT'; rw [hThU] at hThU'; cases hThU'
   exact ⟨hdC.symm, hdH.symm, hdW.symm, hdCo.symm, hdHo.symm, hdWo.symm, hdTh.symm⟩
@@ -247,11 +255,10 @@ theorem decodeNeConvCfg_extract {ws : Array DecodedWrite}
       decodeFieldChecked convCfgLayout wCfg.value "vy" = .ok vyU ∧ vy = vyU.toNat ∧
       0 < hx ∧ 0 < vy := by
   unfold decodeNeConvCfg at hOk
-  obtain ⟨vCfg, kwU, khU, sxU, syU, plU, hCfg, hKw, hKh, hSx, hSy, hPl, hOk⟩ := ProofHelpers.except_bind_6 hOk
-  obtain ⟨ptU, hxU, vyU, hPt, hHx, hVy, hOk⟩ := ProofHelpers.except_bind_3 hOk
-  have ⟨_, _, hhv, _, hOk⟩ := ex_throw_ite_4 hOk
-  have ⟨_, _, _, hOk⟩ := ProofHelpers.except_ite_throw_3 hOk
-  cases hOk
+  obtain ⟨vCfg, kwU, khU, sxU, syU, plU, hCfg, hKw, hKh, hSx, hSy, hPl, h1⟩ := ProofHelpers.except_bind_6 hOk; clear hOk
+  obtain ⟨ptU, hxU, vyU, hPt, hHx, hVy, h2⟩ := ProofHelpers.except_bind_3 h1; clear h1
+  obtain ⟨hhv, h3⟩ := ex_throw_ite (ex_ite1 (ex_ite1 h2)); clear h2
+  cases ex_ite1 (ex_ite1 (ex_ite1 (ex_ite1 h3)))
   simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, bne_eq_false_iff_eq] at hhv
   have hHxPos : 0 < hxU.toNat := by
     rcases hhv.1 with h1 | h2
@@ -291,23 +298,21 @@ theorem decodeNeConvOp_extract {hwx : ByteArray} {info : HwxInfo}
   obtain ⟨hKn, hOk⟩ := checkKnownRegs_ok hOk
   obtain ⟨⟨cin, hin, win, cout, hout, wout⟩, ⟨kh, kw, sy, sx, pt, pl, hx, vy⟩, th, hDims, hCfg, hTh, hOk⟩ :=
     ProofHelpers.except_bind_3 hOk
-  have hOk1 := checkOptReg_ok hOk
-  obtain ⟨neCom, _, _, hNeCom, _, _, hOk1⟩ := ProofHelpers.except_bind_3 hOk1
-  have ⟨_, hOk1⟩ := ex_ite_err hOk1
-  obtain ⟨fU, neTile, ocgU, fatU, _, hFU, hNeTile, hOcgU, hFatU, _, hOk1⟩ := ProofHelpers.except_bind_5 hOk1
+  obtain ⟨neCom, _, _, hNeCom, _, _, hOk1⟩ := ProofHelpers.except_bind_3 (checkOptReg_ok hOk)
+  obtain ⟨fU, neTile, ocgU, fatU, _, hFU, hNeTile, hOcgU, hFatU, _, hOk1⟩ :=
+    ProofHelpers.except_bind_5 (ex_ite_err hOk1).2
   extract_lets -underBinder +onlyGivenNames wuV jpDw at hOk1
   have hDwEx : ∃ isDw, (isDw = true ↔ (ws.find? (fun w => w.byteAddr == regDwGroups)).isSome = true) ∧ jpDw isDw = .ok op := by
     cases hdw : ws.find? (fun w => w.byteAddr == regDwGroups) with
     | none =>
-      simp only [hdw] at hOk1
+      rw [hdw] at hOk1
       obtain ⟨b, hb, hOk1⟩ := ex_bind_mf hOk1; cases hb
-      exact ⟨false, by simp, hOk1⟩
+      exact ⟨false, ⟨(fun hc => by cases hc), (fun hc => by cases hc)⟩, hOk1⟩
     | some wDw =>
-      simp only [hdw] at hOk1
-      obtain ⟨_, _, hOk1⟩ := ex_bind_mf hOk1
-      have ⟨_, _, _, _, hOk1⟩ := ex_throw_ite_4 hOk1
-      obtain ⟨b, hb, hOk1⟩ := ex_bind_mf hOk1; cases hb
-      exact ⟨true, by simp, hOk1⟩
+      rw [hdw] at hOk1
+      obtain ⟨_, _, h2⟩ := ex_bind_mf hOk1; clear hOk1
+      obtain ⟨b, hb, h3⟩ := ex_bind_mf (ex_ite1 (ex_ite1 (ex_ite1 (ex_ite1 h2)))); clear h2; cases hb
+      exact ⟨true, ⟨(fun _ => rfl), (fun _ => rfl)⟩, h3⟩
   obtain ⟨isDw, hDwIff, hOk1⟩ := hDwEx
   dsimp -zeta only [jpDw] at hOk1
   obtain ⟨kern, src, dst, ⟨⟩, srcStage?, dstStage?, _, hSrc, hDst, _, hSS, hDS, hOk1⟩ := ProofHelpers.except_bind_6 hOk1
@@ -324,19 +329,10 @@ theorem vDecodeCommonDims_match_convDims {ws : Array DecodedWrite} {d : DecodedC
     (hTh : decodeTh ws hout = .ok th) :
     cin = d.cin ∧ hin = d.hin ∧ win = d.win ∧
     cout = d.cout ∧ hout = d.hout ∧ wout = d.wout ∧ th = d.th := by
-  refine vDecodeCommonDims_match_6 hV ?_ hTh
   unfold decodeNeConvDims at hDims
-  obtain ⟨vW, winU, vH, hinU, vC, vWo, hW, hWin, hH, hHin, hC, hWo, hDims⟩ := ProofHelpers.except_bind_6 hDims
-  obtain ⟨woutU, vHo, houtU, vCo, hWout, hHo, hHout, hCo, hDims⟩ := ProofHelpers.except_bind_4 hDims
-  have ⟨_, hDims⟩ := ex_ite_err hDims
-  have hPure := checkOptReg_ok hDims
-  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPure
-  rcases hPure with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨wWin, hfWin, rfl⟩ := reg_eq_find hW; obtain ⟨wHin, hfHin, rfl⟩ := reg_eq_find hH
-  obtain ⟨wCin, hfCin, rfl⟩ := reg_eq_find hC; obtain ⟨wWout, hfWout, rfl⟩ := reg_eq_find hWo
-  obtain ⟨wHout, hfHout, rfl⟩ := reg_eq_find hHo; obtain ⟨wCout, hfCout, rfl⟩ := reg_eq_find hCo
-  exact ⟨wWin, winU, wHin, hinU, wCin, wWout, woutU, wHout, houtU, wCout,
-    hfWin, hWin, rfl, hfHin, hHin, rfl, hfCin, rfl, hfWout, hWout, rfl, hfHout, hHout, rfl, hfCout, rfl⟩
+  obtain ⟨_, _, _, _, _, _, hW, hWin, hH, hHin, hC, hWo, h1⟩ := ProofHelpers.except_bind_6 hDims; clear hDims
+  obtain ⟨_, _, _, _, hWout, hHo, hHout, hCo, h2⟩ := ProofHelpers.except_bind_4 h1; clear h1
+  exact vDecodeCommonDims_match_6 hV hW hWin hH hHin hC hWo hWout hHo hHout hCo (checkOptReg_ok (ex_ite1 h2)) hTh
 
 /-- Elimination lemma for `Vane.Verify.vDecodeConvCfg`. -/
 theorem vDecodeConvCfg_ok {ws : Array DecodedWrite} {cfg : DecodedConvCfg}
@@ -389,6 +385,11 @@ private theorem forIn_id_append {α β : Type} (l1 l2 : List α) (b : β)
     simp only [List.cons_append, Id.run, List.forIn_cons, hb', pure, bind]
     exact ih b'
 
+private theorem max_eq_ite_gt (a b : Nat) : max a b = if b > a then b else a := by
+  by_cases h : b > a
+  · simp only [h, ↓reduceIte]; exact Nat.max_eq_right (Nat.le_of_lt h)
+  · simp only [h, ↓reduceIte]; exact Nat.max_eq_left (Nat.le_of_not_lt h)
+
 private theorem poolInRowsAux_eq_forIn_range' (usedH kh sh pt oh th : Nat) (isNe : Bool) (n : Nat) :
     poolInRowsAux usedH kh sh pt oh th isNe n =
     Id.run (forIn (List.range' 0 n 1) (0 : Nat) (fun i b =>
@@ -400,16 +401,14 @@ private theorem poolInRowsAux_eq_forIn_range' (usedH kh sh pt oh th : Nat) (isNe
     unfold poolInRowsAux
     rw [ih, List.range'_concat, forIn_id_append _ _ _ _ (fun _ _ => ⟨_, rfl⟩)]
     simp only [Id.run, List.forIn_cons, List.forIn_nil, pure, bind, Nat.zero_add, Nat.one_mul]
-    split
-    · exact Nat.max_eq_right (Nat.le_of_lt ‹_›)
-    · exact Nat.max_eq_left (Nat.le_of_not_lt ‹_›)
+    exact max_eq_ite_gt _ _
 
 private theorem poolInRows_eq_myVPoolInRows (usedH kh sh pt oh th : Nat) (isNe : Bool) :
     poolInRows usedH kh sh pt oh th isNe = myVPoolInRows usedH kh sh pt oh th isNe := by
   unfold poolInRows myVPoolInRows
   simp only [Id.run]
   cases h0 : (th == 0 || oh == 0) with
-  | true => simp [pure]
+  | true => rfl
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte]
     have hStepEq :
@@ -429,15 +428,21 @@ private theorem poolInRows_eq_myVPoolInRows (usedH kh sh pt oh th : Nat) (isNe :
             pure (ForInStep.yield (if v > b then v else b))) := by
       rw [Std.Legacy.Range.forIn_eq_forIn_range']
       have hSz : [:convCeilDiv oh th].size = convCeilDiv oh th := by
-        simp [Std.Legacy.Range.size]
+        simp only [Std.Legacy.Range.size, Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one]
       rw [hSz]
       congr 1; funext i b
       dsimp only [poolTileRows]
       by_cases hgt : min oh (i * th + th) > i * th
       · simp only [hgt, Nat.not_le_of_gt hgt, ↓reduceIte]
-        cases isNe
-        · simp only [Bool.false_eq_true, ↓reduceIte]; split <;> rfl
-        · simp only [↓reduceIte]; split <;> rfl
+        cases isNe with
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          by_cases hr : min usedH ((min oh (i * th + th) - 1) * sh + max kh sh - pt) - (i * th * sh - pt) > b <;>
+            simp only [hr, ↓reduceIte]
+        | true =>
+          simp only [↓reduceIte]
+          by_cases hr : min usedH ((min oh (i * th + th) - 1) * sh + alignUp kh sh - pt) - (i * th * sh - pt) > b <;>
+            simp only [hr, ↓reduceIte]
       · simp only [hgt, Nat.le_of_not_lt hgt, ↓reduceIte, Nat.not_lt_zero b]
     change poolInRowsAux usedH kh sh pt oh th isNe (convCeilDiv oh th) =
       Id.run (forIn [:convCeilDiv oh th] (0 : Nat) _)
@@ -478,12 +483,9 @@ private theorem myVerifyPoolAxisGeom_le
   intro hEx
   subst hEx
   unfold myVerifyPoolAxisGeom at h
-  have ⟨_, _, h⟩ := ProofHelpers.except_ite_throw_2 h
-  have ⟨_, h⟩ := ex_throw_ite_prop h
-  have ⟨_, h⟩ := ex_throw_ite h
-  simp only [↓reduceIte] at h
-  have ⟨hNotGt, _⟩ := ex_throw_ite_prop h
-  exact Nat.le_of_not_lt hNotGt
+  have h1 := ex_ite1 (ex_ite1p (ex_ite1 (ex_ite1 h))); clear h
+  rw [ite_bt rfl] at h1
+  exact Nat.le_of_not_lt (ex_throw_ite_prop h1).1
 
 /-- Extract `hinReg ≤ fullH ∧ winReg ≤ fullW` from pooling geometry checks over resolved `src1DmaTgt?`. -/
 theorem pool_fullDims_le
@@ -532,19 +534,10 @@ theorem vDecodeCommonDims_match_poolDims {ws : Array DecodedWrite} {d : DecodedC
     (hTh : decodeTh ws hout = .ok th) :
     cin = d.cin ∧ hin = d.hin ∧ win = d.win ∧
     cout = d.cout ∧ hout = d.hout ∧ wout = d.wout ∧ th = d.th := by
-  refine vDecodeCommonDims_match_6 hV ?_ hTh
   unfold decodePePoolDims at hDims
-  obtain ⟨vW, winU, vH, hinU, vC, vWo, hW, hWin, hH, hHin, hC, hWo, hDims⟩ := ProofHelpers.except_bind_6 hDims
-  obtain ⟨woutU, vHo, houtU, vCo, hWout, hHo, hHout, hCo, hDims⟩ := ProofHelpers.except_bind_4 hDims
-  have ⟨_, _, hDims⟩ := ProofHelpers.except_ite_throw_2 hDims
-  have hPure := checkOptReg_ok hDims
-  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPure
-  rcases hPure with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨wWin, hfWin, rfl⟩ := reg_eq_find hW; obtain ⟨wHin, hfHin, rfl⟩ := reg_eq_find hH
-  obtain ⟨wCin, hfCin, rfl⟩ := reg_eq_find hC; obtain ⟨wWout, hfWout, rfl⟩ := reg_eq_find hWo
-  obtain ⟨wHout, hfHout, rfl⟩ := reg_eq_find hHo; obtain ⟨wCout, hfCout, rfl⟩ := reg_eq_find hCo
-  exact ⟨wWin, winU, wHin, hinU, wCin, wWout, woutU, wHout, houtU, wCout,
-    hfWin, hWin, rfl, hfHin, hHin, rfl, hfCin, rfl, hfWout, hWout, rfl, hfHout, hHout, rfl, hfCout, rfl⟩
+  obtain ⟨_, _, _, _, _, _, hW, hWin, hH, hHin, hC, hWo, h1⟩ := ProofHelpers.except_bind_6 hDims; clear hDims
+  obtain ⟨_, _, _, _, hWout, hHo, hHout, hCo, h2⟩ := ProofHelpers.except_bind_4 h1; clear h1
+  exact vDecodeCommonDims_match_6 hV hW hWin hH hHin hC hWo hWout hHo hHout hCo (checkOptReg_ok (ex_ite1 (ex_ite1 h2))) hTh
 
 private theorem decodePoolConvCfg_extract {ws : Array DecodedWrite}
     {maxKh maxKw : Nat} {label : String} {kh kw sy sx pt pl : Nat}
@@ -558,10 +551,9 @@ private theorem decodePoolConvCfg_extract {ws : Array DecodedWrite}
       decodeFieldChecked convCfgLayout wCfg.value "pl" = .ok plU ∧ pl = plU.toNat ∧
       decodeFieldChecked convCfgLayout wCfg.value "pt" = .ok ptU ∧ pt = ptU.toNat := by
   unfold decodePoolConvCfg at hOk
-  obtain ⟨vCfg, kwU, khU, sxU, syU, plU, hCfg, hKw, hKh, hSx, hSy, hPl, hOk⟩ := ProofHelpers.except_bind_6 hOk
-  obtain ⟨ptU, _, _, hPt, _, _, hOk⟩ := ProofHelpers.except_bind_3 hOk
-  have ⟨_, _, _, _, hOk⟩ := ex_throw_ite_4 hOk
-  cases hOk
+  obtain ⟨vCfg, kwU, khU, sxU, syU, plU, hCfg, hKw, hKh, hSx, hSy, hPl, h1⟩ := ProofHelpers.except_bind_6 hOk; clear hOk
+  obtain ⟨ptU, _, _, hPt, _, _, h2⟩ := ProofHelpers.except_bind_3 h1; clear h1
+  cases ex_ite1 (ex_ite1 (ex_ite1 (ex_ite1 h2)))
   obtain ⟨wCfg, hfCfg, rfl⟩ := reg_eq_find hCfg
   exact ⟨wCfg, kwU, khU, sxU, syU, plU, ptU, hfCfg, hKw, rfl, hKh, rfl, hSx, rfl, hSy, rfl, hPl, rfl, hPt, rfl⟩
 
@@ -571,9 +563,8 @@ theorem vVerifyPoolConvCfg_match {ws : Array DecodedWrite} {maxKh maxKw maxKh2 m
     (hCfg : decodePoolConvCfg ws maxKh2 maxKw2 label2 = .ok (kh, kw, sy, sx, pt, pl)) :
     kh = cfg.kh ∧ kw = cfg.kw ∧ sy = cfg.sy ∧ sx = cfg.sx ∧ pt = cfg.pt ∧ pl = cfg.pl := by
   unfold vVerifyPoolConvCfg at hV
-  obtain ⟨c0, hC0, hV⟩ := ex_bind_mf hV
-  have ⟨_, _, _, _, hP⟩ := ex_throw_ite_4 hV
-  cases hP
+  obtain ⟨c0, hC0, h1⟩ := ex_bind_mf hV; clear hV
+  cases ex_ite1 (ex_ite1 (ex_ite1 (ex_ite1 h1)))
   obtain ⟨wCfg, kwU, khU, sxU, syU, plU, ptU, _, _, hfC, hKw, hEKw, hKh, hEKh, hSx, hESx, hSy, hESy, hPl, hEPl, hPt, hEPt, _, _, _, _⟩ :=
     vDecodeConvCfg_ok hC0
   obtain ⟨wCfg', kwU', khU', sxU', syU', plU', ptU', hfC', hKw', hKW2, hKh', hKH2, hSx', hSX2, hSy', hSY2, hPl', hPL2, hPt', hPT2⟩ :=
@@ -604,12 +595,10 @@ theorem decodePePoolOp_extract {info : HwxInfo}
   unfold decodePePoolOp at hOk
   obtain ⟨hKn, hOk⟩ := checkKnownRegs_ok hOk
   obtain ⟨⟨cin, hin, win, cout, hout, wout⟩, _, hDims, _, hOk⟩ := ProofHelpers.except_bind_2 hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
-  obtain ⟨_, _, _, _, hOk⟩ := ProofHelpers.except_bind_2 hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
-  obtain ⟨⟨kh, kw, sy, sx, pt, pl⟩, th, hCfg, hTh, hOk⟩ := ProofHelpers.except_bind_2 hOk
-  have hOk1 := checkOptReg_ok hOk
-  obtain ⟨kind, src, dst, ⟨⟩, srcStage?, dstStage?, _, hSrc, hDst, _, hSS, hDS, hOk1⟩ := ProofHelpers.except_bind_6 hOk1
+  obtain ⟨_, _, _, _, hOk⟩ := ProofHelpers.except_bind_2 (ex_ite_err hOk).2
+  obtain ⟨⟨kh, kw, sy, sx, pt, pl⟩, th, hCfg, hTh, hOk⟩ := ProofHelpers.except_bind_2 (ex_ite_err hOk).2
+  obtain ⟨kind, src, dst, ⟨⟩, srcStage?, dstStage?, _, hSrc, hDst, _, hSS, hDS, hOk1⟩ :=
+    ProofHelpers.except_bind_6 (checkOptReg_ok hOk)
   obtain ⟨⟨⟩, _, hPure⟩ := ex_bind_mf hOk1
   cases hPure
   exact ⟨hKn, cin, hin, win, cout, hout, wout, kh, kw, sy, sx, pt, pl, th, kind, src, dst, srcStage?, dstStage?,
@@ -635,14 +624,11 @@ theorem decodeNePoolOp_extract {info : HwxInfo}
   obtain ⟨hKn, hOk⟩ := checkKnownRegs_ok hOk
   obtain ⟨⟨cin, hin, win, cout, hout, wout⟩, ⟨kh, kw, sy, sx, pt, pl⟩, _, _, hDims, hCfg, _, _, hOk⟩ :=
     ProofHelpers.except_bind_4 hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
-  obtain ⟨_, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_3 hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
-  obtain ⟨_, _, _, _, hOk⟩ := ProofHelpers.except_bind_2 hOk
-  have ⟨_, hOk⟩ := ex_ite_err hOk
-  obtain ⟨th, hTh, hOk⟩ := ex_bind_mf hOk
-  have hOk1 := checkOptReg_ok hOk
-  obtain ⟨kind, src, dst, ⟨⟩, srcStage?, dstStage?, _, hSrc, hDst, _, hSS, hDS, hOk1⟩ := ProofHelpers.except_bind_6 hOk1
+  obtain ⟨_, _, _, _, _, _, hOk⟩ := ProofHelpers.except_bind_3 (ex_ite_err hOk).2
+  obtain ⟨_, _, _, _, hOk⟩ := ProofHelpers.except_bind_2 (ex_ite_err hOk).2
+  obtain ⟨th, hTh, hOk⟩ := ex_bind_mf (ex_ite_err hOk).2
+  obtain ⟨kind, src, dst, ⟨⟩, srcStage?, dstStage?, _, hSrc, hDst, _, hSS, hDS, hOk1⟩ :=
+    ProofHelpers.except_bind_6 (checkOptReg_ok hOk)
   obtain ⟨⟨⟩, _, hPure⟩ := ex_bind_mf hOk1
   cases hPure
   exact ⟨hKn, cin, hin, win, cout, hout, wout, kh, kw, sy, sx, pt, pl, th, kind, src, dst, srcStage?, dstStage?,
