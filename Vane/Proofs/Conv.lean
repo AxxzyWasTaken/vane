@@ -33,12 +33,10 @@ private theorem except_if_err_4 {α : Type} {c1 c2 c3 c4 : Prop}
     {e1 e2 e3 e4 : String} {k : Except String α} {v : α}
     (h : (if c1 then Except.error e1 else if c2 then Except.error e2 else
           if c3 then Except.error e3 else if c4 then Except.error e4 else k) = .ok v) :
-    ¬ c1 ∧ ¬ c2 ∧ ¬ c3 ∧ ¬ c4 ∧ k = .ok v := by
-  obtain ⟨h1, h⟩ := except_if_err_ok h
-  obtain ⟨h2, h⟩ := except_if_err_ok h
-  obtain ⟨h3, h⟩ := except_if_err_ok h
-  obtain ⟨h4, h⟩ := except_if_err_ok h
-  exact ⟨h1, h2, h3, h4, h⟩
+    ¬ c1 ∧ ¬ c2 ∧ ¬ c3 ∧ ¬ c4 ∧ k = .ok v :=
+  let p1 := except_if_err_ok h; let p2 := except_if_err_ok p1.2
+  let p3 := except_if_err_ok p2.2; let p4 := except_if_err_ok p3.2
+  ⟨p1.1, p2.1, p3.1, p4.1, p4.2⟩
 
 -- ============================================================================
 -- 3. validateConvSafety soundness bounds
@@ -80,15 +78,11 @@ private theorem sumRange_add (n : Nat) (a b : Nat → Nat) :
     sumRange n (fun i => a i + b i) = sumRange n a + sumRange n b := by
   induction n with
   | zero => rfl
-  | succ k ih =>
-    simp only [sumRange, ih]
-    rw [Nat.add_assoc, Nat.add_assoc, Nat.add_left_comm (sumRange k b)]
+  | succ k ih => simp only [sumRange, ih]; rw [Nat.add_assoc, Nat.add_assoc, Nat.add_left_comm (sumRange k b)]
 
 private theorem sumRange_const (n c : Nat) :
     sumRange n (fun _ => c) = n * c := by
-  induction n with
-  | zero => exact (Nat.zero_mul c).symm
-  | succ k ih => simp only [sumRange, ih, Nat.succ_mul]
+  induction n with | zero => exact (Nat.zero_mul c).symm | succ k ih => simp only [sumRange, ih, Nat.succ_mul]
 
 private theorem sumRange_lt_indicator (n m : Nat) :
     sumRange n (fun i => if i < m then 1 else 0) = min n m := by
@@ -96,22 +90,18 @@ private theorem sumRange_lt_indicator (n m : Nat) :
   | zero => rfl
   | succ k ih =>
     simp only [sumRange, ih]
-    split
-    · rename_i hlt
-      rw [Nat.min_eq_left (Nat.le_of_lt hlt), Nat.min_eq_left hlt]
-    · rename_i hge
-      rw [Nat.add_zero, Nat.min_eq_right (Nat.le_of_not_lt hge),
-        Nat.min_eq_right (Nat.le_trans (Nat.le_of_not_lt hge) (Nat.le_succ k))]
+    by_cases hlt : k < m
+    · simp only [hlt, ↓reduceIte]; rw [Nat.min_eq_left (Nat.le_of_lt hlt), Nat.min_eq_left hlt]
+    · simp only [hlt, ↓reduceIte, Nat.add_zero]
+      rw [Nat.min_eq_right (Nat.le_of_not_lt hlt),
+        Nat.min_eq_right (Nat.le_trans (Nat.le_of_not_lt hlt) (Nat.le_succ k))]
 
 private theorem foldl_ofFn_snd (k : Nat) (f1 : Nat → Nat) (blk init : Nat) :
     (Array.ofFn (n := k) (fun r => (f1 r.val, blk))).foldl (fun acc x => acc + x.2) init =
     init + k * blk := by
   induction k generalizing init with
-  | zero => simp
-  | succ m ih =>
-    rw [Array.ofFn_succ, Array.foldl_push]
-    simp only [Fin.val_castSucc]
-    rw [ih, Nat.succ_mul, Nat.add_assoc]
+  | zero => simp only [Nat.zero_mul, Nat.add_zero]; rfl
+  | succ m ih => rw [Array.ofFn_succ, Array.foldl_push]; simp only [Fin.val_castSucc]; rw [ih, Nat.succ_mul, Nat.add_assoc]
 
 private theorem groupOutputCount_formula (cout f ocg g : Nat) :
     groupOutputCount cout f ocg g =
@@ -184,9 +174,10 @@ private theorem tileInRows3x3_le_tile1 (h s pt ho th i : Nat)
     Nat.not_le.mpr (by rw [Nat.two_mul]; exact Nat.lt_add_of_pos_right hth)
   rw [Nat.one_mul, h1y1]
   simp only [h1cond, ↓reduceIte]
-  split
-  · exact Nat.zero_le _
-  · have hs1 : 1 ≤ s := by rcases hs with rfl | rfl <;> exact Nat.le_of_ble_eq_true rfl
+  by_cases hEmpty : min ho (i * th + th) ≤ i * th
+  · simp only [hEmpty, ↓reduceIte]; exact Nat.zero_le _
+  · simp only [hEmpty, ↓reduceIte]
+    have hs1 : 1 ≤ s := by rcases hs with rfl | rfl <;> exact Nat.le_of_ble_eq_true rfl
     have hiMul : th ≤ i * th :=
       Nat.le_trans (Nat.le_of_eq (Nat.one_mul th).symm) (Nat.mul_le_mul_right th hi)
     have hptLeThS : pt ≤ th * s := Nat.le_trans hpt (Nat.mul_le_mul hth hs1)
@@ -449,11 +440,10 @@ theorem neChanReduceGroups_roundTrip (chanCount : UInt32) (hc : chanCount < 6553
 
 private theorem poolTileRows_le_used (usedH kh sh pt oh th : Nat) (isNe : Bool) (i : Nat) :
     poolTileRows usedH kh sh pt oh th isNe i ≤ usedH := by
-  unfold poolTileRows
-  dsimp only
-  split
-  · exact Nat.zero_le usedH
-  · exact Nat.le_trans (Nat.sub_le _ _) (Nat.min_le_left _ _)
+  unfold poolTileRows; dsimp only
+  by_cases hEmpty : min oh (i * th + th) ≤ i * th
+  · simp only [hEmpty, ↓reduceIte]; exact Nat.zero_le usedH
+  · simp only [hEmpty, ↓reduceIte]; exact Nat.le_trans (Nat.sub_le _ _) (Nat.min_le_left _ _)
 
 private theorem poolInRowsAux_le_used (usedH kh sh pt oh th : Nat) (isNe : Bool) (n : Nat) :
     poolInRowsAux usedH kh sh pt oh th isNe n ≤ usedH := by
@@ -466,9 +456,9 @@ private theorem poolInRowsAux_le_used (usedH kh sh pt oh th : Nat) (isNe : Bool)
 theorem poolInRows_le_used (usedH kh sh pt oh th : Nat) (isNe : Bool) :
     poolInRows usedH kh sh pt oh th isNe ≤ usedH := by
   unfold poolInRows
-  split
-  · exact Nat.zero_le usedH
-  · exact poolInRowsAux_le_used usedH kh sh pt oh th isNe (ceilDiv oh th)
+  cases h0 : (th == 0 || oh == 0)
+  · simp only [Bool.false_eq_true, ↓reduceIte]; exact poolInRowsAux_le_used usedH kh sh pt oh th isNe (ceilDiv oh th)
+  · simp only [↓reduceIte]; exact Nat.zero_le usedH
 
 /-- Conservation of `(C, H)` elements across all 4D PE reduction axis mappings:
     `sN * sC * sH * sD = C * H` for every `(rc, rh)` subset. -/
@@ -476,14 +466,14 @@ theorem peReduceAxes_product (c h : Nat) (rc rh : Bool) :
     let m := peReduceAxes c h rc rh
     m.sN * m.sC * m.sH * m.sD = c * h := by
   cases rc <;> cases rh <;> unfold peReduceAxes <;> dsimp only
-  · split
-    · rename_i hc; rw [beq_iff_eq.mp hc]; simp
-    · simp only [Nat.mul_one]; exact Nat.mul_comm h c
-  · simp
+  · cases hc : (c == 1)
+    · simp only [Bool.false_eq_true, ↓reduceIte, Nat.mul_one]; exact Nat.mul_comm h c
+    · simp only [↓reduceIte, Nat.one_mul, Nat.mul_one, beq_iff_eq.mp hc]
+  · simp only [Nat.one_mul, Nat.mul_one]
   · simp only [Nat.one_mul, Nat.mul_one]; exact Nat.mul_comm h c
-  · split
-    · simp
-    · simp only [Nat.one_mul]; exact Nat.mul_comm h c
+  · by_cases hgt : c > h
+    · simp only [hgt, ↓reduceIte, Nat.one_mul]
+    · simp only [hgt, ↓reduceIte, Nat.one_mul]; exact Nat.mul_comm h c
 
 -- ============================================================================
 -- 12. Milestone 6A declarative TargetProfile universal invariants
@@ -524,7 +514,8 @@ theorem target_profile_header4_disjoint_firstBit (t : Target) :
 
 theorem target_profile_isValidPrologue_binary (t : Target) (p : UInt32)
     (h : t.profile.isValidPrologue p = true) : p = 0 ∨ p = 1 := by
-  cases t <;> simp [Target.profile, TargetProfile.isValidPrologue] at h
+  cases t <;> simp only [Target.profile, TargetProfile.isValidPrologue, Bool.or_eq_true,
+    Bool.false_and, Bool.true_and, beq_iff_eq, Bool.false_eq_true, or_false] at h
   · exact Or.inr h
   · exact h.symm
 

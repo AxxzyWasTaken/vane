@@ -81,7 +81,7 @@ theorem findSoleProducerBefore_some {Op : Type} {nodes : List (IRNode Op)}
   unfold findSoleProducerBefore at h
   obtain ⟨j, hjTake, hget⟩ := List.mem_iff_getElem.mp (List.mem_of_find?_eq_some h)
   have hpred := List.find?_some h
-  have ⟨hjLim, hjLen⟩ := Nat.lt_min.mp (List.length_take ▸ hjTake)
+  rcases Nat.lt_min.mp (List.length_take ▸ hjTake) with ⟨hjLim, hjLen⟩
   match hout : pnd.outputs.toList with
   | [(vid, ty)] =>
     simp only [hout, beq_iff_eq] at hpred
@@ -247,7 +247,7 @@ private theorem evalNodes_value_shape {Op α : Type} (sem : OpSemantics Op α)
     refine ⟨ht0Sh, ht0Sh ▸ ((Array.getElem_toList (xs := g.inputs) (i := i1) hi1).symm.trans hi1Eq) ▸ hwf.inputsPositive i1 h1⟩
   · obtain ⟨nd, hndMem, hvOut⟩ := List.mem_flatMap.mp hvNode
     obtain ⟨j, hjTake, hjEq⟩ := List.mem_iff_getElem.mp hndMem
-    have ⟨_, hjSz'⟩ := Nat.lt_min.mp (List.length_take ▸ hjTake)
+    rcases Nat.lt_min.mp (List.length_take ▸ hjTake) with ⟨_, hjSz'⟩
     have hjSz : j < g.nodes.size := Array.length_toList ▸ hjSz'
     have hjNode : g.nodes[j] = nd := by simpa only [List.getElem_take, Array.getElem_toList] using hjEq
     obtain ⟨o, hoMem, hoId⟩ := List.mem_map.mp hvOut
@@ -291,26 +291,23 @@ private theorem evalNodes_value_shape {Op α : Type} (sem : OpSemantics Op α)
 private theorem eliminateUnaryIdentityNode_preservesWF {Op : Type}
     {g : SSAGraph Op} (hwf : WellFormed g) {idx : Nat} (hidx : idx < g.nodes.size)
     {inId outId : ValueId} {outTy : TensorType}
-    (hIn : g.nodes[idx].inputs.toList = [inId])
-    (hOut : g.nodes[idx].outputs.toList = [(outId, outTy)]) :
+    (hIn : g.nodes[idx].inputs.toList = [inId]) (hOut : g.nodes[idx].outputs.toList = [(outId, outTy)]) :
     WellFormed (eliminateUnaryIdentityNode g idx inId outId) := by
   let g' := eliminateUnaryIdentityNode g idx inId outId
   let subst : ValueId → ValueId := fun v => if v == outId then inId else v
   have hinDef : inId ∈ g.allDefinedIdsBefore idx :=
     hwf.defBeforeUse idx hidx inId (by rw [hIn]; exact List.mem_cons_self ..)
   have houtDefIdx : g.nodes[idx].outputIds = [outId] := by unfold IRNode.outputIds; rw [hOut]; rfl
-  have hsubErase : (g.nodes.toList.eraseIdx idx).Sublist g.nodes.toList :=
-    List.eraseIdx_sublist g.nodes.toList idx
+  have hsubErase : (g.nodes.toList.eraseIdx idx).Sublist g.nodes.toList := List.eraseIdx_sublist _ idx
   have houtIdsMap : ∀ (f : ValueId → ValueId) (l : List (IRNode Op)),
       (l.map fun nd => { nd with inputs := nd.inputs.map f }).flatMap IRNode.outputIds =
       l.flatMap IRNode.outputIds := fun _ _ => List.flatMap_map ..
   have hidxLe : idx ≤ g.nodes.toList.length := Array.length_toList.symm ▸ Nat.le_of_lt hidx
-  have htakeErase : ∀ k : Nat, k ≤ idx →
-      (g.nodes.toList.eraseIdx idx).take k = g.nodes.toList.take k := fun k hk => by
+  have htakeErase : ∀ k ≤ idx, (g.nodes.toList.eraseIdx idx).take k = g.nodes.toList.take k := fun k hk => by
     rw [List.eraseIdx_eq_take_drop_succ,
         List.take_append_of_le_length (by rw [List.length_take, Nat.min_eq_left hidxLe]; exact hk),
         List.take_take, Nat.min_eq_left hk]
-  have htakeEraseGe : ∀ k : Nat, idx ≤ k →
+  have htakeEraseGe : ∀ k, idx ≤ k →
       ((g.nodes.toList.eraseIdx idx).take k).flatMap IRNode.outputIds =
       (g.nodes.toList.take idx).flatMap IRNode.outputIds ++
       ((g.nodes.toList.drop (idx + 1)).take (k - idx)).flatMap IRNode.outputIds := fun k hk => by
@@ -318,18 +315,13 @@ private theorem eliminateUnaryIdentityNode_preservesWF {Op : Type}
         Nat.min_eq_left hidxLe, List.take_take, Nat.min_eq_right hk, List.flatMap_append]
   have hbeforeG' : ∀ k, g'.allDefinedIdsBefore k =
       g.inputIds ++ ((g.nodes.toList.eraseIdx idx).take k).flatMap IRNode.outputIds := fun k => by
-    unfold SSAGraph.allDefinedIdsBefore SSAGraph.inputIds
-    dsimp only [g', eliminateUnaryIdentityNode]
+    unfold SSAGraph.allDefinedIdsBefore SSAGraph.inputIds; dsimp only [g', eliminateUnaryIdentityNode]
     rw [List.toList_toArray, ← List.map_take, houtIdsMap]
   have hinDefGe : ∀ k, idx ≤ k → inId ∈ g'.allDefinedIdsBefore k := fun k hk => by
     rw [hbeforeG', htakeEraseGe k hk]
-    rcases List.mem_append.mp hinDef with h1 | h2
-    · exact List.mem_append_left _ h1
-    · exact List.mem_append_right _ (List.mem_append_left _ h2)
-  have hAllIdsBeforeGe : ∀ k : Nat, idx ≤ k → ∀ v,
-      v ∈ g.allDefinedIdsBefore (k + 1) → v ≠ outId → v ∈ g'.allDefinedIdsBefore k := by
-    intro k hk v hv hne
-    rw [hbeforeG', htakeEraseGe k hk]
+    exact (List.mem_append.mp hinDef).elim (List.mem_append_left _) (fun h2 => List.mem_append_right _ (List.mem_append_left _ h2))
+  have hAllIdsBeforeGe : ∀ k, idx ≤ k → ∀ v, v ∈ g.allDefinedIdsBefore (k + 1) → v ≠ outId → v ∈ g'.allDefinedIdsBefore k := by
+    intro k hk v hv hne; rw [hbeforeG', htakeEraseGe k hk]
     have hsplitK : g.nodes.toList.take (k + 1) =
         g.nodes.toList.take idx ++ [g.nodes[idx]] ++ (g.nodes.toList.drop (idx + 1)).take (k - idx) := by
       have hlt : idx < (g.nodes.toList.take (k + 1)).length := by
@@ -347,70 +339,47 @@ private theorem eliminateUnaryIdentityNode_preservesWF {Op : Type}
   have hlenE : (g.nodes.toList.eraseIdx idx).length = g.nodes.size - 1 := by
     rw [List.length_eraseIdx_of_lt (Array.length_toList.symm ▸ hidx), Array.length_toList]
   have hszG' : g'.nodes.size = g.nodes.size - 1 := by
-    dsimp only [g', eliminateUnaryIdentityNode]
-    rw [List.size_toArray, List.length_map, hlenE]
+    dsimp only [g', eliminateUnaryIdentityNode]; rw [List.size_toArray, List.length_map, hlenE]
   have hndAt : ∀ k (hk : k < g'.nodes.size),
       g'.nodes[k] = { (g.nodes.toList.eraseIdx idx)[k]'(by rw [hlenE, ← hszG']; exact hk) with
-        inputs := ((g.nodes.toList.eraseIdx idx)[k]'(by rw [hlenE, ← hszG']; exact hk)).inputs.map subst } := by
-    intro k hk; simp only [g', eliminateUnaryIdentityNode, subst, List.getElem_toArray, List.getElem_map]
+        inputs := ((g.nodes.toList.eraseIdx idx)[k]'(by rw [hlenE, ← hszG']; exact hk)).inputs.map subst } := fun k hk => by
+    simp only [g', eliminateUnaryIdentityNode, subst, List.getElem_toArray, List.getElem_map]
   have hposSz : 0 < g.nodes.size := Nat.lt_of_le_of_lt (Nat.zero_le idx) hidx
   refine ⟨hwf.inputsDense, hwf.inputsPositive, ?_, ?_, ?_, ?_⟩
-  · unfold SSAGraph.allDefinedIds SSAGraph.inputIds
-    dsimp only [g', eliminateUnaryIdentityNode]
+  · unfold SSAGraph.allDefinedIds SSAGraph.inputIds; dsimp only [g', eliminateUnaryIdentityNode]
     rw [List.toList_toArray, houtIdsMap]
-    exact List.Nodup.sublist
-      (List.Sublist.append (List.Sublist.refl _) (sublist_flatMap IRNode.outputIds hsubErase))
-      hwf.uniqueIds
-  · intro k hk v hv
-    rw [hndAt k hk] at hv
-    simp only [Array.toList_map, List.mem_map] at hv
+    exact List.Nodup.sublist (List.Sublist.append (List.Sublist.refl _) (sublist_flatMap IRNode.outputIds hsubErase)) hwf.uniqueIds
+  · intro k hk v hv; rw [hndAt k hk] at hv; simp only [Array.toList_map, List.mem_map] at hv
     obtain ⟨w, hwIn, rfl⟩ := hv
     by_cases hlt : k < idx
     · rw [List.getElem_eraseIdx_of_lt _ hlt] at hwIn
-      have hwBefore : w ∈ g.allDefinedIdsBefore k := hwf.defBeforeUse k (Nat.lt_trans hlt hidx) w hwIn
-      have hwNe : w ≠ outId := wellFormed_before_ne_output hwf (Nat.le_of_lt hlt) hidx hwBefore
-        (by rw [houtDefIdx]; exact List.mem_cons_self ..)
+      have hwBefore := hwf.defBeforeUse k (Nat.lt_trans hlt hidx) w hwIn
+      have hwNe := wellFormed_before_ne_output hwf (Nat.le_of_lt hlt) hidx hwBefore (by rw [houtDefIdx]; exact List.mem_cons_self ..)
       simp only [subst, beq_iff_eq, hwNe, ↓reduceIte]
-      change w ∈ g'.allDefinedIdsBefore k
-      rw [hbeforeG', htakeErase k (Nat.le_of_lt hlt)]
-      exact hwBefore
-    · have hge : idx ≤ k := Nat.le_of_not_lt hlt
-      have hk1 : k + 1 < g.nodes.size := Nat.add_lt_of_lt_sub (hszG' ▸ hk)
-      rw [List.getElem_eraseIdx_of_ge _ hge] at hwIn
-      have hwBefore : w ∈ g.allDefinedIdsBefore (k + 1) := hwf.defBeforeUse (k + 1) hk1 w hwIn
+      change w ∈ g'.allDefinedIdsBefore k; rw [hbeforeG', htakeErase k (Nat.le_of_lt hlt)]; exact hwBefore
+    · have hge := Nat.le_of_not_lt hlt; rw [List.getElem_eraseIdx_of_ge _ hge] at hwIn
+      have hwBefore := hwf.defBeforeUse (k + 1) (Nat.add_lt_of_lt_sub (hszG' ▸ hk)) w hwIn
       by_cases hwEq : w = outId
-      · simp only [subst, hwEq, beq_self_eq_true, ↓reduceIte]
-        exact hinDefGe k hge
-      · simp only [subst, beq_iff_eq, hwEq, ↓reduceIte]
-        exact hAllIdsBeforeGe k hge w hwBefore hwEq
+      · simp only [subst, hwEq, beq_self_eq_true, ↓reduceIte]; exact hinDefGe k hge
+      · simp only [subst, beq_iff_eq, hwEq, ↓reduceIte]; exact hAllIdsBeforeGe k hge w hwBefore hwEq
   · intro k hk o ho d hd
     have hkLen : k < (g.nodes.toList.eraseIdx idx).length := by rw [hlenE, ← hszG']; exact hk
     rw [hndAt k hk] at ho
     obtain ⟨j, hj, hjEq⟩ := List.mem_iff_getElem.mp (hsubErase.subset (List.getElem_mem hkLen))
-    have hj' : j < g.nodes.size := Array.length_toList ▸ hj
-    exact hwf.nodeOutputsPositive j hj' o (((Array.getElem_toList (xs := g.nodes) (i := j) hj).symm.trans hjEq) ▸ ho) d hd
-  · intro v hv
-    dsimp only [g', eliminateUnaryIdentityNode] at hv
-    simp only [Array.toList_map, List.mem_map] at hv
+    exact hwf.nodeOutputsPositive j (Array.length_toList ▸ hj) o (((Array.getElem_toList (xs := g.nodes) (i := j) hj).symm.trans hjEq) ▸ ho) d hd
+  · intro v hv; dsimp only [g', eliminateUnaryIdentityNode] at hv; simp only [Array.toList_map, List.mem_map] at hv
     obtain ⟨w, hwOut, rfl⟩ := hv
-    change (if (w == outId) = true then inId else w) ∈ g'.allDefinedIds
-    rw [allDefinedIds_eq_before_size g']
+    change (if (w == outId) = true then inId else w) ∈ g'.allDefinedIds; rw [allDefinedIds_eq_before_size g']
     by_cases hwEq : w = outId
-    · simp only [hwEq, beq_self_eq_true, ↓reduceIte, hszG']
-      exact hinDefGe (g.nodes.size - 1) (Nat.le_sub_one_of_lt hidx)
+    · simp only [hwEq, beq_self_eq_true, ↓reduceIte, hszG']; exact hinDefGe (g.nodes.size - 1) (Nat.le_sub_one_of_lt hidx)
     · simp only [beq_iff_eq, hwEq, ↓reduceIte]
-      have hwB : w ∈ g.allDefinedIdsBefore (g'.nodes.size + 1) := by
-        rw [hszG', Nat.sub_add_cancel hposSz, ← allDefinedIds_eq_before_size]
-        exact hwf.outputsValid w hwOut
-      exact hAllIdsBeforeGe g'.nodes.size (hszG'.symm ▸ Nat.le_sub_one_of_lt hidx) w hwB hwEq
+      exact hAllIdsBeforeGe g'.nodes.size (hszG'.symm ▸ Nat.le_sub_one_of_lt hidx) w
+        (by rw [hszG', Nat.sub_add_cancel hposSz, ← allDefinedIds_eq_before_size]; exact hwf.outputsValid w hwOut) hwEq
 
 private theorem evalNodes_subst_equiv {Op α : Type} (sem : OpSemantics Op α)
-    (nodes : List (IRNode Op)) (inId outId : ValueId)
-    (env1 env2 final1 : Env α)
-    (hnotIn : inId ∉ nodes.flatMap IRNode.outputIds)
-    (hnotOut : outId ∉ nodes.flatMap IRNode.outputIds)
-    (hrel : ∀ v, env2 (if v == outId then inId else v) = env1 v)
-    (hev : evalNodes sem env1 nodes = some final1) :
+    (nodes : List (IRNode Op)) (inId outId : ValueId) (env1 env2 final1 : Env α)
+    (hnotIn : inId ∉ nodes.flatMap IRNode.outputIds) (hnotOut : outId ∉ nodes.flatMap IRNode.outputIds)
+    (hrel : ∀ v, env2 (if v == outId then inId else v) = env1 v) (hev : evalNodes sem env1 nodes = some final1) :
     ∃ final2,
       evalNodes sem env2 (nodes.map fun nd =>
         { nd with inputs := nd.inputs.map (fun v => if v == outId then inId else v) }) = some final2 ∧
@@ -423,84 +392,59 @@ private theorem evalNodes_subst_equiv {Op α : Type} (sem : OpSemantics Op α)
     cases hnd : evalNode sem env1 nd <;> simp only [hnd] at hev
     · cases hev
     · obtain ⟨inVals, outVals, hlu, hop, hsm, rfl⟩ := evalNode_some hnd
-      have hnd2 : evalNode sem env2
-          { nd with inputs := nd.inputs.map (fun v => if v == outId then inId else v) } =
+      have hnd2 : evalNode sem env2 { nd with inputs := nd.inputs.map (fun v => if v == outId then inId else v) } =
           some (bindOutputs env2 nd.outputs.toList outVals) := by
-        unfold evalNode
-        dsimp only
-        rw [Array.toList_map, lookupAll_map hrel, hlu]
-        simp only [hop, hsm, ↓reduceIte]
-      rw [hnd2]
-      dsimp only
+        unfold evalNode; dsimp only; rw [Array.toList_map, lookupAll_map hrel, hlu]; simp only [hop, hsm, ↓reduceIte]
+      rw [hnd2]; dsimp only
       refine ih _ _ hnotIn.2 hnotOut.2 (fun v => ?_) hev
       by_cases hvOut : v = outId
       · simp only [hvOut, beq_self_eq_true, ↓reduceIte]
-        rw [bindOutputs_not_mem env2 nd.outputs.toList outVals inId
-              (fun o ho heq => hnotIn.1 (List.mem_map.mpr ⟨o, ho, heq⟩)),
-            bindOutputs_not_mem env1 nd.outputs.toList outVals outId
-              (fun o ho heq => hnotOut.1 (List.mem_map.mpr ⟨o, ho, heq⟩))]
+        rw [bindOutputs_not_mem env2 nd.outputs.toList outVals inId (fun o ho heq => hnotIn.1 (List.mem_map.mpr ⟨o, ho, heq⟩)),
+            bindOutputs_not_mem env1 nd.outputs.toList outVals outId (fun o ho heq => hnotOut.1 (List.mem_map.mpr ⟨o, ho, heq⟩))]
         simpa only [beq_self_eq_true, ↓reduceIte] using hrel outId
       · simp only [beq_iff_eq, hvOut, ↓reduceIte]
-        exact bindOutputs_agree env1 env2 nd.outputs.toList outVals v
-          (by simpa only [beq_iff_eq, hvOut, ↓reduceIte] using hrel v)
+        exact bindOutputs_agree env1 env2 nd.outputs.toList outVals v (by simpa only [beq_iff_eq, hvOut, ↓reduceIte] using hrel v)
 
 private theorem eliminateUnaryIdentityNode_preservesSem {Op α : Type} (sem : OpSemantics Op α)
     {g : SSAGraph Op} (hwf : WellFormed g) {idx : Nat} (hidx : idx < g.nodes.size)
     {inId outId : ValueId} {outTy : TensorType}
-    (hIn : g.nodes[idx].inputs.toList = [inId])
-    (hOut : g.nodes[idx].outputs.toList = [(outId, outTy)])
+    (hIn : g.nodes[idx].inputs.toList = [inId]) (hOut : g.nodes[idx].outputs.toList = [(outId, outTy)])
     (hid : ∀ (envIdx : Env α) (t res : TensorVal α),
       (∀ (ty : TensorType), g.valueType? inId = some ty → t.shape = ty.shape.toList ∧ ∀ d ∈ t.shape, d > 0) →
-      envIdx inId = some t →
-      sem.evalOp g.nodes[idx].op [t] [outTy] = some [res] →
-      res = t) :
+      envIdx inId = some t → sem.evalOp g.nodes[idx].op [t] [outTy] = some [res] → res = t) :
     SemRefines sem g (eliminateUnaryIdentityNode g idx inId outId) := by
   refine semRefines_of_same_inputs rfl fun env final1 hInMatch hev => ?_
   obtain ⟨envIdx, envAfter, hevPre, hevNd, hevPost⟩ := evalNodes_split_at (Array.length_toList.symm ▸ hidx) hev
   obtain ⟨t, res, hlu, hop, _, rfl⟩ := evalNode_unary_some hIn hOut hevNd
-  have hinDef : inId ∈ g.allDefinedIdsBefore idx :=
-    hwf.defBeforeUse idx hidx inId (by rw [hIn]; exact List.mem_cons_self ..)
-  have houtDef : outId ∈ g.nodes[idx].outputIds := by
-    unfold IRNode.outputIds; rw [hOut]; exact List.mem_cons_self ..
+  have hinDef := hwf.defBeforeUse idx hidx inId (by rw [hIn]; exact List.mem_cons_self ..)
+  have houtDef : outId ∈ g.nodes[idx].outputIds := by unfold IRNode.outputIds; rw [hOut]; exact List.mem_cons_self ..
   have hresEq : res = t := hid envIdx t res
-    (fun ty hty => evalNodes_value_shape sem hwf (Nat.le_of_lt hidx) hInMatch hevPre hinDef hty hlu)
-    hlu hop
+    (fun ty hty => evalNodes_value_shape sem hwf (Nat.le_of_lt hidx) hInMatch hevPre hinDef hty hlu) hlu hop
   subst hresEq
-  have hrel : ∀ v, envIdx (if v == outId then inId else v) =
-      bindOutputs envIdx [(outId, outTy)] [res] v := fun v => by
+  have hrel : ∀ v, envIdx (if v == outId then inId else v) = bindOutputs envIdx [(outId, outTy)] [res] v := fun v => by
     simp only [bindOutputs, Env.set]
-    split
-    · exact hlu
-    · rfl
+    cases (v == outId) <;> simp only [Bool.false_eq_true, ↓reduceIte, hlu]
   have hpreEq : (g.nodes.toList.take idx).map (fun nd =>
-      { nd with inputs := nd.inputs.map (fun v => if v == outId then inId else v) }) =
-      g.nodes.toList.take idx := by
+      { nd with inputs := nd.inputs.map (fun v => if v == outId then inId else v) }) = g.nodes.toList.take idx := by
     refine List.ext_getElem (List.length_map ..) fun k _ hk2 => ?_
     have hkIdx : k < idx := (Nat.lt_min.mp (List.length_take ▸ hk2)).1
-    have hkSz : k < g.nodes.size := Nat.lt_trans hkIdx hidx
     simp only [List.getElem_map, List.getElem_take, Array.getElem_toList]
     cases hndK : g.nodes[k] with
     | mk nm op inps outs =>
       simp only [IRNode.mk.injEq, true_and, and_true]
       refine Array.ext Array.size_map fun m _ hm2 => ?_
       simp only [Array.getElem_map]
-      have hbef := hwf.defBeforeUse k hkSz inps[m] (by rw [hndK]; exact Array.getElem_mem_toList hm2)
-      have hneOut := wellFormed_before_ne_output hwf (Nat.le_of_lt hkIdx) hidx hbef houtDef
+      have hneOut := wellFormed_before_ne_output hwf (Nat.le_of_lt hkIdx) hidx
+        (hwf.defBeforeUse k (Nat.lt_trans hkIdx hidx) inps[m] (by rw [hndK]; exact Array.getElem_mem_toList hm2)) houtDef
       simp only [beq_eq_false_iff_ne.mpr hneOut, Bool.false_eq_true, ↓reduceIte]
-  have hnotInPost : inId ∉ (g.nodes.toList.drop (idx + 1)).flatMap IRNode.outputIds :=
-    wellFormed_not_in_drop hwf (allDefinedIdsBefore_mono (Nat.le_succ idx) hinDef)
-  have hnotOutPost : outId ∉ (g.nodes.toList.drop (idx + 1)).flatMap IRNode.outputIds :=
-    wellFormed_not_in_drop hwf (mem_allDefinedIdsBefore_of_output (Nat.lt_succ_self idx) hidx houtDef)
   obtain ⟨final2, hevPost2, hfinalRel⟩ :=
     evalNodes_subst_equiv sem (g.nodes.toList.drop (idx + 1)) inId outId
-      (bindOutputs envIdx [(outId, outTy)] [res]) envIdx final1 hnotInPost hnotOutPost hrel hevPost
-  refine ⟨final2, ?_, ?_⟩
-  · dsimp only [eliminateUnaryIdentityNode]
-    rw [List.toList_toArray, List.eraseIdx_eq_take_drop_succ,
-        List.map_append, hpreEq, evalNodes_append, hevPre]
-    exact hevPost2
-  · dsimp only [eliminateUnaryIdentityNode]
-    rw [Array.toList_map, lookupAll_map hfinalRel]
+      (bindOutputs envIdx [(outId, outTy)] [res]) envIdx final1
+      (wellFormed_not_in_drop hwf (allDefinedIdsBefore_mono (Nat.le_succ idx) hinDef))
+      (wellFormed_not_in_drop hwf (mem_allDefinedIdsBefore_of_output (Nat.lt_succ_self idx) hidx houtDef)) hrel hevPost
+  refine ⟨final2, ?_, by dsimp only [eliminateUnaryIdentityNode]; rw [Array.toList_map, lookupAll_map hfinalRel]⟩
+  dsimp only [eliminateUnaryIdentityNode]
+  rw [List.toList_toArray, List.eraseIdx_eq_take_drop_succ, List.map_append, hpreEq, evalNodes_append, hevPre]; exact hevPost2
 
 -- General well-formedness & semantic preservation for `rewriteUnaryNodeInPlace`
 
@@ -593,163 +537,209 @@ private theorem rewriteUnaryChain_sound {Op α : Type} (sem : OpSemantics Op α)
     rewriteUnaryNodeInPlace_preservesSem sem hwf hjLt hidx hJIn' (hgetJ'.symm ▸ hJOut) hIIn hIOut newOp
       (fun tx tmid tout hopJ hopI => hcomp midTy tx tmid tout (hgetJ' ▸ hopJ) hopI)⟩
 
+private theorem findFirstNodeMatch_zero_arr {Op β : Type} {f : Nat → IRNode Op → Option β}
+    {nodes : Array (IRNode Op)} {y : β}
+    (h : findFirstNodeMatch f 0 nodes.toList = some y) :
+    ∃ idx, ∃ (hidx : idx < nodes.size), f idx (nodes[idx]'hidx) = some y := by
+  obtain ⟨idx, hidx, hf⟩ := findFirstNodeMatch_some h
+  exact ⟨idx, Array.length_toList ▸ hidx, by rwa [Nat.zero_add, Array.getElem_toList] at hf⟩
+
+private theorem option_map_singleton_some {α : Type} {o : Option α} {x : α}
+    (h : Option.map (fun r => [r]) o = some [x]) : o = some x := by
+  cases o with
+  | none => cases h
+  | some r => cases h; rfl
+
+private theorem none_ne_some {α : Type} {a : α} (h : (none : Option α) = some a) : False := by
+  cases h
+
 /-- Forward semantic refinement (`SemRefines`) & well-formedness of `ruleTransposeId`
     (`Transpose(x, idPerm)` with rank matching `inTy` → `x`). -/
 theorem evalGraph_viewSimplify_transpose_id {Op α : Type} [HasCoreOps Op]
     (sem : OpSemantics Op α) (hlaw : CoreViewLawful sem) :
-    (ruleTransposeId (Op := Op)).PreservesWF ∧ (ruleTransposeId (Op := Op)).PreservesSem sem := by
-  apply rule_sound_of_both
-  intro g g' hwf happ
-  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
-  have hidx' : idx < g.nodes.size := Array.length_toList ▸ hidx
-  simp only [Nat.zero_add, Array.getElem_toList] at hmatch
-  split at hmatch
-  · rename_i perm inId outId outTy hCore hIn hOut
-    cases hty : g.valueType? inId <;> simp only [hty] at hmatch
-    · cases hmatch
-    · rename_i inTy
-      obtain ⟨hCond, hEq⟩ := option_ite_some_none hmatch
-      simp only [Bool.and_eq_true, beq_iff_eq] at hCond
-      cases hEq
-      apply eliminateUnaryIdentityNode_sound sem hwf hidx' hIn hOut
-      intro _ t res _ _ hop
-      rw [hlaw.transpose_law g.nodes[idx].op perm t outTy hCore] at hop
-      simp only [Option.map_eq_some_iff, List.cons.injEq, and_true] at hop
-      obtain ⟨r, hr, rfl⟩ := hop
-      have hlen : perm.size = t.shape.length ∧ ∀ d ∈ t.shape, d > 0 := by
-        unfold evalTranspose at hr
-        split at hr
-        · rename_i hc
-          simp only [Bool.and_eq_true, beq_iff_eq] at hc
-          exact ⟨hc.1.2, (list_all_pos_iff t.shape).mp hc.2⟩
-        · cases hr
-      have hpEq : perm = idPerm t.shape.length := hlen.1 ▸ (isIdentityPerm_iff perm).mp hCond.1
-      rw [hpEq, evalTranspose_id t hlen.2, Option.some.injEq] at hr
-      exact hr.symm
-  · cases hmatch
+    (ruleTransposeId (Op := Op)).PreservesWF ∧ (ruleTransposeId (Op := Op)).PreservesSem sem :=
+  rule_sound_of_both fun g g' hwf happ => by
+    obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_zero_arr happ
+    clear happ
+    generalize hCore : HasCoreOps.asCore? (g.nodes[idx]'hidx).op = c at hmatch
+    generalize hIn : (g.nodes[idx]'hidx).inputs.toList = ins at hmatch
+    generalize hOut : (g.nodes[idx]'hidx).outputs.toList = outs at hmatch
+    cases c with
+    | none => exact (none_ne_some hmatch).elim
+    | some cop =>
+      cases cop with
+      | transpose perm =>
+        rcases ins with _ | ⟨inId, _ | _⟩ <;> try exact (none_ne_some hmatch).elim
+        rcases outs with _ | ⟨⟨outId, outTy⟩, _ | _⟩ <;> try exact (none_ne_some hmatch).elim
+        dsimp only at hmatch
+        cases hty : g.valueType? inId with
+        | none => rw [hty] at hmatch; exact (none_ne_some hmatch).elim
+        | some inTy =>
+          rw [hty] at hmatch; dsimp only at hmatch
+          obtain ⟨hCond, hEq⟩ := option_ite_some_none hmatch
+          cases hEq
+          refine eliminateUnaryIdentityNode_sound sem hwf hidx hIn hOut fun _ t res _ _ hop => ?_
+          rw [hlaw.transpose_law g.nodes[idx].op perm t outTy hCore] at hop
+          have hr := option_map_singleton_some hop
+          have hlen : perm.size = t.shape.length ∧ ∀ d ∈ t.shape, d > 0 := by
+            unfold evalTranspose at hr; obtain ⟨hc, _⟩ := option_ite_some_none hr
+            simp only [Bool.and_eq_true, beq_iff_eq] at hc
+            exact ⟨hc.1.2, (list_all_pos_iff t.shape).mp hc.2⟩
+          have hpEq : perm = idPerm t.shape.length :=
+            hlen.1 ▸ (isIdentityPerm_iff perm).mp (Bool.and_eq_true _ _ ▸ hCond).1
+          rw [hpEq, evalTranspose_id t hlen.2, Option.some.injEq] at hr; exact hr.symm
+      | _ => exact (none_ne_some hmatch).elim
 
 /-- Forward semantic refinement (`SemRefines`) & well-formedness of `ruleTransposeCompose`
     (`Transpose(Transpose(x, p1), p2) → Transpose(x, composePerm p1 p2)`). -/
 theorem evalGraph_viewSimplify_transpose_compose {Op α : Type} [HasCoreOps Op]
     (sem : OpSemantics Op α) (hlaw : CoreViewLawful sem) :
-    (ruleTransposeCompose (Op := Op)).PreservesWF ∧ (ruleTransposeCompose (Op := Op)).PreservesSem sem := by
-  apply rule_sound_of_both
-  intro g g' hwf happ
-  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
-  have hidx' : idx < g.nodes.size := Array.length_toList ▸ hidx
-  simp only [Nat.zero_add, Array.getElem_toList] at hmatch
-  split at hmatch
-  · rename_i p2 midId outId outTy hCore2 hIIn hIOut
-    cases hfp : findSoleProducerBefore g.nodes.toList idx midId <;> simp only [hfp] at hmatch
-    · cases hmatch
-    · rename_i pnd
-      split at hmatch
-      · rename_i p1 xId hCore1 hJIn
-        obtain ⟨hcond, hEq⟩ := option_ite_some_none hmatch
-        simp only [Bool.and_eq_true, beq_iff_eq] at hcond
-        obtain ⟨⟨hv1, hv2⟩, hsz⟩ := hcond
-        cases hEq
-        apply rewriteUnaryChain_sound sem hwf hidx' hfp hJIn hIIn hIOut
-        intro midTy tx tmid tout hopJ hopI
-        rw [hlaw.transpose_law pnd.op p1 tx midTy hCore1] at hopJ
-        rw [hlaw.transpose_law g.nodes[idx].op p2 tmid outTy hCore2] at hopI
-        rw [hlaw.transpose_law _ (composePerm p1 p2) tx outTy (HasCoreOps.asCore_ofCore _)]
-        simp only [Option.map_eq_some_iff, List.cons.injEq, and_true] at hopJ hopI ⊢
-        obtain ⟨r1, hr1, rfl⟩ := hopJ
-        obtain ⟨r2, hr2, rfl⟩ := hopI
-        exact ⟨r2, (evalTranspose_compose p1 p2 tx r1
-          ((isValidPerm_iff p1).mp hv1) ((isValidPerm_iff p2).mp hv2) hsz hr1).symm ▸ hr2, rfl⟩
-      · cases hmatch
-  · cases hmatch
+    (ruleTransposeCompose (Op := Op)).PreservesWF ∧ (ruleTransposeCompose (Op := Op)).PreservesSem sem :=
+  rule_sound_of_both fun g g' hwf happ => by
+    obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_zero_arr happ
+    clear happ
+    generalize hCore2 : HasCoreOps.asCore? (g.nodes[idx]'hidx).op = c2 at hmatch
+    generalize hIIn : (g.nodes[idx]'hidx).inputs.toList = ins2 at hmatch
+    generalize hIOut : (g.nodes[idx]'hidx).outputs.toList = outs2 at hmatch
+    cases c2 with
+    | none => exact (none_ne_some hmatch).elim
+    | some cop2 =>
+      cases cop2 with
+      | transpose p2 =>
+        rcases ins2 with _ | ⟨midId, _ | _⟩ <;> try exact (none_ne_some hmatch).elim
+        rcases outs2 with _ | ⟨⟨outId, outTy⟩, _ | _⟩ <;> try exact (none_ne_some hmatch).elim
+        dsimp only at hmatch
+        cases hfp : findSoleProducerBefore g.nodes.toList idx midId with
+        | none => rw [hfp] at hmatch; exact (none_ne_some hmatch).elim
+        | some pnd =>
+          rw [hfp] at hmatch; dsimp only at hmatch
+          generalize hCore1 : HasCoreOps.asCore? pnd.op = c1 at hmatch
+          generalize hJIn : pnd.inputs.toList = ins1 at hmatch
+          cases c1 with
+          | none => exact (none_ne_some hmatch).elim
+          | some cop1 =>
+            cases cop1 with
+            | transpose p1 =>
+              rcases ins1 with _ | ⟨xId, _ | _⟩ <;> try exact (none_ne_some hmatch).elim
+              obtain ⟨hcond, hEq⟩ := option_ite_some_none hmatch
+              simp only [Bool.and_eq_true, beq_iff_eq] at hcond; cases hEq
+              refine rewriteUnaryChain_sound sem hwf hidx hfp hJIn hIIn hIOut _ fun midTy tx tmid tout hopJ hopI => ?_
+              rw [hlaw.transpose_law pnd.op p1 tx midTy hCore1] at hopJ
+              rw [hlaw.transpose_law g.nodes[idx].op p2 tmid outTy hCore2] at hopI
+              rw [hlaw.transpose_law _ (composePerm p1 p2) tx outTy (HasCoreOps.asCore_ofCore _)]
+              have hr1 := option_map_singleton_some hopJ
+              have hr2 := option_map_singleton_some hopI
+              rw [← evalTranspose_compose p1 p2 tx tmid
+                ((isValidPerm_iff p1).mp hcond.1.1) ((isValidPerm_iff p2).mp hcond.1.2) hcond.2 hr1, hr2]; rfl
+            | _ => exact (none_ne_some hmatch).elim
+      | _ => exact (none_ne_some hmatch).elim
 
 /-- Forward semantic refinement (`SemRefines`) & well-formedness of `ruleReshapeId` (`Reshape(x, inShape) → x`). -/
 theorem evalGraph_viewSimplify_reshape_id {Op α : Type} [HasCoreOps Op]
     (sem : OpSemantics Op α) (hlaw : CoreViewLawful sem) :
-    (ruleReshapeId (Op := Op)).PreservesWF ∧ (ruleReshapeId (Op := Op)).PreservesSem sem := by
-  apply rule_sound_of_both
-  intro g g' hwf happ
-  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
-  have hidx' : idx < g.nodes.size := Array.length_toList ▸ hidx
-  simp only [Nat.zero_add, Array.getElem_toList] at hmatch
-  split at hmatch
-  · rename_i targetShape inId outId outTy hCore hIn hOut
-    cases hty : g.valueType? inId <;> simp only [hty] at hmatch
-    · cases hmatch
-    · rename_i inTy
-      obtain ⟨hshEq, hEq⟩ := option_ite_some_none hmatch
-      have htsEq : targetShape = inTy.shape := beq_iff_eq.mp hshEq
-      cases hEq
-      apply eliminateUnaryIdentityNode_sound sem hwf hidx' hIn hOut
-      intro _ t res hshape _ hop
-      obtain ⟨htSh, htPos⟩ := hshape inTy hty
-      rw [hlaw.reshape_law g.nodes[idx].op targetShape t outTy hCore] at hop
-      simp only [Option.map_eq_some_iff, List.cons.injEq, and_true] at hop
-      obtain ⟨r, hr, rfl⟩ := hop
-      have htarArr : targetShape = t.shape.toArray := by rw [htsEq, htSh, Array.toArray_toList]
-      rw [htarArr, evalReshape_id t htPos, Option.some.injEq] at hr
-      exact hr.symm
-  · cases hmatch
+    (ruleReshapeId (Op := Op)).PreservesWF ∧ (ruleReshapeId (Op := Op)).PreservesSem sem :=
+  rule_sound_of_both fun g g' hwf happ => by
+    obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_zero_arr happ
+    clear happ
+    generalize hCore : HasCoreOps.asCore? (g.nodes[idx]'hidx).op = c at hmatch
+    generalize hIn : (g.nodes[idx]'hidx).inputs.toList = ins at hmatch
+    generalize hOut : (g.nodes[idx]'hidx).outputs.toList = outs at hmatch
+    cases c with
+    | none => exact (none_ne_some hmatch).elim
+    | some cop =>
+      cases cop with
+      | reshape targetShape =>
+        rcases ins with _ | ⟨inId, _ | _⟩ <;> try exact (none_ne_some hmatch).elim
+        rcases outs with _ | ⟨⟨outId, outTy⟩, _ | _⟩ <;> try exact (none_ne_some hmatch).elim
+        dsimp only at hmatch
+        cases hty : g.valueType? inId with
+        | none => rw [hty] at hmatch; exact (none_ne_some hmatch).elim
+        | some inTy =>
+          rw [hty] at hmatch; dsimp only at hmatch
+          obtain ⟨hshEq, hEq⟩ := option_ite_some_none hmatch
+          cases hEq
+          refine eliminateUnaryIdentityNode_sound sem hwf hidx hIn hOut fun _ t res hshape _ hop => ?_
+          obtain ⟨htSh, htPos⟩ := hshape inTy hty
+          rw [hlaw.reshape_law g.nodes[idx].op targetShape t outTy hCore] at hop
+          have hr := option_map_singleton_some hop
+          have htarArr : targetShape = t.shape.toArray := by rw [beq_iff_eq.mp hshEq, htSh, Array.toArray_toList]
+          rw [htarArr, evalReshape_id t htPos, Option.some.injEq] at hr; exact hr.symm
+      | _ => exact (none_ne_some hmatch).elim
 
 /-- Forward semantic refinement (`SemRefines`) & well-formedness of `ruleReshapeCompose`
     (`Reshape(Reshape(x, s1), s2) → Reshape(x, s2)`). -/
 theorem evalGraph_viewSimplify_reshape_compose {Op α : Type} [HasCoreOps Op]
     (sem : OpSemantics Op α) (hlaw : CoreViewLawful sem) :
-    (ruleReshapeCompose (Op := Op)).PreservesWF ∧ (ruleReshapeCompose (Op := Op)).PreservesSem sem := by
-  apply rule_sound_of_both
-  intro g g' hwf happ
-  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
-  have hidx' : idx < g.nodes.size := Array.length_toList ▸ hidx
-  simp only [Nat.zero_add, Array.getElem_toList] at hmatch
-  split at hmatch
-  · rename_i s2 midId outId outTy hCore2 hIIn hIOut
-    cases hfp : findSoleProducerBefore g.nodes.toList idx midId <;> simp only [hfp] at hmatch
-    · cases hmatch
-    · rename_i pnd
-      split at hmatch
-      · rename_i s1 xId hCore1 hJIn
-        cases hmatch
-        apply rewriteUnaryChain_sound sem hwf hidx' hfp hJIn hIIn hIOut
-        intro midTy tx tmid tout hopJ hopI
-        rw [hlaw.reshape_law pnd.op s1 tx midTy hCore1] at hopJ
-        rw [hlaw.reshape_law g.nodes[idx].op s2 tmid outTy hCore2] at hopI
-        rw [hlaw.reshape_law _ s2 tx outTy (HasCoreOps.asCore_ofCore _)]
-        simp only [Option.map_eq_some_iff, List.cons.injEq, and_true] at hopJ hopI ⊢
-        obtain ⟨r1, hr1, rfl⟩ := hopJ
-        obtain ⟨r2, hr2, rfl⟩ := hopI
-        exact ⟨r2, (evalReshape_compose s1 s2 tx r1 hr1).symm ▸ hr2, rfl⟩
-      · cases hmatch
-  · cases hmatch
+    (ruleReshapeCompose (Op := Op)).PreservesWF ∧ (ruleReshapeCompose (Op := Op)).PreservesSem sem :=
+  rule_sound_of_both fun g g' hwf happ => by
+    obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_zero_arr happ
+    clear happ
+    generalize hCore2 : HasCoreOps.asCore? (g.nodes[idx]'hidx).op = c2 at hmatch
+    generalize hIIn : (g.nodes[idx]'hidx).inputs.toList = ins2 at hmatch
+    generalize hIOut : (g.nodes[idx]'hidx).outputs.toList = outs2 at hmatch
+    cases c2 with
+    | none => exact (none_ne_some hmatch).elim
+    | some cop2 =>
+      cases cop2 with
+      | reshape s2 =>
+        rcases ins2 with _ | ⟨midId, _ | _⟩ <;> try exact (none_ne_some hmatch).elim
+        rcases outs2 with _ | ⟨⟨outId, outTy⟩, _ | _⟩ <;> try exact (none_ne_some hmatch).elim
+        dsimp only at hmatch
+        cases hfp : findSoleProducerBefore g.nodes.toList idx midId with
+        | none => rw [hfp] at hmatch; exact (none_ne_some hmatch).elim
+        | some pnd =>
+          rw [hfp] at hmatch; dsimp only at hmatch
+          generalize hCore1 : HasCoreOps.asCore? pnd.op = c1 at hmatch
+          generalize hJIn : pnd.inputs.toList = ins1 at hmatch
+          cases c1 with
+          | none => exact (none_ne_some hmatch).elim
+          | some cop1 =>
+            cases cop1 with
+            | reshape s1 =>
+              rcases ins1 with _ | ⟨xId, _ | _⟩ <;> try exact (none_ne_some hmatch).elim
+              cases hmatch
+              refine rewriteUnaryChain_sound sem hwf hidx hfp hJIn hIIn hIOut _ fun midTy tx tmid tout hopJ hopI => ?_
+              rw [hlaw.reshape_law pnd.op s1 tx midTy hCore1] at hopJ
+              rw [hlaw.reshape_law g.nodes[idx].op s2 tmid outTy hCore2] at hopI
+              rw [hlaw.reshape_law _ s2 tx outTy (HasCoreOps.asCore_ofCore _)]
+              rw [← evalReshape_compose s1 s2 tx tmid (option_map_singleton_some hopJ),
+                option_map_singleton_some hopI]; rfl
+            | _ => exact (none_ne_some hmatch).elim
+      | _ => exact (none_ne_some hmatch).elim
 
 /-- Forward semantic refinement (`SemRefines`) & well-formedness of `ruleSliceId`
     (`Slice(x, [0..0], inShape, [1..1]) → x`). -/
 theorem evalGraph_viewSimplify_slice_id {Op α : Type} [HasCoreOps Op]
     (sem : OpSemantics Op α) (hlaw : CoreViewLawful sem) :
-    (ruleSliceId (Op := Op)).PreservesWF ∧ (ruleSliceId (Op := Op)).PreservesSem sem := by
-  apply rule_sound_of_both
-  intro g g' hwf happ
-  obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_some happ
-  have hidx' : idx < g.nodes.size := Array.length_toList ▸ hidx
-  simp only [Nat.zero_add, Array.getElem_toList] at hmatch
-  split at hmatch
-  · rename_i beg en st inId outId outTy hCore hIn hOut
-    cases hty : g.valueType? inId <;> simp only [hty] at hmatch
-    · cases hmatch
-    · rename_i inTy
-      obtain ⟨hcond, hEq⟩ := option_ite_some_none hmatch
-      simp only [Bool.and_eq_true, beq_iff_eq] at hcond
-      obtain ⟨⟨hbeg, hen⟩, hst⟩ := hcond
-      cases hEq
-      apply eliminateUnaryIdentityNode_sound sem hwf hidx' hIn hOut
-      intro _ t res hshape _ hop
-      obtain ⟨htSh, htPos⟩ := hshape inTy hty
-      rw [hlaw.slice_law g.nodes[idx].op beg en st t outTy hCore] at hop
-      simp only [Option.map_eq_some_iff, List.cons.injEq, and_true] at hop
-      obtain ⟨r, hr, rfl⟩ := hop
-      have hrLen : inTy.shape.size = t.shape.length := by rw [htSh, Array.length_toList]
-      have henArr : en = t.shape.toArray := by rw [hen, htSh, Array.toArray_toList]
-      rw [hbeg, hst, hrLen, henArr, evalSlice_id t htPos, Option.some.injEq] at hr
-      exact hr.symm
-  · cases hmatch
+    (ruleSliceId (Op := Op)).PreservesWF ∧ (ruleSliceId (Op := Op)).PreservesSem sem :=
+  rule_sound_of_both fun g g' hwf happ => by
+    obtain ⟨idx, hidx, hmatch⟩ := findFirstNodeMatch_zero_arr happ
+    clear happ
+    generalize hCore : HasCoreOps.asCore? (g.nodes[idx]'hidx).op = c at hmatch
+    generalize hIn : (g.nodes[idx]'hidx).inputs.toList = ins at hmatch
+    generalize hOut : (g.nodes[idx]'hidx).outputs.toList = outs at hmatch
+    cases c with
+    | none => exact (none_ne_some hmatch).elim
+    | some cop =>
+      cases cop with
+      | slice beg en st =>
+        rcases ins with _ | ⟨inId, _ | _⟩ <;> try exact (none_ne_some hmatch).elim
+        rcases outs with _ | ⟨⟨outId, outTy⟩, _ | _⟩ <;> try exact (none_ne_some hmatch).elim
+        dsimp only at hmatch
+        cases hty : g.valueType? inId with
+        | none => rw [hty] at hmatch; exact (none_ne_some hmatch).elim
+        | some inTy =>
+          rw [hty] at hmatch; dsimp only at hmatch
+          obtain ⟨hcond, hEq⟩ := option_ite_some_none hmatch
+          simp only [Bool.and_eq_true, beq_iff_eq] at hcond; cases hEq
+          refine eliminateUnaryIdentityNode_sound sem hwf hidx hIn hOut fun _ t res hshape _ hop => ?_
+          obtain ⟨htSh, htPos⟩ := hshape inTy hty
+          rw [hlaw.slice_law g.nodes[idx].op beg en st t outTy hCore] at hop
+          have hr := option_map_singleton_some hop
+          have hrLen : inTy.shape.size = t.shape.length := by rw [htSh, Array.length_toList]
+          have henArr : en = t.shape.toArray := by rw [hcond.1.2, htSh, Array.toArray_toList]
+          rw [hcond.1.1, hcond.2, hrLen, henArr, evalSlice_id t htPos, Option.some.injEq] at hr; exact hr.symm
+      | _ => exact (none_ne_some hmatch).elim
 
 /-- Full end-to-end soundness & functional equivalence of the polymorphic `viewSimplify` pass
     (composing `evalGraph_applyRewrites` over all 5 `viewSimplifyRules` + `wellFormed_dce` + `evalGraph_dce`). -/
